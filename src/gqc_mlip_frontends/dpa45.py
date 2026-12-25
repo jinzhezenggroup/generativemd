@@ -433,15 +433,11 @@ def _forces_from_edge_grad(
     return forces
 
 
-def _verify_parity() -> None:
+def _verify_parity(ckpt_path: str | Path, head: str = "Omat24") -> None:
     import torch
     from generativeqc_compiler.tensor import execute
 
-    ckpt = Path(
-        "/home/jzzeng/.gemini/antigravity-cli/brain/aa53f2f5-1df4-46ae-8991-9c5f205d7b20/"
-        "scratch/wide_mlip/checkpoints/dpa45/DPA-4.5-Mini.pt"
-    )
-    head = "Omat24"
+    ckpt = Path(ckpt_path)
     loaded = load_dpa45_dpmodel(ckpt, head=head, keep_torch_oracle=True)
     m_pt = loaded.torch_oracle
     assert m_pt is not None
@@ -581,4 +577,8 @@ def _verify_parity() -> None:
 
 
 if __name__ == "__main__":
-    _verify_parity()
+    import sys
+
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: python -m gqc_mlip_frontends.dpa45 <path/to/DPA-4.5.pt> [head]")
+    _verify_parity(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "Omat24")
