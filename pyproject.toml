@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gqc-mlip-frontends"
+version = "0.1.0"
+description = "Community MLIP Array-API frontends for the GenerativeQC TensorIR CUDA/WASM compiler"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+mace = ["torch>=2.1", "mace-torch"]
+sevennet = ["torch>=2.1", "sevenn"]
+orb = ["torch>=2.1", "orb-models"]
+deepmd = ["torch>=2.1", "deepmd-kit>=3.2"]
+
+[project.entry-points."generativeqc.mlip.frontends"]
+mace = "gqc_mlip_frontends.mace:_load_and_trace_mace"
+nep = "gqc_mlip_frontends.nep:_load_and_trace_nep"
+nep4 = "gqc_mlip_frontends.nep:_load_and_trace_nep"
+sea = "gqc_mlip_frontends.deepmd_sea:_load_and_trace_sea"
+se_e2_a = "gqc_mlip_frontends.deepmd_sea:_load_and_trace_sea"
+dpa45 = "gqc_mlip_frontends.dpa45:load_and_trace_dpa45"
+sevennet = "gqc_mlip_frontends.sevennet:load_and_trace_sevennet"
+orb_v3 = "gqc_mlip_frontends.orb_v3:load_and_trace_orb_v3"
+
+[tool.setuptools.packages.find]
+where = ["src"]
