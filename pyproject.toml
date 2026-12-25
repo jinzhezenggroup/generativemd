@@ -3,10 +3,11 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gqc-mlip-frontends"
-version = "0.1.0"
-description = "Community MLIP Array-API frontends for the GenerativeQC TensorIR CUDA/WASM compiler"
+name = "gqc-potentials"
+version = "0.2.0"
+description = "Universal Array-API interatomic potential frontends (MLIPs, classical, and reactive force fields) for GenerativeQC"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26"]
 
@@ -17,14 +18,30 @@ orb = ["torch>=2.1", "orb-models"]
 deepmd = ["torch>=2.1", "deepmd-kit>=3.2"]
 
 [project.entry-points."generativeqc.mlip.frontends"]
-mace = "gqc_mlip_frontends.mace:_load_and_trace_mace"
-nep = "gqc_mlip_frontends.nep:_load_and_trace_nep"
-nep4 = "gqc_mlip_frontends.nep:_load_and_trace_nep"
-sea = "gqc_mlip_frontends.deepmd_sea:_load_and_trace_sea"
-se_e2_a = "gqc_mlip_frontends.deepmd_sea:_load_and_trace_sea"
-dpa45 = "gqc_mlip_frontends.dpa45:load_and_trace_dpa45"
-sevennet = "gqc_mlip_frontends.sevennet:load_and_trace_sevennet"
-orb_v3 = "gqc_mlip_frontends.orb_v3:load_and_trace_orb_v3"
+# Machine-learning interatomic potentials (MLIPs)
+deepmd = "gqc_potentials.deepmd:load_and_trace_deepmd"
+dpa4 = "gqc_potentials.deepmd:load_and_trace_deepmd"
+dpa4c = "gqc_potentials.deepmd:load_and_trace_deepmd"
+dpa45 = "gqc_potentials.dpa45:load_and_trace_dpa45"
+sea = "gqc_potentials.deepmd_sea:_load_and_trace_sea"
+se_e2_a = "gqc_potentials.deepmd_sea:_load_and_trace_sea"
+mace = "gqc_potentials.mace:_load_and_trace_mace"
+nep = "gqc_potentials.nep:_load_and_trace_nep"
+nep4 = "gqc_potentials.nep:_load_and_trace_nep"
+sevennet = "gqc_potentials.sevennet:load_and_trace_sevennet"
+orb_v3 = "gqc_potentials.orb_v3:load_and_trace_orb_v3"
+ani = "gqc_potentials.ani:load_and_trace_ani"
+ani2x = "gqc_potentials.ani:load_and_trace_ani"
+nequip = "gqc_potentials.nequip:load_and_trace_nequip"
+painn = "gqc_potentials.painn:load_and_trace_painn"
+grace = "gqc_potentials.grace:load_and_trace_grace"
+esen = "gqc_potentials.esen:load_and_trace_esen"
+# Classical & reactive force fields
+lj = "gqc_potentials.lj:load_and_trace_lj"
+sw = "gqc_potentials.sw:load_and_trace_sw"
+eam = "gqc_potentials.eam:load_and_trace_eam"
+tersoff = "gqc_potentials.tersoff:load_and_trace_tersoff"
+reaxff = "gqc_potentials.reaxff:load_and_trace_reaxff"
 
 [tool.setuptools.packages.find]
 where = ["src"]
