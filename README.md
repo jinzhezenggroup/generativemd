@@ -7,22 +7,123 @@
 </p>
 
 <p align="center">
-  <strong>Compiler-Generated, GPU-Resident Molecular Dynamics across Force Fields, MLIPs, and Nuclear Quantum Dynamics.</strong>
+  <strong>Compiler-generated, GPU-resident molecular dynamics across MLIPs, empirical/biomolecular force fields, and dispersion corrections.</strong>
 </p>
 
 <p align="center">
-  <a href="https://generativemd.readthedocs.io/en/latest/"><img src="https://readthedocs.org/projects/generativemd/badge/?version=latest" alt="Documentation"></a>
+  <a href="https://generativemd.readthedocs.io/en/latest/"><img src="https://img.shields.io/readthedocs/generativemd" alt="Documentation"></a>
   <a href="https://github.com/jinzhezenggroup/generativemd/actions/workflows/ci.yml"><img src="https://github.com/jinzhezenggroup/generativemd/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
+  <a href="https://generativemd.readthedocs.io/en/latest/guide/parallel-and-hpc.html"><img src="https://img.shields.io/badge/Backends-CUDA%2012%2B%20%7C%20OpenMP%20%7C%20MPI%20%7C%20TCP-0D9488.svg" alt="Backends"></a>
 </p>
+
+`GenerativeMD` (`generativemd` / `gmd`) pairs a zero-dependency C++17/CUDA/OpenMP/MPI simulation kernel (`gmd` / `libgmd_core.so`) with [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)'s model-agnostic TensorIR compiler, compiling **32 pure Array-API potential frontends** (Matbench Discovery SOTA MLIPs, pairwise/many-body/reactive force fields, and `DFT-D3`/`DFT-D4` dispersion) into standalone `~1 MB` CUDA `.so` bundles — with zero PyTorch, Kokkos, or LAMMPS runtime dependencies.
+
+> **Full Documentation (Read the Docs)**: **[https://generativemd.readthedocs.io/](https://generativemd.readthedocs.io/en/latest/)** · **[中文完整用户指南](https://generativemd.readthedocs.io/en/latest/zh/guide.html)** · **[All 32 Per-Potential Reference Pages](https://generativemd.readthedocs.io/en/latest/potentials/index.html)**
 
 ---
 
-**GenerativeMD** (`generativemd` / `gmd`) is a GPU-resident molecular dynamics engine paired with the [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc) TensorIR ahead-of-time compiler. All documentation — installation, quickstart, architecture, RTX 5090 benchmarks, hybrid/custom potentials, enhanced sampling, PIMD, HPC scaling, and auto-generated per-potential reference pages — lives in the Sphinx documentation:
+## Performance Benchmarks (NVIDIA RTX 5090, `sm_120`, Uniform $\Delta t = 1.0\text{ fs}$)
 
-- **Online Documentation (Read the Docs)**: <https://generativemd.readthedocs.io/>
-- **Local Sphinx Build**: `pip install -e . -r docs/requirements.txt && python -m sphinx -b html docs docs/_build/html`
+<p align="center">
+  <img src="docs/_static/benchmarks/rtx5090_mlip_speedup_and_footprint.svg" alt="GenerativeMD RTX 5090 MLIP Speedup and Artifact Footprint" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/_static/benchmarks/rtx5090_scaling_and_classical_ff.svg" alt="GenerativeMD RTX 5090 Multi-Scale and Classical FF Throughput" width="100%">
+</p>
+
+- **Foundation MLIPs (Uniform $\Delta t = 1.0\text{ fs}$)**: **`3.55×–4.16×`** faster than `LAMMPS deepmd/kk .pt2` on `DPA4C-Air / Mini` (`828–1,040 ns/day` = **`1.04 µs/day`** @ `N=96`; **`35×–55×`** vs. eager `.pt`), **`7.4×–12.1×`** faster than closed-source `GPUMD-WPE` (**`26.1×`** vs. `GPUMD`) on `NEP89` (`1.63 µs/day` Si / `850 ns/day` Water, `123 M atom-step/s`), and **`5.2×–30.7×`** on `MACE-OFF23`, `DeePMD-SeA`, `SevenNet-0`, `DPA-4.5`, and `Orb-v3`.
+- **Classical & Biomolecular Force Fields**: Compiler-level **CSR Bilinear-Spline Scatter Fusion** (`csr_edge_fused = True`, `dyn_slots: 24 -> 5`, **`9.4×–14.8×`** faster than unfused TensorIR; `LJ Ar` **`266.6 M atom-step/s`** @ `108k` atoms), exact $O(E)$ many-body contractions (`Stillinger-Weber` **`76.8 M atom-step/s`** @ `262k` atoms), and **8-lane Sub-warp Cooperative CUDA** nonbonded kernels + analytical `SETTLE`/`RATTLE` (`SPC/E` water `~1.9B pairs/s`).
+- **Tiny Zero-Dependency Deployment**: Standalone `0.89–3.0 MB` `.so` bundles (**`6.6×–216×`** smaller than `.pt2` / `192 MB` `WPE`) verified with `compute-sanitizer memcheck` (**0 errors**) and `10 ps` NVE conservation. Full tables & methodology in **[Performance Benchmarks](https://generativemd.readthedocs.io/en/latest/guide/benchmarks.html)**.
+
+---
+
+## 30-Second Build & Install
+
+```bash
+# 1. Build pure-CUDA / OpenMP / MPI+TCP core (`build/gmd` & `build/libgmd_core.so`)
+cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=120 \
+  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+cmake --build build -j
+
+# 2. Install Python frontend & link latest GenerativeQC TensorIR compiler from GitHub
+python -m pip install -e ".[compiler]"
+gmd-py setup-compiler
+```
+
+See the **[Installation Guide](https://generativemd.readthedocs.io/en/latest/getting-started/installation.html)** and **[GenerativeQC Coupling Architecture](https://generativemd.readthedocs.io/en/latest/guide/gqc-coupling.html)** for HPC, CPU-only, and MPI options.
+
+---
+
+## Quickstart
+
+### 1. Hybrid Potentials, Dispersion Overlays & JAX-MD-Style Custom Potentials
+
+```python
+import generativemd as gmd
+
+# Dispersion-corrected foundation MLIP (`hybrid/overlay`)
+pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16") + gmd.potential("dftd4:r2scan", species=["O", "H"])
+
+# Species-region `pair_style hybrid`, linear alchemical mixing, & custom Array-API potentials
+pot_hybrid = gmd.hybrid(pot_si.on_species("Si"), pot_water.on_species(["O", "H"]))
+pot_ti     = (1.0 - 0.25) * pot_a + 0.25 * pot_b
+
+@gmd.custom_potential(rcut=6.0, species=["Ar"])
+def soft_sphere(r, xp):
+    u = xp.maximum(1.0 - r / 6.0, 0.0)
+    return 0.08 * (u * u * u)
+```
+
+### 2. Concurrent Multi-Window Sampling & Standalone HPC CLI
+
+```python
+# Run 24 umbrella-sampling windows concurrently across GPUs/CPU cores + WHAM PMF
+res = gmd.run_umbrella_pmf(
+    system, pot, cv=gmd.CV.distance(0, 1),
+    centers=[2.0 + 0.2 * i for i in range(24)], k_ev=5.0,
+    steps_equil=2_000, steps_prod=10_000,
+    integrator=gmd.NVT(dt_fs=0.5, temp_k=300.0), max_workers=4,
+)
+```
+
+```bash
+# Zero-Python HPC execution on Slurm
+srun gmd run sim.toml
+```
+
+---
+
+## Supported Methods Catalog
+
+<!-- GMD-AUTO-CATALOG:START -->
+| Subsystem (Auto-Generated via `gmd-py sync-docs`) | Registered Modules & Symbols |
+| :--- | :--- |
+| **Machine-Learning Potentials (15)** (`potentials.mlip`) | `deepmd`, `nep`, `mace`, `sevennet`, `orb_v3`, `ani`, `nequip`, `painn`, `grace`, `esen`, `uma`, `eqv2`, `mattersim`, `pet`, `allegro` *(unified `deepmd` covers DPA4C, DPA4, DPA-4.5, DPA3 & SeA)* |
+| **CSR-Fused Pairwise Potentials (7)** (`potentials.ff`) | `lj`, `mie`, `buckingham`, `morse`, `yukawa`, `zbl`, `born_mayer_tt` |
+| **$O(E)$ Many-Body & Reactive FFs (8)** (`potentials.ff`) | `sw`, `eam`, `eam_fs`, `meam`, `vashishta`, `tersoff`, `rebo`, `reaxff` |
+| **DFT Dispersion Overlays (2)** (`potentials.dispersion`) | `dftd3`, `dftd4` *(composable with any MLIP: `pot_mlip + gmd.potential("dftd3:pbe")`)* |
+| **Subwarp-CUDA MM, Constraints & Polarizable/FEP** | `SETTLE` & `RATTLE`, CHARMM (`Urey-Bradley`, Improper, 2D `CMAP`), Class-II (`9-6` LJ, 6th-power, quartic, cross), `cuFFT` PME, Virtual Sites, `NBFix`, `QEq` (`const_q`/`conp`), `Thole`, Softcore `FEP` + `BAR`/`MBAR` |
+| **Collective Variables (8) & Biases (9)** (`sampling`) | `CV.angle`, `CV.com_distance`, `CV.coordination`, `CV.custom`, `CV.dihedral`, `CV.distance`, `CV.gyration_radius`, `CV.rmsd` · `HarmonicRestraint`, `MovingRestraint`, `FlatBottomWall`, `Metadynamics`, `WellTemperedMetadynamics`, `OPES`, `ABF`, `GaMD`, `CustomBias` |
+| **Post-Processing Analyzers (13)** (`workflows.analysis`) | `adf`, `density_profile`, `hbonds`, `ionic_conductivity`, `ir_spectrum`, `msd`, `rdf`, `rmsd`, `shape`, `sq`, `steinhardt`, `vdos`, `viscosity` |
+<!-- GMD-AUTO-CATALOG:END -->
+
+---
+
+## Documentation (Sphinx / Read the Docs)
+
+All guides, tutorials, benchmarks, and auto-generated API/potential references are published at **[generativemd.readthedocs.io](https://generativemd.readthedocs.io/en/latest/)**:
+
+- **[5-Minute Quickstart](https://generativemd.readthedocs.io/en/latest/getting-started/quickstart.html)** & **[LAMMPS / GPUMD / GROMACS / AMBER Migration](https://generativemd.readthedocs.io/en/latest/getting-started/ecosystems.html)**
+- **[Auto-Generated Per-Potential Reference (All 32 Potentials)](https://generativemd.readthedocs.io/en/latest/potentials/index.html)** & **[Hybrid / Custom Potentials Guide](https://generativemd.readthedocs.io/en/latest/guide/potentials.html)**
+- **[Performance & Footprint Benchmarks](https://generativemd.readthedocs.io/en/latest/guide/benchmarks.html)** & **[Coupling with GenerativeQC](https://generativemd.readthedocs.io/en/latest/guide/gqc-coupling.html)**
+- **[DMFF, PME, Rigid Constraints & Alchemical FEP](https://generativemd.readthedocs.io/en/latest/guide/dmff-and-fep.html)**
+- **[PIMD / RPMD / TRPMD / PA-CMD](https://generativemd.readthedocs.io/en/latest/guide/pimd.html)** & **[Enhanced Sampling (WT-MetaD, OPES, ABF, WHAM)](https://generativemd.readthedocs.io/en/latest/guide/enhanced-sampling.html)**
+- **[Thermal Transport, Mechanics, Phonons & CI-NEB](https://generativemd.readthedocs.io/en/latest/guide/thermal-and-mechanics.html)** & **[Post-Processing (13 Analyzers)](https://generativemd.readthedocs.io/en/latest/guide/post-processing.html)**
+- **[Multi-Core OpenMP, Multi-GPU & Multi-Node MPI/TCP HPC Scaling](https://generativemd.readthedocs.io/en/latest/guide/parallel-and-hpc.html)**
+- **[中文完整用户指南](https://generativemd.readthedocs.io/en/latest/zh/guide.html)**
 
 ## License
 
-GNU General Public License v3.0 (GPL-3.0) — see [LICENSE](LICENSE).
+GNU General Public License v3.0 or later (**GPL-3.0-or-later**) — see [LICENSE](LICENSE).

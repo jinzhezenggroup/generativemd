@@ -134,6 +134,7 @@ def test_auto_generated_method_catalog_and_per_potential_docs(tmp_path: Path) ->
         discover_potentials,
         generate_potential_docs,
         render_catalog_markdown,
+        sync_readme_catalog,
     )
     from generativemd.potentials import POTENTIAL_MODULES
 
@@ -170,6 +171,7 @@ def test_auto_generated_method_catalog_and_per_potential_docs(tmp_path: Path) ->
     assert "load_and_trace_deepmd" in deepmd_doc
     lj_doc = (tmp_path / "potentials" / "lj.md").read_text(encoding="utf-8")
     assert '"ar"' in lj_doc
+    assert sync_readme_catalog(REPO_ROOT / "README.md", check_only=True)
 
 
 def test_example_04_conp_qeq_and_alchemical_mbar_cpu() -> None:
