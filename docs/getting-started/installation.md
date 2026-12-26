@@ -3,7 +3,7 @@
 `GenerativeMD` consists of two decoupled components that share the same stable C ABI (`include/generativemd/gmd_c_api.h`):
 
 1. **Native C++17 / CUDA / OpenMP / MPI+TCP Core (`libgmd_core.so` & standalone CLI `gmd`)**: Zero runtime dependency on PyTorch, Kokkos, LAMMPS, or Python. Links only the CUDA Runtime + `cuFFT`, OpenMP, `libdl`, and (optionally) MPI.
-2. **Python Package (`generativemd` & helper CLI `gmd-py`)**: Provides the Python-first simulation interface (`import generativemd as gmd`), the 18 Array-API potential frontends (`generativemd.potentials`), AOT compilation caching via [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc), DMFF/FEP solvers, and the 13 trajectory post-processing analyzers.
+2. **Python Package (`generativemd` & helper CLI `gmd-py`)**: Provides the Python-first simulation interface (`import generativemd as gmd`), the {{ n_potentials }} canonical Array-API potential frontends (`generativemd.potentials`), AOT compilation caching via [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc), DMFF/FEP solvers, and the {{ n_analyzers }} trajectory post-processing analyzers.
 
 ---
 
@@ -35,7 +35,7 @@ cmake -S . -B build \
 cmake --build build -j 8
 ```
 
-Verify the standalone executable (and backward-compatible `gqc-md` symlink):
+Verify the standalone executable:
 
 ```bash
 ./build/gmd --version
@@ -107,7 +107,7 @@ The current PyPI release (`generativeqc==0.1.1`) predates the unified `generativ
 3. **Option 3 — Air-Gapped Compute Nodes / Precompiled `.so` / Pure Classical MM (No Compiler Needed)**:
    If a machine only executes precompiled `<model>.so` bundles (`gmd run sim.toml` or `gmd.potential("model.so")`) or classical AMBER / GROMACS / DMFF topologies, **skip installing `generativeqc` completely**.
 
-Verify that `nvcc`, the `GenerativeQC` compiler, and all 18 `GenerativeMD` potential entry points are active:
+Verify that `nvcc`, the `GenerativeQC` compiler, and all {{ n_potentials }} `GenerativeMD` potential frontends are active:
 
 ```bash
 nvcc --version

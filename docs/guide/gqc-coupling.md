@@ -5,7 +5,7 @@
 ```text
 ═══════════════════════ 1. COMPILE TIME (Workstation / Login Node) ═══════════════════════
 
-  generativemd.potentials (18 pure Array-API frontends)
+  generativemd.potentials (pure Array-API frontends)
         │  registered via Python entry points:
         ▼  [project.entry-points."generativeqc.mlip.frontends"]
   generativeqc.mlip.spec (trace_edge_mlip / symbolic (N, E) ArrayApiTracer)
@@ -37,19 +37,21 @@ At compile time (when calling `gmd.potential("model.pt")` in Python or `gmd-py c
 
 1. **`GenerativeMD` $\to$ `GenerativeQC` (Entry-Point Potential Frontends)**:
    - Core `GenerativeQC` remains lightweight and model-agnostic: it ships only the symbolic `(N, E)` edge-graph tracer (`trace_edge_mlip`), the native Array-API DeePMD `dpmodel` bridge, and the `TensorIR` compiler.
-   - `GenerativeMD` registers all **18 MLIP, classical, SAPT/DMFF, and reactive potential frontends** (`mace`, `nep`, `sevennet`, `orb_v3`, `ani`, `nequip`, `painn`, `grace`, `esen`, `dpa45`, `sea`, `lj`, `born_mayer_tt`, `sw`, `eam`, `tersoff`, `reaxff`, `deepmd`) into `GenerativeQC`'s plugin registry via standard Python packaging metadata in `pyproject.toml`:
+   - `GenerativeMD` registers all **{{ n_potentials }} canonical MLIP, pairwise, many-body metal/ceramic, SAPT/DMFF, and reactive potential frontends** (with a single unified `deepmd` frontend handling DPA4C, DPA4, DPA-4.5, DPA3 & SeA) into `GenerativeQC`'s plugin registry via standard Python packaging metadata in `pyproject.toml`:
      ```toml
      [project.entry-points."generativeqc.mlip.frontends"]
-     mace = "generativemd.potentials.mace:_load_and_trace_mace"
-     nep  = "generativemd.potentials.nep:_load_and_trace_nep"
-     sw   = "generativemd.potentials.sw:load_and_trace_sw"
-     # ... (18 frontends total)
+     deepmd = "generativemd.potentials.deepmd:load_and_trace_deepmd"
+     mace   = "generativemd.potentials.mace:_load_and_trace_mace"
+     nep    = "generativemd.potentials.nep:_load_and_trace_nep"
+     meam   = "generativemd.potentials.meam:load_and_trace_meam"
+     rebo   = "generativemd.potentials.rebo:load_and_trace_rebo"
+     # ... (1-to-1 canonical entry points matching generativemd.potentials)
      ```
    - Every frontend is written purely in Python Array-API operations over `EdgeGraphInputs` — **no frontend contains handwritten CUDA kernels**.
 
 2. **`GenerativeQC` $\to$ `GenerativeMD` (Shared DFT/MLIP `TensorIR` Compiler)**:
    - `generativemd.compiler.potential(...)` invokes `generativeqc.mlip.cuda_export.export_mlip_cuda(...)`, lowering the traced energy graph through **`generativeqc_compiler.tensor`** — the **exact same compiler infrastructure** that compiles quantum-chemistry HF/DFT/post-HF tensor contractions in `GenerativeQC`.
-   - Compiler optimizations written once in `generativeqc_compiler.tensor` (such as the 4-stream CUDA DAG scheduler, NodeLocal shared-memory fusion, sparse static `einsum` contraction, and Tensor Core MMA fusion) accelerate both quantum chemistry in `GenerativeQC` and all 18 interatomic potentials in `GenerativeMD`.
+   - Compiler optimizations written once in `generativeqc_compiler.tensor` (such as the 4-stream CUDA DAG scheduler, NodeLocal shared-memory fusion, sparse static `einsum` contraction, and Tensor Core MMA fusion) accelerate both quantum chemistry in `GenerativeQC` and all {{ n_potentials }} interatomic potential frontends in `GenerativeMD`.
    - Compiled `.so` bundles are deterministically cached under `~/.cache/generativemd` (or `$GMD_CACHE_DIR`) keyed by checkpoint digest, element subset, precision mode, and target SM architecture.
 
 ---
@@ -73,6 +75,6 @@ Once `<model>.so` is compiled, **all runtime dependency on `generativeqc` (and e
 
 :::{note}
 **What is coupled today vs. electronic-structure `AIMD` / `QM/MM`**:
-- **Coupled today (Compiler & AOT Potential C ABI)**: `GenerativeQC` serves as the **AOT Array-API / `TensorIR` compiler** for `GenerativeMD`, while `GenerativeMD` provides the 18 potential frontends and the GPU/OpenMP/Multi-Node dynamics, quantum `PIMD`, enhanced-sampling, and post-processing engine. Additionally, `GenerativeQC` DFT single-point energies and forces feed offline into `GenerativeMD`'s `CommitteeEvaluator` (`model_devi` active-learning screening) and `ForceFieldOptimizer` (parameter fitting).
+- **Coupled today (Compiler & AOT Potential C ABI)**: `GenerativeQC` serves as the **AOT Array-API / `TensorIR` compiler** for `GenerativeMD`, while `GenerativeMD` provides the {{ n_potentials }} canonical potential frontends and the GPU/OpenMP/Multi-Node dynamics, quantum `PIMD`, enhanced-sampling, and post-processing engine. Additionally, `GenerativeQC` DFT single-point energies and forces feed offline into `GenerativeMD`'s `CommitteeEvaluator` (`model_devi` active-learning screening) and `ForceFieldOptimizer` (parameter fitting).
 - **Not yet coupled online per MD step**: `libgmd_core.so` does **not** currently invoke `GenerativeQC`'s live SCF / HF / DFT / xTB wavefunction solvers directly inside the MD time-stepping loop for Born-Oppenheimer *ab initio* MD (`AIMD`) or live electrostatic-embedding DFT `QM/MM`. Because both engines already reside on GPU and use compatible coordinate/force conventions (`Å`, `eV`, `eV/Å`), an online `GenerativeQC` electronic-structure potential adapter can plug directly into `GenerativeMD`'s L0 potential layer without changing L1–L3.
 :::

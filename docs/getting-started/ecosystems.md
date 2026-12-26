@@ -119,7 +119,7 @@ GPUMD users running **NEMD Langevin dual-thermostat** or **equilibrium Green-Kub
 
 ```python
 import generativemd as gmd
-from generativemd.system import COUL_PME
+from generativemd.core.system import COUL_PME
 
 # Load GROMACS (.gro + .top)
 sys_gmx = gmd.load("solvated.gro", topology="topol.top")

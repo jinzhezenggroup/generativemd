@@ -2,8 +2,8 @@
 
 `GenerativeMD` ships two command-line executables:
 
-1. **`gmd`** (and symlink `gqc-md`): Zero-Python standalone C++17/CUDA/OpenMP/MPI+TCP simulation engine built in `build/gmd`.
-2. **`gmd-py`** (`python -m generativemd`): Python driver utility for AOT potential compilation (`gmd-py compile`), GPUMD `run.in` translation (`gmd-py from-gpumd`), format conversion (`gmd-py convert`), and TOML workflow launching (`gmd-py run`).
+1. **`gmd`**: Zero-Python standalone C++17/CUDA/OpenMP/MPI+TCP simulation engine built in `build/gmd`.
+2. **`gmd-py`** (`python -m generativemd`): Python driver utility for compiler setup (`gmd-py setup-compiler`), AOT potential compilation (`gmd-py compile`), GPUMD `run.in` translation (`gmd-py from-gpumd`), format conversion (`gmd-py convert`), doc catalog syncing (`gmd-py sync-docs`), and TOML workflow launching (`gmd-py run`).
 
 ---
 

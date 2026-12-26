@@ -2,7 +2,7 @@
 
 Unifies:
   - Zero-dependency pure-CUDA GPU-resident MD & FIRE minimization engine (`gmd` / `libgmd_core.so`)
-  - 17 universal Array-API potential frontends (`generativemd.potentials`: MLIPs, classical, ReaxFF)
+  - 32 universal Array-API potential frontends (`generativemd.potentials.{mlip,ff,dispersion}`)
   - Four-ecosystem native I/O (GPUMD/ASE `.extxyz` & `POSCAR`, LAMMPS `.data`, GROMACS `.gro/.top`,
     AMBER `prmtop/inpcrd`, plus `.extxyz` & binary `.dcd` trajectories)
   - Five Flagship Functional Suites:
@@ -16,23 +16,115 @@ Unifies:
 
 from __future__ import annotations
 
-from . import (
-    active_learning,
-    analysis,
-    cv,
-    distributed,
-    dmff,
-    fep,
-    mechanics,
-    neb,
-    parallel,
-    pimd,
-    potentials,
-    sampling,
-    thermal,
+from . import core, forcefields, potentials, sampling, workflows
+from .core import compiler, distributed, parallel, simulation, system, toml_io
+from .core.compiler import (
+    PotentialBundle,
+    custom_potential,
+    detect_cuda_arch,
+    hybrid,
+    potential,
+    setup_gqc_compiler,
 )
-from .active_learning import CommitteeEvaluator
-from .analysis import (
+from .core.distributed import (
+    DistributedContext,
+    DistributedSimulation,
+    run_distributed_remd,
+)
+from .core.parallel import (
+    DomainDecomposedSimulation,
+    RemdResult,
+    ReplicaPool,
+    run_replica_exchange_remd,
+    run_windows,
+)
+from .core.simulation import (
+    CSVR,
+    NPT,
+    NVE,
+    NVT,
+    CRescale,
+    Integrator,
+    Langevin,
+    Simulation,
+    StageResult,
+    run_toml,
+)
+from .core.system import (
+    COMB_RULE_GEOMETRIC,
+    COMB_RULE_LORENTZ_BERTHELOT,
+    COMB_RULE_SIXTHPOWER,
+    COUL_DSF,
+    COUL_PME,
+    LJ_9_6,
+    LJ_12_6,
+    VSITE_BISECTOR,
+    VSITE_COLINEAR,
+    VSITE_LINEAR3,
+    System,
+    Topology,
+    element_mass,
+    load,
+    read,
+    read_amber,
+    read_dcd,
+    read_extxyz,
+    read_gromacs,
+    read_lammps_data,
+    read_pdb,
+    read_poscar,
+    read_trajectory_extxyz,
+)
+from .core.toml_io import convert_gpumd_run_in
+from .forcefields import dmff, fep
+from .forcefields.dmff import (
+    ForceFieldFitResult,
+    ForceFieldOptimizer,
+    QEqResult,
+    TholePolarizableResult,
+    eval_thole_polarizable,
+    load_dmff_xml,
+    solve_qeq,
+)
+from .forcefields.fep import (
+    BarResult,
+    MbarResult,
+    SoftcoreAlchemicalResult,
+    eval_softcore_alchemical,
+    solve_bar,
+    solve_mbar,
+)
+from .sampling import (
+    ABF,
+    CV,
+    OPES,
+    BiasPotential,
+    CompositeBias,
+    CustomBias,
+    EnhancedSamplingResult,
+    FlatBottomWall,
+    GaMD,
+    HarmonicRestraint,
+    Metadynamics,
+    MovingRestraint,
+    PimdResult,
+    PimdSimulation,
+    WellTemperedMetadynamics,
+    cv,
+    neb,
+    pimd,
+    reweight_boltzmann_1d,
+    reweight_cumulant_2nd_order,
+    run_cineb,
+    run_enhanced_md,
+    run_pimd,
+    run_steered_md,
+    run_umbrella_pmf,
+    solve_wham_1d,
+)
+from .workflows import active_learning, analysis, mechanics, thermal
+from .workflows.active_learning import CommitteeEvaluator
+from .workflows.analysis import (
     AtomSelector,
     TrajectoryPipeline,
     TrajectoryView,
@@ -53,99 +145,15 @@ from .analysis import (
     compute_vacf_vdos,
     register_analyzer,
 )
-from .compiler import PotentialBundle, detect_cuda_arch, potential, setup_gqc_compiler
-from .cv import CV
-from .distributed import DistributedContext, DistributedSimulation, run_distributed_remd
-from .dmff import (
-    ForceFieldFitResult,
-    ForceFieldOptimizer,
-    QEqResult,
-    TholePolarizableResult,
-    eval_thole_polarizable,
-    load_dmff_xml,
-    solve_qeq,
-)
-from .fep import (
-    BarResult,
-    MbarResult,
-    SoftcoreAlchemicalResult,
-    eval_softcore_alchemical,
-    solve_bar,
-    solve_mbar,
-)
-from .mechanics import (
+from .workflows.mechanics import (
     compute_elastic_constants,
     compute_eos_birch_murnaghan,
     compute_vibrational_thermodynamics,
 )
-from .neb import run_cineb
-from .parallel import (
-    DomainDecomposedSimulation,
-    RemdResult,
-    ReplicaPool,
-    run_replica_exchange_remd,
-)
-from .pimd import PimdResult, PimdSimulation, run_pimd
-from .sampling import (
-    ABF,
-    OPES,
-    BiasPotential,
-    CollectiveVariable,
-    CompositeBias,
-    CustomBias,
-    EnhancedSamplingResult,
-    FlatBottomWall,
-    GaMD,
-    HarmonicRestraint,
-    Metadynamics,
-    MovingRestraint,
-    WellTemperedMetadynamics,
-    reweight_boltzmann_1d,
-    reweight_cumulant_2nd_order,
-    run_enhanced_md,
-    run_steered_md,
-    run_umbrella_pmf,
-    solve_wham_1d,
-)
-from .simulation import (
-    CSVR,
-    NPT,
-    NVE,
-    NVT,
-    CRescale,
-    Integrator,
-    Langevin,
-    Simulation,
-    StageResult,
-    run_toml,
-)
-from .system import (
-    COMB_RULE_GEOMETRIC,
-    COMB_RULE_LORENTZ_BERTHELOT,
-    COUL_DSF,
-    COUL_PME,
-    VSITE_BISECTOR,
-    VSITE_COLINEAR,
-    VSITE_LINEAR3,
-    System,
-    Topology,
-    element_mass,
-    load,
-    read,
-    read_amber,
-    read_dcd,
-    read_extxyz,
-    read_gromacs,
-    read_lammps_data,
-    read_pdb,
-    read_poscar,
-    read_trajectory_extxyz,
-)
-from .thermal import (
+from .workflows.thermal import (
     compute_thermal_conductivity_green_kubo,
     compute_thermal_conductivity_nemd,
 )
-from .toml_io import convert_gpumd_run_in
 
 __version__ = "0.2.0"
 
@@ -153,10 +161,13 @@ __all__ = [
     "ABF",
     "COMB_RULE_GEOMETRIC",
     "COMB_RULE_LORENTZ_BERTHELOT",
+    "COMB_RULE_SIXTHPOWER",
     "COUL_DSF",
     "COUL_PME",
     "CSVR",
     "CV",
+    "LJ_9_6",
+    "LJ_12_6",
     "NPT",
     "NVE",
     "NVT",
@@ -168,7 +179,6 @@ __all__ = [
     "BarResult",
     "BiasPotential",
     "CRescale",
-    "CollectiveVariable",
     "CommitteeEvaluator",
     "CompositeBias",
     "CustomBias",
@@ -206,6 +216,7 @@ __all__ = [
     "analysis",
     "analyze",
     "available_analyzers",
+    "compiler",
     "compute_adf",
     "compute_density_profile",
     "compute_elastic_constants",
@@ -225,6 +236,8 @@ __all__ = [
     "compute_vacf_vdos",
     "compute_vibrational_thermodynamics",
     "convert_gpumd_run_in",
+    "core",
+    "custom_potential",
     "cv",
     "detect_cuda_arch",
     "distributed",
@@ -233,6 +246,8 @@ __all__ = [
     "eval_softcore_alchemical",
     "eval_thole_polarizable",
     "fep",
+    "forcefields",
+    "hybrid",
     "load",
     "load_dmff_xml",
     "mechanics",
@@ -261,11 +276,16 @@ __all__ = [
     "run_steered_md",
     "run_toml",
     "run_umbrella_pmf",
+    "run_windows",
     "sampling",
     "setup_gqc_compiler",
+    "simulation",
     "solve_bar",
     "solve_mbar",
     "solve_qeq",
     "solve_wham_1d",
+    "system",
     "thermal",
+    "toml_io",
+    "workflows",
 ]

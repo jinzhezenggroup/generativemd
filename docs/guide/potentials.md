@@ -1,6 +1,12 @@
 # Interatomic Potentials & Hybrid Composition
 
-Every potential in `GenerativeMD` — whether a multi-million-parameter foundation MLIP or a classical bond-order force field — is expressed as a pure **Python Array-API program** in `generativemd.potentials`, traced into [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)'s dynamic `(N, E)` TensorIR compiler, and ahead-of-time (AOT) compiled into a **zero-dependency native CUDA shared library (`<model>.so`)** (~1 MB).
+Every potential in `GenerativeMD` — whether a multi-million-parameter Matbench Discovery foundation MLIP, an empirical many-body force field, or an *ab initio* dispersion correction — is expressed as a pure **Python Array-API program** organized into three clean domain subpackages under `generativemd.potentials`:
+
+- `generativemd.potentials.mlip` (**{{ n_mlips }}** SOTA MLIPs: `uma`, `esen`, `eqv2`, `orb_v3`, `sevennet`, `grace`, `mace`, `mattersim`, `pet`, `allegro`, unified `deepmd`, `nep`, `nequip`, `painn`, `ani`)
+- `generativemd.potentials.ff` (**{{ n_forcefields }}** CSR-spline-fused pairwise & exact $O(E)$ many-body/reactive FFs)
+- `generativemd.potentials.dispersion` (**{{ n_dispersion }}** Grimme `dftd3` & `dftd4` semiclassical dispersion corrections)
+
+Every frontend traces into [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)'s dynamic `(N, E)` TensorIR compiler and ahead-of-time (AOT) compiles into a **zero-dependency native CUDA shared library (`<model>.so`)** (~0.8–2 MB).
 
 ---
 
@@ -11,22 +17,34 @@ Every potential in `GenerativeMD` — whether a multi-million-parameter foundati
 ```python
 import generativemd as gmd
 
-# 1. Auto-detect frontend from checkpoint extension (.pt -> deepmd, .txt -> nep, .model -> mace)
-pot_dpa = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
-pot_nep = gmd.potential("nep89.txt", precision="fp32")
-pot_mace = gmd.potential("MACE-MP-0.model", species=["Li", "P", "S"], precision="fp32")
+# 1. Auto-detect frontend from checkpoint extension (.pt/.pth/.dp -> unified deepmd, .txt -> nep, .model -> mace)
+pot_dpa   = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
+pot_dpa45 = gmd.potential("DPA-4.5-Mini.pt", head="Omat24", species=["Si", "O"], precision="fp16")
+pot_sea   = gmd.potential("water_se_e2_a.pth", precision="fp16")
+pot_nep   = gmd.potential("nep89.txt", precision="fp32")
+pot_mace  = gmd.potential("MACE-MP-0.model", species=["Li", "P", "S"], precision="fp32")
 
 # 2. Load a precompiled .so bundle directly (zero compiler or Python ML packages needed!)
 pot_pre = gmd.potential("bundles/dpa4c_air_fp16.so")
 
-# 3. Built-in analytical & reactive Array-API presets
-pot_sw   = gmd.potential("si", frontend="sw", precision="fp32")
-pot_eam  = gmd.potential("cu", frontend="eam", precision="fp32")
-pot_reax = gmd.potential("cho", frontend="reaxff", precision="fp32")
-pot_sapt = gmd.potential("ar_sapt", frontend="born_mayer_tt", precision="fp32")
+# 3. Built-in analytical, metal/ceramic many-body & reactive Array-API presets
+pot_sw     = gmd.potential("si", frontend="sw", precision="fp32")
+pot_eam    = gmd.potential("cu", frontend="eam", precision="fp32")
+pot_fs     = gmd.potential("fe", frontend="eam_fs", precision="fp32")
+pot_meam   = gmd.potential("si", frontend="meam", precision="fp32")
+pot_vash   = gmd.potential("sio2", frontend="vashishta", precision="fp32")
+pot_bks    = gmd.potential("buckingham:sio2_bks", species=["Si", "O"], precision="fp32")
+pot_zbl    = gmd.potential("zbl", species=["Si", "O"], r_inner=0.9, rcut=1.5, precision="fp32")
+pot_airebo = gmd.potential("rebo:airebo", precision="fp32")
+pot_reax   = gmd.potential("cho", frontend="reaxff", precision="fp32")
+pot_sapt   = gmd.potential("ar_sapt", frontend="born_mayer_tt", precision="fp32")
 
-# 4. Classical AMBER / GROMACS / DMFF molecular topology only
-pot_mm   = gmd.potential("topology")
+# 4. Grimme DFT-D3(BJ / zero + ATM) & DFT-D4(BJ-EEQ + ATM) dispersion overlays
+pot_d3     = gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
+pot_d4     = gmd.potential("dftd4:r2scan", species=["Si", "O"], precision="fp32")
+
+# 5. Classical AMBER / GROMACS / CHARMM / Class-II / DMFF molecular topology only
+pot_mm     = gmd.potential("topology")
 ```
 
 ### Selecting `precision`
@@ -44,28 +62,12 @@ Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordi
 
 ---
 
-## 2. All 18 Built-In Array-API Potential Frontends
+## 2. All {{ n_potentials }} Built-In Canonical Array-API Potential Frontends
 
-| `frontend` Key | Module | Family / Architecture | Typical `spec` Input |
-| :--- | :--- | :--- | :--- |
-| `deepmd` / `dpa4c` / `dpa4` | `generativemd.potentials.deepmd` | DeePMD-kit DPA-2 / DPA-3 / DPA4 / DPA4C attention & repflow descriptors | `.pt`, `.pth`, `.dp`, `.json` |
-| `dpa45` | `generativemd.potentials.dpa45` | Multi-task foundation DPA-4.5 | `.pt` / checkpoint path |
-| `sea` / `se_e2_a` | `generativemd.potentials.deepmd_sea` | DeePMD two-body embedding (`se_e2_a`) | `.pt` / `.pth` |
-| `nep` / `nep4` | `generativemd.potentials.nep` | Neuroevolution Potential (NEP3 / NEP4 / NEP89 Chebyshev radial + Legendre $L \le 4$ + 5-body) | `nep.txt` |
-| `mace` | `generativemd.potentials.mace` | Higher-order equivariant message-passing MACE / MACE-MP-0 | `.model` / `.npz` |
-| `sevennet` | `generativemd.potentials.sevennet` | Scalable $E(3)$-equivariant SevenNet (`SevenNet-0` / `mf-ompa`) | `.pth` / preset |
-| `orb_v3` | `generativemd.potentials.orb_v3` | Orbital Materials Orb-v3 conservative GNN | checkpoint / preset |
-| `ani` / `ani2x` | `generativemd.potentials.ani` | Roitberg Behler-Parrinello AEV molecular neural network (`ANI-1x`, `ANI-2x`) | `"ani2x"` or `.npz` |
-| `nequip` | `generativemd.potentials.nequip` | $E(3)$-equivariant tensor-product NequIP | `.pth` / `.npz` |
-| `painn` | `generativemd.potentials.painn` | Polarizable Atom Interaction Neural Network (Schütt et al.) | `.pth` / `.npz` |
-| `grace` | `generativemd.potentials.grace` | Graph Atomic Cluster Expansion (`GRACE-1L`, `GRACE-2L`) | `"grace-1l"` or checkpoint |
-| `esen` | `generativemd.potentials.esen` | Smooth Equivariant Network (eSEN / OMat24) | checkpoint / `.npz` |
-| `lj` | `generativemd.potentials.lj` | Shifted-force 12-6 Lennard-Jones | `"ar"` or JSON param file |
-| `born_mayer_tt` / `dmff_tt` | `generativemd.potentials.born_mayer_tt` | DMFF / SAPT Born-Mayer repulsion $A e^{-Br}$ + Tang-Toennies damped $C_6/C_8/C_{10}$ dispersion | `"ar_sapt"`, `"nacl"`, or JSON |
-| `sw` | `generativemd.potentials.sw` | Exact $O(E)$ rank-0/1/2 moment-contracted 2+3-body Stillinger-Weber | `"si"`, `"mw"`, or `.sw` |
-| `eam` | `generativemd.potentials.eam` | Embedded-Atom Method (`eam/alloy` cubic splines) | `"cu"` or `.eam.alloy` |
-| `tersoff` | `generativemd.potentials.tersoff` | $O(E)$ Tersoff covalent bond-order potential | `"si"`, `"c"`, or `.tersoff` |
-| `reaxff` | `generativemd.potentials.reaxff` | Differentiable $O(E)$ Reactive Force Field (bond order, over/under-coordination, valence, EEM) | `"cho"` or `ffield.reax` |
+The table below is **auto-generated directly from `generativemd.potentials` at Sphinx build time** via `{gmd-catalog} potentials` (1-to-1 canonical mapping between `frontend` keys and Python modules; a single unified `deepmd` frontend handles the entire DeePMD-kit model family):
+
+```{gmd-catalog} potentials
+```
 
 :::{tip}
 When compiling a multi-element universal foundation model (e.g., an 89-element NEP89 or 94-element DPA4C-OMol model) for a system containing only a few elements (e.g., `["Li", "P", "S", "Cl"]`), pass **`species=["Li", "P", "S", "Cl"]`** to `gmd.potential(...)`. The compiler slices type-embedding tables to your active chemical subspace at compile time, shrinking SRAM footprint and boosting kernel occupancy!
@@ -78,10 +80,23 @@ When compiling a multi-element universal foundation model (e.g., an 89-element N
 `PotentialBundle` supports the `+` operator so multiple compiled `.so` models and/or classical molecular topologies evaluate **additively on the GPU in the same neighbor-list step**:
 
 ```python
-# Example A: Delta-learning MLIP + short-range repulsive / dispersion baseline
-pot_hybrid = gmd.potential("delta_mlip.so") + gmd.potential("ar_sapt", frontend="born_mayer_tt")
+# Example A: Dispersion-corrected foundation MLIP — PBE/r2SCAN-trained MLIP + Grimme DFT-D3(BJ) / DFT-D4!
+pot_mlip_d3 = (
+    gmd.potential("MACE-MP-0.model", species=["C", "H", "N", "O"], precision="fp32")
+    + gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
+)
+pot_mlip_d4 = (
+    gmd.potential("uma:uma-s-1", species=["O", "H"], precision="fp32")
+    + gmd.potential("dftd4:r2scan", species=["O", "H"], precision="fp32")
+)
 
-# Example B: Hybrid intramolecular GROMACS/AMBER bonded topology + compiled MLIP correction
+# Example B: High-energy radiation-damage cascade — MLIP or BKS oxide + 118-element ZBL core repulsion!
+pot_rad = (
+    gmd.potential("buckingham:sio2_bks", species=["Si", "O"], precision="fp32")
+    + gmd.potential("zbl", species=["Si", "O"], r_inner=0.9, rcut=1.5, precision="fp32")
+)
+
+# Example C: Hybrid intramolecular GROMACS/AMBER bonded topology + compiled MLIP correction
 sys_mm = gmd.load("ligand.gro", topology="ligand.top")
 pot_qmmm_like = gmd.potential("ani2x", frontend="ani", precision="fp32") + gmd.potential("topology")
 
@@ -117,9 +132,31 @@ Copy `./hpc_bundles/*.so` (and `.weights.bin` if emitted) alongside your `gmd` b
 
 ---
 
-## 5. Writing a Custom Array-API Potential
+## 5. Writing a Custom JAX-MD-Style Potential (`@gmd.custom_potential`)
 
-Any differentiable energy function over directed edges `g: EdgeGraphInputs` automatically compiles to a fused forward+reverse CUDA `.so` bundle via `generativeqc.mlip.spec.trace_edge_mlip` — **you only write the forward energy expression**, and the TensorIR compiler generates exact analytical forces $-\nabla_{\mathbf{r}} E$ and 6-component stress virials automatically:
+Write any pure Python Array-API energy function — pairwise `fn(r, xp)`, multi-species `fn(r, dst_type, src_type, xp)`, or arbitrary many-body graph `fn(g)` — and `@gmd.custom_potential` automatically differentiates it via symbolic reverse-AD and AOT-compiles it into a cached zero-dependency CUDA `.so` `PotentialBundle`:
+
+```python
+import generativemd as gmd
+
+# 1. Pairwise JAX-MD-style custom potential (auto-AD forces & virial, compiled to native CUDA .so)
+@gmd.custom_potential(rcut=6.0, species=["Ar"])
+def soft_sphere(r, xp):
+    u = xp.maximum(1.0 - r / 6.0, 0.0)
+    return 0.08 * (u * u * u)
+
+# 2. Many-body graph potential (`mode="graph"`) composable with built-in potentials via `+`
+@gmd.custom_potential(rcut=5.0, species=["Si"], mode="graph")
+def custom_embedding(g):
+    xp = g.tracer
+    r = xp.sqrt(xp.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-16)
+    u = xp.clip(1.0 - r / 5.0, 0.0, 1.0)
+    rho = xp.scatter_add(xp.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, u * u, axis=0)
+    e_atom = -0.4 * xp.sqrt(rho + 1e-4) + 0.05 * rho * rho
+    return xp.sum(e_atom), e_atom
+```
+
+For lower-level TensorIR control (`trace_edge_mlip`), you can also trace custom `EdgeGraphInputs` graphs directly:
 
 ```python
 # my_morse.py

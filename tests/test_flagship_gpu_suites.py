@@ -169,7 +169,7 @@ def test_pillar3_4_5_cineb_umbrella_wham_smd_and_committee_al(tmp_path: Path) ->
         box=(20.0, 20.0, 20.0),
         topology=topo_bond,
     )
-    cv_dist = gmd.CollectiveVariable.distance(0, 1)
+    cv_dist = gmd.CV.distance(0, 1)
     smd = gmd.run_steered_md(
         diatom, "topology", cv_dist, target_start=1.50, target_end=1.80, k_spring=30.0, steps=1500, warmup_steps=200
     )

@@ -6,7 +6,7 @@
  *
  * Every MLIP compiled by GenerativeQC's Array API -> TensorIR -> Dynamic CUDA
  * pipeline exports these C symbols from its standalone shared library (<model>.so).
- * External MD engines such as gqc-md or LAMMPS/Kokkos load any compiled model via
+ * External MD engines such as GenerativeMD or LAMMPS/Kokkos load any compiled model via
  * dlopen without model-specific headers or Python/PyTorch dependencies.
  */
 

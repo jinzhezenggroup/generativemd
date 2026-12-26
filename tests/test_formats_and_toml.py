@@ -1,4 +1,4 @@
-"""Unit tests for GenerativeMD 4-ecosystem I/O, C++ parser parity, TOML, and compat shims."""
+"""Unit tests for GenerativeMD 4-ecosystem I/O, C++ parser parity, and TOML workflows."""
 
 from __future__ import annotations
 
@@ -10,20 +10,6 @@ from pathlib import Path
 import generativemd as gmd
 import numpy as np
 import pytest
-
-
-def test_backward_compat_gqc_potentials_shim() -> None:
-    import importlib.util
-
-    import gqc_potentials
-
-    assert "sw" in gqc_potentials.__all__
-    assert "reaxff" in gqc_potentials.__all__
-    if importlib.util.find_spec("generativeqc") is not None:
-        from gqc_potentials.sw import SW_PRESETS, load_and_trace_sw
-
-        assert "si" in SW_PRESETS
-        assert callable(load_and_trace_sw)
 
 
 def test_extxyz_and_poscar_and_pdb_io(tmp_path: Path) -> None:
@@ -289,7 +275,7 @@ def test_cpp_header_parsers_match_python_importers(tmp_path: Path) -> None:
             "-Wextra",
             "-Werror",
             f"-I{repo_root / 'include'}",
-            f"-I{repo_root / 'src'}",
+            f"-I{repo_root / 'src' / 'io'}",
             str(cpp_src),
             "-o",
             str(exe),

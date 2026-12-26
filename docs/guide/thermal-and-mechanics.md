@@ -1,6 +1,6 @@
 # Thermal Transport, Crystal Mechanics, Phonons, CI-NEB & Active Learning
 
-`GenerativeMD` provides high-throughput materials and chemical property workflows that operate **uniformly across all 18 compiled MLIP/FF `.so` bundles and AMBER/GROMACS topologies**.
+`GenerativeMD` provides high-throughput materials and chemical property workflows that operate **uniformly across all {{ n_potentials }} compiled MLIP/FF `.so` bundles and AMBER/GROMACS/CHARMM/Class-II topologies**.
 
 ---
 

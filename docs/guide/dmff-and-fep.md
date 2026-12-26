@@ -1,6 +1,6 @@
-# DMFF, PME, Polarizable Force Fields & Alchemical FEP
+# DMFF, PME, Rigid Constraints, CHARMM/Class-II & Alchemical FEP
 
-Beyond compiled machine-learning potentials, `GenerativeMD` provides a full **traditional, polarizable, and differentiable physical force-field suite** inspired by **DMFF** and **OpenMM** (`generativemd.dmff`, `generativemd.fep`, and native `cuFFT` PME kernels inside `libgmd_core.so`).
+Beyond compiled machine-learning potentials, `GenerativeMD` provides a full **biomolecular, polymer, polarizable, and differentiable physical force-field suite** inside `libgmd_core.so` (`CUDA` GPU + `OpenMP` CPU), `generativemd.dmff`, and `generativemd.fep`.
 
 ---
 
@@ -234,3 +234,47 @@ fit_res = opt.fit(initial_params=[0.5, 3.4], positions_list=train_xyz,
                   ref_energies_ev=dft_e, ref_forces_list=dft_f)
 print("Fitted params:", fit_res.params, "Force RMSE:", fit_res.force_rmse_ev_ang)
 ```
+
+---
+
+## 6. Holonomic Rigid Constraints (`SETTLE` & Coupled-Cluster `RATTLE`)
+
+Biomolecular, electrolyte, and polymer simulations routinely freeze fast O–H and X–H stretching modes to double the Velocity-Verlet timestep from `0.5–1.0 fs` to **`2.0 fs`**. `libgmd_core.so` executes both constraint solvers natively on CUDA GPUs and OpenMP CPUs with **exact constraint virial tensors** and automatic **degree-of-freedom ($N_{\text{dof}}$) thermostat/barostat adjustment**:
+
+1. **Analytical Closed-Form `SETTLE` (Miyamoto & Kollman 1992)**:
+   - Non-iterative $O(1)$ triangular geometry projection + exact $3\times 3$ closed-form velocity tangent projection for 3-site & 4-site rigid water (`SPC/E`, `TIP3P`, `TIP4P/2005`, `OPC`, and GROMACS `[ settles ]` blocks). Asymmetric isotope molecules (`HDO`) are automatically routed to a 3-bond `RATTLE` cluster.
+2. **Disjoint Connected-Component Coupled-Cluster `RATTLE` (`SHAKE` + Velocity Projection)**:
+   - Partitions arbitrary covalent bond constraints (`-CH2-`, `-CH3`, `-NH3+`, or `all-bonds`) into independent connected components (1 GPU thread / OpenMP iteration per cluster, zero atomic contention, tolerance `1e-11`).
+
+```python
+import generativemd as gmd
+
+sys = gmd.load("solvated_protein.gro", topology="topol.top")
+
+# Mode options: "none" | "water" (SETTLE only) | "h-bonds" (SETTLE + X-H RATTLE) | "all-bonds"
+with gmd.Simulation(sys, "topology", constraints="h-bonds", device="cuda") as sim:
+    sim.run(50_000, integrator=gmd.NVT(temp=300.0, dt_fs=2.0, tau_fs=100.0))
+```
+
+In `gmd.toml` or CLI (`gmd run sim.toml --constraints h-bonds`):
+
+```toml
+[potential]
+constraints = "h-bonds"   # "water" | "h-bonds" | "all-bonds"
+coul_method = "pme"
+```
+
+---
+
+## 7. CHARMM36m (`Urey-Bradley`, Harmonic Improper, 2D `CMAP`) & Class-II (`COMPASS` / `PCFF`)
+
+`gmd.Topology` and `libgmd_core.so` support both **CHARMM36m** biomolecular terms and **Class-II (`COMPASS` / `PCFF`)** polymer/materials force-field terms on CPU and GPU with `< 1e-12` parity:
+
+- **CHARMM36m**:
+  - **Urey-Bradley 1-3 Harmonic Springs** (`ub_atoms`, `ub_params`; auto-parsed from GROMACS `[ angles ]` `funct = 5`).
+  - **Harmonic Improper Torsions** $E = \frac{1}{2} k_\psi (\psi - \psi_0)^2$ (`improper_atoms`, `improper_params`; auto-parsed from GROMACS `[ dihedrals ]` `funct = 2`).
+  - **2D Backbone `CMAP` Grid Correction** (`cmap_atoms`, `cmap_tables`; auto-parsed from OpenMM/DMFF `<CMAPTorsionForce>` XML) via periodic $C^1$ bicubic Catmull-Rom spline interpolation and analytical Blondel-Karplus chain-rule forces/virials.
+- **Class-II (`COMPASS` / `PCFF`)**:
+  - **Waldman-Hagler 6th-Power Mixing Rule** (`comb_rule=gmd.COMB_RULE_SIXTHPOWER`) & **`9-6` Lennard-Jones** (`lj_form="9-6"`, including analytical `9-6` dispersion tail LRC when `disp_lrc=True`):
+    $$\sigma_{ij} = \left(\frac{\sigma_i^6 + \sigma_j^6}{2}\right)^{1/6}, \qquad \epsilon_{ij} = \frac{2\sqrt{\epsilon_i \epsilon_j}\,\sigma_i^3 \sigma_j^3}{\sigma_i^6 + \sigma_j^6}, \qquad U_{9\text{-}6}(r) = \epsilon_{ij}\left[2\left(\frac{\sigma_{ij}}{r}\right)^9 - 3\left(\frac{\sigma_{ij}}{r}\right)^6\right]$$
+  - **Quartic Anharmonic Bonds** (`qbond_atoms`, `qbond_params`: $k_2\Delta r^2 + k_3\Delta r^3 + k_4\Delta r^4$) and **Bond-Angle Cross Terms** (`ba_atoms`, `ba_params`: $[k_1(r_{ij}-r_{10}) + k_2(r_{kj}-r_{20})](\theta - \theta_0)$).

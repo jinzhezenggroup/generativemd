@@ -149,7 +149,7 @@ xi_grid, pmf_gamd = gmd.reweight_cumulant_2nd_order(
 ### E. Umbrella Sampling + Log-Space `WHAM` & Constant-Velocity Steered MD (`SMD`)
 
 ```python
-cv_d = gmd.CollectiveVariable.distance(0, 1)
+cv_d = gmd.CV.distance(0, 1)
 
 # Multi-window Umbrella Sampling + automatic self-consistent log-space WHAM PMF
 wham = gmd.run_umbrella_pmf(

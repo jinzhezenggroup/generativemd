@@ -1,4 +1,4 @@
-# Post-Processing Pipeline & 13 Physical Analyzers
+# Post-Processing Pipeline & {{ n_analyzers }} Physical Analyzers
 
 `GenerativeMD` includes a unified, vectorized trajectory post-processing engine (`generativemd.analysis`) built around three abstractions:
 
@@ -48,35 +48,12 @@ rdfs = gmd.analyze(
 
 ---
 
-## 2. All 13 Built-In Physical Analyzers
+## 2. All {{ n_analyzers }} Built-In Physical Analyzers
 
-### A. Structural Order (`rdf`, `sq`, `adf`, `steinhardt`)
+The analyzer catalog below is **auto-generated directly from `@gmd.register_analyzer` registrations** in `generativemd.analysis` at Sphinx build time:
 
-| Registry Key | Direct Function | Output Observable & Physical Meaning |
-| :--- | :--- | :--- |
-| `"rdf"` | `gmd.compute_rdf` | Radial distribution function $g_{\alpha\beta}(r)$ and running coordination number $N_{\alpha\beta}(r)$ |
-| `"sq"` | `gmd.compute_static_structure_factor` | Isotropic Debye / reciprocal-lattice static structure factor $S(q)$ ($q$ in $\text{\AA}^{-1}$) for X-ray / neutron diffraction comparison |
-| `"adf"` | `gmd.compute_adf` | Bond-angle distribution $P(\theta)$ ($\theta \in [0^\circ, 180^\circ]$) within first coordination shell `rcut_ang` |
-| `"steinhardt"` | `gmd.compute_steinhardt_ql` | Rotation-invariant bond-orientational order parameters $Q_l$ and Lechner–Dellago neighbor-averaged $\bar{Q}_l$ ($l=4, 6$, distinguishing FCC/HCP/BCC/liquid phases) |
-
-### B. Biomolecular, Polymer & Interfacial Structure (`hbonds`, `rmsd`, `shape`, `density_profile`)
-
-| Registry Key | Direct Function | Output Observable & Physical Meaning |
-| :--- | :--- | :--- |
-| `"hbonds"` | `gmd.compute_hydrogen_bonds` | Geometric $\text{D–H}\cdots\text{A}$ hydrogen-bond counts ($r_{\text{DA}} < r_{\text{cut}}$, $\angle\text{DHA} > \theta_{\min}$) + intermittent lifetime autocorrelation $C_{\text{HB}}(t)$ |
-| `"rmsd"` | `gmd.compute_rmsd_rmsf` | Optimal Kabsch rotational/translational aligned $\text{RMSD}(t)$ and per-atom root-mean-square fluctuation $\text{RMSF}_i$ ($\text{\AA}$) |
-| `"shape"` | `gmd.compute_shape_gyration` | Gyration tensor eigenvalues $(\lambda_1 \le \lambda_2 \le \lambda_3)$, $R_g(t)$, asphericity $b$, acylindricity $c$, and relative shape anisotropy $\kappa^2 \in [0, 1]$ |
-| `"density_profile"` | `gmd.compute_density_profile` | Planar slab mass density $\rho_m(z)$ ($\text{g/cm}^3$), number density $\rho_n(z)$, charge density $\rho_q(z)$, and double-integrated **1D Poisson electrostatic potential $\Phi(z)$ ($\text{V}$)** |
-
-### C. Dynamics, Vibrational Spectroscopy & Green-Kubo Transport (`msd`, `vdos`, `ir_spectrum`, `viscosity`, `ionic_conductivity`)
-
-| Registry Key | Direct Function | Output Observable & Physical Meaning |
-| :--- | :--- | :--- |
-| `"msd"` | `gmd.compute_msd_diffusion` | PBC-unwrapped Einstein $\text{MSD}(t)$, self-diffusion coefficient $D$ ($\text{cm}^2/\text{s}$ & $\text{\AA}^2/\text{ps}$), and **non-Gaussian glassy cage parameter** $\alpha_2(t) = \frac{3\langle \Delta r^4\rangle}{5\langle \Delta r^2\rangle^2} - 1$ |
-| `"vdos"` | `gmd.compute_vacf_vdos` | Mass-weighted velocity autocorrelation $\text{VACF}(t)$, Green-Kubo diffusion integral, and phonon vibrational density of states $\text{VDOS}(\nu)$ ($\text{THz}$ & $\text{cm}^{-1}$) |
-| `"ir_spectrum"` | `gmd.compute_ir_spectrum` | Total charge-current dipole-derivative autocorrelation $\langle \dot{\mathbf{M}}(0)\cdot\dot{\mathbf{M}}(t)\rangle$ infrared absorption spectrum $I(\nu)$ ($\text{THz}$ & $\text{cm}^{-1}$) |
-| `"viscosity"` | `gmd.compute_shear_viscosity_green_kubo` | Off-diagonal pressure-tensor ($P_{xy}, P_{xz}, P_{yz}$) Green-Kubo running shear viscosity $\eta(t)$ in $\text{mPa}\cdot\text{s}$ ($\text{cP}$) |
-| `"ionic_conductivity"` | `gmd.compute_ionic_conductivity` | Collective charge-current Green-Kubo ionic conductivity $\sigma_{\text{GK}}$ ($\text{S/m}$), uncorrelated Nernst-Einstein $\sigma_{\text{NE}}$ ($\text{S/m}$), and **Haven ratio** $H_R = \sigma_{\text{NE}} / \sigma_{\text{GK}}$ |
+```{gmd-catalog} analyzers
+```
 
 ---
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Public C ABI for GenerativeMD's zero-dependency GPU-resident MD core (libgmd_core.so).
 //
 // Consumed identically by:
@@ -18,8 +18,14 @@ extern "C" {
 #define GMD_C_API_VERSION 1u
 
 enum {
-  GMD_COMB_RULE_LORENTZ_BERTHELOT = 0,  // AMBER & GROMACS comb-rule 2
-  GMD_COMB_RULE_GEOMETRIC = 1           // OPLS-AA & GROMACS comb-rule 3
+  GMD_COMB_RULE_LORENTZ_BERTHELOT = 0,  // AMBER, CHARMM & GROMACS comb-rule 2
+  GMD_COMB_RULE_GEOMETRIC = 1,          // OPLS-AA & GROMACS comb-rule 3
+  GMD_COMB_RULE_SIXTHPOWER = 2          // Class-II (COMPASS / PCFF) Waldman-Hagler 6th-power
+};
+
+enum {
+  GMD_LJ_12_6 = 0,  // Standard Lennard-Jones 12-6: 4*eps*((sig/r)^12 - (sig/r)^6)
+  GMD_LJ_9_6 = 1    // Class-II (COMPASS / PCFF) LJ 9-6: eps*(2*(sig/r)^9 - 3*(sig/r)^6)
 };
 
 enum {
@@ -81,7 +87,11 @@ typedef struct gmd_system_desc_t {
 
 typedef struct gmd_model_bundle_t {
   const char* so_path;
-  const char* weights_path;  // nullable (auto-discovers <stem>.weights.bin next to .so)
+  const char* weights_path;     // nullable (auto-discovers <stem>.weights.bin next to .so)
+  double scale;                 // energy/force/virial multiplier when has_scale != 0 (e.g. lambda or -1.0)
+  int32_t has_scale;            // 0 = 1.0 (default), 1 = apply `scale` (supports fractional, 0, or negative)
+  int32_t n_active_atoms;       // 0 = all atoms; >0 = restrict to active_atoms[0..n_active_atoms-1] (pair_style hybrid / ML-MM)
+  const int32_t* active_atoms;  // nullable; 0-based local atom indices active in this sub-potential
 } gmd_model_bundle_t;
 
 // Optional classical molecular topology & nonbonded terms (AMBER / GROMACS / hybrid MM+MLIP).
@@ -135,6 +145,47 @@ typedef struct gmd_topology_desc_t {
   const int32_t* vsite_types;   // [n_vsites]: GMD_VSITE_*
   const int32_t* vsite_atoms;   // [4 * n_vsites]: (v, p0, p1, p2) 0-based
   const double* vsite_params;   // [2 * n_vsites]: (w1, w2)
+
+  // Nonbonded LJ functional form (0 = GMD_LJ_12_6, 1 = GMD_LJ_9_6 Class-II)
+  int32_t lj_form;
+
+  // CHARMM Urey-Bradley 1-3 harmonic distance terms: E = 0.5 * k * (r_ik - r0)^2
+  int32_t n_urey_bradley;
+  const int32_t* ub_atoms;   // [2 * n_urey_bradley]: (i, k) 0-based
+  const double* ub_params;   // [2 * n_urey_bradley]: (k_ev_ang2, r0_ang)
+
+  // CHARMM harmonic improper torsions: E = 0.5 * k * (psi - psi0)^2
+  int32_t n_impropers;
+  const int32_t* improper_atoms;   // [4 * n_impropers]: (i, j, k, l) 0-based
+  const double* improper_params;   // [2 * n_impropers]: (k_ev_rad2, psi0_rad)
+
+  // CHARMM 2D backbone CMAP torsion-torsion grid corrections
+  int32_t n_cmaps;
+  int32_t n_cmap_tables;
+  int32_t cmap_grid_dim;       // e.g. 24 (15-deg grid over [-pi, pi))
+  const int32_t* cmap_atoms;   // [9 * n_cmaps]: (i1,j1,k1,l1, i2,j2,k2,l2, map_id)
+  const double* cmap_tables;   // [n_cmap_tables * cmap_grid_dim * cmap_grid_dim] in eV
+
+  // Class-II (COMPASS / PCFF) anharmonic quartic bonds: E = k2*dr^2 + k3*dr^3 + k4*dr^4
+  int32_t n_quartic_bonds;
+  const int32_t* qbond_atoms;   // [2 * n_quartic_bonds]: (i, j) 0-based
+  const double* qbond_params;   // [4 * n_quartic_bonds]: (r0_ang, k2, k3, k4)
+
+  // Class-II (COMPASS / PCFF) bond-angle cross terms around central vertex j:
+  //   E = [k_ba1 * (r_ij - r10) + k_ba2 * (r_kj - r20)] * (theta_ijk - theta0)
+  int32_t n_bond_angle_cross;
+  const int32_t* ba_atoms;      // [3 * n_bond_angle_cross]: (i, j, k) 0-based
+  const double* ba_params;      // [5 * n_bond_angle_cross]: (r10, r20, theta0, k_ba1, k_ba2)
+
+  // Holonomic rigid water triangles solved analytically via SETTLE (Miyamoto & Kollman 1992)
+  int32_t n_settle;
+  const int32_t* settle_atoms;   // [3 * n_settle]: (O, H1, H2) 0-based
+  const double* settle_params;   // [2 * n_settle]: (r_OH_ang, r_HH_ang)
+
+  // Holonomic covalent bond distance constraints solved via coupled-cluster RATTLE/SHAKE
+  int32_t n_constraints;
+  const int32_t* constraint_atoms;   // [2 * n_constraints]: (i, j) 0-based
+  const double* constraint_dists;    // [n_constraints]: d_ij [Angstrom]
 } gmd_topology_desc_t;
 
 typedef struct gmd_potential_desc_t {

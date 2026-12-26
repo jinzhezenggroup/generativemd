@@ -1,6 +1,6 @@
 # GenerativeMD 中文完整用户手册
 
-欢迎使用 **`GenerativeMD`**（Python 包名 `generativemd`，独立超算可执行程序 `gmd`）。本手册面向中文科研用户，系统介绍 `GenerativeMD` 的编译安装、Python 与 `gmd.toml` 双前端用法、四大主流分子动力学软件（LAMMPS / GPUMD / GROMACS / AMBER）无缝迁移、18 种机器学习势与物理力场、热输运与声子力学、路径积分核量子动力学（`PIMD`）、增强采样、13 种轨迹后处理分析器，以及多核 / 多卡 / 多机分布式并行配置。
+欢迎使用 **`GenerativeMD`**（Python 包名 `generativemd`，独立超算可执行程序 `gmd`）。本手册面向中文科研用户，系统介绍 `GenerativeMD` 的编译安装、Python 与 `gmd.toml` 双前端用法、四大主流分子动力学软件（LAMMPS / GPUMD / GROMACS / AMBER）无缝迁移、{{ n_potentials }} 种机器学习势与经验/反应力场、刚性约束（`SETTLE`/`RATTLE`）与 CHARMM/Class-II 力场、热输运与声子力学、路径积分核量子动力学（`PIMD`）、增强采样、{{ n_analyzers }} 种轨迹后处理分析器，以及多核 / 多卡 / 多机分布式并行配置。
 
 ---
 
@@ -8,9 +8,12 @@
 
 传统分子动力学软件往往面临“**运行速度**”、“**零依赖超算部署**”与“**功能生态丰富度**”难以兼得的困境：`GenerativeMD` 通过与 [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc) TensorIR 编译器深度融合，采用**四层正交架构**，使任意势函数都能无缝组合任意硬件并行后端、任意动力学/量子采样算法以及任意后处理分析器：
 
-1. **L0 势函数与可微物理力场层**：
-   - **18 种 Array-API 势函数前端**：涵盖 `DPA4C`、`DPA4`、`DPA-4.5`、`DeePMD-SeA`、`NEP / NEP89`、`MACE`、`SevenNet`、`Orb-v3`、`ANI`、`NequIP`、`PaiNN`、`GRACE`、`eSEN` 等主流机器学习原子间势（MLIP），以及 `LJ`、Tang-Toennies 阻尼色散 `born_mayer_tt`、`Stillinger-Weber`、`EAM`、`Tersoff`、可微 `ReaxFF` 等经验与反应力场。所有模型经 AOT 提前编译为约 `1 MB` 的独立 CUDA `.so` 动态库（在 RTX 5090 上较 `deepmd/kk .pt2` 提速 **2.0–3.5×**，较 GPUMD/WPE 提速 **7.4–15.2×**）。
-   - **传统与极化力场引擎**：GPU `cuFFT` 四阶 B 样条光滑 PME 长程静电、色散截断长程修正（LRC）、虚拟位点（卤键 $\sigma$-hole `colinear`、DMFF `bisector`、TIP4P/OPC `linear3`）、`NBFix`、OpenMM/DMFF XML 加载、恒电荷/恒电势电极 `QEq`、ADMP `Thole` 诱导偶极极化与软核炼金术自由能微扰（`FEP` + `BAR`/`MBAR`）。
+1. **L0 势函数与可微物理力场层（分层模块化目录 `potentials/{mlip,ff,dispersion}` 与 `forcefields/`）**：
+   - **{{ n_potentials }} 种标准 Array-API 势函数前端**：
+     - **`potentials.mlip`（{{ n_mlips }} 种机器学习势，完整覆盖 Matbench Discovery 榜单最强架构）**：包含 Meta FAIR **`UMA`（MoLE）**、**`eSEN`**、**`EquiformerV2` (`eqv2`)**、Orbital **`Orb-v3`**、**`SevenNet`**、**`GRACE`**、**`MACE`**、Microsoft **`MatterSim`**、EPFL **`PET-MAD` / `UPET` (`pet`)**、严格局域等变 **`Allegro`**、**单一统一 `deepmd` 前端**（自动识别单/多任务 `DPA4C`、`DPA4`、`DPA-4.5`、`DPA3` 及 `se_e2_a`）、**`NEP / NEP89`**、**`NequIP`**、**`PaiNN`** 与 **`ANI`**。
+     - **`potentials.ff`（{{ n_forcefields }} 种深度编译器优化的经典对势、多体与反应力场）**：7 种对势（`lj`、`mie`、`buckingham`、`morse`、`yukawa`、`zbl`、`born_mayer_tt`）默认通过编译器级 **CSR 双线性样条散射融合（`csr_edge_fused = True, bss_inline_edge_fused = True`）** 编译为**零显存边中间缓冲、零前向原子加的单核 Warp 协同 CUDA 核函数**；8 种多体与反应力场（`sw`、`eam`、`eam_fs`、`meam`、`vashishta`、`tersoff`、`rebo`/AIREBO、`reaxff`）全部通过球谐张量矩收缩从 $O(N d^2)$ 精确降阶为 **$O(E)$ 线性复杂度**。
+     - **`potentials.dispersion`（{{ n_dispersion }} 种第一性原理色散修正）**：内置 Grimme **`DFT-D3(BJ / zero + ATM)`** 与 **`DFT-D4(BJ-EEQ + ATM)`**，支持与任意基于 PBE / r$^2$SCAN 等泛函训练的基础大模型一行叠加（`pot_mlip + gmd.potential("dftd3:pbe")` 或 `gmd.potential("dftd4:r2scan")`）。
+   - **生物大分子、高分子（CHARMM36m / Class-II）与极化力场引擎（Sub-warp 协同 CUDA 核函数）**：非键 DSF/LJ/9-6 内核采用 **8-lane Sub-warp 协同加载与 Warp Shuffle 归约（零 `atomicAdd`、`__ldg` 只读缓存与二分排除表）**；内置闭式刚性水 **`SETTLE`** 与连通簇 **`RATTLE`**（支持 `2.0 fs` 步长）、CHARMM `Urey-Bradley`/非正常二面角/二维 `CMAP`、Class-II `COMPASS`/`PCFF`、GPU `cuFFT` 四阶 B 样条光滑 PME、虚拟位点、`NBFix`、恒电荷/恒电势电极 `QEq`、ADMP `Thole` 极化与软核炼金术自由能微扰（`FEP` + `BAR`/`MBAR`）。
 2. **L1 多级并行执行层（`libgmd_core.so`）**：
    - 超算运行时**零 PyTorch、零 Kokkos、零 Python 依赖**（仅链接 CUDA Runtime / `cuFFT`、OpenMP 与可选 `libmpi`）。
    - 支持**单卡 CUDA**、**多核无锁 OpenMP CPU**、**单机多卡域分解**，以及基于**原生 MPI** 或**内置零依赖 POSIX TCP 套接字**的**多机三维块空间域分解（`3D Brick DD`）**与二维 `Replica × Spatial` 正交分组。
@@ -29,7 +32,7 @@
 两个仓库采用 **“编译期双向深度耦合、运行期零依赖 C ABI 解耦”** 的架构设计：
 
 1. **编译期双向耦合（Python Entry-Point 插件 + 共享 `TensorIR` 编译器）**：
-   - **前端插件注册（`GenerativeMD` $\to$ `GenerativeQC`）**：`GenerativeQC` 核心库保持轻量与模型无关（仅保留符号边图追踪器 `trace_edge_mlip` 与原生 Array-API DeePMD 桥接）；`GenerativeMD` 在 `pyproject.toml` 中通过 `[project.entry-points."generativeqc.mlip.frontends"]` 向 `GenerativeQC` 注册全部 18 种 MLIP 与经典/反应力场前端。每个前端只写纯 Python Array-API 前向能量函数，不含任何手写 CUDA 代码。
+   - **前端插件注册（`GenerativeMD` $\to$ `GenerativeQC`）**：`GenerativeQC` 核心库保持轻量与模型无关（仅保留符号边图追踪器 `trace_edge_mlip` 与原生 Array-API DeePMD 桥接）；`GenerativeMD` 在 `pyproject.toml` 中通过 `[project.entry-points."generativeqc.mlip.frontends"]` 向 `GenerativeQC` 一对一注册全部 {{ n_potentials }} 种标准 MLIP 与经典/多体/反应力场前端（无冗余别名）。每个前端只写纯 Python Array-API 前向能量函数，不含任何手写 CUDA 代码。
    - **统一 `TensorIR` 编译后端（`GenerativeQC` $\to$ `GenerativeMD`）**：当调用 `gmd.potential("model.pt")` 或 `gmd-py compile` 时，`generativemd.compiler` 调用 `generativeqc.mlip.cuda_export.export_mlip_cuda`，底层直接复用 **`GenerativeQC` 与量子化学 HF/DFT 共用的 `generativeqc_compiler.tensor` 编译器**（符号反向自动微分推导解析边梯度、共享 4-stream CUDA Graph DAG 调度器、NodeLocal SMEM 融合、CSR 样条边核融合、单核 FP32/FP16 Tensor Core 融合残差 MLP），AOT 生成独立的 `<model>.so`（约 `1 MB`）并缓存在 `~/.cache/generativemd`。
 2. **运行期零依赖 C ABI 与显存零拷贝耦合（`<generativeqc/c_api/mlip_cuda.h>`）**：
    - 编译完成后，`GenerativeMD` 的 C++/CUDA 动力学核心 `libgmd_core.so` / `gmd` 通过 `dlopen` 加载 `<model>.so` 导出的 **5 个纯 C ABI 符号**（`gqc_mlip_cuda_abi_version`、`gqc_mlip_cuda_model_info`、`gqc_mlip_cuda_create`、`gqc_mlip_cuda_destroy`、`gqc_mlip_cuda_eval_device`），**在超算运行节点上完全不需要安装 `generativeqc`、`torch` 甚至 Python**。
@@ -41,6 +44,10 @@
 ### 1.2 RTX 5090 实测性能、跨基线加速比与产物轻量化对比
 
 所有数据均在单张 **NVIDIA GeForce RTX 5090 (`32 GB`, `sm_120`, CUDA `12.9.1`)** 上端到端实测，并通过 `compute-sanitizer --tool memcheck` **0 内存错误**及 10 ps NVE 能量守恒检验（完整分尺度详表见英文专章 [Performance & Footprint Benchmarks](../guide/benchmarks.md)）：
+
+![RTX 5090 MLIP Speedup and Artifact Footprint](../_static/benchmarks/rtx5090_mlip_speedup_and_footprint.svg)
+
+![RTX 5090 Multi-Scale and Classical FF Throughput](../_static/benchmarks/rtx5090_scaling_and_classical_ff.svg)
 
 - **关于 `ns/day`、单步耗时 `µs/step` 与对比基线的口径说明**：
   - $\text{ns/day} = 86\,400 \times \Delta t\text{ (fs)} / t_{\text{step}}\text{ (µs)}$。下方液态水采用最严苛的全柔性轻氢步长 **$\Delta t = 0.5\text{ fs}$**（例如 `DPA4C-Air` 单步仅 **`104.4 µs`**，在 `0.5 fs` 下为 `413.8 ns/day`，换算至无机材料常用的 `1.0 fs` / 刚性水 `2.0 fs` 即 **`0.83 µs/day` / `1.66 µs/day`**；`DPA4C-Mini` 单步 **`83.1 µs`**，在 `0.5 / 1.0 / 2.0 fs` 下分别为 **`520.0 ns/day` / `1.04 µs/day` / `2.08 µs/day`**）。
@@ -242,14 +249,13 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 
 ---
 
-## 5. 18 种势函数、精度控制与混合势叠加
+## 5. {{ n_potentials }} 种势函数自动目录、精度控制与混合势叠加
 
-### 内置势函数清单
+### 内置势函数清单（由 `generativemd.catalog` 自动反射生成）
 
-- **DeePMD 系列**：`dpa4c` / `dpa4`（`deepmd`）、`dpa45`（DPA-4.5 多任务基础模型）、`deepmd_sea`（`se_e2_a`）。
-- **材料与通用大模型**：`nep`（GPUMD `nep.txt` / `NEP89`）、`mace`、`sevennet`、`orb_v3`、`grace`（`GRACE-1L/2L`）、`esen`。
-- **分子与等变图网络**：`ani`（`ANI-1x/2x`）、`nequip`、`painn`。
-- **经典、SAPT/DMFF 与反应力场**：`lj`（12-6）、`born_mayer_tt`（Tang-Toennies 阻尼指数排斥 + $C_6/C_8/C_{10}$ 色散）、`sw`（$O(E)$ Stillinger-Weber）、`eam`（EAM-alloy 样条）、`tersoff`（键级势）、`reaxff`（可微 $O(E)$ 反应力场）。
+```{gmd-catalog} potentials
+:lang: zh
+```
 
 ### 四档数值精度与混合势叠加（`pot1 + pot2`）
 
@@ -261,19 +267,24 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 
 ---
 
-## 6. DMFF 物理力场、光滑 PME、极化力场与炼金术自由能（`FEP`）
+## 6. 生物/高分子力场（`SETTLE`/`RATTLE`、CHARMM、Class-II）、DMFF、光滑 PME 与炼金术自由能（`FEP`）
 
-`GenerativeMD` 深度集成了现代可微力场与生物/电解液模拟所需的高阶静电与自由能工具：
+`GenerativeMD` 深度集成了生物大分子、合成高分子、电解液与现代可微力场所需的全套物理项：
 
-1. **GPU `cuFFT` 四阶光滑 PME + 色散尾修正（LRC）**：
+1. **完整几何刚性约束（闭式 `SETTLE` 刚性水 + 连通簇耦合 `RATTLE`）**：
+   - 在 `Simulation(sys, "topology", constraints="h-bonds")`、`sys.apply_constraints("water" | "h-bonds" | "all-bonds")`、`gmd.toml` `[potential] constraints = "h-bonds"` 或 CLI `--constraints h-bonds` 中一键开启，将模拟步长安全提升至 **`dt_fs = 2.0`**（自动扣减受约束自由度 $N_{\text{dof}}$ 并计入精确解析约束维里张量；同时自动解析 GROMACS `[ settles ]` 段）。
+2. **CHARMM36m 与 Class-II（`COMPASS` / `PCFF`）力场项**：
+   - **CHARMM36m**：1-3 `Urey-Bradley` 谐振项（GROMACS `[ angles ]` `funct=5`）、谐振非正常二面角（GROMACS `[ dihedrals ]` `funct=2`）以及二维周期性双三次样条蛋白质骨架 **`CMAP`** 扭转耦合修正（兼容 OpenMM/DMFF `<CMAPTorsionForce>` XML）。
+   - **Class-II（`COMPASS` / `PCFF`）**：Waldman-Hagler 6 次方混合规则（`comb_rule=gmd.COMB_RULE_SIXTHPOWER`）、`9-6` Lennard-Jones（`lj_form="9-6"`，含解析 `9-6` 长程色散尾修正）、四次非谐键伸缩（$k_2\Delta r^2 + k_3\Delta r^3 + k_4\Delta r^4$）与键-角交叉耦合项。
+3. **GPU `cuFFT` 四阶光滑 PME + 色散尾修正（LRC）**：
    在 `gmd.Topology(..., coul_method="pme", pme_grid_spacing=0.45, disp_lrc=True)` 或 `gmd.toml` `[potential]` 中设置 `coulomb = "pme"` 与 `disp_lrc = true`。
-2. **OpenMM / DMFF XML 加载、虚拟位点与 `NBFix`**：
+4. **OpenMM / DMFF XML 加载、虚拟位点与 `NBFix`**：
    - `sys = gmd.load_dmff_xml("forcefield.xml", positions=coords, box=box, symbols=syms)` 直接解析 `<HarmonicBondForce>`、`<PeriodicTorsionForce>`、`<NonbondedForce>`（含 `<NBFixPair>` 特化对参数）及 `<VirtualSite>`。
    - 原生支持三类无质量虚拟位点坐标重构与链式法则力投射：卤键 $\sigma$-hole 共线位点（`VSITE_COLINEAR`）、水/芳环角平分线位点（`VSITE_BISECTOR`）及四点水 TIP4P/OPC M 位点（`VSITE_LINEAR3`）。
-3. **恒电荷 / 恒电势电极 `QEq` 与 ADMP `Thole` 诱导偶极极化**：
+5. **恒电荷 / 恒电势电极 `QEq` 与 ADMP `Thole` 诱导偶极极化**：
    - `gmd.solve_qeq(..., mode="const_q")`（绝缘体/分子总电荷守恒）与 `mode="conp"`（电化学双电极恒定外加电压 $\Delta V$ 界面电容模拟）。
    - `gmd.eval_thole_polarizable(...)`：带指数 Thole 短程阻尼的自洽诱导偶极 $\boldsymbol{\mu}_i = \alpha_i \mathbf{E}_i^{\text{tot}}$ 能量与解析力求解。
-4. **Beutler 软核炼金术 $\lambda$-FEP + 对数空间 `BAR` / `MBAR` + 可微力场拟合**：
+6. **Beutler 软核炼金术 $\lambda$-FEP + 对数空间 `BAR` / `MBAR` + 可微力场拟合**：
    - `gmd.eval_softcore_alchemical(...)` 消除端点 $\lambda \to 0, 1$ 范德华奇点。
    - `gmd.solve_bar(w_fwd, w_rev, temp_k=300.0)` 与多窗口无直方图最优估计器 `gmd.solve_mbar(u_kln, n_k, temp_k=300.0)` 给出自由能差 $\Delta F \pm \sigma_{\Delta F}$。
    - `gmd.ForceFieldOptimizer` 支持对 DFT 参考能量与原子力联合拟合力场参数。
@@ -364,15 +375,13 @@ enh = gmd.run_enhanced_md(sys, pot, bias, steps=100_000, temp=300.0, dt_fs=0.5)
 
 ---
 
-## 10. 统一轨迹后处理与 13 种物理分析器（`gmd.analysis`）
+## 10. 统一轨迹后处理与 {{ n_analyzers }} 种物理分析器（`gmd.analysis`）
 
-通过 `gmd.analyze(traj, analyzers=...)` 共享单个惰性解周期 `TrajectoryView`，并可通过 `@gmd.register_analyzer("my_obs")` 注册自定义插件：
+通过 `gmd.analyze(traj, analyzers=...)` 共享单个惰性解周期 `TrajectoryView`，并可通过 `@gmd.register_analyzer("my_obs")` 注册自定义插件（下表由 `@register_analyzer` 注册表实时自动生成）：
 
-| 类别 | 注册键名 (`gmd.analyze`) | 对应函数 | 输出物理量与单位 |
-| :--- | :--- | :--- | :--- |
-| **局域与衍射结构** | `"rdf"`, `"sq"`, `"adf"`, `"steinhardt"` | `compute_rdf`, `compute_static_structure_factor`, `compute_adf`, `compute_steinhardt_ql` | 径向分布函数 $g(r)$ 与配位数 $N(r)$、X 射线/中子衍射静态结构因子 $S(q)$、键角分布 $P(\theta)$、Steinhardt $Q_l / \bar{Q}_l$ |
-| **氢键、构象与界面电势** | `"hbonds"`, `"rmsd"`, `"shape"`, `"density_profile"` | `compute_hydrogen_bonds`, `compute_rmsd_rmsf`, `compute_shape_gyration`, `compute_density_profile` | 氢键数与寿命自相关 $C_{\text{HB}}(t)$、Kabsch 对齐 `RMSD/RMSF`、回转张量与相对各向异性 $\kappa^2$、质量/电荷密度剖面及 **1D 泊松静电势 $\Phi(z)$ [V]** |
-| **扩散、光谱与 Green-Kubo 输运** | `"msd"`, `"vdos"`, `"ir_spectrum"`, `"viscosity"`, `"ionic_conductivity"` | `compute_msd_diffusion`, `compute_vacf_vdos`, `compute_ir_spectrum`, `compute_shear_viscosity_green_kubo`, `compute_ionic_conductivity` | 解周期 `MSD`、自扩散系数 $D$ $[\text{cm}^2/\text{s}]$ 与非高斯参数 $\alpha_2(t)$、声子态密度 `VDOS` $[\text{THz}/\text{cm}^{-1}]$、偶极流红外光谱 `IR`、剪切粘度 $\eta(t)$ $[\text{mPa}\cdot\text{s}]$、集体离子电导率 $\sigma_{\text{GK}}$ $[\text{S/m}]$ 与 **Haven 比 $H_R$** |
+```{gmd-catalog} analyzers
+:lang: zh
+```
 
 ---
 

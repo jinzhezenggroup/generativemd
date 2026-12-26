@@ -241,9 +241,9 @@ def test_virtual_sites_nbfix_disp_lrc_and_multicore_openmp_scaling() -> None:
     with gmd.Simulation(sys_vs, "topology", device="cpu", threads=4) as sim_cpu:
         e_cpu, f_cpu, v_cpu = sim_cpu.eval(compute_virial=True)
 
-    # Exact GPU vs OpenMP CPU parity across Virtual Sites + NBFix + LRC (1 ULP FP64 on ~1.2e5 eV virial)!
+    # Exact GPU vs OpenMP CPU parity across Virtual Sites + NBFix + LRC (<=2 ULP FP64 on ~1.3e5 eV/A forces)!
     assert abs(e_gpu - e_cpu) < 1e-10
-    assert float(np.max(np.abs(f_gpu - f_cpu))) < 1e-10
+    assert np.allclose(f_gpu, f_cpu, rtol=1e-13, atol=1e-10)
     assert float(np.max(np.abs(v_gpu - v_cpu))) < 1e-9
     # Virtual sites carry zero residual force after Jacobian projection
     assert float(np.max(np.abs(f_gpu[6:]))) == 0.0

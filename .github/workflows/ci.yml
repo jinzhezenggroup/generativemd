@@ -26,7 +26,7 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Ruff lint check
-        run: ruff check python tests examples docs/conf.py
+        run: ruff check python tests examples scripts docs/conf.py
 
       - name: Run Python I/O, C++17 parser parity, CV/post-processing, DMFF/FEP/MBAR, distributed, examples, and flagship tests
-        run: pytest -q tests/test_formats_and_toml.py tests/test_flagship_analytics_cpu.py tests/test_parallel_and_dmff.py tests/test_pimd_enhanced_and_postprocess.py tests/test_distributed_multinode.py tests/test_docs_and_examples.py
+        run: pytest -q tests/test_formats_and_toml.py tests/test_flagship_analytics_cpu.py tests/test_parallel_and_dmff.py tests/test_pimd_enhanced_and_postprocess.py tests/test_distributed_multinode.py tests/test_empirical_potentials_and_constraints.py tests/test_docs_and_examples.py
