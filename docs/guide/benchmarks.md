@@ -7,45 +7,47 @@ All benchmarks below were measured end-to-end on a single **NVIDIA GeForce RTX 5
 ![RTX 5090 Multi-Scale and Classical FF Throughput](../_static/benchmarks/rtx5090_scaling_and_classical_ff.svg)
 
 :::{note}
-**How to read `ns/day` vs. `µs/step` and baseline speedups**:
-- **Timestep scaling**: $\text{ns/day} = \frac{86\,400 \times \Delta t\text{ (fs)}}{t_{\text{step}}\text{ (µs)}}$. Liquid water with flexible $\text{O–H}$ bonds uses the strict **$\Delta t = 0.5\text{ fs}$** timestep (`413.8 ns/day` at `104.4 µs/step` for `DPA4C-Air`, `520.0 ns/day` at `83.1 µs/step` for `DPA4C-Mini`), whereas solid-state crystals use **$\Delta t = 1.0\text{ fs}$** (`1,629.7 ns/day` = **`1.63 µs/day`** for `NEP89` Si; at `1.0 fs` / `2.0 fs` rigid-bond timesteps, the same `DPA4C-Air` step latency corresponds to **`0.83 µs/day` / `1.66 µs/day`**, and `DPA4C-Mini` exceeds **`1.04 µs/day` / `2.08 µs/day`** on a single trajectory).
+**Strictly fair apples-to-apples convention (Uniform Liquid Water & Uniform $\Delta t = 1.0\text{ fs}$)**:
+- **Same physical system & same timestep**: Every MLIP comparison plot above (`DPA4C-Air`, `DPA4C-Mini`, `NEP89`, `MACE-OFF23`, `DeePMD-SeA`, `SevenNet-0`, `DPA-4.5`, `Orb-v3`, `DPA4-Air`) is measured on **identical bulk liquid water ($\rho = 1.0\text{ g/cm}^3$, $300\text{ K}$, $\sim 85$ neighbors/atom)** and normalized to the **exact same reference timestep $\Delta t = 1.0\text{ fs}$** ($\text{ns/day} = \frac{86\,400}{t_{\text{step}}\text{ (µs)}}$), alongside timestep-independent `µs/step` and `M atom-step/s`. (We never mix sparse Diamond Si with dense Liquid Water, nor `0.5 fs` with `1.0 fs`, on the same comparison axis! Solid-state Diamond Si benchmarks are tabulated separately below.) For flexible-bond $\Delta t = 0.5\text{ fs}$ water runs, divide `ns/day` by `2`.
 - **Hardest native baselines**: For DeePMD models, `1.00×` is **not** slow Python/ASE eager mode — it is DeePMD-kit's fastest **`dp compress` (tabulated splines) + `.pt2` (C++ AOTInductor + custom CUDA ops) + `LAMMPS pair_style deepmd/kk` (GPU Kokkos)**. Relative to uncompiled PyTorch / ASE eager `.pt` calculators (`3.5–6.0 ms/step`), `GenerativeMD` achieves **`35×–55×`** speedups.
 :::
 
 ---
 
-## 1. DPA4C Liquid-Water Scaling (`N = 96` to `65,535` Atoms, $\Delta t = 0.5\text{ fs}$)
+## 1. DPA4C Liquid-Water Scaling (`N = 96` to `65,535` Atoms, Uniform $\Delta t = 1.0\text{ fs}$)
 
-Full 118-element pretrained OMol25 **`DPA4C-Air`** ($C_0=64, l_{\max}=3, R=4, H=256$) and **`DPA4C-Mini`** ($C_0=32, l_{\max}=2, R=0, H=192$) running in `GenerativeMD` (`gmd` + `CELL_AUTO` + single-kernel fused residual MLP, zero LibTorch/Kokkos):
+Full 118-element pretrained OMol25 **`DPA4C-Air`** ($C_0=64, l_{\max}=3, R=4, H=256$) and **`DPA4C-Mini`** ($C_0=32, l_{\max}=2, R=0, H=192$) running in `GenerativeMD` (`gmd` + `CELL_AUTO` + single-kernel fused residual MLP, zero LibTorch/Kokkos). All `ns/day` values use uniform $\Delta t = 1.0\text{ fs}$ (halve for $\Delta t = 0.5\text{ fs}$ flexible water):
 
 | Model & Precision | `N = 96` (`µs/step`) | `N = 1,536` | `N = 6,144` | `N = 24,576` | `N = 65,535` | Speedup vs `deepmd/kk .pt2` | Physics Verification |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |
-| **`DPA4C-Air` (`fp16`)** | **`413.8 ns/d`** (`104.4 µs`) | **`298.5 ns/d`** | **`110.2 ns/d`** | **`37.7 ns/d`** | **`19.09 ns/d`** | **`2.00× – 3.55×`** *(~35–55× vs eager `.pt`)* | `\|ΔE\|=0.38 meV/at`, `NVE=0.21 meV/at` |
-| **`DPA4C-Air` (`fp16_fast`)** | **`418.0 ns/d`** (`103.3 µs`) | **`304.2 ns/d`** | **`114.6 ns/d`** | **`39.1 ns/d`** | **`19.92 ns/d`** | **`2.09× – 3.59×`** | `\|ΔE\|=0.60 meV/at`, `NVE=0.14 meV/at` |
-| **`DPA4C-Air` (Strict `fp32`)** | **`360.1 ns/d`** (`120.0 µs`) | **`223.1 ns/d`** | **`85.8 ns/d`** | **`29.9 ns/d`** | **`12.86 ns/d`** | **`1.35× – 3.09×`** *(same IEEE FP32!)* | `\|ΔE\|=0.0000 meV/at`, `F_RMSE=6.9e-7 eV/Å` |
-| `LAMMPS deepmd/kk .pt2` (Air) | `116.5 ns/d` (`370.8 µs`) | `90.5 ns/d` | `48.4 ns/d` | `20.3 ns/d` | `9.52 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
-| **`DPA4C-Mini` (`fp16`)** | **`520.0 ns/d`** (`83.1 µs`) | **`400.8 ns/d`** | **`206.4 ns/d`** | **`70.9 ns/d`** | **`31.27 ns/d`** | **`1.69× – 4.16×`** *(`1.04 µs/d` @ `1 fs`)* | `\|ΔE\|=0.34 meV/at`, `NVE=0.08 meV/at` |
-| **`DPA4C-Mini` (Strict `fp32`)** | **`531.4 ns/d`** (`81.3 µs`) | **`340.0 ns/d`** | **`160.6 ns/d`** | **`58.7 ns/d`** | **`25.06 ns/d`** | **`1.35× – 4.25×`** *(same IEEE FP32!)* | `\|ΔE\|=0.0000 meV/at`, `10 ps NVE=-0.015 meV/at/ps` |
-| `LAMMPS deepmd/kk .pt2` (Mini) | `124.9 ns/d` (`345.9 µs`) | `113.7 ns/d` | `77.0 ns/d` | `37.1 ns/d` | `18.50 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
+| **`DPA4C-Air` (`fp16`)** | **`827.6 ns/d`** (`104.4 µs`) | **`597.0 ns/d`** | **`220.4 ns/d`** | **`75.4 ns/d`** | **`38.18 ns/d`** | **`2.00× – 3.55×`** *(~35–55× vs eager `.pt`)* | `\|ΔE\|=0.38 meV/at`, `NVE=0.21 meV/at` |
+| **`DPA4C-Air` (`fp16_fast`)** | **`836.0 ns/d`** (`103.3 µs`) | **`608.4 ns/d`** | **`229.2 ns/d`** | **`78.2 ns/d`** | **`39.84 ns/d`** | **`2.09× – 3.59×`** | `\|ΔE\|=0.60 meV/at`, `NVE=0.14 meV/at` |
+| **`DPA4C-Air` (Strict `fp32`)** | **`720.2 ns/d`** (`120.0 µs`) | **`446.2 ns/d`** | **`171.6 ns/d`** | **`59.8 ns/d`** | **`25.72 ns/d`** | **`1.35× – 3.09×`** *(same IEEE FP32!)* | `\|ΔE\|=0.0000 meV/at`, `F_RMSE=6.9e-7 eV/Å` |
+| `LAMMPS deepmd/kk .pt2` (Air) | `233.0 ns/d` (`370.8 µs`) | `181.0 ns/d` | `96.8 ns/d` | `40.6 ns/d` | `19.04 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
+| **`DPA4C-Mini` (`fp16`)** | **`1,040.0 ns/d`** (`83.1 µs`) | **`801.6 ns/d`** | **`412.8 ns/d`** | **`141.8 ns/d`** | **`62.54 ns/d`** | **`1.69× – 4.16×`** *(`1.04 µs/d` @ `1 fs`)* | `\|ΔE\|=0.34 meV/at`, `NVE=0.08 meV/at` |
+| **`DPA4C-Mini` (Strict `fp32`)** | **`1,062.8 ns/d`** (`81.3 µs`) | **`680.0 ns/d`** | **`321.2 ns/d`** | **`117.4 ns/d`** | **`50.12 ns/d`** | **`1.35× – 4.25×`** *(same IEEE FP32!)* | `\|ΔE\|=0.0000 meV/at`, `10 ps NVE=-0.015 meV/at/ps` |
+| `LAMMPS deepmd/kk .pt2` (Mini) | `249.8 ns/d` (`345.9 µs`) | `227.4 ns/d` | `154.0 ns/d` | `74.2 ns/d` | `37.00 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
+| **`NEP89` (Strict `fp32`, Same H₂O Grid)** | **`821.4 ns/d`** (`105.2 µs`) | **`665.6 ns/d`** | **`404.5 ns/d`** | **`162.7 ns/d`** | **`72.65 ns/d`** | **`6.96× – 9.61×`** vs `GPUMD-WPE` | `\|ΔE\|<=0.0004 meV/at`, `55.1 M/s` @ `65k` |
+| `GPUMD-WPE` (`NEP89`, Same H₂O Grid) | `116.1 ns/d` (`744.2 µs`) | `69.3 ns/d` | `49.1 ns/d` | `22.2 ns/d` | `10.44 ns/d` | `1.00×` *(closed-source WPE)* | Reference baseline |
 
 ---
 
-## 2. NEP89 & NEP4 vs. Native `GPUMD` and Closed-Source `GPUMD-WPE v1.0.0`
+## 2. NEP89 & NEP4 vs. Native `GPUMD` and Closed-Source `GPUMD-WPE v1.0.0` (Uniform $\Delta t = 1.0\text{ fs}$)
 
-Universal 89-element foundation **`NEP89`** (4-body + 5-body + ZBL) and **`Si_2022_NEP4_3body`** compiled in Strict IEEE `fp32` via `GenerativeQC`'s generic `InlineEdgeBSS` + zero-shuffle `SMEM-dAcc` pass (`0.89 MB .so`), compared head-to-head on RTX 5090 against native `GPUMD (-arch=sm_120)` and the closed-source commercial `GPUMD-WPE v1.0.0` (`192 MB` `libwisevolve_potential.so`):
+Universal 89-element foundation **`NEP89`** (4-body + 5-body + ZBL) and **`Si_2022_NEP4_3body`** compiled in Strict IEEE `fp32` via `GenerativeQC`'s generic `InlineEdgeBSS` + zero-shuffle `SMEM-dAcc` pass (`0.89 MB .so`), compared head-to-head on RTX 5090 against native `GPUMD (-arch=sm_120)` and the closed-source commercial `GPUMD-WPE v1.0.0` (`192 MB` `libwisevolve_potential.so`). Every row below uses the **same uniform $\Delta t = 1.0\text{ fs}$** convention:
 
-| System & Potential | `N` Atoms | `GenerativeMD` (`ns/day`) | Throughput (`M atom-step/s`) | Native `GPUMD` | Closed-Source `GPUMD-WPE` | **Speedup vs `GPUMD`** | **Speedup vs `WPE`** |
+| System & Potential | `N` Atoms | `GenerativeMD` (`ns/day` @ 1 fs) | Throughput (`M atom-step/s`) | Native `GPUMD` | Closed-Source `GPUMD-WPE` | **Speedup vs `GPUMD`** | **Speedup vs `WPE`** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **NEP89 Diamond Si** ($\Delta t = 1.0\text{ fs}$) | 216 | **`1,629.7 ns/d`** *(`1.63 µs/d`)* | `4.08 M/s` | `69.7 ns/d` | `174.8 ns/d` | **`23.38×`** | **`9.32×`** |
-| **NEP89 Diamond Si** ($\Delta t = 1.0\text{ fs}$) | 8,000 | **`747.4 ns/d`** | `69.20 M/s` | `28.6 ns/d` | `61.7 ns/d` | **`26.13×`** | **`12.11×`** |
-| **NEP89 Diamond Si** ($\Delta t = 1.0\text{ fs}$) | 64,000 | **`166.1 ns/d`** | **`123.03 M/s`** | `10.9 ns/d` | `22.5 ns/d` | **`15.19×`** | **`7.39×`** |
-| **NEP89 Diamond Si** ($\Delta t = 1.0\text{ fs}$) | 262,144 | **`39.7 ns/d`** | **`120.50 M/s`** | `3.72 ns/d` | `7.24 ns/d` | **`10.68×`** | **`5.48×`** |
-| **NEP89 Liquid Water** ($\Delta t = 0.5\text{ fs}$) | 768 | **`425.1 ns/d`** | `7.56 M/s` | `16.7 ns/d` | `55.0 ns/d` | **`25.41×`** | **`7.73×`** |
-| **NEP89 Liquid Water** ($\Delta t = 0.5\text{ fs}$) | 6,144 | **`210.6 ns/d`** | `29.94 M/s` | `11.4 ns/d` | `25.1 ns/d` | **`18.53×`** | **`8.38×`** |
-| **NEP89 Liquid Water** ($\Delta t = 0.5\text{ fs}$) | 64,512 | **`38.2 ns/d`** | **`57.11 M/s`** | `3.65 ns/d` | `7.67 ns/d` | **`10.49×`** | **`4.99×`** |
-| **`Si_2022_NEP4_3body`** ($\Delta t = 1.0\text{ fs}$) | 216 | **`1,687.1 ns/d`** *(`1.69 µs/d`)* | `4.22 M/s` | — | `334.9 ns/d` | — | **`5.04×`** |
-| **`Si_2022_NEP4_3body`** ($\Delta t = 1.0\text{ fs}$) | 8,000 | **`833.3 ns/d`** | `77.15 M/s` | — | `201.0 ns/d` | — | **`4.15×`** |
-| **`Si_2022_NEP4_3body`** ($\Delta t = 1.0\text{ fs}$) | 262,144 | **`33.6 ns/d`** | **`101.88 M/s`** | — | `11.67 ns/d` | — | **`2.88×`** |
+| **NEP89 Diamond Si** | 216 | **`1,629.7 ns/d`** *(`53.0 µs/step`)* | `4.08 M/s` | `69.7 ns/d` | `174.8 ns/d` | **`23.38×`** | **`9.32×`** |
+| **NEP89 Diamond Si** | 8,000 | **`747.4 ns/d`** *(`115.6 µs/step`)* | `69.20 M/s` | `28.6 ns/d` | `61.7 ns/d` | **`26.13×`** | **`12.11×`** |
+| **NEP89 Diamond Si** | 64,000 | **`166.1 ns/d`** *(`520.2 µs/step`)* | **`123.03 M/s`** | `10.9 ns/d` | `22.5 ns/d` | **`15.19×`** | **`7.39×`** |
+| **NEP89 Diamond Si** | 262,144 | **`39.7 ns/d`** *(`2.18 ms/step`)* | **`120.50 M/s`** | `3.72 ns/d` | `7.24 ns/d` | **`10.68×`** | **`5.48×`** |
+| **NEP89 Liquid Water** | 768 | **`850.2 ns/d`** *(`101.6 µs/step`)* | `7.56 M/s` | `33.4 ns/d` | `110.0 ns/d` | **`25.41×`** | **`7.73×`** |
+| **NEP89 Liquid Water** | 6,144 | **`421.2 ns/d`** *(`205.1 µs/step`)* | `29.94 M/s` | `22.8 ns/d` | `50.2 ns/d` | **`18.53×`** | **`8.38×`** |
+| **NEP89 Liquid Water** | 64,512 | **`76.4 ns/d`** *(`1.13 ms/step`)* | **`57.11 M/s`** | `7.30 ns/d` | `15.34 ns/d` | **`10.49×`** | **`4.99×`** |
+| **`Si_2022_NEP4_3body`** | 216 | **`1,687.1 ns/d`** *(`51.2 µs/step`)* | `4.22 M/s` | — | `334.9 ns/d` | — | **`5.04×`** |
+| **`Si_2022_NEP4_3body`** | 8,000 | **`833.3 ns/d`** *(`103.7 µs/step`)* | `77.15 M/s` | — | `201.0 ns/d` | — | **`4.15×`** |
+| **`Si_2022_NEP4_3body`** | 262,144 | **`33.6 ns/d`** *(`2.57 ms/step`)* | **`101.88 M/s`** | — | `11.67 ns/d` | — | **`2.88×`** |
 
 *(Even inside LAMMPS via `lammps-gqc` on WPE's official `393,984`-atom Diamond-Si and `472,392`-atom Water benchmarks, the compiled `0.89 MB` `.so` sustains **`108.67 M atom-step/s`** (`2.25×` vs WPE) and **`48.03 M atom-step/s`** (`1.32×` vs WPE) with `|ΔE| <= 0.0004 meV/atom`.)*
 

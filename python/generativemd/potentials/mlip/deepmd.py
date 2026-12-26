@@ -20,13 +20,11 @@ TensorIR without separate per-architecture modules or manual ``flavor`` flags:
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import importlib
 import json
 import math
 import pickle
-import sys
 import typing
 import zipfile
 from dataclasses import dataclass, field
@@ -580,35 +578,6 @@ def _select_multitask_head(
     return min(model_dict)
 
 
-@contextlib.contextmanager
-def _patch_stable_sigmoid(tr: typing.Any) -> typing.Iterator[None]:
-    """Replace ``1 / (1 + exp(-x))`` with overflow-free ``0.5 * (1 + tanh(0.5 * x))``."""
-    from generativeqc_compiler.array_api.array import SymbolicArray
-
-    dp_aa = importlib.import_module("deepmd.dpmodel.array_api")
-    orig_sig = dp_aa.xp_sigmoid
-
-    def _safe_sigmoid(x: object) -> object:
-        if isinstance(x, SymbolicArray):
-            return 0.5 * (1.0 + tr.tanh(0.5 * x))
-        return orig_sig(x)
-
-    saved: list[tuple[object, object]] = []
-    for name, mod in list(sys.modules.items()):
-        if (
-            mod is not None
-            and name.startswith("deepmd.dpmodel")
-            and getattr(mod, "xp_sigmoid", None) is orig_sig
-        ):
-            saved.append((mod, orig_sig))
-            mod.xp_sigmoid = _safe_sigmoid
-    try:
-        yield
-    finally:
-        for mod, fn in saved:
-            mod.xp_sigmoid = fn
-
-
 def _trace_dpmodel_edge_graph(
     loaded: typing.Any,
     *,
@@ -619,11 +588,7 @@ def _trace_dpmodel_edge_graph(
     trace_n_edges: int = 29,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace any ``call_graph``-capable ``deepmd.dpmodel`` (DPA4, DPA-4.5, etc.) into ``(N, E)`` TensorIR."""
-    from generativeqc.mlip.array_api_trace import _DeferredIntGather
-    from generativeqc.mlip.frontends.deepmd import (
-        _patch_dpa4_helpers,
-        _SymbolicEdgeIndex,
-    )
+    from generativeqc.mlip.frontends.deepmd import _patch_dpa4_helpers
 
     neighbor_graph_cls = importlib.import_module(
         "deepmd.dpmodel.utils.neighbor_graph"
@@ -673,50 +638,11 @@ def _trace_dpmodel_edge_graph(
         n_a, n_e = g.n_atoms, g.n_edges
         assert g.src_idx is not None
 
-        orig_take = tr.take
-
-        def _chained_take(x: object, indices: object, /, *, axis: int | None = None):
-            if (
-                axis in (0, -1, None)
-                and hasattr(x, "node")
-                and id(x.node) in tr._const_int_arrays
-                and isinstance(indices, _DeferredIntGather)
-            ):
-                base_idx = indices
-                target_shape = indices.shape
-                if base_idx.index is None:
-                    base_idx = base_idx.source
-                if (
-                    isinstance(base_idx, _DeferredIntGather)
-                    and hasattr(base_idx.source, "node")
-                    and id(base_idx.source.node) in tr._const_int_arrays
-                ):
-                    tbl = tr._const_int_arrays[id(x.node)]
-                    rmap = tr._const_int_arrays[id(base_idx.source.node)]
-                    composed = tr.asarray(tbl[rmap], dtype="int64")
-                    res = orig_take(composed, base_idx.index, axis=0)
-                    if res.shape != target_shape:
-                        res = tr.reshape(res, target_shape)
-                    return res
-            if (
-                isinstance(x, _DeferredIntGather)
-                and x.ndim == 1
-                and axis in (0, -1, None)
-            ):
-                if isinstance(indices, _DeferredIntGather) and indices.index is None:
-                    indices = indices.source
-                if hasattr(indices, "shape") and len(indices.shape) == 1:
-                    return _DeferredIntGather(
-                        source=x, index=indices, shape=indices.shape
-                    )
-            return orig_take(x, indices, axis=axis)
-
-        if sel_idx is not None:
-            remap_tbl = tr.asarray(sel_idx, dtype="int64")
-            atype_full = orig_take(remap_tbl, g.dst_type, axis=0)
-        else:
-            atype_full = g.dst_type
-
+        atype_full = (
+            tr.take(tr.asarray(sel_idx, dtype="int64"), g.dst_type, axis=0)
+            if sel_idx is not None
+            else g.dst_type
+        )
         edge_mask = tr.ones((n_e,), dtype="bool")
         charge_idx_c = (
             tr.asarray(np.array([chg_bin], dtype=np.int64), dtype="int64")
@@ -730,24 +656,28 @@ def _trace_dpmodel_edge_graph(
         )
         dummy_cs = tr.zeros((1, 2), dtype="float32") if has_cs else None
 
-        tr.take = _chained_take
-        try:
-            with _patch_dpa4_helpers(tr, charge_idx_c, spin_idx_c), _patch_stable_sigmoid(tr):
-                graph = neighbor_graph_cls(
-                    edge_index=_SymbolicEdgeIndex(tr, g.src_idx, g.dst_idx),
-                    edge_vec=g.edge_vec,
-                    edge_mask=edge_mask,
-                    n_node=np.array([n_a], dtype=np.int64),
-                )
-                desc, _ = desc_mod.call_graph(graph, atype_full, charge_spin=dummy_cs)
-                fit = fit_mod.call(
-                    tr.reshape(desc, (1, n_a, -1)),
-                    tr.reshape(atype_full, (1, n_a)),
-                )
-        finally:
-            tr.take = orig_take
+        with _patch_dpa4_helpers(tr, charge_idx_c, spin_idx_c):
+            graph = neighbor_graph_cls(
+                edge_index=tr.stack((g.src_idx, g.dst_idx), axis=0),
+                edge_vec=g.edge_vec,
+                edge_mask=edge_mask,
+                n_node=np.array([n_a], dtype=np.int64),
+            )
+            gf = desc_mod.call_graph(graph, atype_full, charge_spin=dummy_cs)
+            desc = gf.invariant if hasattr(gf, "invariant") else gf[0]
+            site_energy = (
+                gf.site_energy
+                if hasattr(gf, "site_energy")
+                else (gf[2] if isinstance(gf, tuple) and len(gf) >= 3 else None)
+            )
+            fit = fit_mod.call(
+                tr.reshape(desc, (1, n_a, -1)),
+                tr.reshape(atype_full, (1, n_a)),
+            )
 
         ener_atom = tr.reshape(fit["energy"], (n_a,))
+        if site_energy is not None:
+            ener_atom = tr.add(ener_atom, tr.reshape(site_energy, (n_a,)))
         out_bias_t = tr.asarray(active_out_bias, dtype="float64")
         atom_bias = tr.take(out_bias_t, g.dst_type, axis=0)
         atom_energy = tr.add(tr.astype(ener_atom, "float64"), atom_bias)

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="gmd-title gmd-desc">
+  <title id="gmd-title">GenerativeMD symbol</title>
+  <desc id="gmd-desc">An open hexagonal simulation cell with coupled dynamical particle trajectories resolving into a compiler chevron: compiler-generated, GPU-resident molecular dynamics.</desc>
+  <defs>
+    <linearGradient id="gmd-flow" gradientUnits="userSpaceOnUse" x1="36" y1="156" x2="206" y2="112">
+      <stop offset="0" stop-color="#079CB4"/>
+      <stop offset="0.5" stop-color="#268ED3"/>
+      <stop offset="1" stop-color="#6950D9"/>
+    </linearGradient>
+  </defs>
+  <!-- Open hexagonal periodic simulation cell matching GenerativeQC's geometric frame. -->
+  <g id="gmd-cell" fill="none" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M120 32 36 80v96l84 48 84-48" stroke="#235898"/>
+    <path d="m120 32 84 48" stroke="#079CB4"/>
+  </g>
+  <!-- Coupled molecular dynamics trajectories propagating in time toward the compiler chevron. -->
+  <g id="gmd-trajectories" fill="none" stroke="url(#gmd-flow)" stroke-linecap="round">
+    <path d="M56 106C82 82 104 114 132 100S162 94 178 100" stroke-width="7.5"/>
+    <path d="M36 176C68 158 84 112 118 122S156 128 204 128" stroke-width="11"/>
+    <path d="M72 184C102 178 118 144 148 152S166 158 180 156" stroke-width="7.5"/>
+  </g>
+  <!-- Dynamical particle beads along the trajectory (Verlet time evolution). -->
+  <g id="gmd-beads">
+    <circle cx="88" cy="98" r="6" fill="#079CB4" fill-opacity="0.45"/>
+    <circle cx="132" cy="100" r="7.5" fill="#268ED3"/>
+    <circle cx="104" cy="122" r="6.5" fill="#268ED3" fill-opacity="0.45"/>
+    <circle cx="148" cy="152" r="7.5" fill="#6950D9"/>
+  </g>
+  <!-- Shared compiler output chevron: lowering interatomic potentials to native machine code. -->
+  <path id="gmd-code" d="m190 110 18 18-18 18" fill="none" stroke="#6950D9" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <g id="gmd-nodes">
+    <circle cx="120" cy="32" r="12" fill="#079CB4"/>
+    <circle cx="36" cy="80" r="11" fill="#235898"/>
+    <circle cx="36" cy="176" r="14" fill="#079CB4"/>
+    <circle cx="120" cy="224" r="12" fill="#268ED3"/>
+    <circle cx="204" cy="80" r="12" fill="#6950D9"/>
+    <circle cx="204" cy="176" r="11" fill="#235898"/>
+  </g>
+</svg>

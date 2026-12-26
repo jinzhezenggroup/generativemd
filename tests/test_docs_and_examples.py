@@ -124,14 +124,15 @@ def test_setup_gqc_compiler_links_pth_file(tmp_path: Path) -> None:
     assert pth.read_text(encoding="utf-8").strip() == str(fake_gqc / "python")
 
 
-def test_auto_generated_method_catalog_and_readme_sync() -> None:
-    """Verify AST & live registry catalog covers every potential/analyzer/CV/bias and README sync."""
+def test_auto_generated_method_catalog_and_per_potential_docs(tmp_path: Path) -> None:
+    """Verify AST & live registry catalog covers every potential/analyzer/CV/bias and per-potential docs."""
     from generativemd.catalog import (
         catalog_counts,
         discover_analyzers,
         discover_biases,
         discover_cvs,
         discover_potentials,
+        generate_potential_docs,
         render_catalog_markdown,
         sync_readme_catalog,
     )
@@ -160,6 +161,16 @@ def test_auto_generated_method_catalog_and_readme_sync() -> None:
 
     md_zh = render_catalog_markdown("potentials", lang="zh")
     assert "`deepmd`" in md_zh and "`vashishta`" in md_zh
+
+    generated = generate_potential_docs(tmp_path / "potentials")
+    names = {p.name for p in generated}
+    assert "index.md" in names
+    for mod_name in POTENTIAL_MODULES:
+        assert f"{mod_name}.md" in names
+    deepmd_doc = (tmp_path / "potentials" / "deepmd.md").read_text(encoding="utf-8")
+    assert "load_and_trace_deepmd" in deepmd_doc
+    lj_doc = (tmp_path / "potentials" / "lj.md").read_text(encoding="utf-8")
+    assert '"ar"' in lj_doc
     assert sync_readme_catalog(REPO_ROOT / "README.md", check_only=True)
 
 

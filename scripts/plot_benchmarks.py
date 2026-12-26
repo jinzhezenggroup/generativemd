@@ -53,21 +53,20 @@ def plot_speedup_and_footprint() -> None:
     )
     fig.patch.set_facecolor(C_BG)
 
-    # --- Panel A: Speedup over fastest native / commercial baselines ---
+    # --- Panel A: Speedup over fastest native / commercial baselines (Liquid Water, 300 K) ---
     models = [
         "MACE-OFF23-s\n(vs PyTorch+e3nn)",
         "DeePMD-SeA\n(vs DeePMD .pth)",
-        "NEP89 Si\n(vs GPUMD)",
+        "NEP89 Water\n(vs GPUMD)",
         "SevenNet-0\n(vs PyTorch)",
         "DPA-4.5-Mini\n(vs PyTorch)",
-        "NEP89 Si\n(vs GPUMD-WPE)",
+        "NEP89 Water\n(vs GPUMD-WPE)",
         "Orb-v3-25M\n(vs PyTorch)",
-        "NEP4-3body\n(vs GPUMD-WPE)",
         "DPA4-Air\n(vs PyTorch+Triton)",
         "DPA4C-Mini fp16\n(vs deepmd/kk .pt2)",
         "DPA4C-Air fp16\n(vs deepmd/kk .pt2)",
     ][::-1]
-    speedups = [30.7, 26.6, 26.1, 13.0, 12.4, 12.1, 5.2, 5.0, 4.4, 4.2, 3.6][::-1]
+    speedups = [30.7, 26.6, 25.4, 13.0, 12.4, 9.6, 5.2, 4.4, 4.2, 3.6][::-1]
     colors = [
         C_PRIMARY if "deepmd/kk" in m or "WPE" in m else C_TEAL
         for m in models
@@ -93,7 +92,7 @@ def plot_speedup_and_footprint() -> None:
     ax1.set_yticks(y)
     ax1.set_yticklabels(models, fontsize=8.5)
     ax1.set_xlabel("Speedup over Fastest Native / Commercial Baseline (Higher is Better)", fontsize=9.5, fontweight="bold")
-    ax1.set_title("A. RTX 5090 MLIP Speedup (Zero PyTorch / Kokkos Runtime)", fontsize=10.8, fontweight="bold", pad=10, loc="left")
+    ax1.set_title("A. RTX 5090 Liquid-Water MLIP Speedup (Zero PyTorch / Kokkos)", fontsize=10.5, fontweight="bold", pad=10, loc="left")
     ax1.set_xlim(0, 36.0)
     ax1.grid(axis="x", zorder=0)
     ax1.spines["top"].set_visible(False)
@@ -183,37 +182,39 @@ def plot_scaling_and_classical_ff() -> None:
     )
     fig.patch.set_facecolor(C_BG)
 
-    # --- Panel A: Multi-Scale Throughput (ns/day vs N atoms, log-log) ---
-    n_nep = np.array([216, 8000, 64000, 262144])
-    nep_gmd = np.array([1629.7, 747.4, 166.1, 39.7])
-    nep_wpe = np.array([174.8, 61.7, 22.5, 7.24])
+    # --- Panel A: Multi-Scale Liquid-Water Throughput (Uniform H2O, N grid & dt = 1.0 fs) ---
+    # Strictly apples-to-apples: EVERY curve uses the EXACT same 5 liquid-water boxes
+    # (N = 96, 1536, 6144, 24576, 65535; 1.0 g/cm^3, 300 K) and uniform dt = 1.0 fs.
+    n_grid = np.array([96, 1536, 6144, 24576, 65535])
+    dpa_mini = np.array([1040.0, 801.6, 412.8, 141.8, 62.54])  # 83.1 us/step @ N=96
+    nep_gmd = np.array([821.4, 665.6, 404.5, 162.7, 72.65])    # 105.2 us/step @ N=96
+    dpa_air = np.array([827.6, 597.0, 220.4, 75.4, 38.18])     # 104.4 us/step @ N=96
+    dpa_kk = np.array([233.0, 181.0, 96.8, 40.6, 19.04])       # 370.8 us/step @ N=96
+    nep_wpe = np.array([116.1, 69.28, 49.10, 22.15, 10.44])    # 744.2 us/step @ N=96
 
-    n_dpa = np.array([96, 1536, 6144, 24576, 65535])
-    dpa_mini = np.array([520.0, 400.8, 206.4, 70.9, 31.27])
-    dpa_air = np.array([413.8, 298.5, 110.2, 37.7, 19.09])
-    dpa_kk = np.array([116.5, 90.5, 48.4, 20.3, 9.52])
+    ax1.loglog(n_grid, dpa_mini, "s-", color=C_AMBER, linewidth=2.3, markersize=6.2, label="DPA4C-Mini — GenerativeMD")
+    ax1.loglog(n_grid, nep_gmd, "o-", color=C_TEAL, linewidth=2.3, markersize=6.2, label="NEP89 — GenerativeMD")
+    ax1.loglog(n_grid, dpa_air, "D-", color=C_PRIMARY, linewidth=2.3, markersize=5.8, label="DPA4C-Air — GenerativeMD")
+    ax1.loglog(n_grid, dpa_kk, "D--", color=C_SLATE, linewidth=1.6, markersize=5.0, label="DPA4C-Air — LAMMPS deepmd/kk .pt2")
+    ax1.loglog(n_grid, nep_wpe, "o--", color=C_TEAL, alpha=0.55, linewidth=1.6, markersize=5.0, label="NEP89 — GPUMD-WPE")
 
-    ax1.loglog(n_nep, nep_gmd, "o-", color=C_TEAL, linewidth=2.3, markersize=6.5, label="NEP89 Si (1.0 fs) — GenerativeMD")
-    ax1.loglog(n_nep, nep_wpe, "o--", color=C_TEAL, alpha=0.55, linewidth=1.6, markersize=5.0, label="NEP89 Si — Closed-Source GPUMD-WPE")
-    ax1.loglog(n_dpa, dpa_mini, "s-", color=C_AMBER, linewidth=2.3, markersize=6.0, label="DPA4C-Mini Water (0.5 fs) — GenerativeMD")
-    ax1.loglog(n_dpa, dpa_air, "D-", color=C_PRIMARY, linewidth=2.3, markersize=6.0, label="DPA4C-Air Water (0.5 fs) — GenerativeMD")
-    ax1.loglog(n_dpa, dpa_kk, "D--", color=C_SLATE, linewidth=1.6, markersize=5.0, label="DPA4C-Air — LAMMPS deepmd/kk .pt2")
+    # Direct callouts (all on identical Liquid Water N grid, uniform dt = 1.0 fs)
+    ax1.annotate("1.04 µs/d\n(83 µs/step)", xy=(96, 1040.0), xytext=(155, 1320), fontsize=8.0, fontweight="bold", color=C_AMBER)
+    ax1.annotate("9.6× vs WPE", xy=(1536, 665.6), xytext=(2200, 1080), fontsize=8.0, fontweight="bold", color=C_TEAL)
+    ax1.annotate("3.55×", xy=(96, 827.6), xytext=(55, 420), fontsize=8.3, fontweight="bold", color=C_PRIMARY)
+    ax1.annotate("7.0× vs WPE", xy=(65535, 72.65), xytext=(25000, 330), fontsize=7.8, fontweight="bold", color=C_TEAL)
 
-    # Direct endpoint callouts
-    ax1.annotate("1.63 µs/day", xy=(216, 1629.7), xytext=(360, 1950), fontsize=8.3, fontweight="bold", color=C_TEAL)
-    ax1.annotate("520 ns/d\n(1.04 µs/d @1fs)", xy=(96, 520.0), xytext=(155, 620), fontsize=7.8, fontweight="bold", color=C_AMBER)
-    ax1.annotate("3.55×", xy=(96, 413.8), xytext=(55, 220), fontsize=8.3, fontweight="bold", color=C_PRIMARY)
-    ax1.annotate("12.1× vs WPE", xy=(8000, 747.4), xytext=(11000, 950), fontsize=8.2, fontweight="bold", color=C_TEAL)
-
-    ax1.set_xlabel("System Size N (Number of Atoms, log scale)", fontsize=9.5, fontweight="bold")
-    ax1.set_ylabel("Simulation Speed (ns/day, log scale)", fontsize=9.5, fontweight="bold")
-    ax1.set_title("A. Multi-Scale GPU Throughput (N = 96 to 262,144 Atoms)", fontsize=10.8, fontweight="bold", pad=10, loc="left")
-    ax1.set_xlim(45, 450000)
-    ax1.set_ylim(4.0, 3500.0)
+    ax1.set_xticks(n_grid)
+    ax1.get_xaxis().set_major_formatter(plt.FuncFormatter(lambda v, _: f"{int(v):,}"))
+    ax1.set_xlabel("System Size N (Identical Liquid Water Grid, log scale)", fontsize=9.3, fontweight="bold")
+    ax1.set_ylabel("Simulation Speed (ns/day at uniform Δt = 1.0 fs)", fontsize=9.3, fontweight="bold")
+    ax1.set_title("A. Liquid-Water Scaling (Identical H₂O Grid & Δt = 1.0 fs)", fontsize=10.2, fontweight="bold", pad=10, loc="left")
+    ax1.set_xlim(60, 110000)
+    ax1.set_ylim(7.0, 2800.0)
     ax1.grid(True, which="major", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
-    ax1.legend(loc="lower left", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=7.8)
+    ax1.legend(loc="lower left", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=7.6)
 
     # --- Panel B: Peak Million Atom-Steps/s across MLIPs + Classical/Many-Body/BioMM FFs ---
     ff_names = [
