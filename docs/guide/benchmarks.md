@@ -27,6 +27,8 @@ Full 118-element pretrained OMol25 **`DPA4C-Air`** ($C_0=64, l_{\max}=3, R=4, H=
 | **`DPA4C-Mini` (`fp16`)** | **`1,040.0 ns/d`** (`83.1 µs`) | **`801.6 ns/d`** | **`412.8 ns/d`** | **`141.8 ns/d`** | **`62.54 ns/d`** | **`1.69× – 4.16×`** *(`1.04 µs/d` @ `1 fs`)* | `\|ΔE\|=0.34 meV/at`, `NVE=0.08 meV/at` |
 | **`DPA4C-Mini` (Strict `fp32`)** | **`1,062.8 ns/d`** (`81.3 µs`) | **`680.0 ns/d`** | **`321.2 ns/d`** | **`117.4 ns/d`** | **`50.12 ns/d`** | **`1.35× – 4.25×`** *(same IEEE FP32!)* | `\|ΔE\|=0.0000 meV/at`, `10 ps NVE=-0.015 meV/at/ps` |
 | `LAMMPS deepmd/kk .pt2` (Mini) | `249.8 ns/d` (`345.9 µs`) | `227.4 ns/d` | `154.0 ns/d` | `74.2 ns/d` | `37.00 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
+| **`NEP89` (Strict `fp32`, Same H₂O Grid)** | **`821.4 ns/d`** (`105.2 µs`) | **`665.6 ns/d`** | **`404.5 ns/d`** | **`162.7 ns/d`** | **`72.65 ns/d`** | **`6.96× – 9.61×`** vs `GPUMD-WPE` | `\|ΔE\|<=0.0004 meV/at`, `55.1 M/s` @ `65k` |
+| `GPUMD-WPE` (`NEP89`, Same H₂O Grid) | `116.1 ns/d` (`744.2 µs`) | `69.3 ns/d` | `49.1 ns/d` | `22.2 ns/d` | `10.44 ns/d` | `1.00×` *(closed-source WPE)* | Reference baseline |
 
 ---
 
