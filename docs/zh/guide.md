@@ -38,6 +38,27 @@
    - 目前两者的线上耦合位于 **编译器与 AOT 势函数 C ABI 层**（此外 `GenerativeQC` 计算的 DFT 能量/力可离线喂给 `GenerativeMD` 的 `CommitteeEvaluator` 主动学习筛选与 `ForceFieldOptimizer` 力场参数拟合）。
    - 当前 `libgmd_core.so` **尚未在每步 MD 循环内直接在线调用 `GenerativeQC` 的 SCF / HF / DFT / xTB 电子结构求解器**来运行第一性原理动力学（BOMD/AIMD）或实时波函数静电嵌入 DFT-QM/MM（若后续需要，可在 L0 层直接封装 `GenerativeQC` GPU 单点能量/梯度句柄而无需改动 L1–L3 任何采样与动力学代码）。
 
+### 1.2 RTX 5090 实测性能、跨基线加速比与产物轻量化对比
+
+所有数据均在单张 **NVIDIA GeForce RTX 5090 (`32 GB`, `sm_120`, CUDA `12.9.1`)** 上端到端实测，并通过 `compute-sanitizer --tool memcheck` **0 内存错误**及 10 ps NVE 能量守恒检验（完整分尺度详表见英文专章 [Performance & Footprint Benchmarks](../guide/benchmarks.md)）：
+
+- **关于 `ns/day`、单步耗时 `µs/step` 与对比基线的口径说明**：
+  - $\text{ns/day} = 86\,400 \times \Delta t\text{ (fs)} / t_{\text{step}}\text{ (µs)}$。下方液态水采用最严苛的全柔性轻氢步长 **$\Delta t = 0.5\text{ fs}$**（例如 `DPA4C-Air` 单步仅 **`104.4 µs`**，在 `0.5 fs` 下为 `413.8 ns/day`，换算至无机材料常用的 `1.0 fs` / 刚性水 `2.0 fs` 即 **`0.83 µs/day` / `1.66 µs/day`**；`DPA4C-Mini` 单步 **`83.1 µs`**，在 `0.5 / 1.0 / 2.0 fs` 下分别为 **`520.0 ns/day` / `1.04 µs/day` / `2.08 µs/day`**）。
+  - DeePMD 系列对比的 `1.00×` 基线为官方天花板 **`dp compress` + `.pt2` AOTInductor + LAMMPS `pair_style deepmd/kk`**（若对比未编译的 PyTorch / ASE Eager `.pt`，实测加速比为 **`35×–55×`**）。
+
+| 模型 / 体系 | 原子数 `N` | `GenerativeMD` 实测吞吐（单步耗时） | 相对最强原生/商业引擎加速比 | 独立 `.so` 体积与物理精度校验 |
+| :--- | ---: | :--- | :--- | :--- |
+| **`DPA4C-Air` (`fp16`)** 液态水 (`0.5 fs`) | 96 / 1,536 / 65,535 | **`413.8 / 298.5 / 19.09 ns/d`** (`104.4 µs` @ 96) | **`3.55× / 3.30× / 2.00×`** vs `deepmd/kk .pt2` *(~40× vs Eager)* | O,H 切片总包 `2.25 MB`（比 `151 MiB .pt2` **小 67×**），`\|ΔE\|=0.38 meV/at` |
+| **`DPA4C-Air` (`fp16_fast` / 严苛 `fp32`)** 水 | 65,535 / 1,536 | **`19.92 ns/d`** (`fp16_fast`) / **`223.1 ns/d`** (`fp32`) | **`2.09×` / 同精度 `2.47×`** vs `deepmd/kk .pt2` | `fp32` `\|ΔE\|=0.0000 meV/at`, `F_RMSE=6.9e-7 eV/Å` |
+| **`DPA4C-Mini` (`fp16` / 严苛 `fp32`)** 水 (`0.5 fs`) | 96 / 65,535 | **`520.0 / 31.27 ns/d`** (`83.1 µs`, `1 fs` 下 **`1.04 µs/d`**) | **`4.16× / 1.69×`** vs `deepmd/kk .pt2` | 全 118 元素公平体积 `3.0 MiB`（比 `32.1 MiB` **小 10.9×**） |
+| **`NEP89`** 金刚石 Si (`1.0 fs`) | 216 / 8,000 / 64,000 | **`1,629.7 / 747.4 / 166.1 ns/d`**（峰值 **`123.0 M/s`**） | **`9.32× / 12.11× / 7.39×`** vs 闭源 `GPUMD-WPE`（**`15.2×–26.1×`** vs `GPUMD`） | `0.89 MB .so`（比 `192 MB` 闭源 WPE **小 216×**） |
+| **`Si_2022_NEP4_3body`** Si (`1.0 fs`) | 216 / 262,144 | **`1,687.1 / 33.6 ns/d`**（峰值 **`101.9 M/s`**） | **`5.04× / 2.88×`** vs 闭源 `GPUMD-WPE` | `F_RMSE=4.0e-6 eV/Å`, NVE 漂移 `0.042 meV/at` |
+| **`MACE-OFF23-small`** ($L_{\max}=3, \nu=3$) | 96 / 768 / 6,144 | **`41.5 / 19.0 / 3.69 ns/d`** | **`30.7× / 14.3× / 6.36×`** vs PyTorch+`e3nn` | `1.09 MB .so`, `\|ΔE\|=0.026 meV/at` |
+| **`DeePMD-SeA` (`se_e2_a`)** 液态水 | 96 / 768 / 6,144 | **`86.7 / 48.8 / 16.5 ns/d`** | **`26.6× / 20.1× / 15.5×`** vs DeePMD GPU `.pth` | `0.91 MB .so`, `F_RMSE=2.6e-7 eV/Å` |
+| **`SevenNet-0` / `DPA-4.5-Mini` / `Orb-v3-25M`** | 96 | **`7.76 / 7.04 / 4.78 ns/d`** | **`13.0× / 12.4× / 5.23×`** vs 原生 PyTorch | `1.65–2.88 MB .so`, NVE `<= 0.038 meV/at` |
+| **`DPA4-Air`** (全 118 元素 3-Block SO(3)+Lebedev) | 96 / 1,536 | **`2.76 / 0.20 ns/d`** | **`4.38×`** (`N=96`)；`N=1,536` **稳定不 OOM** *(原生 >31 GiB OOM)* | `3.56 MB .so`, `\|ΔE\|=0.016 meV/at` |
+| **`Stillinger-Weber` Si / 16 核 OpenMP CPU** | 262,144 | **`76.75 M atom-step/s`** / **`13.2×` 多核加速** | 纯 Array-API 编译内核 & 无锁线程私有力缓冲 | NVE `0.030 meV/at`，CPU/GPU 双精度误差 `< 1e-12` |
+
 ---
 
 ## 2. 编译与安装

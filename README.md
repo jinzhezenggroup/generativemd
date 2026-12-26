@@ -31,17 +31,26 @@
 
 ---
 
-## Verified RTX 5090 Performance (`sm_120`, CUDA 12.9.1, `memcheck`: 0 errors)
+## Verified RTX 5090 Performance (`sm_120`, CUDA 12.9.1, `compute-sanitizer memcheck`: 0 errors)
 
-| Model / System | `N` Atoms | `GenerativeMD` Throughput | Speedup vs Native Baseline | Physics Verification |
-| :--- | ---: | ---: | :--- | :--- |
-| **DPA4C-Air (`fp16`)** Water | 96 | **413.8 ns/day** | **3.55×** vs `deepmd/kk .pt2` | `\|dE\|=0.38 meV/at`, `NVE=0.21 meV/at` |
-| **DPA4C-Air (`fp16`)** Water | 1,536 | **298.5 ns/day** | **3.30×** vs `deepmd/kk .pt2` | `F_RMSE=1.05e-3 eV/Å` |
-| **DPA4C-Air (`fp16`)** Water | 65,535 | **19.09 ns/day** | **2.00×** vs `deepmd/kk .pt2` | `memcheck: 0 errors` |
-| **DPA4C-Air (`fp16_fast`)** Water | 65,535 | **19.92 ns/day** | **2.09×** vs `deepmd/kk .pt2` | `\|dE\|=0.60 meV/at`, `NVE=0.14 meV/at` |
-| **DPA4C-Air (`fp32`)** Water | 1,536 | **223.1 ns/day** | **2.47×** vs `deepmd/kk .pt2` (FP16) | `\|dE\|=0.0000 meV/at`, `F_RMSE=6.9e-7` |
-| **NEP89** Diamond Si | 64,000 | **166.1 ns/day** (`123.0 M atom-step/s`) | **7.39×** vs GPUMD-WPE / **15.19×** vs GPUMD | `memcheck: 0 errors` |
-| **Stillinger-Weber** Si | 262,144 | **76.75 M atom-step/s** | Pure Array-API $O(E)$ compiled kernel | `NVE=0.030 meV/at`, `memcheck: 0` |
+> Full multi-scale tables (`N = 96` to `472,392` atoms), baseline methodology, and binary size comparisons are documented in **[Performance & Footprint Benchmarks](docs/guide/benchmarks.md)** ([在线文档](https://generativemd.readthedocs.io/en/latest/guide/benchmarks.html)).
+> Note on `ns/day`: $\text{ns/day} = 86\,400 \times \Delta t\text{ (fs)} / t_{\text{step}}\text{ (µs)}$. Water rows use strict flexible-bond $\Delta t = 0.5\text{ fs}$ (`104.4 µs/step` on `DPA4C-Air` = `413.8 ns/day @ 0.5 fs` / `0.83 µs/day @ 1.0 fs` / **`1.66 µs/day @ 2.0 fs`**; `83.1 µs/step` on `DPA4C-Mini` = `520.0 ns/day @ 0.5 fs` / **`1.04 µs/day @ 1.0 fs`** / **`2.08 µs/day @ 2.0 fs`**). DeePMD `1.00×` baselines are compressed `.pt2` + `LAMMPS deepmd/kk` (relative to uncompiled PyTorch/ASE `.pt`, speedups are **`35×–55×`**).
+
+| Model / System | `N` Atoms | `GenerativeMD` Throughput (`t_step`) | Speedup vs Fastest Native Baseline | Bundle Size & Physics Verification |
+| :--- | ---: | :--- | :--- | :--- |
+| **DPA4C-Air (`fp16`)** Water (`0.5 fs`) | 96 | **`413.8 ns/day`** (`104.4 µs/step`) | **`3.55×`** vs `deepmd/kk .pt2` *(~40× vs eager `.pt`)* | `2.25 MB` (**67×** smaller), `\|ΔE\|=0.38 meV/at` |
+| **DPA4C-Air (`fp16`)** Water (`0.5 fs`) | 1,536 | **`298.5 ns/day`** (`144.7 µs/step`) | **`3.30×`** vs `deepmd/kk .pt2` | `F_RMSE=1.05e-3 eV/Å`, `NVE=0.21 meV/at` |
+| **DPA4C-Air (`fp16` / `fp16_fast`)** Water | 65,535 | **`19.09 / 19.92 ns/day`** | **`2.00× / 2.09×`** vs `deepmd/kk .pt2` | `memcheck: 0 errors`, `NVE=0.14 meV/at` |
+| **DPA4C-Air (Strict `fp32`)** Water (`0.5 fs`) | 96 / 1,536 | **`360.1 / 223.1 ns/day`** | **`3.09× / 2.47×`** vs `deepmd/kk .pt2` *(same FP32!)* | `\|ΔE\|=0.0000 meV/at`, `F_RMSE=6.9e-7 eV/Å` |
+| **DPA4C-Mini (`fp16`)** Water (`0.5 fs`) | 96 / 65,535 | **`520.0 / 31.27 ns/day`** (`83.1 µs`) | **`4.16× / 1.69×`** vs `deepmd/kk .pt2` *(`1.04 µs/d @ 1 fs`)* | `3.0 MiB` (118-el, **10.9×** smaller vs `32.1 MiB`) |
+| **NEP89** Diamond Si (`1.0 fs`) | 216 / 8,000 | **`1,629.7 / 747.4 ns/day`** *(`1.63 µs/d`)* | **`9.32× / 12.11×`** vs `GPUMD-WPE` (**`23.4× / 26.1×`** vs `GPUMD`) | `0.89 MB .so` (**216×** smaller than `192 MB` WPE) |
+| **NEP89** Diamond Si (`1.0 fs`) | 64,000 | **`166.1 ns/day`** (`123.0 M atom-step/s`) | **`7.39×`** vs `GPUMD-WPE` / **`15.19×`** vs `GPUMD` | `\|ΔE\|<=0.0004 meV/at`, `memcheck: 0` |
+| **`Si_2022_NEP4_3body`** Si (`1.0 fs`) | 216 / 262,144 | **`1,687.1 / 33.6 ns/day`** (`101.9 M/s`) | **`5.04× / 2.88×`** vs closed-source `GPUMD-WPE` | `F_RMSE=4.0e-6 eV/Å`, `NVE=0.042 meV/at` |
+| **`MACE-OFF23-small`** (`L_max=3, ν=3`) | 96 / 768 / 6,144 | **`41.5 / 19.0 / 3.69 ns/day`** | **`30.7× / 14.3× / 6.36×`** vs PyTorch+`e3nn` | `1.09 MB .so`, `\|ΔE\|=0.026 meV/at` |
+| **`DeePMD-SeA` (`se_e2_a`)** Water | 96 / 768 / 6,144 | **`86.7 / 48.8 / 16.5 ns/day`** | **`26.6× / 20.1× / 15.5×`** vs DeePMD GPU `.pth` | `0.91 MB .so`, `F_RMSE=2.6e-7 eV/Å` |
+| **`SevenNet-0` / `DPA-4.5-Mini` / `Orb-v3-25M`** | 96 | **`7.76 / 7.04 / 4.78 ns/day`** | **`13.0× / 12.4× / 5.23×`** vs native PyTorch | `1.65–2.88 MB .so`, `NVE<=0.038 meV/at` |
+| **`DPA4-Air`** (118-el 3-Block SO(3)+Lebedev) | 96 / 1,536 | **`2.76 / 0.20 ns/day`** | **`4.38×`** (`N=96`); **`N=1,536` 0 OOM** *(PyTorch+Triton OOMs)* | `3.56 MB .so`, `\|ΔE\|=0.016 meV/at` |
+| **Stillinger-Weber** Si / **OpenMP 16-Core CPU** | 262,144 | **`76.75 M atom-step/s`** / **`13.2×` (16c)** | Pure Array-API $O(E)$ CUDA kernel & lock-free OpenMP | `NVE=0.030 meV/at`, `<1e-12` CPU/GPU parity |
 
 ---
 
@@ -67,7 +76,7 @@ Full user documentation (Sphinx + MyST, English & Chinese) lives under [`docs/`]
 
 | Chapter | Link |
 | :--- | :--- |
-| **Documentation Home & Architecture** | [`docs/index.md`](docs/index.md) |
+| **Documentation Home, Architecture & Benchmarks** | [`docs/index.md`](docs/index.md) · [`docs/guide/gqc-coupling.md`](docs/guide/gqc-coupling.md) · [`docs/guide/benchmarks.md`](docs/guide/benchmarks.md) |
 | **中文完整用户指南（快速上手、生态迁移与全功能手册）** | [`docs/zh/guide.md`](docs/zh/guide.md) |
 | **Installation, 5-Minute Quickstart & Ecosystem Migration (LAMMPS / GPUMD / GROMACS / AMBER)** | [`docs/getting-started/installation.md`](docs/getting-started/installation.md) · [`quickstart.md`](docs/getting-started/quickstart.md) · [`ecosystems.md`](docs/getting-started/ecosystems.md) |
 | **18 Potentials, Hybrid Composition & DMFF / PME / Polarizable FF / Alchemical FEP** | [`docs/guide/potentials.md`](docs/guide/potentials.md) · [`dmff-and-fep.md`](docs/guide/dmff-and-fep.md) |

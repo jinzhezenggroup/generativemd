@@ -44,6 +44,7 @@ def test_docs_toctree_targets_exist() -> None:
         "getting-started/quickstart.md",
         "getting-started/ecosystems.md",
         "guide/gqc-coupling.md",
+        "guide/benchmarks.md",
         "guide/potentials.md",
         "guide/dmff-and-fep.md",
         "guide/thermal-and-mechanics.md",
