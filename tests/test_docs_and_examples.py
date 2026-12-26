@@ -30,7 +30,14 @@ def _has_core_lib() -> bool:
 
 
 def test_docs_toctree_targets_exist() -> None:
-    """Every page referenced in docs/index.md must exist on disk."""
+    """Every page referenced in docs/index.md and .readthedocs.yaml must exist on disk."""
+    rtd_cfg = REPO_ROOT / ".readthedocs.yaml"
+    assert rtd_cfg.is_file(), "Missing .readthedocs.yaml at repository root"
+    rtd_text = rtd_cfg.read_text(encoding="utf-8")
+    assert "version: 2" in rtd_text
+    assert "configuration: docs/conf.py" in rtd_text
+    assert "requirements: docs/requirements.txt" in rtd_text
+
     expected_pages = [
         "index.md",
         "getting-started/installation.md",
