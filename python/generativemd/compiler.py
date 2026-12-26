@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import site
 import subprocess
+import sys
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -198,11 +201,15 @@ def potential(
         from generativeqc.mlip.cuda_export import export_mlip_cuda
     except ImportError as exc:
         raise ImportError(
-            "AOT-compiling a potential requires the GenerativeQC TensorIR compiler "
-            "(`generativeqc` + `generativeqc_compiler`) and `nvcc` on PATH.\n"
-            "  • Install from PyPI:   python -m pip install generativeqc   "
-            "(or `python -m pip install \"generativemd[compiler]\"`)\n"
-            "  • Install from source: GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install /path/to/generativeqc\n"
+            "AOT-compiling a potential requires the latest GenerativeQC TensorIR compiler "
+            "(`generativeqc.mlip` + `generativeqc_compiler` from GitHub `master`; note that "
+            "PyPI `generativeqc==0.1.1` predates `generativeqc.mlip`) and `nvcc` on PATH.\n"
+            "  • Fast 3-second GitHub `master` compiler setup (recommended):\n"
+            "      python -m pip install -e \".[compiler]\"\n"
+            "      gmd-py setup-compiler\n"
+            "  • Or full GenerativeQC wheel build from GitHub source:\n"
+            "      git clone https://github.com/jinzhezenggroup/generativeqc.git\n"
+            "      GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc\n"
             "  • Or pass a precompiled `<model>.so` bundle, which requires zero compiler at runtime."
         ) from exc
 
@@ -225,3 +232,70 @@ def potential(
         include_topology=include_topology,
         skin_ang=float(skin),
     )
+
+
+def setup_gqc_compiler(
+    *,
+    src_dir: str | Path | None = None,
+    repo_url: str = "https://github.com/jinzhezenggroup/generativeqc.git",
+    branch: str = "master",
+    update: bool = False,
+    pth_dir: str | Path | None = None,
+) -> Path:
+    """Install/link the latest `GenerativeQC` Python TensorIR MLIP compiler from GitHub `master`.
+
+    Because `generativeqc.mlip` and `generativeqc_compiler` are 100% pure Python
+    (invoking local `nvcc` directly when compiling `<model>.so`), registering
+    `<generativeqc>/python` via a `.pth` file makes the full AOT compiler available
+    in ~3 seconds without waiting for `GenerativeQC`'s C++20 quantum-chemistry
+    integral build or waiting on a new PyPI release.
+    """
+    if src_dir is not None:
+        gqc_root = Path(src_dir).expanduser().resolve()
+    else:
+        data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        gqc_root = (data_home / "generativemd" / "generativeqc").resolve()
+        if not (gqc_root / ".git").exists():
+            gqc_root.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(gqc_root)],
+                check=True,
+            )
+        elif update:
+            subprocess.run(["git", "-C", str(gqc_root), "pull", "--ff-only"], check=True)
+
+    py_dir = gqc_root / "python"
+    if not (py_dir / "generativeqc" / "mlip").is_dir() or not (py_dir / "generativeqc_compiler").is_dir():
+        raise FileNotFoundError(
+            f"Expected `python/generativeqc/mlip` and `python/generativeqc_compiler` under {gqc_root}"
+        )
+
+    candidates: list[Path] = []
+    if pth_dir is not None:
+        candidates.append(Path(pth_dir).expanduser().resolve())
+    else:
+        purelib = sysconfig.get_path("purelib")
+        if purelib:
+            candidates.append(Path(purelib))
+        candidates.append(Path(site.getusersitepackages()))
+
+    pth_written: Path | None = None
+    for target_site in candidates:
+        try:
+            target_site.mkdir(parents=True, exist_ok=True)
+            cand = target_site / "generativemd_gqc_compiler.pth"
+            cand.write_text(f"{py_dir}\n", encoding="utf-8")
+            pth_written = cand
+            break
+        except OSError:
+            continue
+
+    if pth_written is None:
+        raise PermissionError(
+            f"Could not write `generativemd_gqc_compiler.pth` to any site-packages directory ({candidates}); "
+            f"set PYTHONPATH={py_dir} instead."
+        )
+
+    if str(py_dir) not in sys.path:
+        sys.path.insert(0, str(py_dir))
+    return pth_written

@@ -23,7 +23,7 @@ All core symbols below are re-exported at the top level (`import generativemd as
 
 ```{eval-rst}
 .. automodule:: generativemd.compiler
-   :members: potential, PotentialBundle, detect_cuda_arch
+   :members: potential, PotentialBundle, detect_cuda_arch, setup_gqc_compiler
    :undoc-members:
 ```
 

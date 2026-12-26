@@ -53,10 +53,10 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=120 \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 cmake --build build -j
 
-# 2. Install Python package + GenerativeQC TensorIR AOT compiler (`generativeqc` + 18 Array-API potentials)
+# 2. Install Python package + link latest GenerativeQC TensorIR compiler from GitHub master (3s, no C++ QC build needed)
 python -m pip install -e ".[compiler]"
-# (Or track latest GenerativeQC master from source:
-#  GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install /path/to/generativeqc && python -m pip install -e .)
+gmd-py setup-compiler
+# (Or link an existing local GenerativeQC checkout:  gmd-py setup-compiler --src /path/to/generativeqc)
 ```
 
 ---

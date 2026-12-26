@@ -108,6 +108,20 @@ def test_example_toml_templates_valid_in_python_and_cpp17(tmp_path: Path) -> Non
         subprocess.run([str(exe), *(str(p) for p in toml_files)], check=True)
 
 
+def test_setup_gqc_compiler_links_pth_file(tmp_path: Path) -> None:
+    """Verify setup_gqc_compiler validates layout and writes generativemd_gqc_compiler.pth."""
+    from generativemd.compiler import setup_gqc_compiler
+
+    fake_gqc = tmp_path / "fake_gqc"
+    (fake_gqc / "python" / "generativeqc" / "mlip").mkdir(parents=True)
+    (fake_gqc / "python" / "generativeqc_compiler").mkdir(parents=True)
+    fake_site = tmp_path / "site_packages"
+
+    pth = setup_gqc_compiler(src_dir=fake_gqc, pth_dir=fake_site)
+    assert pth == fake_site / "generativemd_gqc_compiler.pth"
+    assert pth.read_text(encoding="utf-8").strip() == str(fake_gqc / "python")
+
+
 def test_example_04_conp_qeq_and_alchemical_mbar_cpu() -> None:
     """Pure-Python QEq + Softcore FEP + MBAR example runs on any CI machine."""
     ex04 = _load_example_module("04_pimd_sampling_and_fep.py")

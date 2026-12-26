@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
-compiler = ["generativeqc", "array-api-compat>=1.15.0"]
+compiler = ["array-api-compat>=1.15.0", "typing-extensions>=4.0"]
 mace = ["torch>=2.1", "mace-torch"]
 sevennet = ["torch>=2.1", "sevenn"]
 orb = ["torch>=2.1", "orb-models"]

@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from .compiler import potential
+from .compiler import potential, setup_gqc_compiler
 from .simulation import run_toml
 from .system import load
 from .toml_io import convert_gpumd_run_in
@@ -18,6 +18,23 @@ def main(argv: list[str] | None = None) -> int:
         description="GenerativeMD Python driver: AOT potential compilation, format conversion, and TOML runner.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_setup = sub.add_parser(
+        "setup-compiler",
+        help="Clone or link the latest GenerativeQC TensorIR MLIP compiler from GitHub master",
+    )
+    p_setup.add_argument(
+        "--src",
+        default=None,
+        help="Existing local GenerativeQC repository path (if omitted, clones GitHub master)",
+    )
+    p_setup.add_argument(
+        "--repo",
+        default="https://github.com/jinzhezenggroup/generativeqc.git",
+        help="Git URL to clone when --src is not given",
+    )
+    p_setup.add_argument("--branch", default="master", help="Git branch to clone (default: master)")
+    p_setup.add_argument("--update", action="store_true", help="Run git pull --ff-only if already cloned")
 
     p_comp = sub.add_parser("compile", help="AOT-compile any potential/checkpoint into a standalone .so bundle")
     p_comp.add_argument("target", help="Checkpoint file or preset name (e.g. dpa4c.pt, nep.txt, si, cho)")
@@ -43,6 +60,20 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument("--elements", default=None, help="Comma-separated elements for LAMMPS data")
 
     args = parser.parse_args(argv)
+    if args.cmd == "setup-compiler":
+        pth = setup_gqc_compiler(
+            src_dir=args.src,
+            repo_url=args.repo,
+            branch=args.branch,
+            update=args.update,
+        )
+        from generativeqc.mlip import list_mlip_frontends
+
+        fes = list_mlip_frontends()
+        print(f"Linked GenerativeQC TensorIR compiler via: {pth}")
+        print(f"Registered frontends ({len(fes)}): {', '.join(fes)}")
+        return 0
+
     if args.cmd == "compile":
         sp = [s for s in args.species.split(",") if s] if args.species else None
         archs = (args.arch,) if args.arch else None

@@ -77,36 +77,37 @@ Pass the SM architecture number matching your NVIDIA GPU (or a semicolon-separat
 python -m pip install -e .
 ```
 
-### B. Install the `GenerativeQC` AOT Compiler (`generativeqc` + `generativeqc_compiler`)
+### B. Install the `GenerativeQC` AOT Compiler (`generativeqc.mlip` + `generativeqc_compiler`)
 
 Whenever you AOT-compile an Array-API potential or MLIP checkpoint (`gmd.potential("model.pt")`, `gmd.potential("si", frontend="sw")`, or `gmd-py compile`) into a native CUDA `<model>.so` bundle, `GenerativeMD` calls the **`GenerativeQC` TensorIR compiler** plus `nvcc` from your local CUDA Toolkit (`which nvcc`).
 
-Choose **one** of the following three ways depending on your setup:
+:::{important}
+**Install the compiler from `GenerativeQC` GitHub `master` (not PyPI `0.1.1`)**:
+The current PyPI release (`generativeqc==0.1.1`) predates the unified `generativeqc.mlip` Array-API AOT compiler and entry-point plugin system. Until the next `GenerativeQC` release (`>= 0.2.0`) is published to PyPI, install the compiler directly from GitHub `master` using Option 1 or Option 2 below.
+:::
 
-1. **From PyPI (Recommended for Workstations & Cluster Login Nodes)**:
-   The lightweight `generativeqc` PyPI wheel already bundles the complete pure-Python `generativeqc.mlip` tracer and `generativeqc_compiler` TensorIR CUDA code generator (you do **not** need `generativeqc[cuda]` unless you also run quantum-chemistry HF/DFT calculations on GPU, because MLIP AOT compilation invokes your local `nvcc` directly):
+1. **Option 1 — Fast 3-Second Pure-Python Compiler Setup (`gmd-py setup-compiler`, Recommended)**:
+   Because `generativeqc.mlip` and `generativeqc_compiler` are 100% pure Python (generating `.cu` code and invoking your local `nvcc` directly), `gmd-py setup-compiler` clones `GenerativeQC` `master` (or links an existing local checkout via `--src`) into a `.pth` file in your active environment in **~3 seconds** — skipping the C++20 quantum-chemistry integral compilation completely:
    ```bash
-   python -m pip install generativeqc
-   # Or install together with generativemd via the [compiler] extra:
+   # 1. Install generativemd + pure-Python compiler dependencies (array-api-compat, typing-extensions)
    python -m pip install -e ".[compiler]"
+
+   # 2. Clone GenerativeQC GitHub master and link its Python TensorIR compiler
+   gmd-py setup-compiler
+   # (Or link an existing local GenerativeQC checkout:  gmd-py setup-compiler --src /path/to/generativeqc)
    ```
 
-2. **From `GenerativeQC` GitHub Source (Tracking Latest `master` Compiler Passes)**:
-   - **Fast source install** (skips compiling `GenerativeQC`'s C++/CUDA quantum-chemistry integral kernels via `GENERATIVEQC_ENABLE_CUDA=OFF`, while installing the full Python `TensorIR` MLIP CUDA compiler):
-     ```bash
-     git clone https://github.com/jinzhezenggroup/generativeqc.git
-     GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc
-     ```
-   - **Zero-build pure-Python developer mode** (for directly editing `generativeqc_compiler` passes without running CMake at all):
-     ```bash
-     python -m pip install "numpy>=2.1.3" "array-api-compat>=1.15.0" "typing-extensions>=4.0"
-     export PYTHONPATH="/abs/path/to/generativeqc/python:${PYTHONPATH:-}"
-     ```
+2. **Option 2 — Full `GenerativeQC` Wheel Build from GitHub Source** *(if you also run HF/DFT quantum-chemistry calculations in the same environment)*:
+   ```bash
+   git clone https://github.com/jinzhezenggroup/generativeqc.git
+   # Add GENERATIVEQC_ENABLE_CUDA=OFF if you only need CPU QC + the nvcc-backed MLIP AOT compiler
+   GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc
+   ```
 
-3. **Air-Gapped Compute Nodes / Precompiled `.so` / Pure Classical MM (No Compiler Needed)**:
+3. **Option 3 — Air-Gapped Compute Nodes / Precompiled `.so` / Pure Classical MM (No Compiler Needed)**:
    If a machine only executes precompiled `<model>.so` bundles (`gmd run sim.toml` or `gmd.potential("model.so")`) or classical AMBER / GROMACS / DMFF topologies, **skip installing `generativeqc` completely**.
 
-Verify that the compiler, `nvcc`, and all 18 `GenerativeMD` potential entry points are wired together:
+Verify that `nvcc`, the `GenerativeQC` compiler, and all 18 `GenerativeMD` potential entry points are active:
 
 ```bash
 nvcc --version

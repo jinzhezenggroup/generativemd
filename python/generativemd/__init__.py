@@ -53,7 +53,7 @@ from .analysis import (
     compute_vacf_vdos,
     register_analyzer,
 )
-from .compiler import PotentialBundle, detect_cuda_arch, potential
+from .compiler import PotentialBundle, detect_cuda_arch, potential, setup_gqc_compiler
 from .cv import CV
 from .distributed import DistributedContext, DistributedSimulation, run_distributed_remd
 from .dmff import (
@@ -262,6 +262,7 @@ __all__ = [
     "run_toml",
     "run_umbrella_pmf",
     "sampling",
+    "setup_gqc_compiler",
     "solve_bar",
     "solve_mbar",
     "solve_qeq",

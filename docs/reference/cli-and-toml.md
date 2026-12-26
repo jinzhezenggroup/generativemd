@@ -63,6 +63,10 @@ gmd [--model <model.so>] --data <structure> [options]
 ## 2. `gmd-py` Helper CLI Reference
 
 ```bash
+# 0. One-step setup of the GenerativeQC TensorIR MLIP compiler from GitHub master
+#    (clones master or links an existing local checkout via --src into site-packages/*.pth)
+gmd-py setup-compiler [--src /path/to/generativeqc] [--update]
+
 # 1. AOT-compile a checkpoint or preset into a standalone .so bundle
 gmd-py compile <target> \
   [--frontend deepmd|nep|mace|sevennet|orb_v3|ani|nequip|painn|grace|esen|lj|sw|eam|tersoff|reaxff|born_mayer_tt] \
