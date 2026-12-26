@@ -409,10 +409,12 @@ def discover_potentials() -> tuple[PotentialCatalogEntry, ...]:
 
 
 def discover_analyzers() -> tuple[AnalyzerCatalogEntry, ...]:
-    """Live-introspect all registered trajectory analyzers in `generativemd.analysis`."""
+    """Live-introspect all built-in registered trajectory analyzers in `generativemd.workflows.analysis`."""
     out: list[AnalyzerCatalogEntry] = []
     for key in _analysis_mod.available_analyzers():
         fn = _analysis_mod._ANALYZER_REGISTRY[key]
+        if not fn.__module__.startswith("generativemd."):
+            continue
         sig = inspect.signature(fn)
         params = tuple(
             p.name for i, p in enumerate(sig.parameters.values()) if i > 0 and p.name != "selector"
@@ -456,7 +458,11 @@ def discover_biases() -> tuple[ClassMethodCatalogEntry, ...]:
 
     def _walk(cls: type[_sampling_mod.BiasPotential]) -> None:
         for sub in cls.__subclasses__():
-            if sub.__name__ != "CompositeBias" and sub not in seen:
+            if (
+                sub.__module__.startswith("generativemd.")
+                and sub.__name__ != "CompositeBias"
+                and sub not in seen
+            ):
                 seen.append(sub)
             _walk(sub)
 
@@ -480,6 +486,8 @@ def discover_integrators() -> tuple[ClassMethodCatalogEntry, ...]:
     """Live-introspect all `Integrator` classes in `generativemd.simulation`."""
     out: list[ClassMethodCatalogEntry] = []
     for cls in _sim_mod.Integrator.__subclasses__():
+        if not cls.__module__.startswith("generativemd."):
+            continue
         sig = str(inspect.signature(cls))
         doc = _first_doc_line(inspect.getdoc(cls))
         out.append(
