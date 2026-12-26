@@ -1,0 +1,41 @@
+# GPU Dual-Bath Langevin Non-Equilibrium MD Thermal Conductivity (`gmd run examples/03_thermal_nemd.toml`)
+# Computes steady-state heat flux J_q, temperature profile T(z), and Fourier kappa +- stderr [W/(m*K)].
+
+[system]
+file = "silicon_nanowire.extxyz"
+
+[potential]
+bundle = "bundles/nep89_si_fp32.so"
+skin = 1.0
+
+[execution]
+device = "cuda"
+
+[[stage]]
+name = "relax"
+ensemble = "minimize"
+fmax = 0.01
+steps = 500
+
+[[stage]]
+name = "pre_equil_300k"
+ensemble = "nvt_csvr"
+temp = 300.0
+tau_fs = 100.0
+dt_fs = 1.0
+steps = 20_000
+init_temp = 300.0
+
+[[stage]]
+name = "nemd_thermal_conductivity"
+ensemble = "thermal_nemd"
+axis = "z"
+geometry = "fixed_ends"
+temp_hot = 330.0
+temp_cold = 270.0
+tau_fs = 100.0
+dt_fs = 1.0
+n_bins = 40
+warmup = 50_000
+steps = 200_000
+thermo_every = 2_000

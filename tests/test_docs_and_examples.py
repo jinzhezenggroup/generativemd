@@ -1,0 +1,124 @@
+"""Smoke tests verifying documentation integrity, TOML templates, and runnable examples."""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import subprocess
+import tomllib
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXAMPLES_DIR = REPO_ROOT / "examples"
+DOCS_DIR = REPO_ROOT / "docs"
+
+
+def _load_example_module(filename: str) -> ModuleType:
+    path = EXAMPLES_DIR / filename
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _has_core_lib() -> bool:
+    return (REPO_ROOT / "build" / "libgmd_core.so").is_file()
+
+
+def test_docs_toctree_targets_exist() -> None:
+    """Every page referenced in docs/index.md must exist on disk."""
+    expected_pages = [
+        "index.md",
+        "getting-started/installation.md",
+        "getting-started/quickstart.md",
+        "getting-started/ecosystems.md",
+        "guide/potentials.md",
+        "guide/dmff-and-fep.md",
+        "guide/thermal-and-mechanics.md",
+        "guide/pimd.md",
+        "guide/enhanced-sampling.md",
+        "guide/post-processing.md",
+        "guide/parallel-and-hpc.md",
+        "reference/cli-and-toml.md",
+        "reference/units-and-conventions.md",
+        "reference/python-api.md",
+        "zh/guide.md",
+    ]
+    for rel in expected_pages:
+        page = DOCS_DIR / rel
+        assert page.is_file(), f"Missing documentation file: {page}"
+        assert page.stat().st_size > 200, f"Documentation file unexpectedly empty: {page}"
+
+
+def test_example_toml_templates_valid_in_python_and_cpp17(tmp_path: Path) -> None:
+    """Verify all examples/*.toml files parse cleanly in both tomllib and C++17 gmd_toml.hpp."""
+    toml_files = sorted(EXAMPLES_DIR.glob("*.toml"))
+    assert len(toml_files) >= 2
+
+    for tf in toml_files:
+        parsed = tomllib.loads(tf.read_text(encoding="utf-8"))
+        assert "system" in parsed and "potential" in parsed and "stage" in parsed
+        assert len(parsed["stage"]) >= 2
+
+    if shutil.which("g++") is not None:
+        cpp_src = tmp_path / "verify_example_toml.cpp"
+        cpp_src.write_text(
+            '#include "gmd_toml.hpp"\n'
+            "#include <cassert>\n"
+            "int main(int argc, char** argv) {\n"
+            "  for (int i = 1; i < argc; ++i) {\n"
+            "    auto doc = gmd::parse_toml_file(argv[i]);\n"
+            '    assert(doc.tables.count("system") == 1);\n'
+            '    assert(doc.tables.count("potential") == 1);\n'
+            '    assert(doc.table_arrays["stage"].size() >= 2);\n'
+            "  }\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        exe = tmp_path / "verify_example_toml"
+        subprocess.run(
+            [
+                "g++",
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{REPO_ROOT / 'include'}",
+                f"-I{REPO_ROOT / 'src'}",
+                str(cpp_src),
+                "-o",
+                str(exe),
+            ],
+            check=True,
+        )
+        subprocess.run([str(exe), *(str(p) for p in toml_files)], check=True)
+
+
+def test_example_04_conp_qeq_and_alchemical_mbar_cpu() -> None:
+    """Pure-Python QEq + Softcore FEP + MBAR example runs on any CI machine."""
+    ex04 = _load_example_module("04_pimd_sampling_and_fep.py")
+    qeq, mbar = ex04.demo_conp_qeq_and_alchemical_mbar()
+    assert abs(float(qeq.charges[0] - qeq.charges[1])) > 0.1
+    assert abs(float(qeq.charges[2] + qeq.charges[3])) < 1e-12
+    assert mbar.converged
+
+
+@pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
+def test_examples_01_and_04_end_to_end_cpu_md() -> None:
+    """Execute Quickstart MD + Analyzer Pipeline and PIMD + WT-MetaD examples end-to-end."""
+    ex01 = _load_example_module("01_quickstart_md_and_analysis.py")
+    res = ex01.main(device="cpu", steps_prod=80)
+    assert res["rdf"].g_r.size == 80
+    assert res["mean_nearest_neighbor_dist"] > 2.5
+
+    ex04 = _load_example_module("04_pimd_sampling_and_fep.py")
+    pimd_res = ex04.demo_quantum_pimd()
+    assert pimd_res.mean_potential_ev > 0.05  # quantum ZPE >> classical 0.0129 eV
+    enh_res = ex04.demo_enhanced_sampling_metad()
+    assert enh_res.cv_values.shape == (300, 2)

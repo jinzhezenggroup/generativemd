@@ -53,9 +53,29 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=120 \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 cmake --build build -j
 
-# 2. Install Python package (`generativemd` + `gmd-py` CLI + 17 Array-API potentials)
+# 2. Install Python package (`generativemd` + `gmd-py` CLI + 18 Array-API potentials)
 pip install -e .
 ```
+
+---
+
+## Documentation & Runnable Examples
+
+Full user documentation (Sphinx + MyST, English & Chinese) lives under [`docs/`](docs/index.md) and builds with `python -m sphinx -W -b html docs docs/_build/html`:
+
+| Chapter | Link |
+| :--- | :--- |
+| **Documentation Home & Architecture** | [`docs/index.md`](docs/index.md) |
+| **中文完整用户指南（快速上手、生态迁移与全功能手册）** | [`docs/zh/guide.md`](docs/zh/guide.md) |
+| **Installation, 5-Minute Quickstart & Ecosystem Migration (LAMMPS / GPUMD / GROMACS / AMBER)** | [`docs/getting-started/installation.md`](docs/getting-started/installation.md) · [`quickstart.md`](docs/getting-started/quickstart.md) · [`ecosystems.md`](docs/getting-started/ecosystems.md) |
+| **18 Potentials, Hybrid Composition & DMFF / PME / Polarizable FF / Alchemical FEP** | [`docs/guide/potentials.md`](docs/guide/potentials.md) · [`dmff-and-fep.md`](docs/guide/dmff-and-fep.md) |
+| **Thermal Transport (NEMD / Kapitza / GK), Mechanics, Phonons & CI-NEB** | [`docs/guide/thermal-and-mechanics.md`](docs/guide/thermal-and-mechanics.md) |
+| **Path-Integral Quantum Dynamics (`PIMD / RPMD / TRPMD / PA-CMD`)** | [`docs/guide/pimd.md`](docs/guide/pimd.md) |
+| **Universal `CV` Algebra & Composable Enhanced Sampling (`WT-MetaD / OPES / ABF / GaMD / WHAM`)** | [`docs/guide/enhanced-sampling.md`](docs/guide/enhanced-sampling.md) |
+| **Post-Processing Pipeline (`gmd.analyze`) & 13 Physical Analyzers** | [`docs/guide/post-processing.md`](docs/guide/post-processing.md) |
+| **Multi-Core OpenMP, Multi-GPU & Multi-Node HPC Scaling (`MPI` + Zero-Dep `TCP`)** | [`docs/guide/parallel-and-hpc.md`](docs/guide/parallel-and-hpc.md) |
+| **CLI, `gmd.toml` Schema, Physical Units & Python API Reference** | [`docs/reference/cli-and-toml.md`](docs/reference/cli-and-toml.md) · [`units-and-conventions.md`](docs/reference/units-and-conventions.md) · [`python-api.md`](docs/reference/python-api.md) |
+| **Runnable Scripts, `gmd.toml` Templates & Slurm Multi-Node Launchers** | [`examples/`](examples/README.md) |
 
 ---
 

@@ -2,18 +2,17 @@
 
 Unifies four Feynman Ring-Polymer nuclear-quantum-effect (NQE) methods in C++/CUDA/OpenMP
 (`libgmd_core.so`, zero per-step Python loop overhead):
-  1. `mode="pimd"`:  Thermostatted Path-Integral MD (`PILE-G` / `PILE-L`) for exact quantum
-                     equilibrium thermodynamics, Zero-Point Energy (ZPE), isotope effects, and
-                     quantum structural distributions.
-  2. `mode="rpmd"`:  Microcanonical Ring-Polymer MD (Craig & Manolopoulos 2004) conserving the
-                     exact isomorphic ring-polymer Hamiltonian `H_P` for quantum reaction rates &
-                     transport.
-  3. `mode="trpmd"`: Thermostatted RPMD (Rossi, Ceriotti & Manolopoulos 2014) critically damping
-                     internal ring-polymer modes while keeping centroid dynamics free (eliminates
-                     spurious ring-polymer resonances in quantum IR / VDOS spectra!).
-  4. `mode="cmd"`:   Partially Adiabatic Centroid MD (Hone, Rossky & Voth 2006) adiabatically
-                     decoupling internal ring-polymer modes from the physical centroid potential
-                     of mean force.
+
+1. ``mode="pimd"``: Thermostatted Path-Integral MD (``PILE-G`` / ``PILE-L``) for exact quantum
+   equilibrium thermodynamics, Zero-Point Energy (ZPE), isotope effects, and quantum structural
+   distributions.
+2. ``mode="rpmd"``: Microcanonical Ring-Polymer MD (Craig & Manolopoulos 2004) conserving the
+   exact isomorphic ring-polymer Hamiltonian ``H_P`` for quantum reaction rates & transport.
+3. ``mode="trpmd"``: Thermostatted RPMD (Rossi, Ceriotti & Manolopoulos 2014) critically damping
+   internal ring-polymer modes while keeping centroid dynamics free (eliminates spurious
+   ring-polymer resonances in quantum IR / VDOS spectra).
+4. ``mode="cmd"``: Partially Adiabatic Centroid MD (Hone, Rossky & Voth 2006) adiabatically
+   decoupling internal ring-polymer modes from the physical centroid potential of mean force.
 
 Works across **every** potential in GenerativeMD (all 18 compiled MLIP/classical/DMFF `.so`
 frontends and GROMACS/AMBER/DMFF topologies with PME & Virtual Sites) on single-GPU, multi-GPU,

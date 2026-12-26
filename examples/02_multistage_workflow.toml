@@ -1,0 +1,50 @@
+# Declarative Multi-Stage Molecular Dynamics Workflow (`gmd run examples/02_multistage_workflow.toml`)
+# Runs directly via the zero-Python C++/CUDA `gmd` executable on workstations or HPC compute nodes.
+
+[system]
+file = "water_1536.data"
+elements = ["O", "H"]
+
+[potential]
+bundle = "bundles/dpa4c_water_fp16.so"
+skin = 1.0
+
+[execution]
+device = "cuda"
+halo_layers = 1
+
+[[stage]]
+name = "relax_fire"
+ensemble = "minimize"
+fmax = 0.03
+steps = 500
+thermo_every = 50
+
+[[stage]]
+name = "equil_nvt"
+ensemble = "nvt_csvr"
+temp = 300.0
+tau_fs = 50.0
+dt_fs = 0.5
+steps = 20_000
+init_temp = 300.0
+thermo_every = 500
+
+[[stage]]
+name = "equil_npt"
+ensemble = "npt_crescale"
+temp = 300.0
+press_bar = 1.0
+tau_fs = 50.0
+tau_p_fs = 500.0
+dt_fs = 0.5
+steps = 40_000
+thermo_every = 500
+
+[[stage]]
+name = "prod_nve"
+ensemble = "nve"
+dt_fs = 0.5
+steps = 100_000
+thermo_every = 1_000
+dump = { file = "water_prod.dcd", every = 100 }

@@ -1,14 +1,15 @@
 """Flagship Pillar 1: GPU-Native Thermal Transport & Interfacial Kapitza Conductance Suite.
 
-Provides GPUMD-grade thermal transport workflows across ANY compiled MLIP `.so` (DPA4C,
+Provides GPUMD-grade thermal transport workflows across ANY compiled MLIP ``.so`` (DPA4C,
 NEP89, MACE, GRACE, eSEN, Orb-v3, Stillinger-Weber, Tersoff, ReaxFF) and ANY classical
 AMBER/GROMACS/LAMMPS topology:
-  1. ``compute_thermal_conductivity_nemd``: 100% GPU-resident Dual-Bath Langevin NEMD with
-     exact per-step thermostat energy accounting, symmetric-periodic or fixed-end geometries,
-     block-jackknife uncertainty ``kappa_stderr_w_mk``, and automatic Kapitza interfacial
-     thermal conductance ``G_K`` [MW/(m^2*K)] across solid-solid / solid-liquid interfaces.
-  2. ``compute_thermal_conductivity_green_kubo``: FFT-accelerated Green-Kubo heat-current
-     autocorrelation and running thermal-conductivity tensor integration.
+
+1. ``compute_thermal_conductivity_nemd``: 100% GPU-resident Dual-Bath Langevin NEMD with
+   exact per-step thermostat energy accounting, symmetric-periodic or fixed-end geometries,
+   block-jackknife uncertainty ``kappa_stderr_w_mk``, and automatic Kapitza interfacial
+   thermal conductance ``G_K`` [MW/(m^2*K)] across solid-solid / solid-liquid interfaces.
+2. ``compute_thermal_conductivity_green_kubo``: FFT-accelerated Green-Kubo heat-current
+   autocorrelation and running thermal-conductivity tensor integration.
 """
 
 from __future__ import annotations

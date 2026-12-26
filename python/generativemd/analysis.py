@@ -213,9 +213,14 @@ class TrajectoryPipeline:
 
     def __init__(
         self,
-        steps: Sequence[str | tuple[str, Mapping[str, Any]]],
+        steps: Sequence[str | tuple[str, Mapping[str, Any]]] | Mapping[str, Mapping[str, Any]],
     ) -> None:
-        self.steps = list(steps)
+        if isinstance(steps, Mapping):
+            self.steps: list[str | tuple[str, Mapping[str, Any]]] = [
+                (k, v) for k, v in steps.items()
+            ]
+        else:
+            self.steps = list(steps)
 
     def run(self, traj: TrajectoryView | Sequence[System] | str | Path, **view_kwargs: Any) -> dict[str, Any]:
         tv = traj if isinstance(traj, TrajectoryView) else TrajectoryView(traj, **view_kwargs)
@@ -237,7 +242,7 @@ class TrajectoryPipeline:
 
 def analyze(
     traj: TrajectoryView | Sequence[System] | str | Path,
-    analyzers: Sequence[str | tuple[str, Mapping[str, Any]]],
+    analyzers: Sequence[str | tuple[str, Mapping[str, Any]]] | Mapping[str, Mapping[str, Any]],
     **view_kwargs: Any,
 ) -> dict[str, Any]:
     """Convenience one-call post-processing pipeline runner."""
