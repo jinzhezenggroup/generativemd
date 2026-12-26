@@ -1,6 +1,15 @@
 build/
+build-*/
+dist/
 *.o
 *.a
 *.so
+*.weights.bin
 *.dump
 *.log
+*.dcd
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/

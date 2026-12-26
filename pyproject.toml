@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "generativemd"
+version = "0.2.0"
+description = "Compiler-generated, GPU-resident molecular dynamics across force fields, MLIPs, and QM/MM"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+mace = ["torch>=2.1", "mace-torch"]
+sevennet = ["torch>=2.1", "sevenn"]
+orb = ["torch>=2.1", "orb-models"]
+deepmd = ["torch>=2.1", "deepmd-kit>=3.2"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+gmd-py = "generativemd.cli:main"
+
+[project.entry-points."generativeqc.mlip.frontends"]
+# Machine-learning interatomic potentials (MLIPs)
+deepmd = "generativemd.potentials.deepmd:load_and_trace_deepmd"
+dpa4 = "generativemd.potentials.deepmd:load_and_trace_deepmd"
+dpa4c = "generativemd.potentials.deepmd:load_and_trace_deepmd"
+dpa45 = "generativemd.potentials.dpa45:load_and_trace_dpa45"
+sea = "generativemd.potentials.deepmd_sea:_load_and_trace_sea"
+se_e2_a = "generativemd.potentials.deepmd_sea:_load_and_trace_sea"
+mace = "generativemd.potentials.mace:_load_and_trace_mace"
+nep = "generativemd.potentials.nep:_load_and_trace_nep"
+nep4 = "generativemd.potentials.nep:_load_and_trace_nep"
+sevennet = "generativemd.potentials.sevennet:load_and_trace_sevennet"
+orb_v3 = "generativemd.potentials.orb_v3:load_and_trace_orb_v3"
+ani = "generativemd.potentials.ani:load_and_trace_ani"
+ani2x = "generativemd.potentials.ani:load_and_trace_ani"
+nequip = "generativemd.potentials.nequip:load_and_trace_nequip"
+painn = "generativemd.potentials.painn:load_and_trace_painn"
+grace = "generativemd.potentials.grace:load_and_trace_grace"
+esen = "generativemd.potentials.esen:load_and_trace_esen"
+# Classical & reactive force fields
+lj = "generativemd.potentials.lj:load_and_trace_lj"
+sw = "generativemd.potentials.sw:load_and_trace_sw"
+eam = "generativemd.potentials.eam:load_and_trace_eam"
+tersoff = "generativemd.potentials.tersoff:load_and_trace_tersoff"
+reaxff = "generativemd.potentials.reaxff:load_and_trace_reaxff"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]
