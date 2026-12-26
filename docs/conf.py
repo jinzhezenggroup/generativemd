@@ -17,7 +17,11 @@ PYTHON_DIR = ROOT / "python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
-from generativemd.catalog import catalog_substitutions, render_catalog_markdown
+from generativemd.catalog import (
+    catalog_substitutions,
+    generate_potential_docs,
+    render_catalog_markdown,
+)
 
 project = "GenerativeMD"
 author = "GenerativeMD Contributors"
@@ -48,7 +52,16 @@ exclude_patterns = [
 
 html_theme = "sphinx_book_theme"
 html_title = "GenerativeMD Documentation"
+html_logo = "../assets/generativemd-logo.svg"
+html_favicon = "../assets/generativemd-icon.svg"
+html_static_path = ["_static"]
+html_js_files = ["mobile-toggle-fix.js"]
 html_theme_options = {
+    "logo": {
+        "image_light": "../assets/generativemd-logo.svg",
+        "image_dark": "../assets/generativemd-logo-dark.svg",
+        "alt_text": "GenerativeMD - Home",
+    },
     "repository_url": "https://github.com/jinzhezenggroup/generativemd",
     "repository_branch": "main",
     "path_to_docs": "docs",
@@ -108,6 +121,12 @@ class GmdCatalogDirective(SphinxDirective):
         return list(container.children)
 
 
+def _generate_per_potential_docs(app: Sphinx, _config: object) -> None:
+    """Auto-generate one Sphinx page per potential from code before doc collection."""
+    generate_potential_docs(Path(app.srcdir) / "potentials")
+
+
 def setup(app: Sphinx) -> dict[str, object]:
+    app.connect("config-inited", _generate_per_potential_docs)
     app.add_directive("gmd-catalog", GmdCatalogDirective)
     return {"version": release, "parallel_read_safe": True, "parallel_write_safe": True}

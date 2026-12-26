@@ -739,7 +739,13 @@ def _trace_dpmodel_edge_graph(
                     edge_mask=edge_mask,
                     n_node=np.array([n_a], dtype=np.int64),
                 )
-                desc, _ = desc_mod.call_graph(graph, atype_full, charge_spin=dummy_cs)
+                gf = desc_mod.call_graph(graph, atype_full, charge_spin=dummy_cs)
+                desc = gf.invariant if hasattr(gf, "invariant") else gf[0]
+                site_energy = (
+                    gf.site_energy
+                    if hasattr(gf, "site_energy")
+                    else (gf[2] if isinstance(gf, tuple) and len(gf) >= 3 else None)
+                )
                 fit = fit_mod.call(
                     tr.reshape(desc, (1, n_a, -1)),
                     tr.reshape(atype_full, (1, n_a)),
@@ -748,6 +754,8 @@ def _trace_dpmodel_edge_graph(
             tr.take = orig_take
 
         ener_atom = tr.reshape(fit["energy"], (n_a,))
+        if site_energy is not None:
+            ener_atom = tr.add(ener_atom, tr.reshape(site_energy, (n_a,)))
         out_bias_t = tr.asarray(active_out_bias, dtype="float64")
         atom_bias = tr.take(out_bias_t, g.dst_type, axis=0)
         atom_energy = tr.add(tr.astype(ener_atom, "float64"), atom_bias)

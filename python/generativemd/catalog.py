@@ -626,6 +626,351 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
     return "\n".join(blocks)
 
 
+def _sanitize_doc_for_myst(doc: str) -> str:
+    """Convert light reStructuredText inline markup in Python docstrings to clean MyST Markdown."""
+    import re
+
+    out = doc.strip()
+    # Replace :role:`target` with `target`
+    out = re.sub(r":[a-zA-Z0-9_.-]+:`([^`]+)`", r"`\1`", out)
+    # Replace double backticks ``foo`` with single backticks `foo`
+    out = out.replace("``", "`")
+    # Escape bare angle-bracket URLs or stray HTML-like tokens outside code spans if any
+    return out
+
+
+def _ast_extract_potential_details(py_path: Path) -> dict[str, object]:
+    """Extract rich documentation metadata from a potential module using AST only."""
+    src = py_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(py_path))
+    module_doc = ast.get_docstring(tree) or ""
+    presets: list[str] = []
+    public_funcs: list[tuple[str, str, str]] = []
+    public_classes: list[tuple[str, str, tuple[str, ...]]] = []
+
+    for node in tree.body:
+        target_name = ""
+        val_node = None
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            target_name = node.targets[0].id
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            val_node = node.value
+
+        if target_name.endswith(("PRESETS", "_SPECS", "_TABLE")) and isinstance(
+            val_node, ast.Dict
+        ):
+            for k in val_node.keys:
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and k.value not in presets
+                ):
+                    presets.append(k.value)
+
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+            try:
+                args_str = ast.unparse(node.args)
+            except (ValueError, TypeError, AttributeError):
+                args_str = "..."
+            ret_str = ""
+            if node.returns is not None:
+                try:
+                    ret_str = f" -> {ast.unparse(node.returns)}"
+                except (ValueError, TypeError, AttributeError):
+                    ret_str = ""
+            sig = f"{node.name}({args_str}){ret_str}"
+            fdoc = ast.get_docstring(node) or ""
+            public_funcs.append((node.name, sig, fdoc))
+
+        if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            cdoc = ast.get_docstring(node) or ""
+            fields: list[str] = []
+            for item in node.body:
+                if (
+                    isinstance(item, ast.AnnAssign)
+                    and isinstance(item.target, ast.Name)
+                    and not item.target.id.startswith("_")
+                ):
+                    try:
+                        ann = ast.unparse(item.annotation)
+                    except (ValueError, TypeError, AttributeError):
+                        ann = ""
+                    fields.append(f"{item.target.id}: {ann}" if ann else item.target.id)
+            public_classes.append((node.name, cdoc, tuple(fields)))
+
+    return {
+        "module_doc": module_doc,
+        "presets": tuple(presets),
+        "public_funcs": tuple(public_funcs),
+        "public_classes": tuple(public_classes),
+    }
+
+
+_CATEGORY_META: dict[str, tuple[str, str]] = {
+    "mlip": ("Machine-Learning Interatomic Potentials (MLIPs)", "MLIP"),
+    "pairwise": ("Pairwise Empirical Force Fields", "Pairwise FF"),
+    "manybody": ("Many-Body & Reactive Force Fields", "Many-Body FF"),
+    "dispersion": ("DFT Dispersion Corrections", "Dispersion"),
+}
+
+
+def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
+    """Render a standalone MyST Markdown documentation page for one potential frontend."""
+    pot_dir = Path(_potentials_pkg.__file__).resolve().parent
+    subpkg = _potentials_pkg.POTENTIAL_SUBPACKAGES[entry.name]
+    py_path = pot_dir / subpkg / f"{entry.name}.py"
+    details = _ast_extract_potential_details(py_path)
+
+    _, cat_badge = _CATEGORY_META.get(entry.category, ("Potentials", entry.category))
+    title = f"`{entry.name}` — {cat_badge}"
+
+    presets_summary = (
+        ", ".join(f'`"{p}"`' for p in entry.presets)
+        if entry.presets
+        else "Checkpoint / parameter file"
+    )
+    lines: list[str] = [
+        f"# {title}",
+        "",
+        f"*{entry.summary_en}.*",
+        "",
+        f"> **中文简介**：{entry.summary_zh}。",
+        "",
+        "| Property | Value |",
+        "| :--- | :--- |",
+        f"| **Canonical `frontend` key** | `{entry.name}` |",
+        f"| **Category** | {cat_badge} |",
+        f"| **Python Module** | `{entry.module}` |",
+        f"| **Primary Tracer / Loader** | `{entry.loader_fn}` |",
+        f"| **Accepted Input Formats** | {entry.input_spec_en} |",
+        f"| **Built-in Presets** | {presets_summary} |",
+        "",
+    ]
+
+    mod_doc = str(details["module_doc"]).strip()
+    if mod_doc:
+        lines.extend(
+            [
+                "## Overview & Physics",
+                "",
+                "```text",
+                mod_doc,
+                "```",
+                "",
+            ]
+        )
+
+    # Usage examples tailored to category & live presets
+    first_preset = entry.presets[0] if entry.presets else None
+    if entry.category == "dispersion":
+        spec_arg = f'"{entry.name}:{first_preset or "pbe"}"'
+        py_example = (
+            "import generativemd as gmd\n\n"
+            f'disp = gmd.potential({spec_arg}, species=["C", "H", "O"])\n'
+            'base = gmd.potential("model.pt", species=["C", "H", "O"])\n'
+            "pot = base + disp  # Hybrid MLIP + Dispersion\n\n"
+            'sys = gmd.load("system.extxyz")\n'
+            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=1.0, temp_k=300.0))\n"
+        )
+        toml_model = f"{entry.name}:{first_preset or 'pbe'}"
+    elif entry.category in ("pairwise", "manybody"):
+        if first_preset is not None:
+            spec_arg = f'"{entry.name}:{first_preset}"'
+            toml_model = f"{entry.name}:{first_preset}"
+        else:
+            spec_arg = f'"params.{entry.name}", frontend="{entry.name}"'
+            toml_model = f"params.{entry.name}"
+        py_example = (
+            "import generativemd as gmd\n\n"
+            f"pot = gmd.potential({spec_arg})\n"
+            'sys = gmd.load("structure.extxyz")\n'
+            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=1.0, temp_k=300.0))\n"
+            '    print(f"{res.ns_per_day:.2f} ns/day")\n'
+        )
+    else:
+        if first_preset is not None:
+            spec_arg = f'"{entry.name}:{first_preset}", species=["O", "H"], precision="fp16"'
+            toml_model = f"{entry.name}:{first_preset}"
+        else:
+            spec_arg = f'"model_checkpoint", frontend="{entry.name}", species=["O", "H"], precision="fp16"'
+            toml_model = "model_checkpoint"
+        py_example = (
+            "import generativemd as gmd\n\n"
+            f"pot = gmd.potential({spec_arg})\n"
+            'sys = gmd.load("water.extxyz")\n'
+            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=0.5, temp_k=300.0))\n"
+            '    print(f"{res.ns_per_day:.2f} ns/day")\n'
+        )
+
+    lines.extend(
+        [
+            "## Quick Usage",
+            "",
+            "### Python API",
+            "",
+            "```python",
+            py_example.rstrip(),
+            "```",
+            "",
+            "### Standalone CLI (`gmd.toml`)",
+            "",
+            "```toml",
+            "[potential]",
+            f'model = "{toml_model}"',
+            f'frontend = "{entry.name}"',
+            'precision = "fp16"',
+            "",
+            "[simulation]",
+            'input = "structure.extxyz"',
+            "steps = 10000",
+            "dt_fs = 1.0",
+            "temp_k = 300.0",
+            "```",
+            "",
+        ]
+    )
+
+    if entry.presets:
+        lines.extend(
+            [
+                "## Built-in Presets",
+                "",
+                "| Preset Key | Usage Shorthand |",
+                "| :--- | :--- |",
+            ]
+        )
+        for p in entry.presets:
+            lines.append(f'| `"{p}"` | `gmd.potential("{entry.name}:{p}")` |')
+        lines.append("")
+
+    public_classes = details["public_classes"]
+    if public_classes:
+        lines.extend(["## Parameter & Model Data Classes", ""])
+        for cname, cdoc, fields in public_classes:
+            lines.append(f"### `class {cname}`")
+            lines.append("")
+            if cdoc:
+                lines.append(_sanitize_doc_for_myst(_first_doc_line(cdoc)))
+                lines.append("")
+            if fields:
+                lines.append("```python")
+                for fl in fields:
+                    lines.append(f"  {fl}")
+                lines.append("```")
+                lines.append("")
+
+    public_funcs = details["public_funcs"]
+    if public_funcs:
+        lines.extend(["## Public Functions", ""])
+        for fname, sig, fdoc in public_funcs:
+            lines.append(f"### `{fname}`")
+            lines.append("")
+            lines.append("```python")
+            lines.append(f"def {sig}")
+            lines.append("```")
+            lines.append("")
+            if fdoc:
+                lines.append(_sanitize_doc_for_myst(_first_doc_line(fdoc)))
+                lines.append("")
+
+    lines.extend(
+        [
+            "---",
+            "",
+            f"*Auto-generated directly from `{entry.module}` at Sphinx build time.*",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def generate_potential_docs(out_dir: str | Path) -> list[Path]:
+    """Auto-generate `index.md` and one dedicated Sphinx page per potential in `out_dir`."""
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    pots = discover_potentials()
+    written: list[Path] = []
+
+    by_cat: dict[str, list[PotentialCatalogEntry]] = {
+        "mlip": [],
+        "pairwise": [],
+        "manybody": [],
+        "dispersion": [],
+    }
+    for p in pots:
+        by_cat.setdefault(p.category, []).append(p)
+
+    idx_lines: list[str] = [
+        "# Interatomic Potentials Catalog",
+        "",
+        f"Every one of GenerativeMD's **{len(pots)} canonical interatomic potentials** has its own dedicated reference page automatically generated from the Python source code (`generativemd.potentials.*`) at Sphinx build time.",
+        "",
+        "All potentials lower through the exact same Array-API $\\to$ `TensorIR` $\\to$ AOT CUDA/CPU compiler pipeline and compose freely with the hybrid algebra (`pot_a + pot_b`, `pot.on_species(...)`, `pot.on_atoms(...)`, `@gmd.custom_potential`).",
+        "",
+    ]
+
+    for cat_key in ("mlip", "pairwise", "manybody", "dispersion"):
+        cat_entries = by_cat.get(cat_key, [])
+        if not cat_entries:
+            continue
+        cat_heading, _ = _CATEGORY_META[cat_key]
+        idx_lines.extend(
+            [
+                f"## {cat_heading} ({len(cat_entries)})",
+                "",
+                "| Potential | Module | Architecture / Physics | Built-in Presets & Inputs |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for p in cat_entries:
+            idx_lines.append(
+                f"| [`{p.name}`]({p.name}.md) | `{p.module}` | {p.summary_en} | {_format_presets_col(p, 'en')} |"
+            )
+        idx_lines.extend(
+            [
+                "",
+                "```{toctree}",
+                ":hidden:",
+                f":caption: {cat_heading}",
+                "",
+            ]
+        )
+        for p in cat_entries:
+            idx_lines.append(p.name)
+        idx_lines.extend(["```", ""])
+
+    idx_path = dest / "index.md"
+    idx_text = "\n".join(idx_lines)
+    if not idx_path.exists() or idx_path.read_text(encoding="utf-8") != idx_text:
+        idx_path.write_text(idx_text, encoding="utf-8")
+    written.append(idx_path)
+
+    expected_names = {"index.md"}
+    for p in pots:
+        p_path = dest / f"{p.name}.md"
+        expected_names.add(p_path.name)
+        p_text = render_potential_page_markdown(p)
+        if not p_path.exists() or p_path.read_text(encoding="utf-8") != p_text:
+            p_path.write_text(p_text, encoding="utf-8")
+        written.append(p_path)
+
+    # Remove stale generated pages if a potential module is ever removed
+    for old_md in dest.glob("*.md"):
+        if old_md.name not in expected_names:
+            old_md.unlink()
+
+    return written
+
+
 def sync_readme_catalog(readme_path: str | Path | None = None, *, check_only: bool = False) -> bool:
     """Update (or verify when `check_only=True`) the auto-generated catalog block in `README.md`."""
     path = (

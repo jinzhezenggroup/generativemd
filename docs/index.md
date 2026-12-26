@@ -22,6 +22,16 @@
 
 ---
 
+## Performance at a Glance (NVIDIA RTX 5090, Uniform $\Delta t = 1.0\text{ fs}$)
+
+![RTX 5090 MLIP Speedup and Artifact Footprint](_static/benchmarks/rtx5090_mlip_speedup_and_footprint.svg)
+
+![RTX 5090 Multi-Scale and Classical FF Throughput](_static/benchmarks/rtx5090_scaling_and_classical_ff.svg)
+
+See [Performance & Footprint Benchmarks](guide/benchmarks.md) for full tables, uniform-timestep conventions, and accuracy verification.
+
+---
+
 ## Four-Layer Orthogonal Architecture
 
 Every layer in `GenerativeMD` composes orthogonally — any potential works with any hardware execution backend, any dynamical or quantum sampling protocol, and any post-processing analyzer:
@@ -92,6 +102,7 @@ guide/parallel-and-hpc
 :maxdepth: 2
 :caption: Reference Manual
 
+potentials/index
 reference/supported-methods
 reference/cli-and-toml
 reference/units-and-conventions

@@ -183,37 +183,43 @@ def plot_scaling_and_classical_ff() -> None:
     )
     fig.patch.set_facecolor(C_BG)
 
-    # --- Panel A: Multi-Scale Throughput (ns/day vs N atoms, log-log) ---
-    n_nep = np.array([216, 8000, 64000, 262144])
-    nep_gmd = np.array([1629.7, 747.4, 166.1, 39.7])
-    nep_wpe = np.array([174.8, 61.7, 22.5, 7.24])
+    # --- Panel A: Multi-Scale Throughput (Uniform dt = 1.0 fs across ALL models, log-log) ---
+    # Every curve uses the identical reference timestep dt = 1.0 fs (ns/day = 86400 / us_per_step)
+    # so DPA4C, NEP89 (Water & Si), and native baselines are compared strictly apples-to-apples.
+    n_nep_si = np.array([216, 8000, 64000, 262144])
+    nep_si_gmd = np.array([1629.7, 747.4, 166.1, 39.7])
+    nep_si_wpe = np.array([174.8, 61.7, 22.5, 7.24])
+
+    n_nep_w = np.array([768, 6144, 64512])
+    nep_w_gmd = np.array([850.2, 421.2, 76.4])  # 101.6 / 205.1 / 1130.9 us/step
 
     n_dpa = np.array([96, 1536, 6144, 24576, 65535])
-    dpa_mini = np.array([520.0, 400.8, 206.4, 70.9, 31.27])
-    dpa_air = np.array([413.8, 298.5, 110.2, 37.7, 19.09])
-    dpa_kk = np.array([116.5, 90.5, 48.4, 20.3, 9.52])
+    dpa_mini = np.array([1040.0, 801.6, 412.8, 141.8, 62.54])  # 83.1 us/step @ N=96
+    dpa_air = np.array([827.6, 597.0, 220.4, 75.4, 38.18])     # 104.4 us/step @ N=96
+    dpa_kk = np.array([233.0, 181.0, 96.8, 40.6, 19.04])       # 370.8 us/step @ N=96
 
-    ax1.loglog(n_nep, nep_gmd, "o-", color=C_TEAL, linewidth=2.3, markersize=6.5, label="NEP89 Si (1.0 fs) — GenerativeMD")
-    ax1.loglog(n_nep, nep_wpe, "o--", color=C_TEAL, alpha=0.55, linewidth=1.6, markersize=5.0, label="NEP89 Si — Closed-Source GPUMD-WPE")
-    ax1.loglog(n_dpa, dpa_mini, "s-", color=C_AMBER, linewidth=2.3, markersize=6.0, label="DPA4C-Mini Water (0.5 fs) — GenerativeMD")
-    ax1.loglog(n_dpa, dpa_air, "D-", color=C_PRIMARY, linewidth=2.3, markersize=6.0, label="DPA4C-Air Water (0.5 fs) — GenerativeMD")
-    ax1.loglog(n_dpa, dpa_kk, "D--", color=C_SLATE, linewidth=1.6, markersize=5.0, label="DPA4C-Air — LAMMPS deepmd/kk .pt2")
+    ax1.loglog(n_nep_si, nep_si_gmd, "o-", color=C_TEAL, linewidth=2.3, markersize=6.2, label="NEP89 Si — GenerativeMD")
+    ax1.loglog(n_nep_si, nep_si_wpe, "o--", color=C_TEAL, alpha=0.50, linewidth=1.5, markersize=4.8, label="NEP89 Si — GPUMD-WPE")
+    ax1.loglog(n_nep_w, nep_w_gmd, "^-", color="#059669", linewidth=2.1, markersize=6.0, label="NEP89 Water — GenerativeMD")
+    ax1.loglog(n_dpa, dpa_mini, "s-", color=C_AMBER, linewidth=2.3, markersize=6.0, label="DPA4C-Mini Water — GenerativeMD")
+    ax1.loglog(n_dpa, dpa_air, "D-", color=C_PRIMARY, linewidth=2.3, markersize=5.8, label="DPA4C-Air Water — GenerativeMD")
+    ax1.loglog(n_dpa, dpa_kk, "D--", color=C_SLATE, linewidth=1.5, markersize=4.8, label="DPA4C-Air Water — LAMMPS deepmd/kk .pt2")
 
-    # Direct endpoint callouts
-    ax1.annotate("1.63 µs/day", xy=(216, 1629.7), xytext=(360, 1950), fontsize=8.3, fontweight="bold", color=C_TEAL)
-    ax1.annotate("520 ns/d\n(1.04 µs/d @1fs)", xy=(96, 520.0), xytext=(155, 620), fontsize=7.8, fontweight="bold", color=C_AMBER)
-    ax1.annotate("3.55×", xy=(96, 413.8), xytext=(55, 220), fontsize=8.3, fontweight="bold", color=C_PRIMARY)
-    ax1.annotate("12.1× vs WPE", xy=(8000, 747.4), xytext=(11000, 950), fontsize=8.2, fontweight="bold", color=C_TEAL)
+    # Direct endpoint callouts (all at uniform dt = 1.0 fs)
+    ax1.annotate("1.63 µs/d", xy=(216, 1629.7), xytext=(370, 2150), fontsize=8.2, fontweight="bold", color=C_TEAL)
+    ax1.annotate("1.04 µs/d\n(83 µs/step)", xy=(96, 1040.0), xytext=(155, 1320), fontsize=7.8, fontweight="bold", color=C_AMBER)
+    ax1.annotate("3.55×", xy=(96, 827.6), xytext=(55, 420), fontsize=8.3, fontweight="bold", color=C_PRIMARY)
+    ax1.annotate("12.1× vs WPE", xy=(8000, 747.4), xytext=(11000, 1080), fontsize=8.2, fontweight="bold", color=C_TEAL)
 
     ax1.set_xlabel("System Size N (Number of Atoms, log scale)", fontsize=9.5, fontweight="bold")
-    ax1.set_ylabel("Simulation Speed (ns/day, log scale)", fontsize=9.5, fontweight="bold")
-    ax1.set_title("A. Multi-Scale GPU Throughput (N = 96 to 262,144 Atoms)", fontsize=10.8, fontweight="bold", pad=10, loc="left")
+    ax1.set_ylabel("Simulation Speed (ns/day at uniform Δt = 1.0 fs)", fontsize=9.3, fontweight="bold")
+    ax1.set_title("A. Multi-Scale GPU Throughput (Uniform Δt = 1.0 fs; ÷2 for 0.5 fs)", fontsize=10.3, fontweight="bold", pad=10, loc="left")
     ax1.set_xlim(45, 450000)
-    ax1.set_ylim(4.0, 3500.0)
+    ax1.set_ylim(5.0, 4200.0)
     ax1.grid(True, which="major", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
-    ax1.legend(loc="lower left", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=7.8)
+    ax1.legend(loc="lower left", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=7.5)
 
     # --- Panel B: Peak Million Atom-Steps/s across MLIPs + Classical/Many-Body/BioMM FFs ---
     ff_names = [
