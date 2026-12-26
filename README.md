@@ -11,15 +11,15 @@
 </p>
 
 <p align="center">
-  <a href="https://generativemd.readthedocs.io/en/latest/"><img src="https://img.shields.io/readthedocs/generativemd" alt="Documentation"></a>
+  <a href="https://md.jinzhezeng.group/en/latest/"><img src="https://img.shields.io/readthedocs/generativemd" alt="Documentation"></a>
   <a href="https://github.com/jinzhezenggroup/generativemd/actions/workflows/ci.yml"><img src="https://github.com/jinzhezenggroup/generativemd/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
-  <a href="https://generativemd.readthedocs.io/en/latest/guide/parallel-and-hpc.html"><img src="https://img.shields.io/badge/Backends-CUDA%2012%2B%20%7C%20OpenMP%20%7C%20MPI%20%7C%20TCP-0D9488.svg" alt="Backends"></a>
+  <a href="https://md.jinzhezeng.group/en/latest/guide/parallel-and-hpc.html"><img src="https://img.shields.io/badge/Backends-CUDA%2012%2B%20%7C%20OpenMP%20%7C%20MPI%20%7C%20TCP-0D9488.svg" alt="Backends"></a>
 </p>
 
 `GenerativeMD` (`generativemd` / `gmd`) pairs a zero-dependency C++17/CUDA/OpenMP/MPI simulation kernel (`gmd` / `libgmd_core.so`) with [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)'s model-agnostic TensorIR compiler, compiling **32 pure Array-API potential frontends** (Matbench Discovery SOTA MLIPs, pairwise/many-body/reactive force fields, and `DFT-D3`/`DFT-D4` dispersion) into standalone `~1 MB` CUDA `.so` bundles — with zero PyTorch, Kokkos, or LAMMPS runtime dependencies.
 
-> **Full Documentation (Read the Docs)**: **[https://generativemd.readthedocs.io/](https://generativemd.readthedocs.io/en/latest/)** · **[中文完整用户指南](https://generativemd.readthedocs.io/en/latest/zh/guide.html)** · **[All 32 Per-Potential Reference Pages](https://generativemd.readthedocs.io/en/latest/potentials/index.html)**
+> **Full Documentation**: **[https://md.jinzhezeng.group/](https://md.jinzhezeng.group/en/latest/)** (alias: **[generativemd.jinzhezeng.group](https://generativemd.jinzhezeng.group/)**) · **[中文完整用户指南](https://md.jinzhezeng.group/en/latest/zh/guide.html)** · **[All 32 Per-Potential Reference Pages](https://md.jinzhezeng.group/en/latest/potentials/index.html)**
 
 ---
 
@@ -35,7 +35,7 @@
 
 - **Foundation MLIPs (Identical Liquid Water Grid `N = 96..65,535`, 300 K, $\Delta t = 1.0\text{ fs}$)**: **`3.55×–4.16×`** faster than `LAMMPS deepmd/kk .pt2` on `DPA4C-Air / Mini` (`828–1,040 ns/day` = **`1.04 µs/day`** @ `N=96`; **`35×–55×`** vs. eager `.pt`), **`7.0×–9.6×`** faster than closed-source `GPUMD-WPE` (**`25.4×`** vs. `GPUMD`) on `NEP89` Liquid Water (`821 -> 72.7 ns/day`, matching `DPA4C-Mini`'s `413 vs 405 ns/day` at `N=6,144`!), and **`5.2×–30.7×`** on `MACE-OFF23`, `DeePMD-SeA`, `SevenNet-0`, `DPA-4.5`, and `Orb-v3`. *(On solid-state Diamond Si, `NEP89` reaches `1.63 µs/day` / `123 M atom-step/s`, `12.1×` vs. WPE.)*
 - **Classical & Biomolecular Force Fields**: Compiler-level **CSR Bilinear-Spline Scatter Fusion** (`csr_edge_fused = True`, `dyn_slots: 24 -> 5`, **`9.4×–14.8×`** faster than unfused TensorIR; `LJ Ar` **`266.6 M atom-step/s`** @ `108k` atoms), exact $O(E)$ many-body contractions (`Stillinger-Weber` **`76.8 M atom-step/s`** @ `262k` atoms), and **8-lane Sub-warp Cooperative CUDA** nonbonded kernels + analytical `SETTLE`/`RATTLE` (`SPC/E` water `~1.9B pairs/s`).
-- **Tiny Zero-Dependency Deployment**: Standalone `0.89–3.0 MB` `.so` bundles (**`6.6×–216×`** smaller than `.pt2` / `192 MB` `WPE`) verified with `compute-sanitizer memcheck` (**0 errors**) and `10 ps` NVE conservation. Full tables & methodology in **[Performance Benchmarks](https://generativemd.readthedocs.io/en/latest/guide/benchmarks.html)**.
+- **Tiny Zero-Dependency Deployment**: Standalone `0.89–3.0 MB` `.so` bundles (**`6.6×–216×`** smaller than `.pt2` / `192 MB` `WPE`) verified with `compute-sanitizer memcheck` (**0 errors**) and `10 ps` NVE conservation. Full tables & methodology in **[Performance Benchmarks](https://md.jinzhezeng.group/en/latest/guide/benchmarks.html)**.
 
 ---
 
@@ -52,7 +52,7 @@ python -m pip install -e ".[compiler]"
 gmd-py setup-compiler
 ```
 
-See the **[Installation Guide](https://generativemd.readthedocs.io/en/latest/getting-started/installation.html)** and **[GenerativeQC Coupling Architecture](https://generativemd.readthedocs.io/en/latest/guide/gqc-coupling.html)** for HPC, CPU-only, and MPI options.
+See the **[Installation Guide](https://md.jinzhezeng.group/en/latest/getting-started/installation.html)** and **[GenerativeQC Coupling Architecture](https://md.jinzhezeng.group/en/latest/guide/gqc-coupling.html)** for HPC, CPU-only, and MPI options.
 
 ---
 
@@ -113,16 +113,16 @@ srun gmd run sim.toml
 
 ## Documentation (Sphinx / Read the Docs)
 
-All guides, tutorials, benchmarks, and auto-generated API/potential references are published at **[generativemd.readthedocs.io](https://generativemd.readthedocs.io/en/latest/)**:
+All guides, tutorials, benchmarks, and auto-generated API/potential references are published at **[md.jinzhezeng.group](https://md.jinzhezeng.group/en/latest/)** (alias: **[generativemd.jinzhezeng.group](https://generativemd.jinzhezeng.group/)**):
 
-- **[5-Minute Quickstart](https://generativemd.readthedocs.io/en/latest/getting-started/quickstart.html)** & **[LAMMPS / GPUMD / GROMACS / AMBER Migration](https://generativemd.readthedocs.io/en/latest/getting-started/ecosystems.html)**
-- **[Auto-Generated Per-Potential Reference (All 32 Potentials)](https://generativemd.readthedocs.io/en/latest/potentials/index.html)** & **[Hybrid / Custom Potentials Guide](https://generativemd.readthedocs.io/en/latest/guide/potentials.html)**
-- **[Performance & Footprint Benchmarks](https://generativemd.readthedocs.io/en/latest/guide/benchmarks.html)** & **[Coupling with GenerativeQC](https://generativemd.readthedocs.io/en/latest/guide/gqc-coupling.html)**
-- **[DMFF, PME, Rigid Constraints & Alchemical FEP](https://generativemd.readthedocs.io/en/latest/guide/dmff-and-fep.html)**
-- **[PIMD / RPMD / TRPMD / PA-CMD](https://generativemd.readthedocs.io/en/latest/guide/pimd.html)** & **[Enhanced Sampling (WT-MetaD, OPES, ABF, WHAM)](https://generativemd.readthedocs.io/en/latest/guide/enhanced-sampling.html)**
-- **[Thermal Transport, Mechanics, Phonons & CI-NEB](https://generativemd.readthedocs.io/en/latest/guide/thermal-and-mechanics.html)** & **[Post-Processing (13 Analyzers)](https://generativemd.readthedocs.io/en/latest/guide/post-processing.html)**
-- **[Multi-Core OpenMP, Multi-GPU & Multi-Node MPI/TCP HPC Scaling](https://generativemd.readthedocs.io/en/latest/guide/parallel-and-hpc.html)**
-- **[中文完整用户指南](https://generativemd.readthedocs.io/en/latest/zh/guide.html)**
+- **[5-Minute Quickstart](https://md.jinzhezeng.group/en/latest/getting-started/quickstart.html)** & **[LAMMPS / GPUMD / GROMACS / AMBER Migration](https://md.jinzhezeng.group/en/latest/getting-started/ecosystems.html)**
+- **[Auto-Generated Per-Potential Reference (All 32 Potentials)](https://md.jinzhezeng.group/en/latest/potentials/index.html)** & **[Hybrid / Custom Potentials Guide](https://md.jinzhezeng.group/en/latest/guide/potentials.html)**
+- **[Performance & Footprint Benchmarks](https://md.jinzhezeng.group/en/latest/guide/benchmarks.html)** & **[Coupling with GenerativeQC](https://md.jinzhezeng.group/en/latest/guide/gqc-coupling.html)**
+- **[DMFF, PME, Rigid Constraints & Alchemical FEP](https://md.jinzhezeng.group/en/latest/guide/dmff-and-fep.html)**
+- **[PIMD / RPMD / TRPMD / PA-CMD](https://md.jinzhezeng.group/en/latest/guide/pimd.html)** & **[Enhanced Sampling (WT-MetaD, OPES, ABF, WHAM)](https://md.jinzhezeng.group/en/latest/guide/enhanced-sampling.html)**
+- **[Thermal Transport, Mechanics, Phonons & CI-NEB](https://md.jinzhezeng.group/en/latest/guide/thermal-and-mechanics.html)** & **[Post-Processing (13 Analyzers)](https://md.jinzhezeng.group/en/latest/guide/post-processing.html)**
+- **[Multi-Core OpenMP, Multi-GPU & Multi-Node MPI/TCP HPC Scaling](https://md.jinzhezeng.group/en/latest/guide/parallel-and-hpc.html)**
+- **[中文完整用户指南](https://md.jinzhezeng.group/en/latest/zh/guide.html)**
 
 ## License
 

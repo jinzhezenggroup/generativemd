@@ -12,6 +12,12 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26"]
 
+[project.urls]
+Homepage = "https://md.jinzhezeng.group/"
+Documentation = "https://md.jinzhezeng.group/en/latest/"
+Repository = "https://github.com/jinzhezenggroup/generativemd"
+Issues = "https://github.com/jinzhezenggroup/generativemd/issues"
+
 [project.optional-dependencies]
 compiler = ["array-api-compat>=1.15.0", "typing-extensions>=4.0"]
 mace = ["torch>=2.1", "mace-torch"]
