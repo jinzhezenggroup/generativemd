@@ -28,5 +28,5 @@ jobs:
       - name: Ruff lint check
         run: ruff check python tests
 
-      - name: Run Python I/O, C++17 parser parity, CV/post-processing, DMFF/FEP/MBAR, and flagship tests
-        run: pytest -q tests/test_formats_and_toml.py tests/test_flagship_analytics_cpu.py tests/test_parallel_and_dmff.py tests/test_pimd_enhanced_and_postprocess.py
+      - name: Run Python I/O, C++17 parser parity, CV/post-processing, DMFF/FEP/MBAR, distributed, and flagship tests
+        run: pytest -q tests/test_formats_and_toml.py tests/test_flagship_analytics_cpu.py tests/test_parallel_and_dmff.py tests/test_pimd_enhanced_and_postprocess.py tests/test_distributed_multinode.py

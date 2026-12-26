@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_comm.hpp"
 #include "gmd_kernels.cuh"
 
 namespace gmd {
@@ -459,13 +460,15 @@ struct BiasInstance {
   double opes_sum_weights = 0.0;
   double opes_zed = 1.0;
 
-  // ABF 1D accumulator
+  // ABF 1D accumulator (+ pending local delta for Multi-Walker periodic synchronization)
   double grid_min = 0.0;
   double grid_max = 5.0;
   int32_t grid_bins = 50;
   int32_t full_samples = 100;
   std::vector<int64_t> abf_counts;
   std::vector<double> abf_force_sum;
+  std::vector<int64_t> abf_pending_counts;
+  std::vector<double> abf_pending_force_sum;
 
   // GaMD potential-boost statistics
   double sigma0_ev = 0.15;
@@ -483,6 +486,7 @@ struct BiasInstance {
 struct EnhancedSamplingWorkspace {
   int32_t n_atoms = 0;
   double kbt_ev = 0.02585199;
+  std::shared_ptr<CommBackend> walker_comm;
   std::vector<CvPrimitive> prims;
   std::vector<MacroCv> macro_cvs;
   std::vector<BiasInstance> biases;
@@ -588,6 +592,8 @@ struct EnhancedSamplingWorkspace {
         has_abf = true;
         dst.abf_counts.assign(dst.grid_bins, 0);
         dst.abf_force_sum.assign(dst.grid_bins, 0.0);
+        dst.abf_pending_counts.assign(dst.grid_bins, 0);
+        dst.abf_pending_force_sum.assign(dst.grid_bins, 0.0);
       }
       if (dst.kind == GMD_BIAS_GAMD) {
         need_potential_energy_every_step = true;
@@ -731,18 +737,33 @@ struct EnhancedSamplingWorkspace {
           }
         }
 
-        // Deposit new Gaussian hill on `pace_steps` during production
+        // Deposit new Gaussian hill(s) on `pace_steps` during production (supports Multi-Walker!)
         if (in_prod && prod_step > 0 && (prod_step % b.pace_steps == 0)) {
           double h_now = b.height_ev;
           if (b.bias_factor > 1.0) {
             const double kbt_dt = kbt_ev * (b.bias_factor - 1.0);
             h_now *= std::exp(-v_meta / kbt_dt);
           }
-          for (size_t d = 0; d < D; ++d) {
-            b.kernel_centers.push_back(cv_vals[b.cv_indices[d]]);
+          if (walker_comm && walker_comm->size() > 1) {
+            const int32_t W = walker_comm->size();
+            std::vector<double> my_pkt(D + 1);
+            for (size_t d = 0; d < D; ++d) my_pkt[d] = cv_vals[b.cv_indices[d]];
+            my_pkt[D] = h_now;
+            std::vector<double> all_pkts(static_cast<size_t>(W) * (D + 1));
+            walker_comm->allgather_raw(my_pkt.data(), (D + 1) * sizeof(double), all_pkts.data());
+            for (int32_t w = 0; w < W; ++w) {
+              const double* p = all_pkts.data() + static_cast<size_t>(w) * (D + 1);
+              for (size_t d = 0; d < D; ++d) b.kernel_centers.push_back(p[d]);
+              b.kernel_heights.push_back(p[D]);
+              if (w == walker_comm->rank()) v_meta += p[D];
+            }
+          } else {
+            for (size_t d = 0; d < D; ++d) {
+              b.kernel_centers.push_back(cv_vals[b.cv_indices[d]]);
+            }
+            b.kernel_heights.push_back(h_now);
+            v_meta += h_now;
           }
-          b.kernel_heights.push_back(h_now);
-          v_meta += h_now;
         }
 
         out_v_bias_ev += v_meta;
@@ -807,11 +828,26 @@ struct EnhancedSamplingWorkspace {
 
         if (in_prod && prod_step > 0 && (prod_step % b.pace_steps == 0)) {
           const double w_k = std::exp(std::min(v_opes / kbt_ev, 50.0));
-          for (size_t d = 0; d < D; ++d) {
-            b.kernel_centers.push_back(cv_vals[b.cv_indices[d]]);
+          if (walker_comm && walker_comm->size() > 1) {
+            const int32_t W = walker_comm->size();
+            std::vector<double> my_pkt(D + 1);
+            for (size_t d = 0; d < D; ++d) my_pkt[d] = cv_vals[b.cv_indices[d]];
+            my_pkt[D] = w_k;
+            std::vector<double> all_pkts(static_cast<size_t>(W) * (D + 1));
+            walker_comm->allgather_raw(my_pkt.data(), (D + 1) * sizeof(double), all_pkts.data());
+            for (int32_t w = 0; w < W; ++w) {
+              const double* p = all_pkts.data() + static_cast<size_t>(w) * (D + 1);
+              for (size_t d = 0; d < D; ++d) b.kernel_centers.push_back(p[d]);
+              b.kernel_heights.push_back(p[D]);
+              b.opes_sum_weights += p[D];
+            }
+          } else {
+            for (size_t d = 0; d < D; ++d) {
+              b.kernel_centers.push_back(cv_vals[b.cv_indices[d]]);
+            }
+            b.kernel_heights.push_back(w_k);
+            b.opes_sum_weights += w_k;
           }
-          b.kernel_heights.push_back(w_k);
-          b.opes_sum_weights += w_k;
           // Update normalization Z_n = (1 / N_ker) * sum_{m=1..N_ker} P_n(s_m)
           const size_t nk_now = b.kernel_heights.size();
           double z_acc = 0.0;
@@ -870,7 +906,15 @@ struct EnhancedSamplingWorkspace {
               const double f_inst = (g_dot_f + kbt_ev * lap_xi) / g2;
               b.abf_counts[bin] += 1;
               b.abf_force_sum[bin] += f_inst;
+              if (walker_comm && walker_comm->size() > 1) {
+                b.abf_pending_counts[bin] += 1;
+                b.abf_pending_force_sum[bin] += f_inst;
+              }
             }
+          }
+          if (walker_comm && walker_comm->size() > 1 && in_prod && prod_step > 0 &&
+              (prod_step % b.pace_steps == 0)) {
+            sync_single_abf_bias(b);
           }
 
           if (b.abf_counts[bin] > 0) {
@@ -895,17 +939,34 @@ struct EnhancedSamplingWorkspace {
           b.gamd_u_max = std::max(b.gamd_u_max, sys_pe_ev);
           b.gamd_u_sum += sys_pe_ev;
           b.gamd_u_sq_sum += sys_pe_ev * sys_pe_ev;
-          if (step == b.search_steps && b.gamd_n >= 2 && b.gamd_u_max > b.gamd_u_min + 1e-9) {
-            const double u_avg = b.gamd_u_sum / static_cast<double>(b.gamd_n);
-            const double var_u = std::max(
-                1e-16, b.gamd_u_sq_sum / static_cast<double>(b.gamd_n) - u_avg * u_avg);
-            const double sig_u = std::sqrt(var_u);
-            const double span = b.gamd_u_max - b.gamd_u_min;
-            const double gap = std::max(b.gamd_u_max - u_avg, 1e-8);
-            const double k0 = std::min(1.0, (b.sigma0_ev / sig_u) * (span / gap));
-            b.gamd_e_thresh = b.gamd_u_max;
-            b.gamd_k = k0 / span;
-            b.gamd_active = (b.gamd_k > 0.0);
+          if (step == b.search_steps) {
+            if (walker_comm && walker_comm->size() > 1) {
+              int64_t gn = 0;
+              walker_comm->allreduce_sum_i64(&b.gamd_n, &gn, 1);
+              b.gamd_n = gn;
+              double sums_loc[2] = {b.gamd_u_sum, b.gamd_u_sq_sum};
+              double sums_glob[2] = {};
+              walker_comm->allreduce_sum_f64(sums_loc, sums_glob, 2);
+              b.gamd_u_sum = sums_glob[0];
+              b.gamd_u_sq_sum = sums_glob[1];
+              double ext_loc[2] = {-b.gamd_u_min, b.gamd_u_max};
+              double ext_glob[2] = {};
+              walker_comm->allreduce_max_f64(ext_loc, ext_glob, 2);
+              b.gamd_u_min = -ext_glob[0];
+              b.gamd_u_max = ext_glob[1];
+            }
+            if (b.gamd_n >= 2 && b.gamd_u_max > b.gamd_u_min + 1e-9) {
+              const double u_avg = b.gamd_u_sum / static_cast<double>(b.gamd_n);
+              const double var_u = std::max(
+                  1e-16, b.gamd_u_sq_sum / static_cast<double>(b.gamd_n) - u_avg * u_avg);
+              const double sig_u = std::sqrt(var_u);
+              const double span = b.gamd_u_max - b.gamd_u_min;
+              const double gap = std::max(b.gamd_u_max - u_avg, 1e-8);
+              const double k0 = std::min(1.0, (b.sigma0_ev / sig_u) * (span / gap));
+              b.gamd_e_thresh = b.gamd_u_max;
+              b.gamd_k = k0 / span;
+              b.gamd_active = (b.gamd_k > 0.0);
+            }
           }
         } else if (b.gamd_active && sys_pe_ev < b.gamd_e_thresh) {
           const double du = b.gamd_e_thresh - sys_pe_ev;
@@ -914,6 +975,32 @@ struct EnhancedSamplingWorkspace {
           out_force_scale *= std::max(0.0, 1.0 - b.gamd_k * du);
         }
       }
+    }
+  }
+
+  void sync_single_abf_bias(BiasInstance& b) {
+    if (!walker_comm || walker_comm->size() <= 1 || b.kind != GMD_BIAS_ABF) return;
+    const int32_t nb = b.grid_bins;
+    for (int32_t k = 0; k < nb; ++k) {
+      b.abf_counts[k] -= b.abf_pending_counts[k];
+      b.abf_force_sum[k] -= b.abf_pending_force_sum[k];
+    }
+    std::vector<int64_t> glob_c(nb, 0);
+    std::vector<double> glob_f(nb, 0.0);
+    walker_comm->allreduce_sum_i64(b.abf_pending_counts.data(), glob_c.data(), nb);
+    walker_comm->allreduce_sum_f64(b.abf_pending_force_sum.data(), glob_f.data(), nb);
+    for (int32_t k = 0; k < nb; ++k) {
+      b.abf_counts[k] += glob_c[k];
+      b.abf_force_sum[k] += glob_f[k];
+      b.abf_pending_counts[k] = 0;
+      b.abf_pending_force_sum[k] = 0.0;
+    }
+  }
+
+  void sync_all_multi_walker_abf() {
+    if (!walker_comm || walker_comm->size() <= 1) return;
+    for (auto& b : biases) {
+      if (b.kind == GMD_BIAS_ABF) sync_single_abf_bias(b);
     }
   }
 };

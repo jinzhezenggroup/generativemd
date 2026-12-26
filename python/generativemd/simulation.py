@@ -897,11 +897,25 @@ class Simulation:
         return cr, cv_arr[:n_rec], tgt_arr[:n_rec], wrk_arr[:n_rec]
 
 
-def run_toml(toml_path: str | Path, *, verbose: bool = True) -> None:
-    """Run a declarative ``gmd.toml`` workflow directly inside the C++/CUDA engine."""
+def run_toml(
+    toml_path: str | Path,
+    *,
+    comm: object | None = None,
+    verbose: bool = True,
+) -> None:
+    """Run a declarative ``gmd.toml`` workflow directly inside the C++/CUDA/MPI/TCP engine."""
     lib = _load_core_lib()
     p_bytes = str(Path(toml_path)).encode("utf-8")
-    rc = lib.gmd_run_toml_file(p_bytes, 1 if verbose else 0)
+    if comm is not None and getattr(comm, "_handle", None) is not None:
+        from .distributed import _get_dist_lib
+
+        dlib = _get_dist_lib()
+        is_root = int(getattr(comm, "rank", 0)) == 0
+        rc = dlib.gmd_run_toml_file_dist(
+            p_bytes, comm._handle, 1 if (verbose and is_root) else 0
+        )
+    else:
+        rc = lib.gmd_run_toml_file(p_bytes, 1 if verbose else 0)
     if rc != 0:
         err = lib.gmd_engine_last_error(None)
         msg = err.decode("utf-8", errors="replace") if err else "unknown error"

@@ -27,6 +27,7 @@ import numpy as np
 
 from .compiler import PotentialBundle
 from .compiler import potential as make_potential
+from .distributed import DistributedContext, run_distributed_remd
 from .simulation import (
     CSVR,
     NVE,
@@ -335,9 +336,26 @@ def run_replica_exchange_remd(
     device: str = "auto",
     devices: Sequence[int] | None = None,
     threads_per_replica: int = 1,
+    comm: DistributedContext | None = None,
     seed: int = 12345,
 ) -> RemdResult:
-    """Run Parallel-Tempering REMD concurrently across multiple GPUs or multi-core OpenMP threads."""
+    """Run Parallel-Tempering REMD concurrently across multi-node ranks, GPUs, or OpenMP threads."""
+    if comm is not None and comm.size > 1:
+        return run_distributed_remd(
+            system,
+            potential,
+            temperatures_k,
+            comm=comm,
+            n_exchanges=n_exchanges,
+            steps_per_exchange=steps_per_exchange,
+            equil_steps=equil_steps,
+            dt_fs=dt_fs,
+            tau_fs=tau_fs,
+            ensemble=ensemble,
+            device=device,
+            threads_per_replica=threads_per_replica,
+            seed=seed,
+        )
     temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
     m_rep = int(temps.size)
     if m_rep < 2:

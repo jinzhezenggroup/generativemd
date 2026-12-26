@@ -6,6 +6,7 @@
 #include "generativemd/gmd_c_api.h"
 
 #include <generativeqc/c_api/mlip_cuda.h>
+#include "gmd_comm.hpp"
 #include "gmd_cpu_engine.hpp"
 #include "gmd_enhanced.hpp"
 #include "gmd_formats.hpp"
@@ -1903,6 +1904,10 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
 }
 
 int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose) {
+  return gmd_run_toml_file_dist(toml_path, nullptr, verbose);
+}
+
+int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm, int32_t verbose) {
   if (!toml_path || !toml_path[0]) {
     g_last_global_error = "Empty TOML config path";
     return 1;
@@ -2057,19 +2062,85 @@ int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose) {
       for (const auto& v : it->second.arr) gpu_ids.push_back(static_cast<int32_t>(v.as_int(0)));
     }
 
+    // Optional `[distributed]` / `[execution]` multi-node settings
+    const auto& dist_tbl = doc.tables["distributed"];
+    std::string dist_mode =
+        get_str(dist_tbl, {"backend", "mode"}, get_str(exec_tbl, {"distributed"}, "auto"));
+    int32_t dd_grid[3] = {0, 0, 0};
+    if (auto it = dist_tbl.find("grid");
+        it != dist_tbl.end() && it->second.kind == gmd::TomlValue::kArray &&
+        it->second.arr.size() == 3) {
+      for (int k = 0; k < 3; ++k) dd_grid[k] = static_cast<int32_t>(it->second.arr[k].as_int(0));
+    } else if (auto it2 = exec_tbl.find("grid");
+               it2 != exec_tbl.end() && it2->second.kind == gmd::TomlValue::kArray &&
+               it2->second.arr.size() == 3) {
+      for (int k = 0; k < 3; ++k) dd_grid[k] = static_cast<int32_t>(it2->second.arr[k].as_int(0));
+    }
+    int32_t halo_layers = 1;
+    if (auto it = dist_tbl.find("halo_layers"); it != dist_tbl.end()) {
+      halo_layers = static_cast<int32_t>(it->second.as_int(1));
+    } else if (auto it2 = exec_tbl.find("halo_layers"); it2 != exec_tbl.end()) {
+      halo_layers = static_cast<int32_t>(it2->second.as_int(1));
+    }
+
+    gmd_comm_handle_t owned_comm = nullptr;
+    gmd_comm_handle_t active_comm = ext_comm;
+    if (!active_comm) {
+      gmd_comm_desc_t cd{};
+      cd.backend = dist_mode.c_str();
+      cd.rank = -1;
+      cd.world_size = 0;
+      cd.local_rank = -1;
+      if (gmd_comm_create(&cd, &owned_comm) != 0) {
+        throw std::runtime_error(gmd_comm_last_error(nullptr));
+      }
+      active_comm = owned_comm;
+    }
+    std::unique_ptr<gmd_comm_t, void (*)(gmd_comm_handle_t)> comm_guard(owned_comm,
+                                                                        gmd_comm_destroy);
+    const int32_t comm_size = gmd_comm_size(active_comm);
+    const int32_t comm_rank = gmd_comm_rank(active_comm);
+    if (comm_rank != 0) verbose = 0;
+
+    bool has_non_pimd_stage = false;
+    for (const auto& st_chk : doc.table_arrays["stage"]) {
+      const std::string el =
+          gmd::fmt_detail::to_lower(get_str(st_chk, {"ensemble", "mode"}, "nve"));
+      if (el != "pimd" && el != "rpmd" && el != "trpmd" && el != "cmd") {
+        has_non_pimd_stage = true;
+        break;
+      }
+    }
+
     gmd_exec_options_t ex_opts{};
     ex_opts.backend = dev_backend.c_str();
     ex_opts.num_threads = num_threads;
-    ex_opts.device_id = gpu_ids.empty() ? 0 : gpu_ids[0];
+    ex_opts.device_id =
+        gpu_ids.empty() ? (comm_size > 1 ? gmd_comm_local_rank(active_comm) : 0)
+                        : gpu_ids[gmd_comm_local_rank(active_comm) % gpu_ids.size()];
 
     gmd_engine_handle_t eng = nullptr;
     gmd_dd_engine_handle_t dd_eng = nullptr;
-    if (gpu_ids.size() >= 2) {
+    gmd_dist_dd_handle_t dist_dd_eng = nullptr;
+    if ((comm_size > 1 || dd_grid[0] > 0) && has_non_pimd_stage) {
+      gmd_dist_dd_desc_t ddd{};
+      ddd.backend = dev_backend.c_str();
+      ddd.device_id =
+          gpu_ids.empty() ? -1 : gpu_ids[gmd_comm_local_rank(active_comm) % gpu_ids.size()];
+      ddd.num_threads = num_threads;
+      ddd.grid[0] = dd_grid[0];
+      ddd.grid[1] = dd_grid[1];
+      ddd.grid[2] = dd_grid[2];
+      ddd.halo_layers = halo_layers;
+      if (gmd_dist_dd_create(&c_sys, &c_pot, active_comm, &ddd, &dist_dd_eng) != 0) {
+        throw std::runtime_error(gmd_dist_dd_last_error(nullptr));
+      }
+    } else if (gpu_ids.size() >= 2 && comm_size <= 1) {
       if (gmd_dd_engine_create(&c_sys, &c_pot, static_cast<int32_t>(gpu_ids.size()),
                                gpu_ids.data(), &dd_eng) != 0) {
         throw std::runtime_error(gmd_dd_engine_last_error(nullptr));
       }
-    } else {
+    } else if (has_non_pimd_stage) {
       if (gmd_engine_create_ex(&c_sys, &c_pot, &ex_opts, &eng) != 0) {
         throw std::runtime_error(gmd_engine_last_error(nullptr));
       }
@@ -2077,6 +2148,8 @@ int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose) {
     std::unique_ptr<gmd_engine_t, void (*)(gmd_engine_handle_t)> guard(eng, gmd_engine_destroy);
     std::unique_ptr<gmd_dd_engine_t, void (*)(gmd_dd_engine_handle_t)> dd_guard(
         dd_eng, gmd_dd_engine_destroy);
+    std::unique_ptr<gmd_dist_dd_t, void (*)(gmd_dist_dd_handle_t)> dist_dd_guard(
+        dist_dd_eng, gmd_dist_dd_destroy);
 
     const auto& stages = doc.table_arrays["stage"];
     if (stages.empty()) {
@@ -2199,8 +2272,10 @@ int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose) {
       if (ens_low == "pimd" || ens_low == "rpmd" || ens_low == "trpmd" || ens_low == "cmd") {
         // Sync latest positions from active engine into c_sys before starting ring-polymer stage
         std::vector<double> cur_xyz(static_cast<size_t>(sdata.n_atoms) * 3);
-        if (dd_eng) gmd_dd_engine_get_positions(dd_eng, cur_xyz.data());
-        else gmd_engine_get_positions(eng, cur_xyz.data());
+        if (dist_dd_eng) gmd_dist_dd_get_positions(dist_dd_eng, cur_xyz.data());
+        else if (dd_eng) gmd_dd_engine_get_positions(dd_eng, cur_xyz.data());
+        else if (eng) gmd_engine_get_positions(eng, cur_xyz.data());
+        else std::memcpy(cur_xyz.data(), sdata.positions.data(), cur_xyz.size() * sizeof(double));
         c_sys.positions = cur_xyz.data();
 
         gmd_pimd_desc_t pd{};
@@ -2222,7 +2297,8 @@ int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose) {
         pd.seed = sd.seed;
 
         gmd_pimd_handle_t pimd_h = nullptr;
-        if (gmd_pimd_create(&c_sys, &c_pot, &pd, &pimd_h) != 0) {
+        if (gmd_pimd_create_dist(&c_sys, &c_pot, &pd, (comm_size > 1 ? active_comm : nullptr),
+                                 &pimd_h) != 0) {
           throw std::runtime_error(gmd_pimd_last_error(nullptr));
         }
         std::unique_ptr<gmd_pimd_t, void (*)(gmd_pimd_handle_t)> pimd_guard(
@@ -2234,14 +2310,19 @@ int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose) {
           throw std::runtime_error(gmd_pimd_last_error(pimd_h));
         }
         gmd_pimd_get_centroid_positions(pimd_h, cur_xyz.data());
-        if (dd_eng) gmd_dd_engine_set_positions(dd_eng, cur_xyz.data());
-        else gmd_engine_set_positions(eng, cur_xyz.data());
+        if (dist_dd_eng) gmd_dist_dd_set_positions(dist_dd_eng, cur_xyz.data());
+        else if (dd_eng) gmd_dd_engine_set_positions(dd_eng, cur_xyz.data());
+        else if (eng) gmd_engine_set_positions(eng, cur_xyz.data());
         first_md_stage = false;
         continue;
       }
 
       gmd_stage_result_t sr{};
-      if (dd_eng) {
+      if (dist_dd_eng) {
+        if (gmd_dist_dd_run_stage(dist_dd_eng, &sd, &sr) != 0) {
+          throw std::runtime_error(gmd_dist_dd_last_error(dist_dd_eng));
+        }
+      } else if (dd_eng) {
         if (gmd_dd_engine_run_stage(dd_eng, &sd, &sr) != 0) {
           throw std::runtime_error(gmd_dd_engine_last_error(dd_eng));
         }
@@ -2833,6 +2914,29 @@ int32_t gmd_engine_run_enhanced(gmd_engine_handle_t handle,
                                 double* out_abf_pmf_ev,
                                 int32_t abf_bins,
                                 gmd_enhanced_result_t* out_result) {
+  return gmd_engine_run_enhanced_dist(handle, nullptr, desc, out_times_ps, out_cv_trace,
+                                      out_bias_ev, out_pot_ev, max_samples,
+                                      out_kernel_centers, out_kernel_heights, max_kernels,
+                                      out_abf_centers, out_abf_mean_force, out_abf_pmf_ev,
+                                      abf_bins, out_result);
+}
+
+int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
+                                     gmd_comm_handle_t walker_comm,
+                                     const gmd_enhanced_desc_t* desc,
+                                     double* out_times_ps,
+                                     double* out_cv_trace,
+                                     double* out_bias_ev,
+                                     double* out_pot_ev,
+                                     int64_t max_samples,
+                                     double* out_kernel_centers,
+                                     double* out_kernel_heights,
+                                     int64_t max_kernels,
+                                     double* out_abf_centers,
+                                     double* out_abf_mean_force,
+                                     double* out_abf_pmf_ev,
+                                     int32_t abf_bins,
+                                     gmd_enhanced_result_t* out_result) {
   if (!handle || !desc) return 1;
   try {
     const std::string ens =
@@ -2845,7 +2949,9 @@ int32_t gmd_engine_run_enhanced(gmd_engine_handle_t handle,
     const double tau_fs = (desc->tau_fs > 0.0) ? desc->tau_fs : 100.0;
     const int64_t sample_every = std::max<int64_t>(1, desc->sample_every);
     const int64_t check_every = std::max<int64_t>(1, desc->check_every > 0 ? desc->check_every : 5);
-    const uint64_t seed = (desc->seed != 0) ? desc->seed : 12345ULL;
+    const int32_t walker_rank = (walker_comm && walker_comm->impl) ? walker_comm->impl->rank() : 0;
+    const uint64_t seed =
+        ((desc->seed != 0) ? desc->seed : 12345ULL) + static_cast<uint64_t>(walker_rank) * 104729ULL;
 
     const bool is_cpu = (handle->cpu_eng != nullptr);
     const int32_t n = handle->nlocal;
@@ -2854,11 +2960,12 @@ int32_t gmd_engine_run_enhanced(gmd_engine_handle_t handle,
     const int64_t ndof = std::max<int64_t>(1, 3LL * n_real - 3LL);
 
     gmd::EnhancedSamplingWorkspace ws;
+    if (walker_comm && walker_comm->impl) ws.walker_comm = walker_comm->impl;
     ws.init(n, temp_k, *desc);
     const int32_t n_act = static_cast<int32_t>(ws.active_atoms.size());
 
     std::unique_ptr<gmd::TrajectoryWriter> traj;
-    if (desc->traj_path && desc->traj_path[0] && desc->traj_every > 0) {
+    if (walker_rank == 0 && desc->traj_path && desc->traj_path[0] && desc->traj_every > 0) {
       traj = std::make_unique<gmd::TrajectoryWriter>(desc->traj_path, n, dt_fs, false);
     }
 
@@ -3123,6 +3230,7 @@ int32_t gmd_engine_run_enhanced(gmd_engine_handle_t handle,
       }
 
       if (!is_cpu) GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      ws.sync_all_multi_walker_abf();
       const double wall_s =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prod_start).count();
 
@@ -3216,6 +3324,14 @@ int32_t gmd_pimd_create(const gmd_system_desc_t* sys,
                         const gmd_potential_desc_t* pot,
                         const gmd_pimd_desc_t* desc,
                         gmd_pimd_handle_t* out_handle) {
+  return gmd_pimd_create_dist(sys, pot, desc, nullptr, out_handle);
+}
+
+int32_t gmd_pimd_create_dist(const gmd_system_desc_t* sys,
+                             const gmd_potential_desc_t* pot,
+                             const gmd_pimd_desc_t* desc,
+                             gmd_comm_handle_t bead_comm,
+                             gmd_pimd_handle_t* out_handle) {
   if (!sys || !pot || !desc || !out_handle || sys->n_atoms <= 0 || desc->n_beads <= 0) {
     g_last_global_error = "Invalid arguments to gmd_pimd_create";
     return 1;
@@ -3295,13 +3411,38 @@ int32_t gmd_pimd_create(const gmd_system_desc_t* sys,
     }
     pe.draw_initial_thermal_velocities(rng);
 
+    if (bead_comm && bead_comm->impl && bead_comm->impl->size() > 1) {
+      pe.bead_comm = bead_comm->impl;
+      const int32_t R = pe.bead_comm->size();
+      const int32_t rk = pe.bead_comm->rank();
+      const int32_t b_beg = static_cast<int32_t>((static_cast<int64_t>(P) * rk) / R);
+      const int32_t b_end = static_cast<int32_t>((static_cast<int64_t>(P) * (rk + 1)) / R);
+      for (int32_t j = b_beg; j < b_end; ++j) pe.owned_beads.push_back(j);
+
+      for (int32_t k = 0; k < P; ++k) {
+        pe.bead_comm->bcast_raw(pe.q_nm[k].data(), n3 * sizeof(double), 0);
+        pe.bead_comm->bcast_raw(pe.v_nm[k].data(), n3 * sizeof(double), 0);
+      }
+    } else {
+      for (int32_t j = 0; j < P; ++j) pe.owned_beads.push_back(j);
+    }
+
+    int n_cuda_devs = 0;
+    if (cudaGetDeviceCount(&n_cuda_devs) != cudaSuccess) n_cuda_devs = 0;
+
     pe.bead_engines.assign(P, nullptr);
-    for (int32_t j = 0; j < P; ++j) {
+    for (size_t local_idx = 0; local_idx < pe.owned_beads.size(); ++local_idx) {
+      const int32_t j = pe.owned_beads[local_idx];
       gmd_exec_options_t ex{};
       ex.backend = (desc->backend && desc->backend[0]) ? desc->backend : "auto";
       ex.num_threads = (desc->threads_per_bead > 0) ? desc->threads_per_bead : 1;
-      ex.device_id =
-          (desc->n_devices > 0 && desc->device_ids) ? desc->device_ids[j % desc->n_devices] : 0;
+      if (desc->n_devices > 0 && desc->device_ids) {
+        ex.device_id = desc->device_ids[j % desc->n_devices];
+      } else if (pe.bead_comm && n_cuda_devs > 0) {
+        ex.device_id = pe.bead_comm->local_rank() % n_cuda_devs;
+      } else {
+        ex.device_id = 0;
+      }
       if (gmd_engine_create_ex(sys, pot, &ex, &pe.bead_engines[j]) != 0) {
         throw std::runtime_error(gmd_engine_last_error(nullptr));
       }
@@ -3377,8 +3518,11 @@ int32_t gmd_pimd_run(gmd_pimd_handle_t handle,
     std::mt19937_64 rng(pe.seed ^ 0x517cc1b727220a95ULL);
     pe.seed = rng();
 
+    const bool is_root = (!pe.bead_comm || pe.bead_comm->rank() == 0);
+    if (!is_root) verbose = 0;
+
     std::unique_ptr<gmd::TrajectoryWriter> traj;
-    if (centroid_traj_path && centroid_traj_path[0] && traj_every > 0) {
+    if (is_root && centroid_traj_path && centroid_traj_path[0] && traj_every > 0) {
       traj = std::make_unique<gmd::TrajectoryWriter>(centroid_traj_path, pe.n_atoms, pe.dt_fs, false);
     }
     std::vector<double> centroid_x(static_cast<size_t>(pe.n_atoms) * 3);
@@ -3398,12 +3542,16 @@ int32_t gmd_pimd_run(gmd_pimd_handle_t handle,
         t_prod_start = std::chrono::steady_clock::now();
       }
 
-      pe.apply_pile_half_step(rng);
-      pe.apply_force_kick_half_step();
-      pe.apply_free_ring_polymer_step();
+      if (is_root) {
+        pe.apply_pile_half_step(rng);
+        pe.apply_force_kick_half_step();
+        pe.apply_free_ring_polymer_step();
+      }
       pe.evaluate_all_beads();
-      pe.apply_force_kick_half_step();
-      pe.apply_pile_half_step(rng);
+      if (is_root) {
+        pe.apply_force_kick_half_step();
+        pe.apply_pile_half_step(rng);
+      }
 
       if (step > warmup_steps) {
         const int64_t pstep = step - warmup_steps;
@@ -3420,7 +3568,7 @@ int32_t gmd_pimd_run(gmd_pimd_handle_t handle,
                             centroid_x.data(), centroid_v.data());
         }
 
-        if (pstep % samp_ev == 0) {
+        if (is_root && (pstep % samp_ev == 0)) {
           double v_bar = 0.0, k_cv = 0.0, k_pr = 0.0, rg = 0.0, rp_ham = 0.0;
           pe.compute_quantum_observables(v_bar, k_cv, k_pr, rg, rp_ham);
           sum_v += v_bar;
@@ -3441,6 +3589,34 @@ int32_t gmd_pimd_run(gmd_pimd_handle_t handle,
           }
           ++n_rec;
         }
+      }
+    }
+
+    if (pe.bead_comm && pe.bead_comm->size() > 1) {
+      const size_t n3 = static_cast<size_t>(pe.n_atoms) * 3;
+      for (int32_t k = 0; k < pe.n_beads; ++k) {
+        pe.bead_comm->bcast_raw(pe.q_nm[k].data(), n3 * sizeof(double), 0);
+        pe.bead_comm->bcast_raw(pe.v_nm[k].data(), n3 * sizeof(double), 0);
+      }
+      pe.bead_comm->bcast_raw(&n_rec, sizeof(int64_t), 0);
+      pe.bead_comm->bcast_raw(&ham_samples, sizeof(int64_t), 0);
+      double stats6[6] = {sum_v, sum_kcv, sum_kpr, sum_rg, ham_min, ham_max};
+      pe.bead_comm->bcast_raw(stats6, sizeof(stats6), 0);
+      sum_v = stats6[0];
+      sum_kcv = stats6[1];
+      sum_kpr = stats6[2];
+      sum_rg = stats6[3];
+      ham_min = stats6[4];
+      ham_max = stats6[5];
+      const int64_t n_copy =
+          std::min<int64_t>(n_rec, max_samples > 0 ? max_samples : static_cast<int64_t>(0));
+      if (n_copy > 0) {
+        if (out_times_ps) pe.bead_comm->bcast_raw(out_times_ps, n_copy * sizeof(double), 0);
+        if (out_pot_ev) pe.bead_comm->bcast_raw(out_pot_ev, n_copy * sizeof(double), 0);
+        if (out_ke_virial_ev) pe.bead_comm->bcast_raw(out_ke_virial_ev, n_copy * sizeof(double), 0);
+        if (out_ke_prim_ev) pe.bead_comm->bcast_raw(out_ke_prim_ev, n_copy * sizeof(double), 0);
+        if (out_rg_ang) pe.bead_comm->bcast_raw(out_rg_ang, n_copy * sizeof(double), 0);
+        if (out_rp_ham_ev) pe.bead_comm->bcast_raw(out_rp_ham_ev, n_copy * sizeof(double), 0);
       }
     }
 

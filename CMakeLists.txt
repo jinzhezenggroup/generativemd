@@ -10,13 +10,29 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 120)
 endif()
 
+find_program(GMD_CCACHE_PROGRAM ccache)
+if(GMD_CCACHE_PROGRAM)
+  if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${GMD_CCACHE_PROGRAM}")
+  endif()
+  if(NOT DEFINED CMAKE_CUDA_COMPILER_LAUNCHER)
+    set(CMAKE_CUDA_COMPILER_LAUNCHER "${GMD_CCACHE_PROGRAM}")
+  endif()
+endif()
+
+option(GMD_ENABLE_MPI "Enable native MPI multi-node distributed backend when MPI is available" ON)
+
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenMP REQUIRED)
+if(GMD_ENABLE_MPI)
+  find_package(MPI QUIET COMPONENTS CXX)
+endif()
 
-# Shared GPU + Multi-Core OpenMP + Multi-GPU DD core library (`libgmd_core.so`).
+# Shared GPU + Multi-Core OpenMP + Multi-GPU / Multi-Node DD core library (`libgmd_core.so`).
 add_library(gmd_core SHARED
   src/gmd_engine.cu
   src/gmd_dd_engine.cu
+  src/gmd_dist_dd.cu
 )
 
 set_target_properties(gmd_core PROPERTIES
@@ -42,13 +58,18 @@ target_link_libraries(gmd_core PUBLIC
   OpenMP::OpenMP_CXX
   ${CMAKE_DL_LIBS}
 )
+if(GMD_ENABLE_MPI AND MPI_CXX_FOUND)
+  target_compile_definitions(gmd_core PUBLIC GMD_HAS_MPI=1)
+  target_link_libraries(gmd_core PUBLIC MPI::MPI_CXX)
+endif()
 
-# Standalone zero-dependency HPC executable (`gmd`), statically compiling the core
-# so a single self-contained binary runs on supercomputers with only CUDA Runtime/cuFFT + OpenMP.
+# Standalone HPC executable (`gmd`), compiling the core directly
+# so a single binary runs across single-node & multi-node supercomputers (MPI + zero-dep TCP).
 add_executable(gmd
   src/main.cu
   src/gmd_engine.cu
   src/gmd_dd_engine.cu
+  src/gmd_dist_dd.cu
 )
 
 target_include_directories(gmd PRIVATE
@@ -67,6 +88,10 @@ target_link_libraries(gmd PRIVATE
   OpenMP::OpenMP_CXX
   ${CMAKE_DL_LIBS}
 )
+if(GMD_ENABLE_MPI AND MPI_CXX_FOUND)
+  target_compile_definitions(gmd PRIVATE GMD_HAS_MPI=1)
+  target_link_libraries(gmd PRIVATE MPI::MPI_CXX)
+endif()
 
 # Backward-compatible `gqc-md` symlink next to `gmd`.
 add_custom_command(TARGET gmd POST_BUILD

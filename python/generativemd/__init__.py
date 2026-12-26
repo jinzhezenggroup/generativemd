@@ -20,6 +20,7 @@ from . import (
     active_learning,
     analysis,
     cv,
+    distributed,
     dmff,
     fep,
     mechanics,
@@ -54,6 +55,7 @@ from .analysis import (
 )
 from .compiler import PotentialBundle, detect_cuda_arch, potential
 from .cv import CV
+from .distributed import DistributedContext, DistributedSimulation, run_distributed_remd
 from .dmff import (
     ForceFieldFitResult,
     ForceFieldOptimizer,
@@ -170,6 +172,8 @@ __all__ = [
     "CommitteeEvaluator",
     "CompositeBias",
     "CustomBias",
+    "DistributedContext",
+    "DistributedSimulation",
     "DomainDecomposedSimulation",
     "EnhancedSamplingResult",
     "FlatBottomWall",
@@ -223,6 +227,7 @@ __all__ = [
     "convert_gpumd_run_in",
     "cv",
     "detect_cuda_arch",
+    "distributed",
     "dmff",
     "element_mass",
     "eval_softcore_alchemical",
@@ -249,6 +254,7 @@ __all__ = [
     "reweight_boltzmann_1d",
     "reweight_cumulant_2nd_order",
     "run_cineb",
+    "run_distributed_remd",
     "run_enhanced_md",
     "run_pimd",
     "run_replica_exchange_remd",

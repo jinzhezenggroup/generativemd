@@ -93,8 +93,15 @@ def run_cineb(
     dt_fs: float = 1.0,
     max_step_ang: float = 0.08,
     relax_endpoints: bool = False,
+    device: str = "auto",
+    threads: int = 0,
+    comm: object | None = None,
 ) -> NEBResult:
-    """Find the minimum-energy path and transition-state barrier via GPU CI-NEB."""
+    """Find the minimum-energy path and transition-state barrier via GPU/Multi-Node CI-NEB.
+
+    When `comm` (`DistributedContext`) has `comm.size > 1`, distributes the interior reaction
+    images across multi-node ranks and evaluates image forces in parallel across nodes.
+    """
     if n_images < 3:
         raise ValueError("CI-NEB requires at least 3 images (initial, >=1 interior, final)")
     if initial.n_atoms != final.n_atoms or initial.symbols != final.symbols:
@@ -106,18 +113,28 @@ def run_cineb(
     box = ini.box.copy()
     pbc = ini.pbc
 
+    comm_size = int(getattr(comm, "size", 1)) if comm is not None else 1
+    comm_rank = int(getattr(comm, "rank", 0)) if comm is not None else 0
+    dev_ord = int(getattr(comm, "local_rank", 0)) if comm is not None else 0
+
     # Evaluate (and optionally relax) endpoints
-    with Simulation(ini, bundle) as s0:
+    with Simulation(ini, bundle, device=device, threads=threads, device_id=dev_ord) as s0:
         if relax_endpoints:
             s0.minimize(fmax=fmax, steps=200)
             ini.positions = s0.positions
         e_ini, _, _ = s0.eval(compute_virial=False)
 
-    with Simulation(fin, bundle) as s1:
+    with Simulation(fin, bundle, device=device, threads=threads, device_id=dev_ord) as s1:
         if relax_endpoints:
             s1.minimize(fmax=fmax, steps=200)
             fin.positions = s1.positions
         e_fin, _, _ = s1.eval(compute_virial=False)
+
+    if comm is not None and comm_size > 1:
+        ini.positions = comm.bcast(ini.positions, root=0)
+        fin.positions = comm.bcast(fin.positions, root=0)
+        end_e = comm.bcast(np.array([e_ini, e_fin], dtype=np.float64), root=0)
+        e_ini, e_fin = float(end_e[0]), float(end_e[1])
 
     # Minimum-image linear interpolation of intermediate replicas 1..M-2
     delta_tot = _mic_disp(fin.positions - ini.positions, box, pbc)
@@ -131,13 +148,16 @@ def run_cineb(
     energies[-1] = e_fin
     n_int = n_images - 2
 
-    # Persistent GPU Simulation handles for interior replicas 1..n_images-2
-    sims: list[Simulation] = []
+    # Persistent Simulation handles for rank-owned interior replicas (`idx % comm_size == comm_rank`)
+    owned_sims: dict[int, Simulation] = {}
     try:
-        for m in range(1, n_images - 1):
-            img_sys = ini.copy()
-            img_sys.positions = coords[m]
-            sims.append(Simulation(img_sys, bundle))
+        for idx in range(n_int):
+            if (idx % comm_size) == comm_rank:
+                img_sys = ini.copy()
+                img_sys.positions = coords[idx + 1]
+                owned_sims[idx] = Simulation(
+                    img_sys, bundle, device=device, threads=threads, device_id=dev_ord
+                )
 
         # Global multi-image FIRE 2.0 state over interior coordinates (n_int, N, 3)
         vel = np.zeros((n_int, ini.n_atoms, 3), dtype=np.float64)
@@ -151,12 +171,17 @@ def run_cineb(
         n_pos = 0
 
         def eval_neb_forces(step_idx: int) -> tuple[np.ndarray, float]:
-            true_f = np.empty((n_int, ini.n_atoms, 3), dtype=np.float64)
-            for idx, sim in enumerate(sims):
+            true_f = np.zeros((n_int, ini.n_atoms, 3), dtype=np.float64)
+            int_e = np.zeros(n_int, dtype=np.float64)
+            for idx, sim in owned_sims.items():
                 sim.positions = coords[idx + 1]
                 pe, f_m, _ = sim.eval(compute_virial=False)
-                energies[idx + 1] = pe
+                int_e[idx] = pe
                 true_f[idx] = f_m
+            if comm is not None and comm_size > 1:
+                int_e = comm.allreduce_sum(int_e)
+                true_f = comm.allreduce_sum(true_f)
+            energies[1:-1] = int_e
 
             ci_idx = int(np.argmax(energies[1:-1])) + 1 if (climb and step_idx >= climb_after) else -1
             neb_f = np.empty_like(true_f)
@@ -221,7 +246,7 @@ def run_cineb(
                 converged = True
                 break
     finally:
-        for sim in sims:
+        for sim in owned_sims.values():
             sim.close()
 
     # Build cumulative arc-length reaction coordinate along MEP

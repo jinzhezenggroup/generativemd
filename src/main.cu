@@ -52,7 +52,10 @@ void print_usage(const char* prog) {
       "  --dump-forces <path>     Dump forces to text file (id fx fy fz)\n"
       "  --device <backend>       Execution backend: auto | cuda | cpu (default: auto)\n"
       "  --threads <N>            OpenMP CPU thread count when --device cpu (default: max cores)\n"
-      "  --gpus <id0,id1,...>     Multi-GPU spatial domain decomposition device list (e.g. 0,1)\n"
+      "  --gpus <id0,id1,...>     Single-node multi-GPU DD device list (e.g. 0,1)\n"
+      "  --dist <backend>         Multi-node distributed backend: auto | mpi | tcp | loopback\n"
+      "  --dd-grid <Px,Py,Pz>     3D brick processor grid for distributed multi-node DD (default: auto)\n"
+      "  --halo-layers <L>        Multi-hop ghost halo layers L (r_halo = L*rcut + skin, default: 1)\n"
       "  --pme                    Use Smooth Particle-Mesh Ewald (PME/Ewald) long-range Coulomb\n"
       "  --pme-spacing <A>        PME FFT mesh spacing in Angstrom (default: 1.0)\n"
       "  --disp-lrc               Enable analytical long-range LJ dispersion tail correction\n"
@@ -85,20 +88,43 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (arg1 == "--version" || arg1 == "version") {
-    std::printf("GenerativeMD (gmd) 0.2.0 (ABI v%u)\n", gmd_api_version());
+    std::printf("GenerativeMD (gmd) 0.2.0 (ABI v%u, MPI=%s)\n",
+                gmd_api_version(), gmd_comm_has_mpi() ? "enabled" : "tcp-only");
     return 0;
   }
 
-  // Subcommand `gmd run sim.toml` or direct `gmd sim.toml`
-  if (arg1 == "run") {
-    if (argc < 3) {
-      std::fprintf(stderr, "Usage: %s run <config.toml>\n", argv[0]);
-      return 2;
+  // Subcommand `gmd run sim.toml [--dist ...]` or direct `gmd sim.toml`
+  if (arg1 == "run" ||
+      (argc == 2 && gmd::fmt_detail::ends_with(gmd::fmt_detail::to_lower(arg1), ".toml"))) {
+    const char* toml_file = nullptr;
+    std::string dist_mode = "auto";
+    if (arg1 == "run") {
+      if (argc < 3) {
+        std::fprintf(stderr, "Usage: %s run <config.toml> [--dist auto|mpi|tcp]\n", argv[0]);
+        return 2;
+      }
+      toml_file = argv[2];
+      for (int i = 3; i < argc; ++i) {
+        if (std::string(argv[i]) == "--dist" && i + 1 < argc) dist_mode = argv[++i];
+      }
+    } else {
+      toml_file = arg1.c_str();
     }
-    return gmd_run_toml_file(argv[2], /*verbose=*/1);
-  }
-  if (argc == 2 && gmd::fmt_detail::ends_with(gmd::fmt_detail::to_lower(arg1), ".toml")) {
-    return gmd_run_toml_file(arg1.c_str(), /*verbose=*/1);
+    gmd_comm_desc_t cd{};
+    cd.backend = dist_mode.c_str();
+    cd.rank = -1;
+    cd.world_size = 0;
+    cd.local_rank = -1;
+    gmd_comm_handle_t comm = nullptr;
+    if (gmd_comm_create(&cd, &comm) != 0) {
+      std::fprintf(stderr, "[gmd] Distributed communicator init failed: %s\n",
+                   gmd_comm_last_error(nullptr));
+      return 1;
+    }
+    const int32_t rc =
+        gmd_run_toml_file_dist(toml_file, comm, gmd_comm_rank(comm) == 0 ? 1 : 0);
+    gmd_comm_destroy(comm);
+    return rc;
   }
 
   // Flag-based CLI (100% backward-compatible with gqc-md)
@@ -106,8 +132,11 @@ int main(int argc, char** argv) {
   std::string ensemble;
   std::string thermostat = "none";
   std::string device_backend = "auto";
+  std::string dist_backend = "auto";
   std::vector<std::string> elements;
   std::vector<int32_t> gpu_ids;
+  int32_t dd_grid[3] = {0, 0, 0};
+  int32_t halo_layers = 1;
   int32_t num_threads = 0;
   int64_t steps = 100, warmup = 0, thermo = 10, check_every = 5, traj_every = 100;
   double dt_fs = 0.5, skin = 1.0, temp_k = 300.0, press_bar = 1.0, tau_fs = 100.0, fmax = 0.05;
@@ -150,6 +179,16 @@ int main(int argc, char** argv) {
     else if (a == "--gpus") {
       for (const auto& tok : split_csv(need_val("--gpus"))) gpu_ids.push_back(std::stoi(tok));
     }
+    else if (a == "--dist") dist_backend = need_val("--dist");
+    else if (a == "--dd-grid") {
+      auto toks = split_csv(need_val("--dd-grid"));
+      if (toks.size() != 3) {
+        std::fprintf(stderr, "--dd-grid requires Px,Py,Pz (e.g. 2,2,1)\n");
+        return 2;
+      }
+      for (int k = 0; k < 3; ++k) dd_grid[k] = std::stoi(toks[k]);
+    }
+    else if (a == "--halo-layers") halo_layers = std::stoi(need_val("--halo-layers"));
     else if (a == "--pme") use_pme = true;
     else if (a == "--pme-spacing") pme_spacing = std::stod(need_val("--pme-spacing"));
     else if (a == "--disp-lrc") disp_lrc = true;
@@ -262,6 +301,49 @@ int main(int argc, char** argv) {
     sd.traj_append = 0;
     sd.dump_forces_path = dump_forces.empty() ? nullptr : dump_forces.c_str();
     sd.verbose = 1;
+
+    // Check if running in multi-node / multi-process distributed mode (MPI or TCP WORLD_SIZE > 1)
+    gmd_comm_desc_t cd{};
+    cd.backend = dist_backend.c_str();
+    cd.rank = -1;
+    cd.world_size = 0;
+    cd.local_rank = -1;
+    gmd_comm_handle_t comm = nullptr;
+    if (gmd_comm_create(&cd, &comm) != 0) {
+      std::fprintf(stderr, "[gmd] Distributed communicator init failed: %s\n",
+                   gmd_comm_last_error(nullptr));
+      return 1;
+    }
+    std::unique_ptr<gmd_comm_t, void (*)(gmd_comm_handle_t)> comm_guard(comm, gmd_comm_destroy);
+
+    if (gmd_comm_size(comm) > 1 || dd_grid[0] > 0) {
+      sd.verbose = (gmd_comm_rank(comm) == 0) ? 1 : 0;
+      gmd_dist_dd_desc_t ddd{};
+      ddd.backend = device_backend.c_str();
+      ddd.device_id = gpu_ids.empty() ? -1 : gpu_ids[gmd_comm_local_rank(comm) % gpu_ids.size()];
+      ddd.num_threads = num_threads;
+      ddd.grid[0] = dd_grid[0];
+      ddd.grid[1] = dd_grid[1];
+      ddd.grid[2] = dd_grid[2];
+      ddd.halo_layers = halo_layers;
+
+      gmd_dist_dd_handle_t dist_dd = nullptr;
+      if (gmd_dist_dd_create(&c_sys, &c_pot, comm, &ddd, &dist_dd) != 0) {
+        if (gmd_comm_rank(comm) == 0) {
+          std::fprintf(stderr, "[gmd] Multi-Node 3D Brick DD init failed: %s\n",
+                       gmd_dist_dd_last_error(nullptr));
+        }
+        return 1;
+      }
+      gmd_stage_result_t sr{};
+      const int32_t rc = gmd_dist_dd_run_stage(dist_dd, &sd, &sr);
+      if (rc != 0 && gmd_comm_rank(comm) == 0) {
+        std::fprintf(stderr, "[gmd] Multi-Node 3D Brick DD run failed: %s\n",
+                     gmd_dist_dd_last_error(dist_dd));
+      }
+      gmd_dist_dd_destroy(dist_dd);
+      return rc;
+    }
 
     if (gpu_ids.size() >= 2) {
       gmd_dd_engine_handle_t dd = nullptr;

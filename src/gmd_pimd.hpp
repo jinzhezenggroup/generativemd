@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_comm.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_kernels.cuh"
 
@@ -87,8 +88,11 @@ struct PimdEngine {
   std::vector<std::vector<double>> f_bead;
   std::vector<double> pe_bead;
 
-  // P independent force engines (CUDA GPU handles or OpenMP CPU handles)
+  // P independent force engines (CUDA GPU handles or OpenMP CPU handles; in distributed mode only
+  // `owned_beads` are instantiated on each rank in `bead_comm`)
   std::vector<gmd_engine_handle_t> bead_engines;
+  std::shared_ptr<CommBackend> bead_comm;
+  std::vector<int32_t> owned_beads;
 
   ~PimdEngine() { destroy(); }
 
@@ -211,31 +215,112 @@ struct PimdEngine {
   }
 
   void evaluate_all_beads() {
-    transform_nm_to_beads(q_nm, q_bead);
-    std::string err_msg;
+    if (!bead_comm || bead_comm->size() <= 1) {
+      transform_nm_to_beads(q_nm, q_bead);
+      std::string err_msg;
 
-    #pragma omp parallel for num_threads(n_beads) schedule(static)
-    for (int32_t j = 0; j < n_beads; ++j) {
-      try {
-        gmd_engine_handle_t eng = bead_engines[j];
-        if (gmd_engine_set_positions(eng, q_bead[j].data()) != 0) {
-          throw std::runtime_error(gmd_engine_last_error(eng));
+      #pragma omp parallel for num_threads(n_beads) schedule(static)
+      for (int32_t j = 0; j < n_beads; ++j) {
+        try {
+          gmd_engine_handle_t eng = bead_engines[j];
+          if (gmd_engine_set_positions(eng, q_bead[j].data()) != 0) {
+            throw std::runtime_error(gmd_engine_last_error(eng));
+          }
+          double pe_j = 0.0;
+          if (gmd_engine_eval(eng, &pe_j, f_bead[j].data(), nullptr) != 0) {
+            throw std::runtime_error(gmd_engine_last_error(eng));
+          }
+          pe_bead[j] = pe_j;
+        } catch (const std::exception& ex) {
+          #pragma omp critical
+          {
+            if (err_msg.empty()) err_msg = ex.what();
+          }
         }
-        double pe_j = 0.0;
-        if (gmd_engine_eval(eng, &pe_j, f_bead[j].data(), nullptr) != 0) {
-          throw std::runtime_error(gmd_engine_last_error(eng));
-        }
-        pe_bead[j] = pe_j;
-      } catch (const std::exception& ex) {
-        #pragma omp critical
-        {
-          if (err_msg.empty()) err_msg = ex.what();
+      }
+      if (!err_msg.empty()) throw std::runtime_error(err_msg);
+
+      transform_beads_to_nm(f_bead, f_nm);
+      return;
+    }
+
+    // Multi-node / multi-process distributed bead evaluation across `bead_comm`:
+    //   1. Root rank 0 transforms authoritative `q_nm -> q_bead` and broadcasts flat `q_bead`
+    //      so every rank evaluates bit-exact coordinates with zero chaotic MPI drift.
+    //   2. Each rank concurrently evaluates ONLY its `owned_beads` on its local GPU(s)/CPU cores.
+    //   3. One `allreduce_sum_f64` aggregates normal-mode forces `f_nm` and `pe_bead` across ranks.
+    const int32_t P = n_beads;
+    const size_t n3 = static_cast<size_t>(n_atoms) * 3;
+    std::vector<double> flat_q(static_cast<size_t>(P) * n3);
+    if (bead_comm->rank() == 0) {
+      transform_nm_to_beads(q_nm, q_bead);
+      for (int32_t j = 0; j < P; ++j) {
+        std::memcpy(flat_q.data() + static_cast<size_t>(j) * n3, q_bead[j].data(),
+                    n3 * sizeof(double));
+      }
+    }
+    bead_comm->bcast_raw(flat_q.data(), flat_q.size() * sizeof(double), /*root=*/0);
+    if (bead_comm->rank() != 0) {
+      for (int32_t j : owned_beads) {
+        std::memcpy(q_bead[j].data(), flat_q.data() + static_cast<size_t>(j) * n3,
+                    n3 * sizeof(double));
+      }
+    }
+
+    std::string err_msg;
+    const int32_t n_own = static_cast<int32_t>(owned_beads.size());
+    if (n_own > 0) {
+      #pragma omp parallel for num_threads(n_own) schedule(static)
+      for (int32_t idx = 0; idx < n_own; ++idx) {
+        const int32_t j = owned_beads[idx];
+        try {
+          gmd_engine_handle_t eng = bead_engines[j];
+          if (gmd_engine_set_positions(eng, q_bead[j].data()) != 0) {
+            throw std::runtime_error(gmd_engine_last_error(eng));
+          }
+          double pe_j = 0.0;
+          if (gmd_engine_eval(eng, &pe_j, f_bead[j].data(), nullptr) != 0) {
+            throw std::runtime_error(gmd_engine_last_error(eng));
+          }
+          pe_bead[j] = pe_j;
+        } catch (const std::exception& ex) {
+          #pragma omp critical
+          {
+            if (err_msg.empty()) err_msg = ex.what();
+          }
         }
       }
     }
-    if (!err_msg.empty()) throw std::runtime_error(err_msg);
+    int32_t loc_err = err_msg.empty() ? 0 : 1;
+    int32_t glob_err = 0;
+    bead_comm->allreduce_max_i32(&loc_err, &glob_err, 1);
+    if (glob_err != 0) {
+      throw std::runtime_error(err_msg.empty() ? "Remote rank error in distributed PIMD bead eval"
+                                               : err_msg);
+    }
 
-    transform_beads_to_nm(f_bead, f_nm);
+    const size_t reduce_len = static_cast<size_t>(P) * n3 + static_cast<size_t>(P);
+    std::vector<double> partial(reduce_len, 0.0);
+    std::vector<double> reduced(reduce_len, 0.0);
+    for (int32_t j : owned_beads) {
+      partial[static_cast<size_t>(P) * n3 + j] = pe_bead[j];
+      const auto& fj = f_bead[j];
+      for (int32_t k = 0; k < P; ++k) {
+        const double c_jk = c_mat[j * P + k];
+        double* dst_k = partial.data() + static_cast<size_t>(k) * n3;
+        for (size_t a = 0; a < n3; ++a) {
+          dst_k[a] += c_jk * fj[a];
+        }
+      }
+    }
+    bead_comm->allreduce_sum_f64(partial.data(), reduced.data(), reduce_len);
+    for (int32_t k = 0; k < P; ++k) {
+      std::memcpy(f_nm[k].data(), reduced.data() + static_cast<size_t>(k) * n3,
+                  n3 * sizeof(double));
+    }
+    for (int32_t j = 0; j < P; ++j) {
+      pe_bead[j] = reduced[static_cast<size_t>(P) * n3 + j];
+    }
   }
 
   void draw_initial_thermal_velocities(std::mt19937_64& rng) {

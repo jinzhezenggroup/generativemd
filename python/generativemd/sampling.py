@@ -166,6 +166,25 @@ def _get_enh_lib() -> ctypes.CDLL:
             POINTER(_CEnhancedResult),
         ]
         lib.gmd_engine_run_enhanced.restype = c_int32
+        lib.gmd_engine_run_enhanced_dist.argtypes = [
+            c_void_p,
+            c_void_p,
+            POINTER(_CEnhancedDesc),
+            POINTER(c_double),
+            POINTER(c_double),
+            POINTER(c_double),
+            POINTER(c_double),
+            c_int64,
+            POINTER(c_double),
+            POINTER(c_double),
+            c_int64,
+            POINTER(c_double),
+            POINTER(c_double),
+            POINTER(c_double),
+            c_int32,
+            POINTER(_CEnhancedResult),
+        ]
+        lib.gmd_engine_run_enhanced_dist.restype = c_int32
         _ENH_BOUND = True
     return lib
 
@@ -413,6 +432,7 @@ class ABF(BiasPotential):
         *,
         grid_bins: int = 50,
         full_samples: int = 100,
+        pace_steps: int = 25,
     ) -> None:
         self._cvs = _coerce_cvs(cv)
         if len(self._cvs) != 1:
@@ -421,6 +441,7 @@ class ABF(BiasPotential):
         self.grid_max = float(grid_max)
         self.grid_bins = max(4, int(grid_bins))
         self.full_samples = max(1, int(full_samples))
+        self.pace_steps = max(1, int(pace_steps))
 
     @property
     def cvs(self) -> tuple[CV, ...]:
@@ -629,10 +650,16 @@ def run_enhanced_md(
     device: str = "auto",
     threads: int = 0,
     device_id: int = 0,
+    comm: object | None = None,
     seed: int = 12345,
     verbose: bool = False,
 ) -> EnhancedSamplingResult:
-    """Execute enhanced-sampling MD across any `BiasPotential` and `CV` combination."""
+    """Execute enhanced-sampling MD across any `BiasPotential` and `CV` combination.
+
+    When `comm` (`DistributedContext`) has `comm.size > 1`, runs Multiple-Walkers enhanced
+    sampling across nodes/GPUs, sharing deposited MetaD / WT-MetaD / OPES hills, ABF histograms,
+    and GaMD boost statistics across all `comm.size` walkers.
+    """
     all_cvs = bias.cvs
     comps = bias.flatten()
 
@@ -756,6 +783,7 @@ def run_enhanced_md(
             cb.grid_max = float(comp.grid_max)
             cb.grid_bins = int(comp.grid_bins)
             cb.full_samples = int(comp.full_samples)
+            cb.pace_steps = int(comp.pace_steps)
             abf_bins = comp.grid_bins
         elif isinstance(comp, GaMD):
             cb.kind = BIAS_GAMD
@@ -788,6 +816,9 @@ def run_enhanced_md(
     edesc.traj_every = int(traj_every) if traj is not None else 0
     edesc.verbose = 1 if verbose else 0
 
+    n_walkers = int(getattr(comm, "size", 1)) if comm is not None else 1
+    max_kernels = max(0, max_kernels * max(1, n_walkers))
+
     max_s = max(1, int(steps) // samp_ev + 2)
     n_cv_cols = len(all_cvs)
     t_arr = np.zeros(max_s, dtype=np.float64)
@@ -801,19 +832,28 @@ def run_enhanced_md(
     abf_p = np.zeros(max(1, abf_bins), dtype=np.float64)
     cres = _CEnhancedResult()
 
+    eff_dev_id = (
+        int(getattr(comm, "local_rank", device_id))
+        if (comm is not None and device_id == 0)
+        else int(device_id)
+    )
+    walker_seed = int(seed) + int(getattr(comm, "rank", 0)) * 104729
+
     with Simulation(
         system,
         potential,
         integrator=CSVR(temp=temp, dt_fs=dt_fs, tau_fs=tau_fs),
         device=device,
         threads=threads,
-        device_id=device_id,
-        seed=seed,
+        device_id=eff_dev_id,
+        seed=walker_seed,
     ) as sim:
         if system.velocities is None and temp > 0.0:
-            sim.run(steps=1, init_temp=temp)
-        rc = lib.gmd_engine_run_enhanced(
+            sim.run(steps=1, init_temp=temp, seed=walker_seed)
+        comm_h = getattr(comm, "_handle", c_void_p(None)) if comm is not None else c_void_p(None)
+        rc = lib.gmd_engine_run_enhanced_dist(
             sim._handle,
+            comm_h,
             ctypes.byref(edesc),
             _ptr_f64(t_arr),
             _ptr_f64(cv_arr) if n_cv_cols > 0 else None,

@@ -27,9 +27,12 @@ from collections.abc import Sequence
 from ctypes import POINTER, c_char_p, c_double, c_int32, c_int64, c_uint64, c_void_p
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .distributed import DistributedContext
 
 from .compiler import PotentialBundle
 from .compiler import potential as make_potential
@@ -101,6 +104,14 @@ def _get_pimd_lib() -> ctypes.CDLL:
             POINTER(c_void_p),
         ]
         lib.gmd_pimd_create.restype = c_int32
+        lib.gmd_pimd_create_dist.argtypes = [
+            POINTER(_CSystemDesc),
+            POINTER(_CPotentialDesc),
+            POINTER(_CPimdDesc),
+            c_void_p,
+            POINTER(c_void_p),
+        ]
+        lib.gmd_pimd_create_dist.restype = c_int32
         lib.gmd_pimd_destroy.argtypes = [c_void_p]
         lib.gmd_pimd_destroy.restype = None
         lib.gmd_pimd_run.argtypes = [
@@ -175,11 +186,13 @@ class PimdSimulation:
         device: str = "auto",
         devices: Sequence[int] | None = None,
         threads_per_bead: int = 1,
+        comm: DistributedContext | None = None,
         skin: float | None = None,
         seed: int = 12345,
     ) -> None:
         self._lib = _get_pimd_lib()
         self._handle = c_void_p(None)
+        self.comm = comm
         self.system = system.copy()
         self.bundle = make_potential(potential)
         self.n_beads = int(n_beads)
@@ -244,8 +257,13 @@ class PimdSimulation:
         pdesc.seed = int(seed)
 
         handle = c_void_p(None)
-        rc = self._lib.gmd_pimd_create(
-            ctypes.byref(csys), ctypes.byref(cpot), ctypes.byref(pdesc), ctypes.byref(handle)
+        comm_h = comm._handle if comm is not None else c_void_p(None)
+        rc = self._lib.gmd_pimd_create_dist(
+            ctypes.byref(csys),
+            ctypes.byref(cpot),
+            ctypes.byref(pdesc),
+            comm_h,
+            ctypes.byref(handle),
         )
         if rc != 0 or not handle.value:
             err = self._lib.gmd_pimd_last_error(None)
@@ -373,6 +391,7 @@ def run_pimd(
     device: str = "auto",
     devices: Sequence[int] | None = None,
     threads_per_bead: int = 1,
+    comm: DistributedContext | None = None,
     seed: int = 12345,
     verbose: bool = False,
 ) -> PimdResult:
@@ -389,6 +408,7 @@ def run_pimd(
         device=device,
         devices=devices,
         threads_per_bead=threads_per_bead,
+        comm=comm,
         seed=seed,
     ) as pimd_sim:
         return pimd_sim.run(
