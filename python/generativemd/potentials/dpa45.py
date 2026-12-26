@@ -169,12 +169,12 @@ def _patch_stable_sigmoid(tr: typing.Any) -> typing.Iterator[None]:
             and getattr(mod, "xp_sigmoid", None) is orig_sig
         ):
             saved.append((mod, orig_sig))
-            setattr(mod, "xp_sigmoid", _safe_sigmoid)
+            mod.xp_sigmoid = _safe_sigmoid
     try:
         yield
     finally:
         for mod, fn in saved:
-            setattr(mod, "xp_sigmoid", fn)
+            mod.xp_sigmoid = fn
 
 
 def trace_dpa45_edge_model(
@@ -220,8 +220,8 @@ def trace_dpa45_edge_model(
                 else (0.0, 1.0)
             )
         )
-        chg_bin = int(round(cs_vals[0])) + int(loaded.charge_offset)
-        spin_bin = int(round(cs_vals[1]))
+        chg_bin = round(cs_vals[0]) + int(loaded.charge_offset)
+        spin_bin = round(cs_vals[1])
     else:
         chg_bin = 0
         spin_bin = 0
@@ -460,7 +460,7 @@ def _verify_parity(ckpt_path: str | Path, head: str = "Omat24") -> None:
     e_pt_h2o = float(out_pt_h2o["energy"].detach().numpy().reshape(-1)[0])
     f_pt_h2o = out_pt_h2o["force"].detach().numpy().reshape(3, 3)
 
-    ev_h2o, dst_h2o, src_h2o = _build_periodic_edges(
+    _ev_h2o, dst_h2o, src_h2o = _build_periodic_edges(
         pos_h2o, np.array([10.0, 10.0, 10.0]), rcut
     )
     traced_coords = trace_dpa4_model(
@@ -527,7 +527,7 @@ def _verify_parity(ckpt_path: str | Path, head: str = "Omat24") -> None:
         f_pt = out_pt["force"].detach().numpy().reshape(n_a, 3)
 
         ev, dst, src = _build_periodic_edges(pos, cell_diag, rcut)
-        traced_edge, spec_edge = trace_dpa45_edge_model(
+        traced_edge, _spec_edge = trace_dpa45_edge_model(
             loaded,
             species=species,
             trace_n_atoms=n_a,

@@ -13,23 +13,22 @@ both ``gqc-md`` and ``lammps-gqc``.
 from __future__ import annotations
 
 __all__ = [
-    # MLIPs
     "ani",
+    "born_mayer_tt",
     "deepmd",
     "deepmd_sea",
     "dpa45",
+    "eam",
     "esen",
     "grace",
+    "lj",
     "mace",
     "nep",
     "nequip",
     "orb_v3",
     "painn",
-    "sevennet",
-    # Classical & reactive force fields
-    "lj",
-    "sw",
-    "eam",
-    "tersoff",
     "reaxff",
+    "sevennet",
+    "sw",
+    "tersoff",
 ]

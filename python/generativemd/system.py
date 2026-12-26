@@ -1,0 +1,1234 @@
+"""Unified System, Topology, and multi-ecosystem structure/trajectory I/O for GenerativeMD.
+
+Supports native Python reading and writing across the four major MD ecosystems:
+  1. Materials / MLIPs (GPUMD & ASE): Extended XYZ (`model.xyz`, `.extxyz`, `.xyz`) & VASP `POSCAR`
+  2. Classical / Multiscale MD: LAMMPS `.data` (`atomic`, `charge`, `molecular`, `full` + topology)
+  3. Biomolecular MD (GROMACS): `.gro` + `.top` (`[ defaults ]`, `[ atomtypes ]`, `[ moleculetype ]`,
+     `[ atoms ]`, `[ bonds ]`, `[ angles ]`, `[ dihedrals ]`, `[ pairs ]`, `[ exclusions ]`, `[ molecules ]`)
+  4. Biomolecular MD (AMBER): `prmtop` + `inpcrd` / `.rst7` (`%FLAG` sections, 1-4 `SCEE`/`SCNB`, exclusions)
+  5. Trajectories: multi-frame `.extxyz` and binary CHARMM/NAMD/VMD/MDAnalysis `.dcd`
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import struct
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+KCAL_MOL_TO_EV = 0.04336410424180094
+KJ_MOL_TO_EV = 0.010364269656262174
+AMBER_CHARGE_SCALE = 18.2223
+DEG_TO_RAD = math.pi / 180.0
+
+COMB_RULE_LORENTZ_BERTHELOT = 0
+COMB_RULE_GEOMETRIC = 1
+
+COUL_DSF = 0
+COUL_PME = 1
+
+VSITE_COLINEAR = 1
+VSITE_BISECTOR = 2
+VSITE_LINEAR3 = 3
+
+# Standard IUPAC atomic weights (amu) and atomic numbers.
+_PERIODIC_TABLE: tuple[tuple[int, str, float], ...] = (
+    (1, "H", 1.008), (2, "He", 4.0026), (3, "Li", 6.94), (4, "Be", 9.0122),
+    (5, "B", 10.81), (6, "C", 12.011), (7, "N", 14.007), (8, "O", 15.999),
+    (9, "F", 18.998), (10, "Ne", 20.180), (11, "Na", 22.990), (12, "Mg", 24.305),
+    (13, "Al", 26.982), (14, "Si", 28.085), (15, "P", 30.974), (16, "S", 32.06),
+    (17, "Cl", 35.45), (18, "Ar", 39.948), (19, "K", 39.098), (20, "Ca", 40.078),
+    (21, "Sc", 44.956), (22, "Ti", 47.867), (23, "V", 50.942), (24, "Cr", 51.996),
+    (25, "Mn", 54.938), (26, "Fe", 55.845), (27, "Co", 58.933), (28, "Ni", 58.693),
+    (29, "Cu", 63.546), (30, "Zn", 65.38), (31, "Ga", 69.723), (32, "Ge", 72.630),
+    (33, "As", 74.922), (34, "Se", 78.971), (35, "Br", 79.904), (36, "Kr", 83.798),
+    (37, "Rb", 85.468), (38, "Sr", 87.62), (39, "Y", 88.906), (40, "Zr", 91.224),
+    (41, "Nb", 92.906), (42, "Mo", 95.95), (44, "Ru", 101.07), (45, "Rh", 102.91),
+    (46, "Pd", 106.42), (47, "Ag", 107.87), (48, "Cd", 112.41), (49, "In", 114.82),
+    (50, "Sn", 118.71), (51, "Sb", 121.76), (52, "Te", 127.60), (53, "I", 126.90),
+    (54, "Xe", 131.29), (55, "Cs", 132.91), (56, "Ba", 137.33), (72, "Hf", 178.49),
+    (73, "Ta", 180.95), (74, "W", 183.84), (78, "Pt", 195.08), (79, "Au", 196.97),
+    (80, "Hg", 200.59), (82, "Pb", 207.2), (83, "Bi", 208.98),
+)
+
+ELEMENT_MASS: dict[str, float] = {sym: m for _, sym, m in _PERIODIC_TABLE}
+Z_TO_SYMBOL: dict[int, str] = {z: sym for z, sym, _ in _PERIODIC_TABLE}
+
+
+def element_mass(symbol: str) -> float:
+    return ELEMENT_MASS.get(symbol, 12.011)
+
+
+def symbol_from_mass(mass: float) -> str:
+    if mass <= 0.0:
+        return "X"
+    best_sym = "X"
+    best_diff = 1e30
+    for _, sym, m in _PERIODIC_TABLE:
+        d = abs(m - mass)
+        if d < best_diff:
+            best_diff = d
+            best_sym = sym
+    return best_sym if best_diff < 1.5 else "X"
+
+
+@dataclass
+class Topology:
+    """Classical / hybrid molecular topology and nonbonded force-field parameters.
+
+    Energy conventions (in internal `metal` units: eV, Angstrom, radian, elementary charge e):
+      - Harmonic bonds:      ``E = 0.5 * k * (r - r0)^2``
+      - Harmonic angles:     ``E = 0.5 * k * (theta - theta0)^2``
+      - Periodic dihedrals:  ``E = k * (1 + cos(n * phi - phase))``
+      - Nonbonded pairs:     shifted-force LJ 12-6 + Wolf/Fennell DSF Coulomb
+    """
+
+    bond_atoms: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.int32))
+    bond_params: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.float64))
+    angle_atoms: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.int32))
+    angle_params: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.float64))
+    dihedral_atoms: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), dtype=np.int32))
+    dihedral_params: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.float64))
+
+    enable_nonbonded: bool = False
+    nb_rcut_ang: float = 10.0
+    coul_alpha: float = 0.20
+    comb_rule: int = COMB_RULE_LORENTZ_BERTHELOT
+    coul_method: str | int = "dsf"
+    pme_grid_spacing: float = 1.0
+    disp_lrc: bool = False
+    charges: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    sigma: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    epsilon: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    excl_pairs: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.int32))
+    pairs14_atoms: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.int32))
+    pairs14_scales: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.float64))
+
+    # Optional NBFix pair-specific LJ override tables
+    atom_lj_types: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    lj_sigma_table: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+    lj_epsilon_table: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float64))
+
+    # Optional massless virtual sites (VSITE_COLINEAR=1, VSITE_BISECTOR=2, VSITE_LINEAR3=3)
+    vsite_types: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    vsite_atoms: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), dtype=np.int32))
+    vsite_params: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.float64))
+
+    def __post_init__(self) -> None:
+        self.bond_atoms = np.ascontiguousarray(self.bond_atoms, dtype=np.int32).reshape(-1, 2)
+        self.bond_params = np.ascontiguousarray(self.bond_params, dtype=np.float64).reshape(-1, 2)
+        self.angle_atoms = np.ascontiguousarray(self.angle_atoms, dtype=np.int32).reshape(-1, 3)
+        self.angle_params = np.ascontiguousarray(self.angle_params, dtype=np.float64).reshape(-1, 2)
+        self.dihedral_atoms = np.ascontiguousarray(self.dihedral_atoms, dtype=np.int32).reshape(-1, 4)
+        self.dihedral_params = np.ascontiguousarray(self.dihedral_params, dtype=np.float64).reshape(-1, 3)
+        self.charges = np.ascontiguousarray(self.charges, dtype=np.float64).reshape(-1)
+        self.sigma = np.ascontiguousarray(self.sigma, dtype=np.float64).reshape(-1)
+        self.epsilon = np.ascontiguousarray(self.epsilon, dtype=np.float64).reshape(-1)
+        self.excl_pairs = np.ascontiguousarray(self.excl_pairs, dtype=np.int32).reshape(-1, 2)
+        self.pairs14_atoms = np.ascontiguousarray(self.pairs14_atoms, dtype=np.int32).reshape(-1, 2)
+        self.pairs14_scales = np.ascontiguousarray(self.pairs14_scales, dtype=np.float64).reshape(-1, 2)
+        self.atom_lj_types = np.ascontiguousarray(self.atom_lj_types, dtype=np.int32).reshape(-1)
+        if self.lj_sigma_table.size > 0:
+            nt = round(math.sqrt(self.lj_sigma_table.size))
+            self.lj_sigma_table = np.ascontiguousarray(self.lj_sigma_table, dtype=np.float64).reshape(nt, nt)
+            self.lj_epsilon_table = np.ascontiguousarray(self.lj_epsilon_table, dtype=np.float64).reshape(nt, nt)
+        else:
+            self.lj_sigma_table = np.zeros((0, 0), dtype=np.float64)
+            self.lj_epsilon_table = np.zeros((0, 0), dtype=np.float64)
+        self.vsite_types = np.ascontiguousarray(self.vsite_types, dtype=np.int32).reshape(-1)
+        self.vsite_atoms = np.ascontiguousarray(self.vsite_atoms, dtype=np.int32).reshape(-1, 4)
+        self.vsite_params = np.ascontiguousarray(self.vsite_params, dtype=np.float64).reshape(-1, 2)
+
+    @property
+    def coul_method_code(self) -> int:
+        if isinstance(self.coul_method, int):
+            return int(self.coul_method)
+        low = str(self.coul_method).strip().lower()
+        return COUL_PME if low in ("pme", "ewald") else COUL_DSF
+
+    @property
+    def n_lj_types(self) -> int:
+        return int(self.lj_sigma_table.shape[0])
+
+    @property
+    def n_vsites(self) -> int:
+        return int(self.vsite_types.shape[0])
+
+    @property
+    def n_bonds(self) -> int:
+        return int(self.bond_atoms.shape[0])
+
+    @property
+    def n_angles(self) -> int:
+        return int(self.angle_atoms.shape[0])
+
+    @property
+    def n_dihedrals(self) -> int:
+        return int(self.dihedral_atoms.shape[0])
+
+    @property
+    def n_exclusions(self) -> int:
+        return int(self.excl_pairs.shape[0])
+
+    @property
+    def n_pairs14(self) -> int:
+        return int(self.pairs14_atoms.shape[0])
+
+
+@dataclass
+class System:
+    """Atomic / molecular simulation system in orthogonal simulation box."""
+
+    symbols: list[str]
+    positions: np.ndarray
+    box: np.ndarray | tuple[float, float, float]
+    lo: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)
+    pbc: tuple[bool, bool, bool] = (True, True, True)
+    masses: np.ndarray | None = None
+    velocities: np.ndarray | None = None
+    atom_ids: np.ndarray | None = None
+    topology: Topology | None = None
+    info: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.symbols = [str(s) for s in self.symbols]
+        n = len(self.symbols)
+        self.positions = np.ascontiguousarray(self.positions, dtype=np.float64).reshape(n, 3)
+        self.box = np.ascontiguousarray(self.box, dtype=np.float64).reshape(3)
+        self.lo = np.ascontiguousarray(self.lo, dtype=np.float64).reshape(3)
+        self.pbc = (bool(self.pbc[0]), bool(self.pbc[1]), bool(self.pbc[2]))
+        if self.masses is None:
+            self.masses = np.array([element_mass(s) for s in self.symbols], dtype=np.float64)
+        else:
+            self.masses = np.ascontiguousarray(self.masses, dtype=np.float64).reshape(n)
+        if self.velocities is not None:
+            self.velocities = np.ascontiguousarray(self.velocities, dtype=np.float64).reshape(n, 3)
+        if self.atom_ids is None:
+            self.atom_ids = np.arange(1, n + 1, dtype=np.int32)
+        else:
+            self.atom_ids = np.ascontiguousarray(self.atom_ids, dtype=np.int32).reshape(n)
+
+    @property
+    def n_atoms(self) -> int:
+        return len(self.symbols)
+
+    @property
+    def volume(self) -> float:
+        return float(self.box[0] * self.box[1] * self.box[2])
+
+    def species_encoding(self) -> tuple[list[str], np.ndarray]:
+        """Return ordered unique species names and 0-based per-atom species indices."""
+        names: list[str] = []
+        idx_map: dict[str, int] = {}
+        encoded = np.empty(self.n_atoms, dtype=np.int32)
+        for i, sym in enumerate(self.symbols):
+            sp = idx_map.get(sym)
+            if sp is None:
+                sp = len(names)
+                idx_map[sym] = sp
+                names.append(sym)
+            encoded[i] = sp
+        return names, encoded
+
+    def copy(self) -> System:
+        return System(
+            symbols=list(self.symbols),
+            positions=self.positions.copy(),
+            box=self.box.copy(),
+            lo=self.lo.copy(),
+            pbc=self.pbc,
+            masses=self.masses.copy() if self.masses is not None else None,
+            velocities=self.velocities.copy() if self.velocities is not None else None,
+            atom_ids=self.atom_ids.copy() if self.atom_ids is not None else None,
+            topology=self.topology,
+            info=dict(self.info),
+        )
+
+    @classmethod
+    def from_ase(cls, atoms: Any) -> System:
+        """Construct a System from an ASE ``Atoms``-compatible object (no hard ASE import)."""
+        cell = np.asarray(atoms.get_cell(), dtype=np.float64)
+        off_diag = cell - np.diag(np.diag(cell))
+        if np.max(np.abs(off_diag)) > 1e-8:
+            raise ValueError("Non-orthogonal triclinic ASE cells are not yet supported")
+        box = np.diag(cell).copy()
+        pbc_raw = atoms.get_pbc()
+        pbc = (bool(pbc_raw[0]), bool(pbc_raw[1]), bool(pbc_raw[2]))
+        pos = np.asarray(atoms.get_positions(), dtype=np.float64)
+        lo = np.zeros(3, dtype=np.float64)
+        if not any(pbc) or np.any(box <= 0.0):
+            lo = pos.min(axis=0) - 25.0
+            box = np.maximum(50.0, (pos.max(axis=0) - pos.min(axis=0)) + 50.0)
+        vels = atoms.get_velocities()
+        # Note: ASE internal velocity unit is sqrt(eV/amu); convert to Angstrom/ps:
+        # 1 sqrt(eV/amu) = sqrt(1 / kMvv2e) = 98.22694788464063 A/ps.
+        vel_aps = np.asarray(vels, dtype=np.float64) * 98.22694788464063 if vels is not None else None
+        return cls(
+            symbols=list(atoms.get_chemical_symbols()),
+            positions=pos,
+            box=box,
+            lo=lo,
+            pbc=pbc,
+            masses=np.asarray(atoms.get_masses(), dtype=np.float64),
+            velocities=vel_aps,
+        )
+
+    def write_extxyz(self, path: str | Path, *, append: bool = False) -> None:
+        """Write system in GPUMD / ASE Extended XYZ format."""
+        mode = "a" if append else "w"
+        pbc_str = " ".join("T" if b else "F" for b in self.pbc)
+        has_vel = self.velocities is not None
+        props = "species:S:1:pos:R:3" + (":vel:R:3" if has_vel else "")
+        with Path(path).open(mode, encoding="utf-8") as fh:
+            fh.write(f"{self.n_atoms}\n")
+            fh.write(
+                f'Lattice="{self.box[0]:.10f} 0.0 0.0 0.0 {self.box[1]:.10f} 0.0 0.0 0.0 {self.box[2]:.10f}" '
+                f'Origin="{self.lo[0]:.10f} {self.lo[1]:.10f} {self.lo[2]:.10f}" '
+                f'pbc="{pbc_str}" Properties={props}\n'
+            )
+            for i in range(self.n_atoms):
+                x, y, z = self.positions[i]
+                if has_vel and self.velocities is not None:
+                    vx, vy, vz = self.velocities[i]
+                    fh.write(
+                        f"{self.symbols[i]} {x:.10f} {y:.10f} {z:.10f} "
+                        f"{vx:.10f} {vy:.10f} {vz:.10f}\n"
+                    )
+                else:
+                    fh.write(f"{self.symbols[i]} {x:.10f} {y:.10f} {z:.10f}\n")
+
+    def write_lammps_data(self, path: str | Path) -> None:
+        """Write system in LAMMPS `atomic` data format."""
+        sp_names, sp_idx = self.species_encoding()
+        masses = self.masses if self.masses is not None else np.ones(self.n_atoms)
+        with Path(path).open("w", encoding="utf-8") as fh:
+            fh.write("Generated by GenerativeMD\n\n")
+            fh.write(f"{self.n_atoms} atoms\n")
+            fh.write(f"{len(sp_names)} atom types\n\n")
+            fh.write(f"{self.lo[0]:.10f} {self.lo[0] + self.box[0]:.10f} xlo xhi\n")
+            fh.write(f"{self.lo[1]:.10f} {self.lo[1] + self.box[1]:.10f} ylo yhi\n")
+            fh.write(f"{self.lo[2]:.10f} {self.lo[2] + self.box[2]:.10f} zlo zhi\n\n")
+            fh.write("Masses\n\n")
+            for s_id, s_name in enumerate(sp_names, 1):
+                first_match = int(np.where(sp_idx == (s_id - 1))[0][0])
+                fh.write(f"{s_id} {masses[first_match]:.6f} # {s_name}\n")
+            fh.write("\nAtoms # atomic\n\n")
+            ids = self.atom_ids if self.atom_ids is not None else np.arange(1, self.n_atoms + 1)
+            for i in range(self.n_atoms):
+                x, y, z = self.positions[i]
+                fh.write(f"{int(ids[i])} {int(sp_idx[i]) + 1} {x:.10f} {y:.10f} {z:.10f}\n")
+            if self.velocities is not None:
+                fh.write("\nVelocities\n\n")
+                for i in range(self.n_atoms):
+                    vx, vy, vz = self.velocities[i]
+                    fh.write(f"{int(ids[i])} {vx:.10f} {vy:.10f} {vz:.10f}\n")
+
+
+def _build_graph_exclusions(
+    atom_begin: int,
+    atom_end: int,
+    nrexcl: int,
+    gen_pairs14: bool,
+    fudge_lj: float,
+    fudge_qq: float,
+    local_bonds: list[tuple[int, int]],
+    excl_set: set[tuple[int, int]],
+    p14_map: dict[tuple[int, int], tuple[float, float]],
+) -> None:
+    if nrexcl <= 0 or atom_end <= atom_begin:
+        return
+    n = atom_end - atom_begin
+    adj: list[list[int]] = [[] for _ in range(n)]
+    for u_abs, v_abs in local_bonds:
+        u = u_abs - atom_begin
+        v = v_abs - atom_begin
+        if 0 <= u < n and 0 <= v < n and u != v:
+            adj[u].append(v)
+            adj[v].append(u)
+    for src in range(n):
+        dist = [-1] * n
+        dist[src] = 0
+        q = deque([src])
+        while q:
+            u = q.popleft()
+            if dist[u] >= nrexcl:
+                continue
+            for v in adj[u]:
+                if dist[v] == -1:
+                    dist[v] = dist[u] + 1
+                    q.append(v)
+                    if src < v:
+                        key = (atom_begin + src, atom_begin + v)
+                        excl_set.add(key)
+                        if gen_pairs14 and dist[v] == 3 and key not in p14_map:
+                            p14_map[key] = (fudge_lj, fudge_qq)
+
+
+def _parse_extxyz_frames(path: Path, max_frames: int | None = None) -> list[System]:
+    frames: list[System] = []
+    attr_re = re.compile(r'([A-Za-z0-9_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s]+))')
+    with path.open("r", encoding="utf-8") as fh:
+        while True:
+            head = fh.readline()
+            if not head:
+                break
+            head_s = head.strip()
+            if not head_s:
+                continue
+            n_atoms = int(head_s)
+            comment = fh.readline()
+            if not comment:
+                raise ValueError(f"Truncated XYZ header in {path}")
+
+            attrs = {
+                m.group(1).lower(): (m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4)))
+                for m in attr_re.finditer(comment)
+            }
+            got_box = False
+            box = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+            lo = np.zeros(3, dtype=np.float64)
+            pbc = (True, True, True)
+
+            if "lattice" in attrs:
+                vals = [float(x) for x in attrs["lattice"].split()]
+                if len(vals) == 9:
+                    mat = np.array(vals, dtype=np.float64).reshape(3, 3)
+                    off = mat - np.diag(np.diag(mat))
+                    if np.max(np.abs(off)) > 1e-8:
+                        raise ValueError("Non-orthogonal triclinic Lattice in XYZ is not yet supported")
+                    box = np.diag(mat).copy()
+                    got_box = True
+            if "origin" in attrs:
+                ov = [float(x) for x in attrs["origin"].split()]
+                if len(ov) >= 3:
+                    lo = np.array(ov[:3], dtype=np.float64)
+            if "pbc" in attrs:
+                pt = attrs["pbc"].split()
+                if len(pt) >= 3:
+                    pbc = tuple(t.upper().startswith(("T", "1")) for t in pt[:3])  # type: ignore[assignment]
+
+            col_species, col_pos, col_vel, col_mass = 0, 1, -1, -1
+            if "properties" in attrs:
+                parts = attrs["properties"].split(":")
+                cur = 0
+                col_species = -1
+                col_pos = -1
+                for i in range(0, len(parts) - 2, 3):
+                    nm = parts[i].lower()
+                    w = int(parts[i + 2])
+                    if nm in ("species", "symbol", "type"):
+                        col_species = cur
+                    elif nm in ("pos", "positions"):
+                        col_pos = cur
+                    elif nm in ("vel", "velocities", "velo"):
+                        col_vel = cur
+                    elif nm in ("mass", "masses"):
+                        col_mass = cur
+                    cur += w
+                if col_species < 0 or col_pos < 0:
+                    col_species, col_pos = 0, 1
+
+            symbols: list[str] = []
+            pos = np.empty((n_atoms, 3), dtype=np.float64)
+            masses = np.empty(n_atoms, dtype=np.float64)
+            vel = np.zeros((n_atoms, 3), dtype=np.float64) if col_vel >= 0 else None
+
+            for i in range(n_atoms):
+                row = fh.readline()
+                if not row:
+                    raise ValueError(f"Unexpected EOF at atom {i} in {path}")
+                toks = row.split()
+                sym = toks[col_species]
+                symbols.append(sym)
+                pos[i, 0] = float(toks[col_pos])
+                pos[i, 1] = float(toks[col_pos + 1])
+                pos[i, 2] = float(toks[col_pos + 2])
+                masses[i] = float(toks[col_mass]) if (0 <= col_mass < len(toks)) else element_mass(sym)
+                if vel is not None and col_vel + 2 < len(toks):
+                    vel[i, 0] = float(toks[col_vel])
+                    vel[i, 1] = float(toks[col_vel + 1])
+                    vel[i, 2] = float(toks[col_vel + 2])
+
+            if not got_box:
+                pbc = (False, False, False)
+                lo = pos.min(axis=0) - 25.0
+                box = np.maximum(50.0, (pos.max(axis=0) - pos.min(axis=0)) + 50.0)
+
+            info: dict[str, Any] = {}
+            if "energy" in attrs:
+                info["energy"] = float(attrs["energy"])
+            if "step" in attrs:
+                info["step"] = int(attrs["step"])
+            if "time_fs" in attrs:
+                info["time_fs"] = float(attrs["time_fs"])
+
+            frames.append(
+                System(
+                    symbols=symbols,
+                    positions=pos,
+                    box=box,
+                    lo=lo,
+                    pbc=pbc,
+                    masses=masses,
+                    velocities=vel,
+                    info=info,
+                )
+            )
+            if max_frames is not None and len(frames) >= max_frames:
+                break
+    if not frames:
+        raise ValueError(f"No frames found in {path}")
+    return frames
+
+
+def read_extxyz(path: str | Path) -> System:
+    return _parse_extxyz_frames(Path(path), max_frames=1)[0]
+
+
+def read_trajectory_extxyz(path: str | Path) -> list[System]:
+    return _parse_extxyz_frames(Path(path), max_frames=None)
+
+
+def read_dcd(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read a binary CHARMM/NAMD `.dcd` trajectory into `(coords_F_N_3, boxes_F_3)`."""
+    data = Path(path).read_bytes()
+    off = 0
+
+    def read_rec() -> bytes:
+        nonlocal off
+        (n1,) = struct.unpack_from("<i", data, off)
+        off += 4
+        payload = data[off : off + n1]
+        off += n1
+        (n2,) = struct.unpack_from("<i", data, off)
+        off += 4
+        if n1 != n2:
+            raise ValueError(f"Corrupt DCD Fortran record markers ({n1} != {n2})")
+        return payload
+
+    hdr = read_rec()
+    if hdr[:4] != b"CORD":
+        raise ValueError(f"Invalid DCD magic {hdr[:4]!r}")
+    icntrl = struct.unpack_from("<20i", hdr, 4)
+    has_cell = icntrl[10] != 0
+    _ = read_rec()  # title block
+    nat_rec = read_rec()
+    (n_atoms,) = struct.unpack_from("<i", nat_rec, 0)
+
+    frames_xyz: list[np.ndarray] = []
+    frames_box: list[np.ndarray] = []
+    while off < len(data):
+        if has_cell:
+            crec = read_rec()
+            c6 = struct.unpack_from("<6d", crec, 0)
+            frames_box.append(np.array([c6[0], c6[2], c6[5]], dtype=np.float64))
+        else:
+            frames_box.append(np.zeros(3, dtype=np.float64))
+        x = np.frombuffer(read_rec(), dtype="<f4").astype(np.float64)
+        y = np.frombuffer(read_rec(), dtype="<f4").astype(np.float64)
+        z = np.frombuffer(read_rec(), dtype="<f4").astype(np.float64)
+        if len(x) != n_atoms:
+            raise ValueError("DCD atom count mismatch in coordinate frame")
+        frames_xyz.append(np.stack([x, y, z], axis=-1))
+
+    return np.stack(frames_xyz, axis=0), np.stack(frames_box, axis=0)
+
+
+def read_poscar(path: str | Path) -> System:
+    lines = [ln.strip() for ln in Path(path).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(lines) < 8:
+        raise ValueError(f"Invalid POSCAR: {path}")
+    scale = float(lines[1])
+    lat = np.array([[float(x) for x in lines[2 + r].split()[:3]] for r in range(3)], dtype=np.float64)
+    if np.max(np.abs(lat - np.diag(np.diag(lat)))) > 1e-8:
+        raise ValueError("Non-orthogonal triclinic POSCAR is not yet supported")
+    if scale < 0.0:
+        vol = abs(float(lat[0, 0] * lat[1, 1] * lat[2, 2]))
+        scale = (-scale / vol) ** (1.0 / 3.0)
+    box = np.diag(lat) * scale
+
+    syms = lines[5].split()
+    if not syms[0][0].isalpha():
+        raise ValueError("VASP4 POSCAR without element names line requires VASP5 species line")
+    counts = [int(x) for x in lines[6].split()]
+    cursor = 7
+    if lines[cursor][0] in ("S", "s"):
+        cursor += 1
+    is_direct = lines[cursor][0] in ("D", "d")
+    cursor += 1
+
+    symbols: list[str] = []
+    for sym, cnt in zip(syms, counts, strict=True):
+        symbols.extend([sym] * cnt)
+    n = len(symbols)
+    raw = np.array([[float(x) for x in lines[cursor + i].split()[:3]] for i in range(n)], dtype=np.float64)
+    pos = raw * box[None, :] if is_direct else raw * scale
+    return System(symbols=symbols, positions=pos, box=box)
+
+
+def read_pdb(path: str | Path) -> System:
+    symbols: list[str] = []
+    coords: list[tuple[float, float, float]] = []
+    box = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+    got_box = False
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.startswith("CRYST1") and len(line) >= 33:
+            a = float(line[6:15])
+            b = float(line[15:24])
+            c = float(line[24:33])
+            if len(line) >= 54:
+                ang = [float(line[33:40]), float(line[40:47]), float(line[47:54])]
+                if any(abs(x - 90.0) > 1e-3 for x in ang):
+                    raise ValueError("Non-orthogonal CRYST1 box in PDB is not yet supported")
+            box = np.array([a, b, c], dtype=np.float64)
+            got_box = True
+        elif line.startswith(("ATOM  ", "HETATM")) and len(line) >= 54:
+            x = float(line[30:38])
+            y = float(line[38:46])
+            z = float(line[46:54])
+            elem = line[76:78].strip() if len(line) >= 78 else ""
+            if not elem:
+                aname = line[12:16].strip()
+                m = re.match(r"^[0-9]*([A-Za-z])([a-z]?)", aname)
+                elem = (m.group(1).upper() + m.group(2)) if m else "C"
+                if elem not in ELEMENT_MASS:
+                    elem = elem[0]
+            symbols.append(elem)
+            coords.append((x, y, z))
+    if not symbols:
+        raise ValueError(f"No ATOM/HETATM records found in PDB: {path}")
+    pos = np.array(coords, dtype=np.float64)
+    pbc = (True, True, True) if got_box else (False, False, False)
+    lo = np.zeros(3, dtype=np.float64)
+    if not got_box:
+        lo = pos.min(axis=0) - 25.0
+        box = np.maximum(50.0, (pos.max(axis=0) - pos.min(axis=0)) + 50.0)
+    return System(symbols=symbols, positions=pos, box=box, lo=lo, pbc=pbc)
+
+
+def read_lammps_data(
+    path: str | Path,
+    *,
+    elements: list[str] | tuple[str, ...] | None = None,
+    lammps_units: str = "metal",
+) -> System:
+    e_scale = KCAL_MOL_TO_EV if lammps_units == "real" else 1.0
+    v_scale = 1000.0 if lammps_units == "real" else 1.0
+
+    raw_lines = Path(path).read_text(encoding="utf-8").splitlines()
+    if not raw_lines:
+        raise ValueError(f"Empty LAMMPS data file: {path}")
+
+    n_atoms = 0
+    n_types = 0
+    lo = np.zeros(3, dtype=np.float64)
+    hi = np.zeros(3, dtype=np.float64)
+    type_mass: dict[int, float] = {}
+    type_label: dict[int, str] = {}
+    pair_coeffs: dict[int, tuple[float, float]] = {}
+    bond_coeffs: dict[int, tuple[float, float]] = {}
+    angle_coeffs: dict[int, tuple[float, float]] = {}
+    dih_coeffs: dict[int, tuple[float, float, float]] = {}
+
+    atoms_raw: list[tuple[int, int, float, float, float, float]] = []
+    vels_raw: list[tuple[int, float, float, float]] = []
+    bonds_raw: list[tuple[int, int, int]] = []
+    angles_raw: list[tuple[int, int, int, int]] = []
+    dihs_raw: list[tuple[int, int, int, int, int]] = []
+
+    section = ""
+    atom_style = "atomic"
+    known_sections = {
+        "Masses", "Atoms", "Velocities", "Bonds", "Angles", "Dihedrals", "Impropers",
+        "Pair Coeffs", "Bond Coeffs", "Angle Coeffs", "Dihedral Coeffs", "Improper Coeffs",
+    }
+
+    for raw in raw_lines[1:]:
+        hash_idx = raw.find("#")
+        comment = raw[hash_idx + 1 :].strip() if hash_idx >= 0 else ""
+        trimmed = (raw[:hash_idx] if hash_idx >= 0 else raw).strip()
+        if not trimmed:
+            continue
+        if trimmed in known_sections:
+            section = trimmed
+            if section == "Atoms" and comment:
+                atom_style = comment.split()[0]
+            continue
+
+        tok = trimmed.split()
+        if not section:
+            if len(tok) == 2 and tok[1] == "atoms":
+                n_atoms = int(tok[0])
+            elif len(tok) == 3 and tok[1] == "atom" and tok[2] == "types":
+                n_types = int(tok[0])
+            elif len(tok) == 4 and tok[2] == "xlo" and tok[3] == "xhi":
+                lo[0], hi[0] = float(tok[0]), float(tok[1])
+            elif len(tok) == 4 and tok[2] == "ylo" and tok[3] == "yhi":
+                lo[1], hi[1] = float(tok[0]), float(tok[1])
+            elif len(tok) == 4 and tok[2] == "zlo" and tok[3] == "zhi":
+                lo[2], hi[2] = float(tok[0]), float(tok[1])
+            elif (
+                len(tok) == 6
+                and tok[3:] == ["xy", "xz", "yz"]
+                and any(abs(float(x)) > 1e-12 for x in tok[:3])
+            ):
+                raise ValueError("Non-orthogonal triclinic LAMMPS boxes are not yet supported")
+        elif section == "Masses":
+            t = int(tok[0])
+            type_mass[t] = float(tok[1])
+            if comment:
+                lbl = comment.split()[0]
+                if 1 <= len(lbl) <= 2 and lbl[0].isalpha():
+                    type_label[t] = lbl
+        elif section == "Pair Coeffs":
+            pair_coeffs[int(tok[0])] = (float(tok[1]) * e_scale, float(tok[2]))
+        elif section == "Bond Coeffs":
+            bond_coeffs[int(tok[0])] = (2.0 * float(tok[1]) * e_scale, float(tok[2]))
+        elif section == "Angle Coeffs":
+            angle_coeffs[int(tok[0])] = (2.0 * float(tok[1]) * e_scale, float(tok[2]) * DEG_TO_RAD)
+        elif section == "Dihedral Coeffs":
+            k_d, a2, a3 = float(tok[1]), float(tok[2]), float(tok[3])
+            if a2 in (1.0, -1.0) and 1.0 <= a3 <= 6.0 and float(int(a3)) == a3:
+                dih_coeffs[int(tok[0])] = (k_d * e_scale, a3, math.pi if a2 < 0.0 else 0.0)
+            else:
+                dih_coeffs[int(tok[0])] = (k_d * e_scale, a2, a3 * DEG_TO_RAD)
+        elif section == "Atoms":
+            if atom_style == "charge":
+                atoms_raw.append((int(tok[0]), int(tok[1]), float(tok[2]), float(tok[3]), float(tok[4]), float(tok[5])))
+            elif atom_style == "full":
+                atoms_raw.append((int(tok[0]), int(tok[2]), float(tok[3]), float(tok[4]), float(tok[5]), float(tok[6])))
+            elif atom_style == "molecular":
+                atoms_raw.append((int(tok[0]), int(tok[2]), 0.0, float(tok[3]), float(tok[4]), float(tok[5])))
+            else:
+                atoms_raw.append((int(tok[0]), int(tok[1]), 0.0, float(tok[2]), float(tok[3]), float(tok[4])))
+        elif section == "Velocities":
+            vels_raw.append((int(tok[0]), float(tok[1]), float(tok[2]), float(tok[3])))
+        elif section == "Bonds":
+            bonds_raw.append((int(tok[1]), int(tok[2]), int(tok[3])))
+        elif section == "Angles":
+            angles_raw.append((int(tok[1]), int(tok[2]), int(tok[3]), int(tok[4])))
+        elif section == "Dihedrals":
+            dihs_raw.append((int(tok[1]), int(tok[2]), int(tok[3]), int(tok[4]), int(tok[5])))
+
+    if len(atoms_raw) != n_atoms or n_atoms <= 0:
+        raise ValueError(f"Atom count mismatch in {path}: header={n_atoms}, parsed={len(atoms_raw)}")
+    if elements is not None and len(elements) != n_types:
+        raise ValueError(f"elements count ({len(elements)}) != atom types ({n_types})")
+
+    type_sym: dict[int, str] = {}
+    for t in range(1, n_types + 1):
+        if elements is not None:
+            sym = elements[t - 1]
+        elif t in type_label:
+            sym = type_label[t]
+        else:
+            sym = symbol_from_mass(type_mass.get(t, 12.011))
+            if sym == "X":
+                sym = f"T{t}"
+        type_sym[t] = sym
+
+    atoms_raw.sort(key=lambda r: r[0])
+    id_to_idx = {r[0]: idx for idx, r in enumerate(atoms_raw)}
+
+    atom_ids = np.array([r[0] for r in atoms_raw], dtype=np.int32)
+    symbols = [type_sym[r[1]] for r in atoms_raw]
+    masses = np.array([type_mass.get(r[1], element_mass(type_sym[r[1]])) for r in atoms_raw], dtype=np.float64)
+    charges = np.array([r[2] for r in atoms_raw], dtype=np.float64)
+    pos = np.array([[r[3], r[4], r[5]] for r in atoms_raw], dtype=np.float64)
+
+    vel = None
+    if len(vels_raw) == n_atoms:
+        vels_raw.sort(key=lambda v: v[0])
+        vel = np.array([[v[1], v[2], v[3]] for v in vels_raw], dtype=np.float64) * v_scale
+
+    topo = None
+    if bonds_raw or angles_raw or dihs_raw or pair_coeffs:
+        b_at = [[id_to_idx[i], id_to_idx[j]] for bt, i, j in bonds_raw if bt in bond_coeffs]
+        b_pr = [list(bond_coeffs[bt]) for bt, _, _ in bonds_raw if bt in bond_coeffs]
+        a_at = [[id_to_idx[i], id_to_idx[j], id_to_idx[k]] for at, i, j, k in angles_raw if at in angle_coeffs]
+        a_pr = [list(angle_coeffs[at]) for at, _, _, _ in angles_raw if at in angle_coeffs]
+        d_at = [[id_to_idx[i], id_to_idx[j], id_to_idx[k], id_to_idx[l]] for dt, i, j, k, l in dihs_raw if dt in dih_coeffs]
+        d_pr = [list(dih_coeffs[dt]) for dt, _, _, _, _ in dihs_raw if dt in dih_coeffs]
+
+        eps = np.array([pair_coeffs.get(r[1], (0.0, 0.0))[0] for r in atoms_raw], dtype=np.float64)
+        sig = np.array([pair_coeffs.get(r[1], (0.0, 0.0))[1] for r in atoms_raw], dtype=np.float64)
+        enable_nb = bool(np.any(eps > 0.0) or (np.any(np.abs(charges) > 0.0) and bool(bonds_raw)))
+        excl_set: set[tuple[int, int]] = set()
+        p14_map: dict[tuple[int, int], tuple[float, float]] = {}
+        if enable_nb and b_at:
+            _build_graph_exclusions(
+                0, n_atoms, 3, False, 0.0, 0.0, [(u, v) for u, v in b_at], excl_set, p14_map
+            )
+        if b_at or a_at or d_at or enable_nb:
+            topo = Topology(
+                bond_atoms=np.array(b_at, dtype=np.int32) if b_at else np.zeros((0, 2), dtype=np.int32),
+                bond_params=np.array(b_pr, dtype=np.float64) if b_pr else np.zeros((0, 2), dtype=np.float64),
+                angle_atoms=np.array(a_at, dtype=np.int32) if a_at else np.zeros((0, 3), dtype=np.int32),
+                angle_params=np.array(a_pr, dtype=np.float64) if a_pr else np.zeros((0, 2), dtype=np.float64),
+                dihedral_atoms=np.array(d_at, dtype=np.int32) if d_at else np.zeros((0, 4), dtype=np.int32),
+                dihedral_params=np.array(d_pr, dtype=np.float64) if d_pr else np.zeros((0, 3), dtype=np.float64),
+                enable_nonbonded=enable_nb,
+                charges=charges,
+                sigma=sig,
+                epsilon=eps,
+                excl_pairs=np.array(sorted(excl_set), dtype=np.int32) if excl_set else np.zeros((0, 2), dtype=np.int32),
+            )
+
+    return System(
+        symbols=symbols,
+        positions=pos,
+        box=hi - lo,
+        lo=lo,
+        masses=masses,
+        velocities=vel,
+        atom_ids=atom_ids,
+        topology=topo,
+    )
+
+
+def read_gromacs(gro_path: str | Path, top_path: str | Path | None = None) -> System:
+    lines = Path(gro_path).read_text(encoding="utf-8").splitlines()
+    if len(lines) < 3:
+        raise ValueError(f"Invalid GROMACS .gro file: {gro_path}")
+    n_atoms = int(lines[1].strip())
+    symbols: list[str] = []
+    pos = np.empty((n_atoms, 3), dtype=np.float64)
+    vel = np.zeros((n_atoms, 3), dtype=np.float64)
+    has_vel = False
+
+    for i in range(n_atoms):
+        ln = lines[2 + i]
+        aname = ln[10:15].strip()
+        m = re.match(r"^([A-Za-z])([a-z]?)", aname)
+        sym = (m.group(1).upper() + m.group(2)) if m else "C"
+        if sym not in ELEMENT_MASS:
+            sym = sym[0]
+        symbols.append(sym)
+        pos[i, 0] = float(ln[20:28]) * 10.0
+        pos[i, 1] = float(ln[28:36]) * 10.0
+        pos[i, 2] = float(ln[36:44]) * 10.0
+        if len(ln) >= 68:
+            vt = ln[44:].split()
+            if len(vt) >= 3:
+                vel[i] = [float(vt[0]) * 10.0, float(vt[1]) * 10.0, float(vt[2]) * 10.0]
+                has_vel = True
+
+    bv = [float(x) for x in lines[2 + n_atoms].split()]
+    if len(bv) >= 9 and any(abs(x) > 1e-8 for x in bv[3:9]):
+        raise ValueError("Triclinic GROMACS boxes are not yet supported")
+    box = np.array([bv[0] * 10.0, bv[1] * 10.0, bv[2] * 10.0], dtype=np.float64)
+    masses = np.array([element_mass(s) for s in symbols], dtype=np.float64)
+
+    if top_path is None:
+        return System(symbols=symbols, positions=pos, box=box, masses=masses, velocities=vel if has_vel else None)
+
+    comb_rule_gmx = 2
+    gen_pairs = True
+    fudge_lj = 0.5
+    fudge_qq = 0.8333333333333334
+    atypes: dict[str, tuple[float, float, float]] = {}
+    moltypes: dict[str, dict[str, Any]] = {}
+    mol_instances: list[tuple[str, int]] = []
+    sec = ""
+    cur_mol: dict[str, Any] | None = None
+
+    for raw in Path(top_path).read_text(encoding="utf-8").splitlines():
+        clean = re.split(r"[;#]", raw, maxsplit=1)[0].strip()
+        if not clean:
+            continue
+        if clean.startswith("[") and clean.endswith("]"):
+            sec = clean[1:-1].strip().lower()
+            continue
+        tok = clean.split()
+        if sec == "defaults" and len(tok) >= 2:
+            comb_rule_gmx = int(tok[1])
+            if len(tok) >= 3:
+                gen_pairs = tok[2].lower() == "yes"
+            if len(tok) >= 5:
+                fudge_lj, fudge_qq = float(tok[3]), float(tok[4])
+        elif sec == "atomtypes" and len(tok) >= 6:
+            eps_kj = float(tok[-1])
+            sig_nm = float(tok[-2])
+            mass_a = float(tok[-5])
+            if comb_rule_gmx == 1:
+                c6, c12 = sig_nm, eps_kj
+                sig_a = ((c12 / c6) ** (1.0 / 6.0)) * 10.0 if (c6 > 0 and c12 > 0) else 0.0
+                eps_ev = (c6 * c6 / (4.0 * c12)) * KJ_MOL_TO_EV if (c6 > 0 and c12 > 0) else 0.0
+            else:
+                sig_a = sig_nm * 10.0
+                eps_ev = eps_kj * KJ_MOL_TO_EV
+            atypes[tok[0]] = (mass_a, sig_a, eps_ev)
+        elif sec == "moleculetype" and len(tok) >= 2:
+            cur_mol = {
+                "nrexcl": int(tok[1]),
+                "atoms": [],
+                "bonds": [],
+                "angles": [],
+                "dihs": [],
+                "pairs": [],
+                "excl": [],
+            }
+            moltypes[tok[0]] = cur_mol
+        elif sec == "atoms" and cur_mol is not None and len(tok) >= 7:
+            m_val = float(tok[7]) if len(tok) >= 8 else -1.0
+            cur_mol["atoms"].append((tok[1], float(tok[6]), m_val))
+        elif sec == "bonds" and cur_mol is not None and len(tok) >= 5:
+            b0_nm, kb_kj = float(tok[3]), float(tok[4])
+            cur_mol["bonds"].append((int(tok[0]) - 1, int(tok[1]) - 1, kb_kj * KJ_MOL_TO_EV / 100.0, b0_nm * 10.0))
+        elif sec == "angles" and cur_mol is not None and len(tok) >= 6:
+            th0_deg, kth_kj = float(tok[4]), float(tok[5])
+            cur_mol["angles"].append((int(tok[0]) - 1, int(tok[1]) - 1, int(tok[2]) - 1, kth_kj * KJ_MOL_TO_EV, th0_deg * DEG_TO_RAD))
+        elif sec == "dihedrals" and cur_mol is not None and len(tok) >= 5:
+            i0, j0, k0, l0, fn = int(tok[0]) - 1, int(tok[1]) - 1, int(tok[2]) - 1, int(tok[3]) - 1, int(tok[4])
+            if fn in (1, 4, 9) and len(tok) >= 8:
+                cur_mol["dihs"].append((i0, j0, k0, l0, float(tok[6]) * KJ_MOL_TO_EV, float(tok[7]), float(tok[5]) * DEG_TO_RAD))
+            elif fn == 3 and len(tok) >= 11:
+                c = [float(tok[5 + m]) for m in range(6)]
+                fs = [
+                    0.0,
+                    -c[1] - 0.75 * c[3] - 0.625 * c[5],
+                    0.5 * c[2] + 0.5 * c[4],
+                    -0.25 * c[3] - 0.3125 * c[5],
+                    0.125 * c[4],
+                    -0.0625 * c[5],
+                ]
+                for mult_n in range(1, 6):
+                    if abs(fs[mult_n]) > 1e-12:
+                        cur_mol["dihs"].append(
+                            (i0, j0, k0, l0, abs(fs[mult_n]) * KJ_MOL_TO_EV, float(mult_n), 0.0 if fs[mult_n] >= 0.0 else math.pi)
+                        )
+        elif sec == "pairs" and cur_mol is not None and len(tok) >= 2:
+            a1, a2 = int(tok[0]) - 1, int(tok[1]) - 1
+            cur_mol["pairs"].append((min(a1, a2), max(a1, a2)))
+        elif sec == "exclusions" and cur_mol is not None and len(tok) >= 2:
+            a1 = int(tok[0]) - 1
+            for t_other in tok[1:]:
+                a2 = int(t_other) - 1
+                if a1 != a2:
+                    cur_mol["excl"].append((min(a1, a2), max(a1, a2)))
+        elif sec == "molecules" and len(tok) >= 2:
+            cnt = int(tok[1])
+            if cnt > 0:
+                mol_instances.append((tok[0], cnt))
+
+    charges = np.zeros(n_atoms, dtype=np.float64)
+    sigma = np.zeros(n_atoms, dtype=np.float64)
+    epsilon = np.zeros(n_atoms, dtype=np.float64)
+    b_at, b_pr, a_at, a_pr, d_at, d_pr = [], [], [], [], [], []
+    excl_set: set[tuple[int, int]] = set()
+    p14_map: dict[tuple[int, int], tuple[float, float]] = {}
+
+    offset = 0
+    for mname, count in mol_instances:
+        mt = moltypes[mname]
+        nat_m = len(mt["atoms"])
+        for _ in range(count):
+            for a_idx, (tp, q_val, m_override) in enumerate(mt["atoms"]):
+                if tp in atypes:
+                    at_m, at_sig, at_eps = atypes[tp]
+                    masses[offset + a_idx] = m_override if m_override > 0 else at_m
+                    sigma[offset + a_idx] = at_sig
+                    epsilon[offset + a_idx] = at_eps
+                elif m_override > 0:
+                    masses[offset + a_idx] = m_override
+                charges[offset + a_idx] = q_val
+                inferred = symbol_from_mass(masses[offset + a_idx])
+                if inferred != "X":
+                    symbols[offset + a_idx] = inferred
+            local_bonds: list[tuple[int, int]] = []
+            for bi, bj, bk, br0 in mt["bonds"]:
+                b_at.append([offset + bi, offset + bj])
+                b_pr.append([bk, br0])
+                local_bonds.append((offset + bi, offset + bj))
+            for ai, aj, ak, akt, ath0 in mt["angles"]:
+                a_at.append([offset + ai, offset + aj, offset + ak])
+                a_pr.append([akt, ath0])
+            for di, dj, dk, dl, dkp, dmult, dph in mt["dihs"]:
+                d_at.append([offset + di, offset + dj, offset + dk, offset + dl])
+                d_pr.append([dkp, dmult, dph])
+            for pi, pj in mt["pairs"]:
+                key = (offset + pi, offset + pj)
+                excl_set.add(key)
+                p14_map[key] = (fudge_lj, fudge_qq)
+            for ei, ej in mt["excl"]:
+                excl_set.add((offset + ei, offset + ej))
+            _build_graph_exclusions(
+                offset,
+                offset + nat_m,
+                mt["nrexcl"],
+                gen_pairs and not mt["pairs"],
+                fudge_lj,
+                fudge_qq,
+                local_bonds,
+                excl_set,
+                p14_map,
+            )
+            offset += nat_m
+
+    if offset != n_atoms:
+        raise ValueError(f"GROMACS [ molecules ] atom count ({offset}) != .gro ({n_atoms})")
+
+    p14_keys = sorted(p14_map.keys())
+    topo = Topology(
+        bond_atoms=np.array(b_at, dtype=np.int32) if b_at else np.zeros((0, 2), dtype=np.int32),
+        bond_params=np.array(b_pr, dtype=np.float64) if b_pr else np.zeros((0, 2), dtype=np.float64),
+        angle_atoms=np.array(a_at, dtype=np.int32) if a_at else np.zeros((0, 3), dtype=np.int32),
+        angle_params=np.array(a_pr, dtype=np.float64) if a_pr else np.zeros((0, 2), dtype=np.float64),
+        dihedral_atoms=np.array(d_at, dtype=np.int32) if d_at else np.zeros((0, 4), dtype=np.int32),
+        dihedral_params=np.array(d_pr, dtype=np.float64) if d_pr else np.zeros((0, 3), dtype=np.float64),
+        enable_nonbonded=True,
+        comb_rule=COMB_RULE_GEOMETRIC if comb_rule_gmx == 3 else COMB_RULE_LORENTZ_BERTHELOT,
+        charges=charges,
+        sigma=sigma,
+        epsilon=epsilon,
+        excl_pairs=np.array(sorted(excl_set), dtype=np.int32) if excl_set else np.zeros((0, 2), dtype=np.int32),
+        pairs14_atoms=np.array(p14_keys, dtype=np.int32) if p14_keys else np.zeros((0, 2), dtype=np.int32),
+        pairs14_scales=np.array([p14_map[k] for k in p14_keys], dtype=np.float64) if p14_keys else np.zeros((0, 2), dtype=np.float64),
+    )
+    return System(
+        symbols=symbols,
+        positions=pos,
+        box=box,
+        masses=masses,
+        velocities=vel if has_vel else None,
+        topology=topo,
+    )
+
+
+def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
+    sections: dict[str, list[str]] = {}
+    cur_flag = ""
+    fixed_w = 0
+    for line in Path(prmtop_path).read_text(encoding="utf-8").splitlines():
+        if line.startswith(("%VERSION", "%COMMENT")):
+            continue
+        if line.startswith("%FLAG"):
+            cur_flag = line[5:].strip()
+            sections.setdefault(cur_flag, [])
+            fixed_w = 0
+            continue
+        if line.startswith("%FORMAT"):
+            m = re.search(r"[aA](\d+)\)", line)
+            fixed_w = int(m.group(1)) if m else 0
+            continue
+        if not cur_flag:
+            continue
+        if fixed_w > 0:
+            for pos_i in range(0, len(line), fixed_w):
+                chunk = line[pos_i : pos_i + fixed_w].strip()
+                if chunk:
+                    sections[cur_flag].append(chunk)
+        else:
+            sections[cur_flag].extend(line.split())
+
+    def get_ints(flag: str) -> list[int]:
+        return [int(x) for x in sections.get(flag, [])]
+
+    def get_dbls(flag: str) -> list[float]:
+        return [float(x.replace("D", "E").replace("d", "e")) for x in sections.get(flag, [])]
+
+    ptrs = get_ints("POINTERS")
+    if len(ptrs) < 16:
+        raise ValueError(f"Invalid POINTERS in AMBER prmtop: {prmtop_path}")
+    natom, ntypes = ptrs[0], ptrs[1]
+
+    masses_raw = get_dbls("MASS")
+    charges_raw = get_dbls("CHARGE")
+    atnums = get_ints("ATOMIC_NUMBER")
+    atidx = get_ints("ATOM_TYPE_INDEX")
+    nbidx = get_ints("NONBONDED_PARM_INDEX")
+    lj_a = get_dbls("LENNARD_JONES_ACOEF")
+    lj_b = get_dbls("LENNARD_JONES_BCOEF")
+
+    type_sig = [0.0] * (ntypes + 1)
+    type_eps = [0.0] * (ntypes + 1)
+    for t in range(1, ntypes + 1):
+        flat = (t - 1) * ntypes + (t - 1)
+        if flat < len(nbidx):
+            pidx = nbidx[flat]
+            if 0 < pidx <= min(len(lj_a), len(lj_b)):
+                a_val, b_val = lj_a[pidx - 1], lj_b[pidx - 1]
+                if a_val > 0.0 and b_val > 0.0:
+                    type_sig[t] = (a_val / b_val) ** (1.0 / 6.0)
+                    type_eps[t] = (b_val * b_val / (4.0 * a_val)) * KCAL_MOL_TO_EV
+
+    masses = np.array(masses_raw[:natom] if len(masses_raw) >= natom else [12.011] * natom, dtype=np.float64)
+    charges = np.array([q / AMBER_CHARGE_SCALE for q in charges_raw[:natom]], dtype=np.float64) if charges_raw else np.zeros(natom)
+    symbols: list[str] = []
+    sigma = np.zeros(natom, dtype=np.float64)
+    epsilon = np.zeros(natom, dtype=np.float64)
+    for i in range(natom):
+        sym = Z_TO_SYMBOL.get(atnums[i], "") if (i < len(atnums) and atnums[i] > 0) else ""
+        if not sym:
+            sym = symbol_from_mass(float(masses[i]))
+        symbols.append("C" if sym == "X" else sym)
+        if i < len(atidx) and 1 <= atidx[i] <= ntypes:
+            sigma[i] = type_sig[atidx[i]]
+            epsilon[i] = type_eps[atidx[i]]
+
+    b_k = get_dbls("BOND_FORCE_CONSTANT")
+    b_r0 = get_dbls("BOND_EQUIL_VALUE")
+    b_at, b_pr = [], []
+    for sec_b in ("BONDS_INC_HYDROGEN", "BONDS_WITHOUT_HYDROGEN"):
+        rec = get_ints(sec_b)
+        for m in range(0, len(rec) - 2, 3):
+            i, j, ic = rec[m] // 3, rec[m + 1] // 3, rec[m + 2] - 1
+            if 0 <= ic < len(b_k):
+                b_at.append([i, j])
+                b_pr.append([2.0 * b_k[ic] * KCAL_MOL_TO_EV, b_r0[ic]])
+
+    a_k = get_dbls("ANGLE_FORCE_CONSTANT")
+    a_th0 = get_dbls("ANGLE_EQUIL_VALUE")
+    a_at, a_pr = [], []
+    for sec_a in ("ANGLES_INC_HYDROGEN", "ANGLES_WITHOUT_HYDROGEN"):
+        rec = get_ints(sec_a)
+        for m in range(0, len(rec) - 3, 4):
+            i, j, k, ic = rec[m] // 3, rec[m + 1] // 3, rec[m + 2] // 3, rec[m + 3] - 1
+            if 0 <= ic < len(a_k):
+                a_at.append([i, j, k])
+                a_pr.append([2.0 * a_k[ic] * KCAL_MOL_TO_EV, a_th0[ic]])
+
+    d_k = get_dbls("DIHEDRAL_FORCE_CONSTANT")
+    d_per = get_dbls("DIHEDRAL_PERIODICITY")
+    d_ph = get_dbls("DIHEDRAL_PHASE")
+    scee_vec = get_dbls("SCEE_SCALE_FACTOR")
+    scnb_vec = get_dbls("SCNB_SCALE_FACTOR")
+    d_at, d_pr = [], []
+    excl_set: set[tuple[int, int]] = set()
+    p14_map: dict[tuple[int, int], tuple[float, float]] = {}
+
+    for sec_d in ("DIHEDRALS_INC_HYDROGEN", "DIHEDRALS_WITHOUT_HYDROGEN"):
+        rec = get_ints(sec_d)
+        for m in range(0, len(rec) - 4, 5):
+            i, j, k_raw, l_raw, ic = rec[m] // 3, rec[m + 1] // 3, rec[m + 2], rec[m + 3], rec[m + 4] - 1
+            k, l = abs(k_raw) // 3, abs(l_raw) // 3
+            if 0 <= ic < len(d_k):
+                d_at.append([i, j, k, l])
+                d_pr.append([d_k[ic] * KCAL_MOL_TO_EV, abs(d_per[ic]), d_ph[ic]])
+                if k_raw >= 0 and l_raw >= 0 and i != l:
+                    scee = scee_vec[ic] if (ic < len(scee_vec) and scee_vec[ic] != 0.0) else 1.2
+                    scnb = scnb_vec[ic] if (ic < len(scnb_vec) and scnb_vec[ic] != 0.0) else 2.0
+                    key = (min(i, l), max(i, l))
+                    excl_set.add(key)
+                    p14_map[key] = (1.0 / scnb, 1.0 / scee)
+
+    n_excl = get_ints("NUMBER_EXCLUDED_ATOMS")
+    excl_list = get_ints("EXCLUDED_ATOMS_LIST")
+    ptr = 0
+    for i in range(min(natom, len(n_excl))):
+        for _ in range(n_excl[i]):
+            if ptr < len(excl_list):
+                j1 = excl_list[ptr]
+                ptr += 1
+                if j1 > 0 and (j1 - 1) != i:
+                    excl_set.add((min(i, j1 - 1), max(i, j1 - 1)))
+
+    crd_lines = Path(inpcrd_path).read_text(encoding="utf-8").splitlines()
+    if len(crd_lines) < 3:
+        raise ValueError(f"Invalid AMBER inpcrd file: {inpcrd_path}")
+    crd_natom = int(crd_lines[1].split()[0])
+    if crd_natom != natom:
+        raise ValueError(f"AMBER inpcrd atom count ({crd_natom}) != prmtop ({natom})")
+    vals: list[float] = []
+    for ln in crd_lines[2:]:
+        vals.extend(float(x) for x in ln.split())
+    pos = np.array(vals[: 3 * natom], dtype=np.float64).reshape(natom, 3)
+    rem = len(vals) - 3 * natom
+    vel = None
+    if rem >= 3 * natom:
+        vel = np.array(vals[3 * natom : 6 * natom], dtype=np.float64).reshape(natom, 3) * 20.455
+        rem -= 3 * natom
+    if rem >= 3:
+        boff = len(vals) - rem
+        box = np.array(vals[boff : boff + 3], dtype=np.float64)
+        if rem >= 6 and any(abs(vals[boff + 3 + a] - 90.0) > 1e-3 for a in range(3)):
+            raise ValueError("Non-orthogonal AMBER box angles != 90 deg are not yet supported")
+        lo = np.zeros(3, dtype=np.float64)
+        pbc = (True, True, True)
+    else:
+        pbc = (False, False, False)
+        lo = pos.min(axis=0) - 25.0
+        box = np.maximum(50.0, (pos.max(axis=0) - pos.min(axis=0)) + 50.0)
+
+    p14_keys = sorted(p14_map.keys())
+    topo = Topology(
+        bond_atoms=np.array(b_at, dtype=np.int32) if b_at else np.zeros((0, 2), dtype=np.int32),
+        bond_params=np.array(b_pr, dtype=np.float64) if b_pr else np.zeros((0, 2), dtype=np.float64),
+        angle_atoms=np.array(a_at, dtype=np.int32) if a_at else np.zeros((0, 3), dtype=np.int32),
+        angle_params=np.array(a_pr, dtype=np.float64) if a_pr else np.zeros((0, 2), dtype=np.float64),
+        dihedral_atoms=np.array(d_at, dtype=np.int32) if d_at else np.zeros((0, 4), dtype=np.int32),
+        dihedral_params=np.array(d_pr, dtype=np.float64) if d_pr else np.zeros((0, 3), dtype=np.float64),
+        enable_nonbonded=True,
+        comb_rule=COMB_RULE_LORENTZ_BERTHELOT,
+        charges=charges,
+        sigma=sigma,
+        epsilon=epsilon,
+        excl_pairs=np.array(sorted(excl_set), dtype=np.int32) if excl_set else np.zeros((0, 2), dtype=np.int32),
+        pairs14_atoms=np.array(p14_keys, dtype=np.int32) if p14_keys else np.zeros((0, 2), dtype=np.int32),
+        pairs14_scales=np.array([p14_map[k] for k in p14_keys], dtype=np.float64) if p14_keys else np.zeros((0, 2), dtype=np.float64),
+    )
+    return System(
+        symbols=symbols,
+        positions=pos,
+        box=box,
+        lo=lo,
+        pbc=pbc,
+        masses=masses,
+        velocities=vel,
+        topology=topo,
+    )
+
+
+def load(
+    path: str | Path,
+    *,
+    topology: str | Path | None = None,
+    elements: list[str] | tuple[str, ...] | None = None,
+    format: str | None = None,
+    lammps_units: str = "metal",
+) -> System:
+    """Auto-detecting structure & topology loader across XYZ, POSCAR, PDB, LAMMPS, GROMACS, and AMBER."""
+    p = Path(path)
+    fmt = (format or "").lower()
+    low = p.name.lower()
+    if not fmt:
+        if low.endswith((".xyz", ".extxyz")):
+            fmt = "extxyz"
+        elif low.endswith(".gro"):
+            fmt = "gromacs"
+        elif low.endswith((".prmtop", ".parm7")):
+            fmt = "amber_prmtop"
+        elif low.endswith((".inpcrd", ".rst7", ".crd")):
+            fmt = "amber_crd"
+        elif low in ("poscar", "contcar") or low.endswith((".vasp", ".poscar")):
+            fmt = "poscar"
+        elif low.endswith(".pdb"):
+            fmt = "pdb"
+        else:
+            fmt = "lammps_data"
+
+    if fmt in ("extxyz", "xyz"):
+        return read_extxyz(p)
+    if fmt in ("poscar", "vasp"):
+        return read_poscar(p)
+    if fmt == "pdb":
+        return read_pdb(p)
+    if fmt in ("gromacs", "gro"):
+        return read_gromacs(p, topology)
+    if fmt == "amber_prmtop":
+        if topology is None:
+            raise ValueError("Loading AMBER prmtop requires `topology=<inpcrd_path>` (or pass inpcrd as path and prmtop as topology)")
+        return read_amber(p, topology)
+    if fmt in ("amber_crd", "amber"):
+        if topology is None:
+            raise ValueError("Loading AMBER inpcrd requires `topology=<prmtop_path>`")
+        return read_amber(topology, p)
+    return read_lammps_data(p, elements=elements, lammps_units=lammps_units)
+
+
+read = load

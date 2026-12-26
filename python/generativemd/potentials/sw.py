@@ -102,8 +102,8 @@ def parse_lammps_sw(path: str | Path) -> SWParams:
                 cos_theta0=float(toks[8]),
                 A=float(toks[9]),
                 B=float(toks[10]),
-                p=int(round(float(toks[11]))),
-                q=int(round(float(toks[12]))),
+                p=round(float(toks[11])),
+                q=round(float(toks[12])),
                 tol=float(toks[13]),
             )
     raise ValueError(f"No valid Stillinger-Weber entry found in {path}")

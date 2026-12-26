@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import numpy as np
 from generativeqc_compiler.tensor import execute
-
 from gqc_potentials.ani import load_and_trace_ani
 from gqc_potentials.esen import load_and_trace_esen
 from gqc_potentials.grace import load_and_trace_grace
@@ -64,7 +63,7 @@ def _eval_traced(traced, pos: np.ndarray, types: np.ndarray, rcut: float, need_s
 
 def _check_fd(label: str, loader, source: str, pos: np.ndarray, types: np.ndarray, species: tuple[str, ...], need_src: bool):
     # Pre-count edges to match trace extents
-    tr0, sp0 = loader(source, species=species, edge_dtype="float64")
+    _tr0, sp0 = loader(source, species=species, edge_dtype="float64")
     n_e = len(_build_edges(pos, types, sp0.rcut)[1])
     traced, spec = loader(
         source, species=species, edge_dtype="float64", trace_n_atoms=len(pos), trace_n_edges=n_e
@@ -108,6 +107,10 @@ def main() -> None:
     _check_fd("GRACE-2L", load_and_trace_grace, "grace-2l", pos, types, sp, need_src=True)
     _check_fd("eSEN (l=0,1,2)", load_and_trace_esen, "esen", pos, types, sp, need_src=True)
     print("\nALL 5 NEW MLIP FRONTENDS (ANI, NequIP, PaiNN, GRACE-2L, eSEN) PASSED!")
+
+
+def test_mlip_zoo_frontends() -> None:
+    main()
 
 
 if __name__ == "__main__":

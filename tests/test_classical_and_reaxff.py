@@ -5,11 +5,8 @@ for all classical & reactive force fields in gqc-potentials (LJ, SW, EAM, Tersof
 from __future__ import annotations
 
 import math
-import sys
-from pathlib import Path
 
 import numpy as np
-
 from generativeqc_compiler.tensor import execute
 from gqc_potentials.eam import load_and_trace_eam
 from gqc_potentials.lj import load_and_trace_lj
@@ -231,6 +228,10 @@ def main() -> None:
     _check_fd_forces("ReaxFF (C/H/O)", tr_rx, pos_cho, types_cho, sp_rx.rcut, need_src=True)
 
     print("\nALL 6 CLASSICAL & REACTIVE FORCE FIELD TESTS PASSED!")
+
+
+def test_classical_and_reactive_force_fields() -> None:
+    main()
 
 
 if __name__ == "__main__":

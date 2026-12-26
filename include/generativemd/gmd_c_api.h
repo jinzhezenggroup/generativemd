@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: MIT
+// Public C ABI for GenerativeMD's zero-dependency GPU-resident MD core (libgmd_core.so).
+//
+// Consumed identically by:
+//   1. The standalone HPC executable `gmd` (`srun gmd run sim.toml` / `gmd --model ...`)
+//   2. The Python-First `generativemd.Simulation` API via ctypes (zero per-step Python loop)
+
+#ifndef GENERATIVEMD_GMD_C_API_H
+#define GENERATIVEMD_GMD_C_API_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define GMD_C_API_VERSION 1u
+
+enum {
+  GMD_COMB_RULE_LORENTZ_BERTHELOT = 0,  // AMBER & GROMACS comb-rule 2
+  GMD_COMB_RULE_GEOMETRIC = 1           // OPLS-AA & GROMACS comb-rule 3
+};
+
+enum {
+  GMD_COUL_DSF = 0,  // Wolf / Fennell damped-shifted-force Coulomb
+  GMD_COUL_PME = 1   // Smooth Particle-Mesh Ewald (cuFFT B-spline on GPU, exact Ewald on CPU)
+};
+
+enum {
+  GMD_VSITE_COLINEAR = 1,  // 2-body colinear along (p0 - p1) at distance w1 (e.g. halogen sigma-hole)
+  GMD_VSITE_BISECTOR = 2,  // 3-body unit bisector of (p0-p1, p0-p2) at distance w1 (DMFF vsite)
+  GMD_VSITE_LINEAR3 = 3    // 3-body linear combination r0 + w1*(r1-r0) + w2*(r2-r0) (TIP4P/OPC M-site)
+};
+
+enum {
+  GMD_NEMD_SYMMETRIC_PERIODIC = 0,  // Hot slab at 0.25*L, Cold slab at 0.75*L (2 symmetric paths)
+  GMD_NEMD_FIXED_ENDS = 1           // Fixed walls at ends + Hot/Cold baths (1 unidirectional path)
+};
+
+enum {
+  GMD_CV_DISTANCE = 0,      // Minimum-image pair distance r_ij [Angstrom]
+  GMD_CV_ANGLE = 1,         // Bond angle theta_ijk [radian]
+  GMD_CV_DIHEDRAL = 2,      // Periodic torsion angle phi_ijkl [radian]
+  GMD_CV_COORDINATION = 3,  // Smooth rational coordination number S_AB
+  GMD_CV_COM_DISTANCE = 4,  // Mass-weighted center-of-mass distance |R_A - R_B| [Angstrom]
+  GMD_CV_GYRATION = 5,      // Mass-weighted radius of gyration R_g [Angstrom]
+  GMD_CV_RMSD = 6           // Optimal Kabsch-aligned minimum RMSD to reference [Angstrom]
+};
+
+enum {
+  GMD_BIAS_NONE = 0,
+  GMD_BIAS_HARMONIC = 1,  // Static / moving harmonic restraint (Umbrella & SMD)
+  GMD_BIAS_WALLS = 2,     // Lower + upper half-harmonic confining walls
+  GMD_BIAS_METAD = 3,     // Standard & Well-Tempered Metadynamics (1D..ND)
+  GMD_BIAS_OPES = 4,      // On-the-fly Probability Enhanced Sampling (Invernizzi-Parrinello)
+  GMD_BIAS_ABF = 5,       // Adaptive Biasing Force (Darve-Pohorille with Jacobian correction)
+  GMD_BIAS_GAMD = 6       // CV-free Gaussian Accelerated MD potential-energy boost
+};
+
+enum {
+  GMD_PIMD_THERMOSTATTED = 0,  // Equilibrium PIMD with PILE-L / PILE-G mode thermostat
+  GMD_PIMD_RPMD = 1,           // Microcanonical Ring-Polymer MD (Craig & Manolopoulos 2004)
+  GMD_PIMD_TRPMD = 2,          // Thermostatted RPMD (Rossi, Ceriotti & Manolopoulos 2014)
+  GMD_PIMD_CMD = 3             // Partially Adiabatic Centroid MD (Hone, Rossky & Voth 2006)
+};
+
+typedef struct gmd_system_desc_t {
+  int32_t n_atoms;
+  int32_t n_species;
+  const char* const* species_names;  // [n_species], e.g. {"O", "H"}
+  const int32_t* atom_species;       // [n_atoms] in [0..n_species-1]
+  const double* masses;              // [n_atoms] in amu (g/mol)
+  const double* positions;           // [3 * n_atoms] in Angstrom
+  const double* velocities;          // nullable; [3 * n_atoms] in Angstrom/ps
+  const int32_t* atom_ids;           // nullable; [n_atoms] 1-based tags
+  double lo[3];                      // box origin in Angstrom
+  double box[3];                     // orthogonal box lengths (Lx, Ly, Lz) in Angstrom
+  int32_t pbc[3];                    // {1, 1, 1} for 3D periodic
+} gmd_system_desc_t;
+
+typedef struct gmd_model_bundle_t {
+  const char* so_path;
+  const char* weights_path;  // nullable (auto-discovers <stem>.weights.bin next to .so)
+} gmd_model_bundle_t;
+
+// Optional classical molecular topology & nonbonded terms (AMBER / GROMACS / hybrid MM+MLIP).
+typedef struct gmd_topology_desc_t {
+  // Harmonic bonds: E = 0.5 * k * (r - r0)^2
+  int32_t n_bonds;
+  const int32_t* bond_atoms;  // [2 * n_bonds]: (i, j) 0-based
+  const double* bond_params;  // [2 * n_bonds]: (k_ev_ang2, r0_ang)
+
+  // Harmonic angles: E = 0.5 * k * (theta - theta0)^2 (j is central vertex)
+  int32_t n_angles;
+  const int32_t* angle_atoms;  // [3 * n_angles]: (i, j, k) 0-based
+  const double* angle_params;  // [2 * n_angles]: (k_ev_rad2, theta0_rad)
+
+  // Periodic proper/improper dihedrals: E = k * (1 + cos(n * phi - phase))
+  int32_t n_dihedrals;
+  const int32_t* dihedral_atoms;  // [4 * n_dihedrals]: (i, j, k, l) 0-based
+  const double* dihedral_params;  // [3 * n_dihedrals]: (k_ev, n_periodicity, phase_rad)
+
+  // Optional nonbonded LJ 12-6 + DSF Coulomb
+  int32_t enable_nonbonded;
+  double nb_rcut_ang;     // e.g. 9.0 - 12.0 Angstrom
+  double coul_alpha;      // DSF damping alpha in 1/Angstrom (e.g. 0.20)
+  int32_t comb_rule;      // GMD_COMB_RULE_*
+  const double* charges;  // [n_atoms] in elementary charge e
+  const double* sigma;    // [n_atoms] in Angstrom
+  const double* epsilon;  // [n_atoms] in eV
+
+  // Excluded pairs (1-2, 1-3, and 1-4 pairs skipped from bulk CSR nonbonded loop)
+  int32_t n_exclusions;
+  const int32_t* excl_pairs;  // [2 * n_exclusions]: (i, j) 0-based
+
+  // Explicit 1-4 scaled pairs evaluated via minimum image
+  int32_t n_pairs14;
+  const int32_t* pairs14_atoms;  // [2 * n_pairs14]: (i, j) 0-based
+  const double* pairs14_scales;  // [2 * n_pairs14]: (scale_lj, scale_qq)
+
+  // Long-range electrostatics & dispersion tail options (0/default = DSF, no LRC)
+  int32_t coul_method;       // GMD_COUL_DSF (0) or GMD_COUL_PME (1)
+  double pme_grid_spacing;   // PME FFT mesh spacing in Angstrom (<=0 defaults to 1.0 A)
+  int32_t disp_lrc;          // 1 = analytical isotropic long-range LJ dispersion tail correction
+
+  // Optional NBFix pair-specific LJ override table (0 = standard combination rules)
+  int32_t n_lj_types;
+  const int32_t* atom_lj_types;    // [n_atoms] in [0..n_lj_types-1]
+  const double* lj_sigma_table;    // [n_lj_types * n_lj_types] in Angstrom
+  const double* lj_epsilon_table;  // [n_lj_types * n_lj_types] in eV
+
+  // Optional massless virtual sites (placed before force eval, projected back via Jacobian)
+  int32_t n_vsites;
+  const int32_t* vsite_types;   // [n_vsites]: GMD_VSITE_*
+  const int32_t* vsite_atoms;   // [4 * n_vsites]: (v, p0, p1, p2) 0-based
+  const double* vsite_params;   // [2 * n_vsites]: (w1, w2)
+} gmd_topology_desc_t;
+
+typedef struct gmd_potential_desc_t {
+  int32_t n_models;
+  const gmd_model_bundle_t* models;     // [n_models] (may be 0 when topology provides forces)
+  const gmd_topology_desc_t* topology;  // nullable
+  double skin_ang;                      // neighbor-list skin in Angstrom (default 1.0)
+} gmd_potential_desc_t;
+
+typedef struct gmd_stage_desc_t {
+  const char* name;      // stage label (e.g. "equil_nvt")
+  const char* ensemble;  // "minimize" | "nve" | "nvt_csvr" | "nvt_langevin" | "npt_crescale"
+  int64_t steps;
+  int64_t warmup;
+  double dt_fs;
+  double temp_k;
+  double tau_fs;
+  double init_temp_k;              // <0: keep velocities; ==0: zero velocities; >0: Maxwell-Boltzmann
+  double press_bar;                // target isotropic pressure in bar (for npt_crescale)
+  double tau_p_fs;                 // barostat relaxation time in fs (default 1000.0)
+  double compressibility_bar_inv;  // isothermal compressibility in 1/bar (default 4.5e-5)
+  double fmax_ev_ang;              // convergence threshold max|F_i| for "minimize" (default 0.05)
+  double max_step_ang;             // max per-step atom displacement in minimize (default 0.1)
+  uint64_t seed;
+  int64_t thermo_every;
+  int64_t check_every;
+  int32_t compute_virial;
+  const char* traj_path;           // nullable; supports .extxyz / .xyz and binary .dcd
+  int64_t traj_every;
+  int32_t traj_append;
+  const char* dump_forces_path;    // nullable; writes step-end forces "id fx fy fz"
+  int32_t verbose;
+} gmd_stage_desc_t;
+
+typedef struct gmd_stage_result_t {
+  int64_t steps_completed;
+  int64_t rebuilds;
+  double wall_seconds;
+  double ms_per_step;
+  double ns_per_day;
+  double final_pe_ev;
+  double final_ke_ev;
+  double final_temp_k;
+  double final_press_bar;
+  double final_fmax_ev_ang;
+  double final_volume_ang3;
+  double nve_drift_mev_per_atom;
+  double virial6_ev[6];
+  int32_t converged;  // 1 if minimize hit fmax_ev_ang
+} gmd_stage_result_t;
+
+typedef struct gmd_exec_options_t {
+  const char* backend;  // nullable/"auto" (CUDA if available else CPU), "cuda", or "cpu"
+  int32_t num_threads;  // OpenMP thread count for CPU backend (<=0 uses omp_get_max_threads())
+  int32_t device_id;    // CUDA device ordinal for single-GPU backend (default 0)
+} gmd_exec_options_t;
+
+typedef struct gmd_engine_t* gmd_engine_handle_t;
+typedef struct gmd_dd_engine_t* gmd_dd_engine_handle_t;
+
+uint32_t gmd_api_version(void);
+
+int32_t gmd_engine_create(const gmd_system_desc_t* sys,
+                          const gmd_potential_desc_t* pot,
+                          gmd_engine_handle_t* out_handle);
+
+int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
+                             const gmd_potential_desc_t* pot,
+                             const gmd_exec_options_t* opts,
+                             gmd_engine_handle_t* out_handle);
+
+const char* gmd_engine_backend(gmd_engine_handle_t handle);
+int32_t gmd_engine_num_threads(gmd_engine_handle_t handle);
+
+void gmd_engine_destroy(gmd_engine_handle_t handle);
+
+int32_t gmd_engine_eval(gmd_engine_handle_t handle,
+                        double* out_pe_ev,
+                        double* out_forces_ev_ang,  // nullable; [3 * n_atoms]
+                        double* out_virial6_ev);    // nullable; [6]
+
+int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
+                             const gmd_stage_desc_t* stage,
+                             gmd_stage_result_t* out_result);
+
+int32_t gmd_engine_n_atoms(gmd_engine_handle_t handle);
+int32_t gmd_engine_get_positions(gmd_engine_handle_t handle, double* out_xyz);
+int32_t gmd_engine_set_positions(gmd_engine_handle_t handle, const double* xyz);
+int32_t gmd_engine_get_velocities(gmd_engine_handle_t handle, double* out_vel);
+int32_t gmd_engine_set_velocities(gmd_engine_handle_t handle, const double* vel);
+int32_t gmd_engine_get_forces(gmd_engine_handle_t handle, double* out_forces);
+int32_t gmd_engine_get_box(gmd_engine_handle_t handle, double out_lo[3], double out_box[3]);
+int32_t gmd_engine_set_box(gmd_engine_handle_t handle, const double lo[3], const double box[3]);
+
+const char* gmd_engine_last_error(gmd_engine_handle_t handle);
+
+// ============================================================================
+// GPU-Native Dual-Bath Thermal Transport (NEMD) & Collective-Variable Sampling
+// ============================================================================
+typedef struct gmd_nemd_desc_t {
+  int32_t axis;              // Transport axis: 0=x, 1=y, 2=z
+  int32_t geometry;          // GMD_NEMD_SYMMETRIC_PERIODIC or GMD_NEMD_FIXED_ENDS
+  int32_t dynamic_slabs;     // 0=static group assignment (solids), 1=spatial coordinate (fluids)
+  int32_t n_bins;            // Number of spatial temperature profile slabs (e.g. 20)
+  double bath_width_frac;    // Fractional width of hot and cold thermostat slabs (e.g. 0.10)
+  double fix_width_frac;     // Fractional width of each fixed end wall when geometry == FIXED_ENDS
+  double temp_hot_k;         // Hot thermostat target temperature [K]
+  double temp_cold_k;        // Cold thermostat target temperature [K]
+  double tau_fs;             // Langevin thermostat coupling time [fs]
+  double dt_fs;              // MD timestep [fs]
+  int64_t warmup_steps;      // Steps to establish steady-state gradient prior to averaging
+  int64_t production_steps;  // Production averaging steps
+  int64_t sample_every;      // Binning & cumulative heat-work recording stride
+  int64_t check_every;       // Neighbor-list skin check stride
+  uint64_t seed;
+  int32_t verbose;
+} gmd_nemd_desc_t;
+
+typedef struct gmd_nemd_result_t {
+  int64_t n_samples_recorded;
+  int64_t rebuilds;
+  double wall_seconds;
+  double ns_per_day;
+  double heat_rate_ev_ps;         // Steady-state dQ/dt [eV/ps]
+  double energy_imbalance_ratio;  // |dE_hot/dt + dE_cold/dt| / (dQ/dt)
+  double heat_flux_w_m2;          // Cross-sectional heat flux J_q [W/m^2]
+  double grad_temp_k_ang;         // Linear interior |dT/dz| [K/Angstrom]
+  double kappa_w_mk;              // Thermal conductivity kappa [W/(m*K)]
+} gmd_nemd_result_t;
+
+typedef struct gmd_cv_stage_desc_t {
+  int32_t cv_kind;     // GMD_CV_DISTANCE | GMD_CV_ANGLE | GMD_CV_DIHEDRAL
+  int32_t atoms[4];    // 0-based atom indices (2, 3, or 4 atoms)
+  double k_spring;     // Harmonic constant [eV/A^2 or eV/rad^2] for U = 0.5 * k * (xi - xi0)^2
+  double target_start; // Initial target xi0(0) [A or rad]
+  double target_end;   // Final target xi0(steps) [A or rad] (== start for Umbrella, != for SMD)
+  const char* ensemble;
+  int64_t warmup_steps;
+  int64_t production_steps;
+  int64_t sample_every;
+  int64_t check_every;
+  double dt_fs;
+  double temp_k;
+  double tau_fs;
+  uint64_t seed;
+  int32_t verbose;
+} gmd_cv_stage_desc_t;
+
+typedef struct gmd_cv_stage_result_t {
+  int64_t n_samples_recorded;
+  int64_t rebuilds;
+  double wall_seconds;
+  double ns_per_day;
+  double mean_cv;
+  double total_work_ev;
+} gmd_cv_stage_result_t;
+
+int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
+                            const gmd_nemd_desc_t* desc,
+                            double* out_bin_centers_ang,  // [n_bins]
+                            double* out_bin_temp_k,       // [n_bins]
+                            double* out_bin_counts,       // [n_bins]
+                            double* out_flux_times_ps,    // nullable; [max_samples]
+                            double* out_e_hot_ev,         // nullable; [max_samples]
+                            double* out_e_cold_ev,        // nullable; [max_samples]
+                            int64_t max_samples,
+                            gmd_nemd_result_t* out_result);
+
+int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
+                                const gmd_cv_stage_desc_t* desc,
+                                double* out_cv_values,      // [max_samples]
+                                double* out_target_values,  // nullable; [max_samples]
+                                double* out_work_ev,        // nullable; [max_samples]
+                                int64_t max_samples,
+                                gmd_cv_stage_result_t* out_result);
+
+// ============================================================================
+// Multi-GPU Spatial Domain Decomposition Engine (`gmd_dd_engine_*`)
+// ============================================================================
+int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
+                             const gmd_potential_desc_t* pot,
+                             int32_t n_domains,
+                             const int32_t* device_ids,  // nullable; [n_domains] CUDA device IDs
+                             gmd_dd_engine_handle_t* out_handle);
+
+void gmd_dd_engine_destroy(gmd_dd_engine_handle_t handle);
+
+int32_t gmd_dd_engine_eval(gmd_dd_engine_handle_t handle,
+                           double* out_pe_ev,
+                           double* out_forces_ev_ang,
+                           double* out_virial6_ev);
+
+int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
+                                const gmd_stage_desc_t* stage,
+                                gmd_stage_result_t* out_result);
+
+int32_t gmd_dd_engine_get_positions(gmd_dd_engine_handle_t handle, double* out_xyz);
+int32_t gmd_dd_engine_set_positions(gmd_dd_engine_handle_t handle, const double* xyz);
+int32_t gmd_dd_engine_get_velocities(gmd_dd_engine_handle_t handle, double* out_vel);
+int32_t gmd_dd_engine_set_velocities(gmd_dd_engine_handle_t handle, const double* vel);
+int32_t gmd_dd_engine_get_forces(gmd_dd_engine_handle_t handle, double* out_forces);
+const char* gmd_dd_engine_last_error(gmd_dd_engine_handle_t handle);
+
+// ============================================================================
+// Universal Collective-Variable DAG & Enhanced Sampling Engine (`gmd_engine_run_enhanced`)
+// ============================================================================
+typedef struct gmd_cv_prim_desc_t {
+  int32_t kind;              // GMD_CV_*
+  int32_t n_group_a;
+  const int32_t* group_a;    // [n_group_a] 0-based atom indices (holds 2/3/4 atoms for dist/ang/dih)
+  int32_t n_group_b;
+  const int32_t* group_b;    // [n_group_b] 0-based atom indices (for COORDINATION / COM_DISTANCE)
+  double r0_ang;             // Switching cutoff r0 [Angstrom] for COORDINATION
+  int32_t nn_power;          // Numerator exponent n (default 6) for COORDINATION
+  int32_t mm_power;          // Denominator exponent m (default 12) for COORDINATION
+  const double* ref_positions;  // [3 * n_group_a] reference xyz [Angstrom] for GMD_CV_RMSD
+} gmd_cv_prim_desc_t;
+
+typedef struct gmd_macro_cv_desc_t {
+  int32_t n_terms;
+  const int32_t* prim_indices;  // [n_terms] indices into primitives array
+  const double* weights;        // [n_terms] linear combination weights
+  double offset;                // Constant shift c0
+  int32_t is_periodic;          // 1 if periodic (e.g. single torsion [-pi, pi])
+  double period;                // Period length (e.g. 2*pi)
+} gmd_macro_cv_desc_t;
+
+typedef struct gmd_bias_spec_t {
+  int32_t kind;              // GMD_BIAS_*
+  int32_t n_cvs;             // Number of macro-CVs coupled to this bias (0 for GaMD)
+  const int32_t* cv_indices; // [n_cvs] indices into macro_cvs
+
+  // Harmonic / SMD / Walls parameters ([n_cvs] each when applicable)
+  const double* k_spring;
+  const double* target_start;
+  const double* target_end;
+  const double* lower_wall;
+  const double* upper_wall;
+
+  // Metadynamics / WT-MetaD / OPES parameters
+  const double* sigma;       // [n_cvs] Gaussian kernel widths
+  double height_ev;          // Initial hill height w0 [eV] (MetaD)
+  double bias_factor;        // Well-tempered gamma = (T + dT)/T (<=1 means standard non-WT MetaD)
+  double barrier_ev;         // OPES barrier parameter Delta E [eV]
+  int64_t pace_steps;        // Kernel deposition stride in MD steps
+
+  // ABF 1D histogram grid parameters
+  double grid_min;
+  double grid_max;
+  int32_t grid_bins;
+  int32_t full_samples;      // Smooth ramp threshold N_full (default 100)
+
+  // GaMD parameters
+  double sigma0_ev;          // Upper bound on boost std-dev (default 6 * k_B * T)
+  int64_t search_steps;      // Initial statistics collection steps before activating GaMD boost
+} gmd_bias_spec_t;
+
+typedef struct gmd_enhanced_desc_t {
+  int32_t n_primitives;
+  const gmd_cv_prim_desc_t* primitives;
+  int32_t n_macro_cvs;
+  const gmd_macro_cv_desc_t* macro_cvs;
+  int32_t n_biases;
+  const gmd_bias_spec_t* biases;
+
+  const char* ensemble;      // "nvt_langevin" | "nvt_csvr" | "nve"
+  int64_t warmup_steps;
+  int64_t production_steps;
+  int64_t sample_every;
+  int64_t check_every;
+  double dt_fs;
+  double temp_k;
+  double tau_fs;
+  uint64_t seed;
+  const char* traj_path;
+  int64_t traj_every;
+  int32_t verbose;
+} gmd_enhanced_desc_t;
+
+typedef struct gmd_enhanced_result_t {
+  int64_t n_samples_recorded;
+  int64_t n_kernels_deposited;
+  int64_t rebuilds;
+  double wall_seconds;
+  double ns_per_day;
+  double total_work_ev;
+  double mean_bias_ev;
+  double gamd_k_ev_inv;
+  double gamd_thresh_ev;
+} gmd_enhanced_result_t;
+
+int32_t gmd_engine_run_enhanced(gmd_engine_handle_t handle,
+                                const gmd_enhanced_desc_t* desc,
+                                double* out_times_ps,        // nullable; [max_samples]
+                                double* out_cv_trace,        // nullable; [max_samples * n_macro_cvs]
+                                double* out_bias_ev,         // nullable; [max_samples]
+                                double* out_pot_ev,          // nullable; [max_samples]
+                                int64_t max_samples,
+                                double* out_kernel_centers,  // nullable; [max_kernels * n_bias_cvs]
+                                double* out_kernel_heights,  // nullable; [max_kernels]
+                                int64_t max_kernels,
+                                double* out_abf_centers,     // nullable; [abf_bins]
+                                double* out_abf_mean_force,  // nullable; [abf_bins]
+                                double* out_abf_pmf_ev,      // nullable; [abf_bins]
+                                int32_t abf_bins,
+                                gmd_enhanced_result_t* out_result);
+
+// ============================================================================
+// Ring-Polymer Path-Integral Molecular Dynamics (`PIMD` / `RPMD` / `TRPMD` / `CMD`)
+// ============================================================================
+typedef struct gmd_pimd_t* gmd_pimd_handle_t;
+
+typedef struct gmd_pimd_desc_t {
+  int32_t n_beads;             // Number of imaginary-time Trotter beads P (>= 1)
+  int32_t mode;                // GMD_PIMD_THERMOSTATTED | RPMD | TRPMD | CMD
+  double temp_k;               // Physical target temperature T [K] (ring polymer runs at P * T)
+  double dt_fs;                // Integration timestep [fs]
+  double tau_centroid_fs;      // Centroid thermostat relaxation time [fs] (for PIMD)
+  double cmd_adiabatic_gamma;  // PA-CMD frequency separation factor gamma_ad (default 4.0)
+  int32_t pile_global_centroid;// 1 = Bussi stochastic global centroid KE thermostat (PILE-G)
+  const char* backend;         // "auto" | "cuda" | "cpu"
+  int32_t n_devices;           // Number of GPU device ordinals in `device_ids` (0 = auto)
+  const int32_t* device_ids;   // nullable; distributes beads across GPUs `device_ids[b % n_devices]`
+  int32_t threads_per_bead;    // OpenMP threads per bead when backend == "cpu"
+  uint64_t seed;
+} gmd_pimd_desc_t;
+
+typedef struct gmd_pimd_result_t {
+  int64_t steps_completed;
+  int64_t n_samples_recorded;
+  double wall_seconds;
+  double ns_per_day;
+  double mean_potential_ev;          // < 1/P sum_j V(q^(j)) > [eV]
+  double mean_quantum_ke_virial_ev;  // Centroid-virial quantum kinetic energy <K_cv> [eV]
+  double mean_quantum_ke_prim_ev;    // Primitive quantum kinetic energy <K_prim> [eV]
+  double mean_quantum_total_ev;      // <K_cv + V_bar> [eV] (includes Zero-Point Energy!)
+  double mean_radius_of_gyration_ang;// Mean imaginary-time bead spread R_g [Angstrom]
+  double rp_hamiltonian_drift_mev_per_atom; // Ring-polymer H_P conservation drift (for RPMD)
+} gmd_pimd_result_t;
+
+int32_t gmd_pimd_create(const gmd_system_desc_t* sys,
+                        const gmd_potential_desc_t* pot,
+                        const gmd_pimd_desc_t* desc,
+                        gmd_pimd_handle_t* out_handle);
+
+void gmd_pimd_destroy(gmd_pimd_handle_t handle);
+
+int32_t gmd_pimd_run(gmd_pimd_handle_t handle,
+                     int64_t warmup_steps,
+                     int64_t production_steps,
+                     int64_t sample_every,
+                     const char* centroid_traj_path,  // nullable; .extxyz or .dcd
+                     int64_t traj_every,
+                     double* out_times_ps,            // nullable; [max_samples]
+                     double* out_pot_ev,              // nullable; [max_samples]
+                     double* out_ke_virial_ev,        // nullable; [max_samples]
+                     double* out_ke_prim_ev,          // nullable; [max_samples]
+                     double* out_rg_ang,              // nullable; [max_samples]
+                     double* out_rp_ham_ev,           // nullable; [max_samples]
+                     int64_t max_samples,
+                     int32_t verbose,
+                     gmd_pimd_result_t* out_result);
+
+int32_t gmd_pimd_get_centroid_positions(gmd_pimd_handle_t handle, double* out_xyz);
+int32_t gmd_pimd_get_bead_positions(gmd_pimd_handle_t handle, int32_t bead_idx, double* out_xyz);
+int32_t gmd_pimd_set_bead_positions(gmd_pimd_handle_t handle, int32_t bead_idx, const double* xyz);
+const char* gmd_pimd_last_error(gmd_pimd_handle_t handle);
+
+// Run a complete declarative `gmd.toml` workflow directly in pure C++/CUDA/OpenMP (zero Python).
+int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GENERATIVEMD_GMD_C_API_H */

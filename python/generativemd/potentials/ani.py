@@ -13,6 +13,7 @@ Supports built-in ``"ani2x"`` / ``"ani1x"`` presets or TorchANI state dicts / pa
 
 from __future__ import annotations
 
+import itertools
 import math
 import typing
 from dataclasses import dataclass
@@ -68,7 +69,7 @@ def make_ani_preset(
     dims = [aev_dim, 128, 64, 32, 1]
     rng = np.random.default_rng(seed)
     ws, bs = [], []
-    for d_in, d_out in zip(dims[:-1], dims[1:]):
+    for d_in, d_out in itertools.pairwise(dims):
         scale = 0.2 / math.sqrt(d_in)
         ws.append(rng.normal(0.0, scale, size=(P, d_in, d_out)).astype(np.float64))
         bs.append(np.zeros((P, d_out), dtype=np.float64))

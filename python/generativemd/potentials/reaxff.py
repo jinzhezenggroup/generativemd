@@ -144,7 +144,6 @@ def load_and_trace_reaxff(
         return arr[idx].astype(np_dt)
 
     val_a = _atom(p.val)
-    n_lp_opt_a = (0.5 * (_atom(p.val_e) - _atom(p.val))).astype(np_dt)
     p_ovun5_a = _atom(p.p_ovun5)
     p_lp2_a = _atom(p.p_lp2)
     p_val1_a = _atom(p.p_val1)
@@ -179,7 +178,6 @@ def load_and_trace_reaxff(
         pair_axes = [(0, g.dst_type_e), (1, g.src_type_e)]
 
         t_val = tr.asarray(val_a, dtype=dt)
-        t_nlp_opt = tr.asarray(n_lp_opt_a, dtype=dt)
         t_ovun5 = tr.asarray(p_ovun5_a, dtype=dt)
         t_lp2 = tr.asarray(p_lp2_a, dtype=dt)
         t_pval1 = tr.asarray(p_val1_a, dtype=dt)

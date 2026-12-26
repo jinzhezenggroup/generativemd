@@ -1,0 +1,86 @@
+"""Command-line entry point (``gmd-py`` / ``python -m generativemd``)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .compiler import potential
+from .simulation import run_toml
+from .system import load
+from .toml_io import convert_gpumd_run_in
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="gmd-py",
+        description="GenerativeMD Python driver: AOT potential compilation, format conversion, and TOML runner.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_comp = sub.add_parser("compile", help="AOT-compile any potential/checkpoint into a standalone .so bundle")
+    p_comp.add_argument("target", help="Checkpoint file or preset name (e.g. dpa4c.pt, nep.txt, si, cho)")
+    p_comp.add_argument("--frontend", default=None, help="Explicit frontend (deepmd, nep, sw, reaxff, mace, ...)")
+    p_comp.add_argument("--species", default=None, help="Comma-separated element list (e.g. O,H)")
+    p_comp.add_argument("--precision", default="fp16", choices=("fp32", "tf32", "fp16", "fp16_fast"))
+    p_comp.add_argument("--arch", default=None, help="CUDA SM architecture (e.g. 120, 90, 89)")
+    p_comp.add_argument("--out-dir", default=None, help="Output cache directory")
+
+    p_run = sub.add_parser("run", help="Execute a declarative gmd.toml simulation")
+    p_run.add_argument("toml", help="Path to gmd.toml")
+
+    p_gpumd = sub.add_parser("from-gpumd", help="Convert GPUMD run.in into gmd.toml")
+    p_gpumd.add_argument("run_in", help="Path to GPUMD run.in")
+    p_gpumd.add_argument("--structure", default="model.xyz", help="Structure file path")
+    p_gpumd.add_argument("--bundle", default=None, help="Compiled .so path to write in [potential]")
+    p_gpumd.add_argument("-o", "--output", default="gmd.toml", help="Output TOML path")
+
+    p_conv = sub.add_parser("convert", help="Convert structure between XYZ, POSCAR, LAMMPS, GROMACS, AMBER")
+    p_conv.add_argument("input", help="Input structure file")
+    p_conv.add_argument("output", help="Output file (.extxyz, .xyz, or .data)")
+    p_conv.add_argument("--topology", default=None, help="Optional .top or .prmtop topology")
+    p_conv.add_argument("--elements", default=None, help="Comma-separated elements for LAMMPS data")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "compile":
+        sp = [s for s in args.species.split(",") if s] if args.species else None
+        archs = (args.arch,) if args.arch else None
+        bnd = potential(
+            args.target,
+            frontend=args.frontend,
+            species=sp,
+            precision=args.precision,
+            cuda_archs=archs,
+            cache_dir=args.out_dir,
+            force_recompile=True,
+        )
+        print(f"Compiled bundle: {bnd.so_path}")
+        return 0
+
+    if args.cmd == "run":
+        run_toml(args.toml, verbose=True)
+        return 0
+
+    if args.cmd == "from-gpumd":
+        txt = convert_gpumd_run_in(args.run_in, structure_file=args.structure, compiled_bundle=args.bundle)
+        Path(args.output).write_text(txt, encoding="utf-8")
+        print(f"Wrote {args.output}")
+        return 0
+
+    if args.cmd == "convert":
+        elems = [s for s in args.elements.split(",") if s] if args.elements else None
+        sys_obj = load(args.input, topology=args.topology, elements=elems)
+        out_p = Path(args.output)
+        if out_p.suffix.lower() in (".xyz", ".extxyz"):
+            sys_obj.write_extxyz(out_p)
+        else:
+            sys_obj.write_lammps_data(out_p)
+        print(f"Converted {sys_obj.n_atoms} atoms -> {out_p}")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

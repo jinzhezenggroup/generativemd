@@ -46,10 +46,12 @@ sw = "generativemd.potentials.sw:load_and_trace_sw"
 eam = "generativemd.potentials.eam:load_and_trace_eam"
 tersoff = "generativemd.potentials.tersoff:load_and_trace_tersoff"
 reaxff = "generativemd.potentials.reaxff:load_and_trace_reaxff"
+born_mayer_tt = "generativemd.potentials.born_mayer_tt:load_and_trace_born_mayer_tt"
+dmff_tt = "generativemd.potentials.born_mayer_tt:load_and_trace_born_mayer_tt"
 
 [tool.setuptools.packages.find]
 where = ["python"]
 
 [tool.pytest.ini_options]
-pythonpath = ["python"]
+pythonpath = ["python", "tests"]
 testpaths = ["tests"]
