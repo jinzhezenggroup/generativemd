@@ -179,20 +179,25 @@ def load_and_trace_eam(
     rcut = float(params.rcut)
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
 
-    # Pack all P*P radial splines into one contiguous (P*P*n_r_seg, 2, 4) table:
+    # Pack all P*P radial splines into one contiguous (P*P*(n_r_seg+3), 2, 4) table
+    # with 3 zero-padded tail intervals so BssInlineEdge auto-detects rcut and fuses
+    # the entire E-axis pass into a zero-HBM-intermediate CSR kernel (csr_edge_fused=True):
     #   channel 0 = rho_b(r), channel 1 = 0.5 * phi_ab(r)
     n_r_seg = params.nr - 1
-    r_stride = n_r_seg * params.dr
+    n_r_pad = n_r_seg + 3
+    r_stride = n_r_pad * params.dr
+    zero_pad = np.zeros((3, 2, 4), dtype=np.float64)
     pair_blocks = []
     for a in range(P):
         for b in range(P):
             c_rho = _natural_cubic_spline_coeffs(params.rho_tab[idx_map[b]], params.dr)
             c_phi = _natural_cubic_spline_coeffs(0.5 * params.phi_tab[idx_map[a], idx_map[b]], params.dr)
-            pair_blocks.append(np.stack([c_rho, c_phi], axis=1))  # (n_r_seg, 2, 4)
-    rad_spline_np = np.concatenate(pair_blocks, axis=0).astype(np_dt)
+            pair_blocks.append(np.concatenate([np.stack([c_rho, c_phi], axis=1), zero_pad], axis=0))
+    rad_spline_np = np.ascontiguousarray(np.concatenate(pair_blocks, axis=0), dtype=np_dt)
     off_d_np = (np.arange(P, dtype=np.float64) * (P * r_stride)).astype(np_dt)
     off_s_np = (np.arange(P, dtype=np.float64) * r_stride).astype(np_dt)
     inv_dr_exact = Fraction(1) / Fraction(str(params.dr))
+    l_map_eam = np.array([0, 0], dtype=np.int64)
 
     # Pack all P embedding splines F_a(rho) into (P*n_rho_seg, 1, 4)
     n_rho_seg = params.nrho - 1
@@ -209,29 +214,39 @@ def load_and_trace_eam(
     def energy_fn(g: EdgeGraphInputs):
         tr = g.tracer
         dt = edge_dtype
-        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
-        r = tr.sqrt(tr.maximum(r2, 1e-18))
-        r_clamped = tr.clip(r, 0.0, rcut - 1e-6 * params.dr)
-        r_pair = (
-            r_clamped
-            + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
-            + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
+        n_a, n_e = g.n_atoms, g.n_edges
+        r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-24)
+        if P > 1:
+            r_pair = (
+                r
+                + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
+                + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
+            )
+        else:
+            r_pair = r
+        # Emit the exact (N, 2, 2) BilinearSplineScatter DAG so BssInlineEdge absorbs
+        # the entire E-axis into a zero-HBM-edge CSR CUDA kernel:
+        #   acc[:, 0, 0] = rho_i, acc[:, 0, 1] = e_pair_i
+        rad = tr.reshape(
+            tr.cubic_spline_1d(
+                r_pair,
+                tr.asarray(rad_spline_np, dtype=dt),
+                lower=0,
+                inv_step=inv_dr_exact,
+            ),
+            (n_e, 1, 2),
         )
-        # Single fused cubic_spline_1d returns (E, 2): [rho_b(r), 0.5*phi_ab(r)]
-        rad_vals = tr.cubic_spline_1d(
-            r_pair,
-            tr.asarray(rad_spline_np, dtype=dt),
-            lower=0,
-            inv_step=inv_dr_exact,
-        )
-        inside = tr.where(r < rcut, 1.0, 0.0)
-        rad_masked = rad_vals * inside[:, None]
-
+        rad2 = tr.take(rad, tr.asarray(l_map_eam, dtype="int64"), axis=1)
+        ones_e = tr.reshape(tr.pow(r, 0), (n_e, 1))
+        b2 = tr.concat([ones_e, g.edge_vec[:, 0:1]], axis=-1)
         node_acc = tr.scatter_add(
-            tr.zeros((g.n_atoms, 2), dtype=dt), g.dst_idx, rad_masked, axis=0
+            tr.zeros((n_a, 2, 2), dtype=dt),
+            g.dst_idx,
+            rad2 * tr.reshape(b2, (n_e, 2, 1)),
+            axis=0,
         )
-        rho_i = tr.clip(node_acc[:, 0], 0.0, rho_hi)
-        e_pair_i = node_acc[:, 1]
+        rho_i = tr.clip(node_acc[:, 0, 0], 0.0, rho_hi)
+        e_pair_i = node_acc[:, 0, 1]
 
         rho_shifted = rho_i + tr.take(tr.asarray(off_rho_np, dtype=dt), g.dst_type, axis=0)
         e_emb_i = tr.reshape(

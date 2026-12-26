@@ -130,7 +130,8 @@ def load_and_trace_painn(
         rbf = (tr.sin(r[:, None] * bk[None, :]) * inv_r[:, None]) * fcut[:, None]  # (E, n_rbf)
 
         s = tr.take(tr.asarray(params.node_emb.astype(np_dt), dtype=dt), g.dst_type, axis=0)
-        v = (s[:, :, None] * 0.0) * tr.zeros((1, 1, 3), dtype=dt)
+        # Channel-last (N, 3, F) layout eliminates 4 permute_dims transposes per layer!
+        v = (s[:, None, :] * 0.0) * tr.zeros((1, 3, 1), dtype=dt)
 
         for layer in params.layers:
             # --- Message block ---
@@ -142,7 +143,14 @@ def load_and_trace_painn(
             phi_s = tr.matmul(phi_s, tr.asarray(layer.msg_s_w1.astype(np_dt), dtype=dt)) + tr.asarray(
                 layer.msg_s_b1.astype(np_dt), dtype=dt
             )[None, :]
-            phi_j = tr.take(phi_s, g.src_idx, axis=0)
+            # Single packed (E, 6, F) src_idx gather for [phi_s (3, F), v (3, F)]!
+            src_pack = tr.take(
+                tr.concat([tr.reshape(phi_s, (g.n_atoms, 3, F)), v], axis=1),
+                g.src_idx,
+                axis=0,
+            )  # (E, 6, F)
+            phi_j = tr.reshape(src_pack[:, 0:3, :], (g.n_edges, 3 * F))
+            v_j = src_pack[:, 3:6, :]
             W_e = (
                 tr.matmul(rbf, tr.asarray(layer.rbf_w.astype(np_dt), dtype=dt))
                 + tr.asarray(layer.rbf_b.astype(np_dt), dtype=dt)[None, :]
@@ -152,24 +160,24 @@ def load_and_trace_painn(
             x_vs = x_e[:, F : 2 * F]
             x_ss = x_e[:, 2 * F : 3 * F]
 
-            v_j = tr.take(v, g.src_idx, axis=0)
-            dv_e = x_vv[:, :, None] * v_j + x_vs[:, :, None] * u[:, None, :]
-
-            s = s + tr.scatter_add(tr.zeros((g.n_atoms, F), dtype=dt), g.dst_idx, x_ss, axis=0)
-            v = v + tr.scatter_add(tr.zeros((g.n_atoms, F, 3), dtype=dt), g.dst_idx, dv_e, axis=0)
-
-            # --- Update block ---
-            v_t = tr.reshape(tr.permute_dims(v, (0, 2, 1)), (g.n_atoms * 3, F))
-            Uv = tr.permute_dims(
-                tr.reshape(tr.matmul(v_t, tr.asarray(layer.upd_U.astype(np_dt), dtype=dt)), (g.n_atoms, 3, F)),
-                (0, 2, 1),
+            dv_e = x_vv[:, None, :] * v_j + x_vs[:, None, :] * u[:, :, None]
+            # Single packed (N, 4, F) scatter_add for [x_ss, dv_e]!
+            sv_acc = tr.scatter_add(
+                tr.zeros((g.n_atoms, 4, F), dtype=dt),
+                g.dst_idx,
+                tr.concat([x_ss[:, None, :], dv_e], axis=1),
+                axis=0,
             )
-            Vv = tr.permute_dims(
-                tr.reshape(tr.matmul(v_t, tr.asarray(layer.upd_V.astype(np_dt), dtype=dt)), (g.n_atoms, 3, F)),
-                (0, 2, 1),
-            )
-            Vv_norm = tr.sqrt(tr.sum(Vv * Vv, axis=-1) + 1e-8)
-            Uv_dot_Vv = tr.sum(Uv * Vv, axis=-1)
+            s = s + sv_acc[:, 0, :]
+            v = v + sv_acc[:, 1:4, :]
+
+            # --- Update block (fused U+V GEMM on channel-last (N, 3, F)!) ---
+            w_uv = np.concatenate([layer.upd_U, layer.upd_V], axis=1).astype(np_dt)
+            uv = tr.matmul(v, tr.asarray(w_uv, dtype=dt))  # (N, 3, 2*F)
+            Uv = uv[:, :, 0:F]
+            Vv = uv[:, :, F : 2 * F]
+            Vv_norm = tr.sqrt(tr.sum(Vv * Vv, axis=1) + 1e-8)
+            Uv_dot_Vv = tr.sum(Uv * Vv, axis=1)
 
             a_in = tr.concat([s, Vv_norm], axis=-1)
             a_h = _silu(
@@ -184,7 +192,7 @@ def load_and_trace_painn(
             a_sv = a_out[:, F : 2 * F]
             a_ss = a_out[:, 2 * F : 3 * F]
 
-            v = v + a_vv[:, :, None] * Uv
+            v = v + a_vv[:, None, :] * Uv
             s = s + a_ss + a_sv * Uv_dot_Vv
 
         hr = _silu(

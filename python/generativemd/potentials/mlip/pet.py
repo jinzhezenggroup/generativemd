@@ -151,33 +151,46 @@ def load_and_trace_pet(
         emb_j = tr.take(sp_tbl, g.src_type_e, axis=0)
 
         # Edge scalar token t_ij in R^{E x C} and Cartesian geometric channel vec_ij in R^{E x 3 x C}
-        tok = (_silu(tr, tr.matmul(rbf, tr.asarray(params.rad_init.astype(np_dt), dtype=dt))) + 0.5 * (emb_i + emb_j)) * env[:, None]
-        v_scale = tr.matmul(rbf, tr.asarray(params.vec_init.astype(np_dt), dtype=dt)) * env[:, None]
+        w_init_rv = np.concatenate([params.rad_init, params.vec_init], axis=1).astype(np_dt)
+        rv_init = tr.matmul(rbf, tr.asarray(w_init_rv, dtype=dt))
+        tok = (_silu(tr, rv_init[:, 0:c_dim]) + 0.5 * (emb_i + emb_j)) * env[:, None]
+        v_scale = rv_init[:, c_dim : 2 * c_dim] * env[:, None]
         vec_e = g.edge_vec[:, :, None] * v_scale[:, None, :]
 
         for lyr in params.layers:
-            # Linearized O(E) Point-Edge Transformer neighborhood attention around central atom i:
-            # Aggregates key-weighted scalar & Cartesian vector summaries at atom i, then contracts
-            # each edge's query vector against the local geometric frame (exact SO(3) invariance!).
-            k_gate = 0.5 * (1.0 + tr.tanh(0.5 * tr.matmul(tok, tr.asarray(lyr.w_tok_k.astype(np_dt), dtype=dt)))) * env[:, None]
-            v_tok = tr.matmul(tok, tr.asarray(lyr.w_tok_v.astype(np_dt), dtype=dt)) * k_gate
-            vk_e = tr.matmul(vec_e, tr.asarray(lyr.w_vec_k.astype(np_dt), dtype=dt)) * k_gate[:, None, :]
+            # Fuse w_tok_k + w_tok_v into one (C, 2C) GEMM and w_vec_k + w_vec_q into one (C, 2C) GEMM.
+            w_tkv = np.concatenate([lyr.w_tok_k, lyr.w_tok_v], axis=1).astype(np_dt)
+            tkv = tr.matmul(tok, tr.asarray(w_tkv, dtype=dt))
+            k_gate = 0.5 * (1.0 + tr.tanh(0.5 * tkv[:, 0:c_dim])) * env[:, None]
+            v_tok = tkv[:, c_dim : 2 * c_dim] * k_gate
 
-            node_s = tr.scatter_add(tr.zeros((g.n_atoms, c_dim), dtype=dt), g.dst_idx, v_tok, axis=0)
-            node_v = tr.scatter_add(tr.zeros((g.n_atoms, 3, c_dim), dtype=dt), g.dst_idx, vk_e, axis=0)
+            w_vkq = np.concatenate([lyr.w_vec_k, lyr.w_vec_q], axis=1).astype(np_dt)
+            vkq = tr.matmul(vec_e, tr.asarray(w_vkq, dtype=dt))
+            vk_e = vkq[:, :, 0:c_dim] * k_gate[:, None, :]
+            vq_e = vkq[:, :, c_dim : 2 * c_dim]
 
-            vq_e = tr.matmul(vec_e, tr.asarray(lyr.w_vec_q.astype(np_dt), dtype=dt))
+            # Single packed (E, 4, C) -> (N, 4, C) scatter_add for [node_s, node_v]!
+            sv_e = tr.concat([v_tok[:, None, :], vk_e], axis=1)
+            node_sv = tr.scatter_add(
+                tr.zeros((g.n_atoms, 4, c_dim), dtype=dt), g.dst_idx, sv_e, axis=0
+            )
+            node_s = node_sv[:, 0, :]
+            node_v = node_sv[:, 1:4, :]
+
             geom_dot = tr.sum(vq_e * tr.take(node_v, g.dst_idx, axis=0), axis=1)  # (E, C) SO(3)-invariant!
 
-            # Message-passing coupling from neighbor atom j's pooled edge state
-            rev_j = tr.matmul(tr.take(node_s, g.src_idx, axis=0), tr.asarray(lyr.w_rev.astype(np_dt), dtype=dt))
+            # Project reverse node message on N atoms BEFORE gathering to src_idx (saves ~70x GEMM FLOPs!)
+            rev_node = tr.matmul(node_s, tr.asarray(lyr.w_rev.astype(np_dt), dtype=dt))
+            rev_j = tr.take(rev_node, g.src_idx, axis=0)
             ctx_in = tr.concat([tr.take(node_s, g.dst_idx, axis=0) + rev_j, geom_dot], axis=-1)
             tok = tok + _silu(tr, tr.matmul(ctx_in, tr.asarray(lyr.w_ctx.astype(np_dt), dtype=dt))) * env[:, None]
 
             rms = 1.0 / tr.sqrt(tr.mean(tok * tok, axis=-1)[:, None] + 1e-6)
             tn = tok * rms
-            gate = _silu(tr, tr.matmul(tn, tr.asarray(lyr.ffn_gate.astype(np_dt), dtype=dt)))
-            val = tr.matmul(tn, tr.asarray(lyr.ffn_val.astype(np_dt), dtype=dt))
+            w_fgv = np.concatenate([lyr.ffn_gate, lyr.ffn_val], axis=1).astype(np_dt)
+            fgv = tr.matmul(tn, tr.asarray(w_fgv, dtype=dt))
+            gate = _silu(tr, fgv[:, 0 : 2 * c_dim])
+            val = fgv[:, 2 * c_dim : 4 * c_dim]
             tok = tok + (tr.matmul(gate * val, tr.asarray(lyr.ffn_out.astype(np_dt), dtype=dt))) * env[:, None]
 
         e_h = _silu(

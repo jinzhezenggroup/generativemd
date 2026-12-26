@@ -165,20 +165,24 @@ def load_and_trace_allegro(
             ew1 = ew[:, 0:c_dim]
             ew2 = ew[:, c_dim : 2 * c_dim]
 
-            env1_node = tr.scatter_add(
-                tr.zeros((g.n_atoms, 3, c_dim), dtype=dt),
+            # Single packed (E, 8, C) -> (N, 8, C) scatter_add for l=1 (3) and l=2 (5),
+            # then apply linear projections tp_lin1 / tp_lin2 on N atoms (NOT E edges!)
+            # before gathering to dst_idx (100% mathematically identical: take(X@W) == take(X)@W!).
+            env12_e = tr.concat(
+                [y1[:, :, None] * ew1[:, None, :], y2[:, :, None] * ew2[:, None, :]],
+                axis=1,
+            )  # (E, 8, C)
+            env12_node = tr.scatter_add(
+                tr.zeros((g.n_atoms, 8, c_dim), dtype=dt),
                 g.dst_idx,
-                y1[:, :, None] * ew1[:, None, :],
+                env12_e,
                 axis=0,
             )
-            env2_node = tr.scatter_add(
-                tr.zeros((g.n_atoms, 5, c_dim), dtype=dt),
-                g.dst_idx,
-                y2[:, :, None] * ew2[:, None, :],
-                axis=0,
-            )
-            e1_i = tr.matmul(tr.take(env1_node, g.dst_idx, axis=0), tr.asarray(lyr.tp_lin1.astype(np_dt), dtype=dt))
-            e2_i = tr.matmul(tr.take(env2_node, g.dst_idx, axis=0), tr.asarray(lyr.tp_lin2.astype(np_dt), dtype=dt))
+            e1_node = tr.matmul(env12_node[:, 0:3, :], tr.asarray(lyr.tp_lin1.astype(np_dt), dtype=dt))
+            e2_node = tr.matmul(env12_node[:, 3:8, :], tr.asarray(lyr.tp_lin2.astype(np_dt), dtype=dt))
+            e12_i = tr.take(tr.concat([e1_node, e2_node], axis=1), g.dst_idx, axis=0)
+            e1_i = e12_i[:, 0:3, :]
+            e2_i = e12_i[:, 3:8, :]
 
             # l x l -> 0 invariant contractions + l=1 x l=1 -> l=1 axial vector cross product!
             inv1 = tr.sum(v1 * e1_i, axis=1)

@@ -164,35 +164,32 @@ def load_and_trace_ani(
         uy = g.edge_vec[:, 1] * inv_r
         uz = g.edge_vec[:, 2] * inv_r
 
-        # 1. Radial AEV: (E, P * n_shf_r) -> scatter_add -> (N, P * n_shf_r)
+        # 1-2. Pack Radial AEV + Angular M_i + Self-pair D_i into ONE single scatter_add!
         fc_r = tr.where(r < params.rcut_r, 0.5 * (tr.cos(r * inv_rc_r) + 1.0), 0.0)
         shf_r_t = tr.asarray(shf_r_np, dtype=dt)
         dr_r = r[:, None] - shf_r_t[None, :]
         g_rad_e = tr.exp(-params.eta_r * (dr_r * dr_r)) * fc_r[:, None]  # (E, n_shf_r)
         src_oh = tr.take(tr.asarray(eye_P, dtype=dt), g.src_type_e, axis=0)  # (E, P)
         rad_feat_e = tr.reshape(src_oh[:, :, None] * g_rad_e[:, None, :], (g.n_edges, P * n_shf_r))
-        rad_aev = tr.scatter_add(
-            tr.zeros((g.n_atoms, P * n_shf_r), dtype=dt), g.dst_idx, rad_feat_e, axis=0
-        )
 
-        # 2. Angular AEV (O(E) spherical-harmonic contraction for each radial shell R_s)
         fc_a = tr.where(r < params.rcut_a, 0.5 * (tr.cos(r * inv_rc_a) + 1.0), 0.0)
         shf_a_t = tr.asarray(shf_a_np, dtype=dt)
         dr_a = r[:, None] - shf_a_t[None, :]
-        # Separable radial factor exp(-0.5 * eta_A * (r_ij - R_s)^2) * f_C(r_ij)
         w_a = tr.exp(-0.5 * params.eta_a * (dr_a * dr_a)) * fc_a[:, None]  # (E, n_shf_a)
 
         basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
         Z = _stack_channels(tr, [ch for row in basis for ch in row])  # (E, C_sh)
-        # Contract per radial shell: M (N, n_shf_a, C_sh) and self-pair D (N, n_shf_a)
         wz_e = tr.reshape(w_a[:, :, None] * Z[:, None, :], (g.n_edges, n_shf_a * C_sh))
-        M_i = tr.reshape(
-            tr.scatter_add(tr.zeros((g.n_atoms, n_shf_a * C_sh), dtype=dt), g.dst_idx, wz_e, axis=0),
-            (g.n_atoms, n_shf_a, C_sh),
+        n_rad_c = P * n_shf_r
+        n_ang_c = n_shf_a * C_sh
+        tot_sc = n_rad_c + n_ang_c + n_shf_a
+        packed_aev = tr.concat([rad_feat_e, wz_e, w_a * w_a], axis=-1)
+        acc_aev = tr.scatter_add(
+            tr.zeros((g.n_atoms, tot_sc), dtype=dt), g.dst_idx, packed_aev, axis=0
         )
-        D_i = tr.scatter_add(
-            tr.zeros((g.n_atoms, n_shf_a), dtype=dt), g.dst_idx, w_a * w_a, axis=0
-        )
+        rad_aev = acc_aev[:, 0:n_rad_c]
+        M_i = tr.reshape(acc_aev[:, n_rad_c : n_rad_c + n_ang_c], (g.n_atoms, n_shf_a, C_sh))
+        D_i = acc_aev[:, n_rad_c + n_ang_c : tot_sc]
         # Power spectrum per (n_shf_a, n_shf_z): (N, n_shf_a, n_shf_z)
         ang_w_t = tr.asarray(ang_w_np, dtype=dt)        # (n_shf_z, C_sh)
         ang_self_t = tr.asarray(ang_self_np, dtype=dt)  # (n_shf_z,)

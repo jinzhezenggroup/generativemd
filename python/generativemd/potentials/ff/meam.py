@@ -26,6 +26,8 @@ import numpy as np
 from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
+from ._spline import build_pair_hermite_spline
+
 
 @dataclass(frozen=True)
 class MEAMElementParams:
@@ -181,86 +183,120 @@ def load_and_trace_meam(
     s3 = math.sqrt(3.0)
     s6 = math.sqrt(6.0)
 
+    # Tabulate the 4 radial density curves + Rose EOS pair energy into an exact
+    # (P*P*n_int, 4*2, 4) Hermite cubic spline (n_l=4, n_c=2) so GenerativeQC's
+    # BssInlineEdge compiler pass absorbs the entire E-axis pass into a zero-HBM
+    # CSR kernel (`csr_edge_fused=True`):
+    #   l=0: [w0(r), e_pair_half(r)]
+    #   l=1: [w1(r), w3(r)]          (ch 1 computes sum w3*u_a for -3/5 P3 subtraction)
+    #   l=2: [w2(r), 0]              (trace w2 recovered via ux^2+uy^2+uz^2 == 1)
+    #   l=3: [w3(r), 0]
+    def _meam_radial_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+        u_sw = np.clip((r_pts - r_on) / dr_cut, 0.0, 1.0)
+        u_sw2 = u_sw * u_sw
+        fc = np.where(
+            r_pts < rcut,
+            1.0 - (u_sw2 * u_sw) * (10.0 - 15.0 * u_sw + 6.0 * u_sw2),
+            0.0,
+        )
+        xi_j = r_pts / float(re_s[tj]) - 1.0
+        pref_j = fc * float(rho0_s[tj])
+        w0 = pref_j * np.exp(-float(b0_s[tj]) * xi_j)
+        w1 = pref_j * np.exp(-float(b1_s[tj]) * xi_j)
+        w2 = pref_j * np.exp(-float(b2_s[tj]) * xi_j)
+        w3 = pref_j * np.exp(-float(b3_s[tj]) * xi_j)
+
+        xi_p = r_pts / float(re_p[ti, tj]) - 1.0
+        astar = float(al_p[ti, tj]) * xi_p
+        e_rose = -float(ec_p[ti, tj]) * (1.0 + astar) * np.exp(-astar)
+        f_ref = (
+            -float(a_p[ti, tj])
+            * float(ec_p[ti, tj])
+            * float(b0_p[ti, tj])
+            * xi_p
+            * np.exp(-float(b0_p[ti, tj]) * xi_p)
+        )
+        e_pair_half = 0.5 * fc * float(inv_z_p[ti, tj]) * (e_rose - f_ref)
+        zeros = np.zeros_like(r_pts)
+        return np.stack([w0, e_pair_half, w1, w3, w2, zeros, w3, zeros], axis=-1)
+
+    rad_spline_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
+        _meam_radial_curves,
+        species=sp,
+        rcut=rcut,
+        n_channels=8,
+        edge_dtype=edge_dtype,
+        spline_step=0.001,
+        r_core=0.4,
+    )
+    l_map_meam = np.array(
+        [0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+        dtype=np.int64,
+    )
+
     def energy_fn(g: EdgeGraphInputs):
         tr = g.tracer
         dt = edge_dtype
+        n_a, n_e = g.n_atoms, g.n_edges
 
-        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
-        r = tr.sqrt(tr.maximum(r2, 1e-16))
+        r = tr.sqrt(tr.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-24)
+        if p_cnt > 1:
+            r_pair = (
+                r
+                + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
+                + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
+            )
+        else:
+            r_pair = r
         inv_r = 1.0 / r
         ux = g.edge_vec[:, 0] * inv_r
         uy = g.edge_vec[:, 1] * inv_r
         uz = g.edge_vec[:, 2] * inv_r
-
-        # Smooth C^2 quintic radial cutoff on [r_on, rcut]
-        u_sw = tr.clip((r - r_on) / dr_cut, 0.0, 1.0)
-        u_sw2 = u_sw * u_sw
-        fc_poly = 1.0 - (u_sw2 * u_sw) * (10.0 - 15.0 * u_sw + 6.0 * u_sw2)
-        fc = tr.where(r < rcut, fc_poly, 0.0)
-
-        # Neighbor atomic partial densities w_e^(0..3) = fc(r) * rho0_j * exp(-beta_j^(l) * (r/re_j - 1))
-        re_j = tr.take(tr.asarray(re_s, dtype=dt), g.src_type_e, axis=0)
-        rho0_j = tr.take(tr.asarray(rho0_s, dtype=dt), g.src_type_e, axis=0)
-        xi_j = r / re_j - 1.0
-        pref_j = fc * rho0_j
-        w0 = pref_j * tr.exp(-tr.take(tr.asarray(b0_s, dtype=dt), g.src_type_e, axis=0) * xi_j)
-        w1 = pref_j * tr.exp(-tr.take(tr.asarray(b1_s, dtype=dt), g.src_type_e, axis=0) * xi_j)
-        w2 = pref_j * tr.exp(-tr.take(tr.asarray(b2_s, dtype=dt), g.src_type_e, axis=0) * xi_j)
-        w3 = pref_j * tr.exp(-tr.take(tr.asarray(b3_s, dtype=dt), g.src_type_e, axis=0) * xi_j)
-
-        # Rose EOS pair potential phi_ij(r)
-        pidx = [(0, g.dst_type_e), (1, g.src_type_e)]
-        ec_ij = tr.indexed_select(tr.asarray(ec_p, dtype=dt), pidx)
-        re_ij = tr.indexed_select(tr.asarray(re_p, dtype=dt), pidx)
-        al_ij = tr.indexed_select(tr.asarray(al_p, dtype=dt), pidx)
-        b0_ij = tr.indexed_select(tr.asarray(b0_p, dtype=dt), pidx)
-        a_ij = tr.indexed_select(tr.asarray(a_p, dtype=dt), pidx)
-        inv_z = tr.indexed_select(tr.asarray(inv_z_p, dtype=dt), pidx)
-
-        xi_p = r / re_ij - 1.0
-        astar = al_ij * xi_p
-        e_rose = -ec_ij * (1.0 + astar) * tr.exp(-astar)
-        # Reference lattice embedding at distance r: rho_ref / rho_ref_0 = exp(-b0_ij * xi_p)
-        f_ref = -a_ij * ec_ij * b0_ij * xi_p * tr.exp(-b0_ij * xi_p)
-        e_pair_half = 0.5 * fc * inv_z * (e_rose - f_ref)
-
-        # Pack 25 edge channels:
-        #   [0]     : w0
-        #   [1..3]  : w1 * (ux, uy, uz)
-        #   [4..9]  : w2 * (ux^2, uy^2, uz^2, sqrt(2)*ux*uy, sqrt(2)*ux*uz, sqrt(2)*uy*uz)
-        #   [10]    : w2 (for -1/3 trace subtraction)
-        #   [11..20]: w3 * 10 weighted cubic monomials
-        #   [21..23]: w3 * (ux, uy, uz) (for -3/5 P3 orthogonal subtraction)
-        #   [24]    : e_pair_half
         ux2, uy2, uz2 = ux * ux, uy * uy, uz * uz
-        edge_feats = tr.stack(
+        ones_e = tr.pow(r, 0)
+
+        b20 = tr.stack(
             [
-                w0,
-                w1 * ux, w1 * uy, w1 * uz,
-                w2 * ux2, w2 * uy2, w2 * uz2,
-                (s2 * w2) * ux * uy, (s2 * w2) * ux * uz, (s2 * w2) * uy * uz,
-                w2,
-                w3 * ux2 * ux, w3 * uy2 * uy, w3 * uz2 * uz,
-                (s3 * w3) * ux2 * uy, (s3 * w3) * ux2 * uz,
-                (s3 * w3) * uy2 * ux, (s3 * w3) * uy2 * uz,
-                (s3 * w3) * uz2 * ux, (s3 * w3) * uz2 * uy,
-                (s6 * w3) * ux * uy * uz,
-                w3 * ux, w3 * uy, w3 * uz,
-                e_pair_half,
+                ones_e,
+                ux, uy, uz,
+                ux2, uy2, uz2,
+                (s2 * ux) * uy, (s2 * ux) * uz, (s2 * uy) * uz,
+                ux2 * ux, uy2 * uy, uz2 * uz,
+                (s3 * ux2) * uy, (s3 * ux2) * uz,
+                (s3 * uy2) * ux, (s3 * uy2) * uz,
+                (s3 * uz2) * ux, (s3 * uz2) * uy,
+                (s6 * ux) * uy * uz,
             ],
             axis=-1,
+        )  # (E, 20)
+
+        rad = tr.reshape(
+            tr.cubic_spline_1d(
+                r_pair,
+                tr.asarray(rad_spline_np, dtype=dt),
+                lower=0,
+                inv_step=inv_step_exact,
+            ),
+            (n_e, 4, 2),
+        )
+        rad_m = tr.take(rad, tr.asarray(l_map_meam, dtype="int64"), axis=1)
+        m_acc = tr.scatter_add(
+            tr.zeros((n_a, 20, 2), dtype=dt),
+            g.dst_idx,
+            rad_m * tr.reshape(b20, (n_e, 20, 1)),
+            axis=0,
         )
 
-        m_node = tr.scatter_add(
-            tr.zeros((g.n_atoms, 25), dtype=dt), g.dst_idx, edge_feats, axis=0
+        rho0_i = m_acc[:, 0, 0]
+        e_pair_i = m_acc[:, 0, 1]
+        rho1_sq = tr.sum(m_acc[:, 1:4, 0] * m_acc[:, 1:4, 0], axis=-1)
+        # Exact identity: ux^2 + uy^2 + uz^2 == 1 -> sum_j w2 == acc[4]+acc[5]+acc[6]
+        tr_w2 = m_acc[:, 4, 0] + m_acc[:, 5, 0] + m_acc[:, 6, 0]
+        rho2_sq = tr.sum(m_acc[:, 4:10, 0] * m_acc[:, 4:10, 0], axis=-1) - (1.0 / 3.0) * (
+            tr_w2 * tr_w2
         )
-        rho0_i = m_node[:, 0]
-        rho1_sq = tr.sum(m_node[:, 1:4] * m_node[:, 1:4], axis=-1)
-        rho2_sq = tr.sum(m_node[:, 4:10] * m_node[:, 4:10], axis=-1) - (1.0 / 3.0) * (
-            m_node[:, 10] * m_node[:, 10]
-        )
-        rho3_sq = tr.sum(m_node[:, 11:21] * m_node[:, 11:21], axis=-1) - 0.6 * tr.sum(
-            m_node[:, 21:24] * m_node[:, 21:24], axis=-1
+        rho3_sq = tr.sum(m_acc[:, 10:20, 0] * m_acc[:, 10:20, 0], axis=-1) - 0.6 * tr.sum(
+            m_acc[:, 1:4, 1] * m_acc[:, 1:4, 1], axis=-1
         )
 
         t1_i = tr.take(tr.asarray(t1_n, dtype=dt), g.dst_type, axis=0)
@@ -278,7 +314,7 @@ def load_and_trace_meam(
         rho_safe = tr.maximum(rhobar_norm, 1e-20)
         e_emb_i = tr.where(rhobar_norm > 1e-18, aec_i * rho_safe * tr.log(rho_safe), 0.0)
 
-        atom_e = m_node[:, 24] + e_emb_i
+        atom_e = e_pair_i + e_emb_i
         return tr.sum(atom_e), atom_e
 
     return trace_edge_mlip(

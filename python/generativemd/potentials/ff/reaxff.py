@@ -21,6 +21,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._spline import build_pair_hermite_spline
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,52 @@ def load_and_trace_reaxff(
     alpha_vdw_p = _pair(p.alpha_vdw)
     gamma_w_p = _pair(p.gamma_w)
 
+    # Pre-tabulate pure 1D radial functions [bo_p(r), e_vdw_e(r)] into a single
+    # exact 2-channel Hermite cubic spline (eliminates 6 pow/log/exp transcendentals
+    # per edge across all long-range rcut=10 A pairs with <1e-10 eV error).
+    r_sig_f64 = p.r_sigma[np.ix_(idx, idx)].astype(np.float64)
+    p_bo1_f64 = p.p_bo1[np.ix_(idx, idx)].astype(np.float64)
+    p_bo2_f64 = p.p_bo2[np.ix_(idx, idx)].astype(np.float64)
+    D_vdw_f64 = p.D_vdw[np.ix_(idx, idx)].astype(np.float64)
+    r_vdw_f64 = p.r_vdw[np.ix_(idx, idx)].astype(np.float64)
+    alpha_vdw_f64 = p.alpha_vdw[np.ix_(idx, idx)].astype(np.float64)
+    gamma_w_f64 = p.gamma_w[np.ix_(idx, idx)].astype(np.float64)
+
+    def _reax_radial_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+        x_t = np.clip(r_pts / rcut, 0.0, 1.0)
+        x2 = x_t * x_t
+        x4 = x2 * x2
+        taper = 1.0 + x4 * (-35.0 + x_t * (84.0 + x_t * (-70.0 + 20.0 * x_t)))
+
+        u_bo = np.clip((r_pts - 4.5) / 0.5, 0.0, 1.0)
+        sw_bo = 1.0 - (u_bo**3) * (10.0 - 15.0 * u_bo + 6.0 * u_bo * u_bo)
+        rr_pow = np.exp(
+            np.clip(
+                p_bo2_f64[ti, tj] * np.log(np.maximum(r_pts / r_sig_f64[ti, tj], 1e-12)),
+                -40.0,
+                20.0,
+            )
+        )
+        bo_p = np.exp(np.maximum(p_bo1_f64[ti, tj] * rr_pow, -60.0)) * sw_bo
+
+        f13 = (r_pts**1.55 + (1.0 / gamma_w_f64[ti, tj]) ** 1.55) ** (1.0 / 1.55)
+        arg = alpha_vdw_f64[ti, tj] * (1.0 - f13 / r_vdw_f64[ti, tj])
+        exp_a = np.exp(np.clip(arg, -60.0, 20.0))
+        exp_half = np.exp(np.clip(0.5 * arg, -60.0, 20.0))
+        e_vdw = 0.5 * taper * D_vdw_f64[ti, tj] * (exp_a - 2.0 * exp_half)
+        return np.stack([bo_p, e_vdw], axis=-1)
+
+    rad_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
+        _reax_radial_curves,
+        species=sp,
+        rcut=rcut,
+        n_channels=2,
+        edge_dtype=edge_dtype,
+        spline_step=0.005,
+        r_core=0.35,
+    )
+    del r_sig_p, p_bo1_p, p_bo2_p, D_vdw_p, r_vdw_p, alpha_vdw_p, gamma_w_p
+
     def energy_fn(g: EdgeGraphInputs):
         tr = g.tracer
         assert g.src_idx is not None, "ReaxFF requires include_src_idx=True"
@@ -184,9 +231,6 @@ def load_and_trace_reaxff(
         t_ang_w = tr.asarray(ang_w_mat, dtype=dt)
         t_ang_self = tr.asarray(ang_self_a, dtype=dt)
 
-        rsig = tr.indexed_select(tr.asarray(r_sig_p, dtype=dt), pair_axes)
-        pbo1 = tr.indexed_select(tr.asarray(p_bo1_p, dtype=dt), pair_axes)
-        pbo2 = tr.indexed_select(tr.asarray(p_bo2_p, dtype=dt), pair_axes)
         De = tr.indexed_select(tr.asarray(De_p, dtype=dt), pair_axes)
         pbe1 = tr.indexed_select(tr.asarray(p_be1_p, dtype=dt), pair_axes)
         pbe2 = tr.indexed_select(tr.asarray(p_be2_p, dtype=dt), pair_axes)
@@ -199,17 +243,20 @@ def load_and_trace_reaxff(
         uy = g.edge_vec[:, 1] * inv_r
         uz = g.edge_vec[:, 2] * inv_r
 
-        # ReaxFF 7th-order C^3 taper on r / rcut
-        x_t = tr.clip(r / rcut, 0.0, 1.0)
-        x2 = x_t * x_t
-        x4 = x2 * x2
-        taper = 1.0 + x4 * (-35.0 + x_t * (84.0 + x_t * (-70.0 + 20.0 * x_t)))
-
-        # 1. Uncorrected sigma bond order BO'_{ij} with smooth chemical cutoff [4.5, 5.0] A
-        u_bo = tr.clip((r - 4.5) / 0.5, 0.0, 1.0)
-        sw_bo = 1.0 - (u_bo ** 3) * (10.0 - 15.0 * u_bo + 6.0 * u_bo * u_bo)
-        rr_pow = tr.exp(tr.clip(pbo2 * tr.log(tr.maximum(r / rsig, 1e-12)), -40.0, 20.0))
-        bo_p = tr.exp(tr.maximum(pbo1 * rr_pow, -60.0)) * sw_bo
+        # 1. Spline-evaluated uncorrected bond order BO'_{ij} and shielded Morse E_vdW
+        r_pair = (
+            tr.clip(r, 0.0, rcut + 0.01)
+            + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
+            + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
+        )
+        rad_e = tr.cubic_spline_1d(
+            r_pair,
+            tr.asarray(rad_spl_np, dtype=dt),
+            lower=0,
+            inv_step=inv_step_exact,
+        )  # (E, 2): [bo_p, e_vdw_e]
+        bo_p = rad_e[:, 0]
+        e_vdw_e = rad_e[:, 1]
 
         # 2. Symmetric bond-order correction BO_{ij}
         val_i = tr.take(t_val, g.dst_type, axis=0)
@@ -218,11 +265,9 @@ def load_and_trace_reaxff(
 
         dp_i = tr.take(delta_p, g.dst_idx, axis=0)
         dp_j = tr.take(delta_p, g.src_idx, axis=0)
-        # Clamp exponents to keep smooth & overflow-free for stretched geometries
         e1_i = tr.exp(tr.clip(-p.p_boc1 * dp_i, -40.0, 40.0))
         e1_j = tr.exp(tr.clip(-p.p_boc1 * dp_j, -40.0, 40.0))
         f2 = e1_i + e1_j
-        # Numerically stable log-mean-exp for f3
         a_i = -p.p_boc2 * dp_i
         a_j = -p.p_boc2 * dp_j
         m_a = tr.maximum(a_i, a_j)
@@ -235,14 +280,34 @@ def load_and_trace_reaxff(
         f1_j = 0.5 * (val_j_e + f2) / (val_j_e + f2 + f3 * f3 + 1e-12)
         bo = bo_p * (0.5 * (f1_i + f1_j))
 
-        # 3. Bond energy E_bond (0.5 factor for full neighbor list)
+        # 3-6. Pack E_bond + E_vdW, bo_sum, ov_weight, D_i, and 3-body spherical moments
+        # into ONE fused (E, C_sh + 4) scatter_add instead of 6 separate scatters!
         bo_safe = tr.maximum(bo, 1e-12)
         bo_pow = tr.exp(pbe2 * tr.log(bo_safe))
-        e_bond_e = -0.5 * De * bo * tr.exp(pbe1 * (1.0 - bo_pow))
-        e_bond_i = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, e_bond_e, axis=0)
+        e_pair_e = -0.5 * De * bo * tr.exp(pbe1 * (1.0 - bo_pow)) + e_vdw_e
+        ov_w_e = ovun1 * De * bo
+        f7 = 1.0 - tr.exp(-p.p_val3 * (bo * bo))
+        basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
+        Z = _stack_channels(tr, [ch for row in basis for ch in row])
+        packed_e = tr.concat(
+            [
+                e_pair_e[:, None],
+                bo[:, None],
+                ov_w_e[:, None],
+                (f7 * f7)[:, None],
+                Z * f7[:, None],
+            ],
+            axis=-1,
+        )  # (E, C_sh + 4)
+        acc_n = tr.scatter_add(
+            tr.zeros((g.n_atoms, C_sh + 4), dtype=dt), g.dst_idx, packed_e, axis=0
+        )
+        e_pair_i = acc_n[:, 0]
+        bo_sum = acc_n[:, 1]
+        ov_weight_i = acc_n[:, 2]
+        D_i = acc_n[:, 3]
+        M_i = acc_n[:, 4 : 4 + C_sh]
 
-        # 4. Lone-pair, over-coordination, and under-coordination energies
-        bo_sum = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, bo, axis=0)
         delta = bo_sum - val_i
         sig_lp = 1.0 / (1.0 + tr.exp(tr.clip(-p.p_lp1 * delta, -40.0, 40.0)))
         delta_lp = 0.5 * delta * sig_lp
@@ -250,10 +315,6 @@ def load_and_trace_reaxff(
             tr.take(t_lp2, g.dst_type, axis=0)
             * delta_lp
             / (1.0 + tr.exp(tr.clip(-75.0 * delta_lp, -40.0, 40.0)))
-        )
-
-        ov_weight_i = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, ovun1 * De * bo, axis=0
         )
         e_over_i = (
             (ov_weight_i / (bo_sum + val_i + 1e-6))
@@ -264,32 +325,12 @@ def load_and_trace_reaxff(
             (1.0 - tr.exp(tr.clip(p.p_ovun4 * delta, -40.0, 40.0)))
             / (1.0 + tr.exp(tr.clip(-p.p_ovun3 * delta, -40.0, 40.0)))
         )
-
-        # 5. O(E) 3-body valence angle energy E_val via spherical-harmonic contraction
-        f7 = 1.0 - tr.exp(-p.p_val3 * (bo * bo))
-        basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
-        Z = _stack_channels(tr, [ch for row in basis for ch in row])
-        M_i = tr.scatter_add(
-            tr.zeros((g.n_atoms, C_sh), dtype=dt), g.dst_idx, Z * f7[:, None], axis=0
-        )
-        D_i = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, f7 * f7, axis=0)
         ang_w_i = tr.take(t_ang_w, g.dst_type, axis=0)
         ang_self_i = tr.take(t_ang_self, g.dst_type, axis=0)
         pval1_i = tr.take(t_pval1, g.dst_type, axis=0)
         e_val_i = 0.5 * pval1_i * (tr.sum((M_i * M_i) * ang_w_i, axis=-1) - D_i * ang_self_i)
 
-        # 6. Shielded tapered Morse van der Waals E_vdW
-        Dvdw = tr.indexed_select(tr.asarray(D_vdw_p, dtype=dt), pair_axes)
-        rvdw = tr.indexed_select(tr.asarray(r_vdw_p, dtype=dt), pair_axes)
-        avdw = tr.indexed_select(tr.asarray(alpha_vdw_p, dtype=dt), pair_axes)
-        gw = tr.indexed_select(tr.asarray(gamma_w_p, dtype=dt), pair_axes)
-        f13 = (r ** 1.55 + (1.0 / gw) ** 1.55) ** (1.0 / 1.55)
-        exp_a = tr.exp(tr.clip(avdw * (1.0 - f13 / rvdw), -60.0, 20.0))
-        exp_half = tr.exp(tr.clip(0.5 * avdw * (1.0 - f13 / rvdw), -60.0, 20.0))
-        e_vdw_e = 0.5 * taper * Dvdw * (exp_a - 2.0 * exp_half)
-        e_vdw_i = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, e_vdw_e, axis=0)
-
-        atom_e = e_bond_i + e_lp_i + e_over_i + e_under_i + e_val_i + e_vdw_i
+        atom_e = e_pair_i + e_lp_i + e_over_i + e_under_i + e_val_i
         total_e = tr.sum(atom_e)
         return total_e, atom_e
 

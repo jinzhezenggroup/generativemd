@@ -168,18 +168,30 @@ def load_and_trace_eqv2(
         h2 = tr.zeros((g.n_atoms, 5, c_dim), dtype=dt)
 
         for blk in params.blocks:
-            q_n = tr.matmul(h0, tr.asarray(blk.w_q.astype(np_dt), dtype=dt))
-            k_n = tr.matmul(h0, tr.asarray(blk.w_k.astype(np_dt), dtype=dt))
-            v_n = tr.matmul(h0, tr.asarray(blk.w_v.astype(np_dt), dtype=dt))
+            # Fuse Q/K/V into one (C, 3C) node GEMM and pack src_idx gathers!
+            w_qkv = np.concatenate([blk.w_q, blk.w_k, blk.w_v], axis=1).astype(np_dt)
+            qkv_n = tr.matmul(h0, tr.asarray(w_qkv, dtype=dt))
+            q_n = qkv_n[:, 0:c_dim]
+            k_n = qkv_n[:, c_dim : 2 * c_dim]
+            v_n = qkv_n[:, 2 * c_dim : 3 * c_dim]
 
             q_e = tr.take(q_n, g.dst_idx, axis=0)
-            k_e = tr.take(k_n, g.src_idx, axis=0)
-            v0_e = tr.take(v_n, g.src_idx, axis=0)
-            h1_j = tr.take(h1, g.src_idx, axis=0)
-            h2_j = tr.take(h2, g.src_idx, axis=0)
+            src_all = tr.take(
+                tr.concat([k_n[:, None, :], v_n[:, None, :], h1, h2], axis=1),
+                g.src_idx,
+                axis=0,
+            )  # (E, 10, C)
+            k_e = src_all[:, 0, :]
+            v0_e = src_all[:, 1, :]
+            h1_j = src_all[:, 2:5, :]
+            h2_j = src_all[:, 5:10, :]
 
-            # EquiformerV2 nonlinear MLP attention: alpha_ij = env_ij * exp(<a_h, SiLU(q_i + k_j + R_ij)>)
-            r_att = tr.matmul(rbf, tr.asarray(blk.rad_attn.astype(np_dt), dtype=dt))
+            # Fuse rad_attn + rad_val into one (n_rbf, 6C) edge GEMM!
+            w_rad_av = np.concatenate([blk.rad_attn, blk.rad_val], axis=1).astype(np_dt)
+            rad_av = tr.matmul(rbf, tr.asarray(w_rad_av, dtype=dt))
+            r_att = rad_av[:, 0:c_dim]
+            rv = rad_av[:, c_dim : 6 * c_dim] * env[:, None]
+
             z_att = tr.reshape(_silu(tr, q_e + k_e + r_att), (g.n_edges, h_cnt, d_head))
             logits_h = tr.sum(
                 z_att * tr.asarray(blk.attn_vec.astype(np_dt), dtype=dt)[None, :, :],
@@ -190,13 +202,11 @@ def load_and_trace_eqv2(
                 tr.zeros((g.n_atoms, h_cnt), dtype=dt), g.dst_idx, w_unnorm, axis=0
             )
             alpha_h = w_unnorm / (tr.take(w_denom, g.dst_idx, axis=0) + 1.0)
-            # Broadcast per-head attention weight across d_head channels -> (E, C)
             alpha_c = tr.reshape(
                 tr.broadcast_to(alpha_h[:, :, None], (g.n_edges, h_cnt, d_head)),
                 (g.n_edges, c_dim),
             )
 
-            rv = tr.matmul(rbf, tr.asarray(blk.rad_val.astype(np_dt), dtype=dt)) * env[:, None]
             g00 = rv[:, 0:c_dim]
             g11 = rv[:, c_dim : 2 * c_dim]
             g22 = rv[:, 2 * c_dim : 3 * c_dim]
@@ -213,9 +223,16 @@ def load_and_trace_eqv2(
                 h2_j * g22[:, None, :] + y2[:, :, None] * (v0_e * g02)[:, None, :]
             )
 
-            agg0 = tr.scatter_add(tr.zeros((g.n_atoms, c_dim), dtype=dt), g.dst_idx, msg0, axis=0)
-            agg1 = tr.scatter_add(tr.zeros((g.n_atoms, 3, c_dim), dtype=dt), g.dst_idx, msg1, axis=0)
-            agg2 = tr.scatter_add(tr.zeros((g.n_atoms, 5, c_dim), dtype=dt), g.dst_idx, msg2, axis=0)
+            # Single packed (N, 9, C) scatter_add instead of 3 separate scatters!
+            agg_all = tr.scatter_add(
+                tr.zeros((g.n_atoms, 9, c_dim), dtype=dt),
+                g.dst_idx,
+                tr.concat([msg0[:, None, :], msg1, msg2], axis=1),
+                axis=0,
+            )
+            agg0 = agg_all[:, 0, :]
+            agg1 = agg_all[:, 1:4, :]
+            agg2 = agg_all[:, 4:9, :]
 
             h0 = h0 + tr.matmul(agg0, tr.asarray(blk.out_proj0.astype(np_dt), dtype=dt))
             h1 = h1 + tr.matmul(agg1, tr.asarray(blk.out_proj1.astype(np_dt), dtype=dt))
@@ -224,8 +241,10 @@ def load_and_trace_eqv2(
             v_sq = tr.sum(h1 * h1, axis=1) + tr.sum(h2 * h2, axis=1)
             rms = 1.0 / tr.sqrt(tr.mean(h0 * h0 + v_sq, axis=-1)[:, None] + 1e-6)
             xn = h0 * rms
-            gate = _silu(tr, tr.matmul(xn, tr.asarray(blk.ffn_gate.astype(np_dt), dtype=dt)))
-            val = tr.matmul(xn, tr.asarray(blk.ffn_val.astype(np_dt), dtype=dt))
+            w_fgv = np.concatenate([blk.ffn_gate, blk.ffn_val], axis=1).astype(np_dt)
+            fgv = tr.matmul(xn, tr.asarray(w_fgv, dtype=dt))
+            gate = _silu(tr, fgv[:, 0 : 2 * c_dim])
+            val = fgv[:, 2 * c_dim : 4 * c_dim]
             h0 = h0 + tr.matmul(gate * val, tr.asarray(blk.ffn_out.astype(np_dt), dtype=dt))
 
         out_h = _silu(

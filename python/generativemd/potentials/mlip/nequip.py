@@ -165,10 +165,10 @@ def load_and_trace_nequip(
         bk = tr.asarray(bessel_k, dtype=dt)
         rbf = bessel_pref * tr.sin(r[:, None] * bk[None, :]) * inv_r[:, None] * env[:, None]  # (E, B)
 
-        # Initial scalar (N, C) and equivariant vector (N, C, 3) node states
+        # Initial scalar (N, C) and channel-last equivariant vector (N, 3, C) node states
         s = tr.take(tr.asarray(params.node_emb.astype(np_dt), dtype=dt), g.dst_type, axis=0)
-        # Anchor initial equivariant vector state to dynamic axis N via s * 0.0
-        v = (s[:, :, None] * 0.0) * tr.zeros((1, 1, 3), dtype=dt)
+        # Anchor initial vector state to dynamic axis N via s * 0.0
+        v = (s[:, None, :] * 0.0) * tr.zeros((1, 3, 1), dtype=dt)
         eye_P = tr.take(tr.asarray(np.eye(P, dtype=np_dt), dtype=dt), g.dst_type, axis=0)
 
         for layer in params.layers:
@@ -186,57 +186,45 @@ def load_and_trace_nequip(
             w_10 = rw[:, 2 * C : 3 * C]
             w_11 = rw[:, 3 * C : 4 * C]
 
-            # Gather source node features
-            s_j = tr.take(tr.matmul(s, tr.asarray(layer.lin_s_in.astype(np_dt), dtype=dt)), g.src_idx, axis=0)
-            v_lin = tr.reshape(
-                tr.matmul(
-                    tr.reshape(tr.permute_dims(v, (0, 2, 1)), (g.n_atoms * 3, C)),
-                    tr.asarray(layer.lin_v_in.astype(np_dt), dtype=dt),
-                ),
-                (g.n_atoms, 3, C),
-            )
-            v_lin = tr.permute_dims(v_lin, (0, 2, 1))  # (N, C, 3)
-            v_j = tr.take(v_lin, g.src_idx, axis=0)    # (E, C, 3)
+            # Channel-last node linear projections + single packed (E, 4, C) src_idx gather!
+            s_lin = tr.matmul(s, tr.asarray(layer.lin_s_in.astype(np_dt), dtype=dt))
+            v_lin = tr.matmul(v, tr.asarray(layer.lin_v_in.astype(np_dt), dtype=dt))
+            sv_j = tr.take(tr.concat([s_lin[:, None, :], v_lin], axis=1), g.src_idx, axis=0)
+            s_j = sv_j[:, 0, :]
+            v_j = sv_j[:, 1:4, :]  # (E, 3, C)
 
-            # E(3) Clebsch-Gordan tensor products:
-            #   0x0 -> 0: w_00 * s_j
-            #   1x1 -> 0: w_11 * (v_j . u_ij)
-            #   0x1 -> 1: w_01 * s_j * u_ij
-            #   1x0 -> 1: w_10 * v_j
+            # E(3) Clebsch-Gordan tensor products packed into ONE (N, 4, 2*C) scatter_add!
             m_s0 = w_00 * s_j
-            m_s1 = w_11 * tr.sum(v_j * u[:, None, :], axis=-1)
-            m_v0 = (w_01 * s_j)[:, :, None] * u[:, None, :]
-            m_v1 = w_10[:, :, None] * v_j
-
-            agg_s = inv_avg * tr.scatter_add(
-                tr.zeros((g.n_atoms, 2 * C), dtype=dt), g.dst_idx, tr.concat([m_s0, m_s1], axis=-1), axis=0
+            m_s1 = w_11 * tr.sum(v_j * u[:, :, None], axis=1)
+            m_v0 = (w_01 * s_j)[:, None, :] * u[:, :, None]
+            m_v1 = w_10[:, None, :] * v_j
+            msg_s = tr.concat([m_s0, m_s1], axis=-1)[:, None, :]  # (E, 1, 2*C)
+            msg_v = tr.concat([m_v0, m_v1], axis=-1)              # (E, 3, 2*C)
+            agg_all = inv_avg * tr.scatter_add(
+                tr.zeros((g.n_atoms, 4, 2 * C), dtype=dt),
+                g.dst_idx,
+                tr.concat([msg_s, msg_v], axis=1),
+                axis=0,
             )
-            agg_v = inv_avg * tr.scatter_add(
-                tr.zeros((g.n_atoms, 2 * C, 3), dtype=dt), g.dst_idx, tr.concat([m_v0, m_v1], axis=1), axis=0
-            )
+            agg_s = agg_all[:, 0, :]
+            agg_v = agg_all[:, 1:4, :]
 
-            # Linear mixing + gated SiLU equivariant activation
+            # Linear mixing + gated SiLU equivariant activation (zero permute_dims!)
             s_mix = tr.matmul(agg_s, tr.asarray(layer.lin_s_out.astype(np_dt), dtype=dt)) + tr.asarray(
                 layer.lin_s_bias.astype(np_dt), dtype=dt
             )[None, :]
             s_upd = _silu(tr, s_mix[:, 0:C])
             v_gate = 1.0 / (1.0 + tr.exp(-s_mix[:, C : 2 * C]))
 
-            v_mix = tr.permute_dims(
-                tr.reshape(
-                    tr.matmul(
-                        tr.reshape(tr.permute_dims(agg_v, (0, 2, 1)), (g.n_atoms * 3, 2 * C)),
-                        tr.asarray(layer.lin_v_out.astype(np_dt), dtype=dt),
-                    ),
-                    (g.n_atoms, 3, C),
-                ),
-                (0, 2, 1),
-            )
-            v_upd = v_mix * v_gate[:, :, None]
+            v_mix = tr.matmul(agg_v, tr.asarray(layer.lin_v_out.astype(np_dt), dtype=dt))
+            v_upd = v_mix * v_gate[:, None, :]
 
-            # Per-species residual self-connection
-            self_s_list = [tr.matmul(s, tr.asarray(layer.self_s[a].astype(np_dt), dtype=dt)) for a in range(P)]
-            s_res = tr.sum(tr.stack(self_s_list, axis=1) * eye_P[:, :, None], axis=1)
+            # Fused per-species residual self-connection in ONE (C, P*C) GEMM!
+            w_self_all = np.transpose(layer.self_s, (1, 0, 2)).reshape(C, P * C).astype(np_dt)
+            s_res_all = tr.reshape(
+                tr.matmul(s, tr.asarray(w_self_all, dtype=dt)), (g.n_atoms, P, C)
+            )
+            s_res = tr.sum(s_res_all * eye_P[:, :, None], axis=1)
             s = s_res + s_upd
             v = v + v_upd
 

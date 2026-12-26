@@ -141,17 +141,18 @@ def load_and_trace_esen(
         Y2 = tr.stack(basis[2], axis=-1)  # (E, 5)
 
         h0 = tr.take(tr.asarray(params.node_emb.astype(np_dt), dtype=dt), g.dst_type, axis=0)  # (N, C)
-        h1 = (h0[:, :, None] * 0.0) * tr.zeros((1, 1, 3), dtype=dt)
-        h2 = (h0[:, :, None] * 0.0) * tr.zeros((1, 1, 5), dtype=dt)
+        h1 = (h0[:, None, :] * 0.0) * tr.zeros((1, 3, 1), dtype=dt)
+        h2 = (h0[:, None, :] * 0.0) * tr.zeros((1, 5, 1), dtype=dt)
 
         for blk in params.blocks:
-            # Equivariant RMSNorm on l=0,1,2
+            # Equivariant RMSNorm on l=0,1,2 with channel-last (N, 3, C) / (N, 5, C) layout
+            # (eliminates 4 permute_dims transposes per block!).
             rms0 = tr.sqrt(tr.mean(h0 * h0, axis=-1, keepdims=True) + 1e-6)
             n0 = (h0 / rms0) * tr.asarray(blk.norm_g0.astype(np_dt), dtype=dt)[None, :]
-            rms1 = tr.sqrt(tr.mean(tr.sum(h1 * h1, axis=-1), axis=-1, keepdims=True) + 1e-6)
-            n1 = (h1 / rms1[:, :, None]) * tr.asarray(blk.norm_g1.astype(np_dt), dtype=dt)[None, :, None]
-            rms2 = tr.sqrt(tr.mean(tr.sum(h2 * h2, axis=-1), axis=-1, keepdims=True) + 1e-6)
-            n2 = (h2 / rms2[:, :, None]) * tr.asarray(blk.norm_g2.astype(np_dt), dtype=dt)[None, :, None]
+            rms1 = tr.sqrt(tr.mean(tr.sum(h1 * h1, axis=1), axis=-1, keepdims=True) + 1e-6)
+            n1 = (h1 / rms1[:, None, :]) * tr.asarray(blk.norm_g1.astype(np_dt), dtype=dt)[None, None, :]
+            rms2 = tr.sqrt(tr.mean(tr.sum(h2 * h2, axis=1), axis=-1, keepdims=True) + 1e-6)
+            n2 = (h2 / rms2[:, None, :]) * tr.asarray(blk.norm_g2.astype(np_dt), dtype=dt)[None, None, :]
 
             # Radial filter MLP
             rf = _silu(
@@ -169,50 +170,39 @@ def load_and_trace_esen(
             w01 = rw[:, 3 * C : 4 * C]
             w02 = rw[:, 4 * C : 5 * C]
 
-            # Equivariant SO(3) edge messages
-            s_j = tr.take(n0, g.src_idx, axis=0)
-            v1_j = tr.take(n1, g.src_idx, axis=0)
-            v2_j = tr.take(n2, g.src_idx, axis=0)
+            # Single packed (E, 9, C) gather + single packed (N, 9, C) scatter_add!
+            n_all_j = tr.take(tr.concat([n0[:, None, :], n1, n2], axis=1), g.src_idx, axis=0)
+            s_j = n_all_j[:, 0, :]
+            v1_j = n_all_j[:, 1:4, :]
+            v2_j = n_all_j[:, 4:9, :]
 
             m0 = (
                 w00 * s_j
-                + w11 * tr.sum(v1_j * Y1[:, None, :], axis=-1)
-                + w22 * tr.sum(v2_j * Y2[:, None, :], axis=-1)
+                + w11 * tr.sum(v1_j * Y1[:, :, None], axis=1)
+                + w22 * tr.sum(v2_j * Y2[:, :, None], axis=1)
             )
-            m1 = (w01 * s_j)[:, :, None] * Y1[:, None, :] + w11[:, :, None] * v1_j
-            m2 = (w02 * s_j)[:, :, None] * Y2[:, None, :] + w22[:, :, None] * v2_j
+            m1 = (w01 * s_j)[:, None, :] * Y1[:, :, None] + w11[:, None, :] * v1_j
+            m2 = (w02 * s_j)[:, None, :] * Y2[:, :, None] + w22[:, None, :] * v2_j
 
-            h0 = h0 + tr.scatter_add(tr.zeros((g.n_atoms, C), dtype=dt), g.dst_idx, m0, axis=0)
-            h1 = h1 + tr.scatter_add(tr.zeros((g.n_atoms, C, 3), dtype=dt), g.dst_idx, m1, axis=0)
-            h2 = h2 + tr.scatter_add(tr.zeros((g.n_atoms, C, 5), dtype=dt), g.dst_idx, m2, axis=0)
+            m_all = tr.scatter_add(
+                tr.zeros((g.n_atoms, 9, C), dtype=dt),
+                g.dst_idx,
+                tr.concat([m0[:, None, :], m1, m2], axis=1),
+                axis=0,
+            )
+            h0 = h0 + m_all[:, 0, :]
+            h1 = h1 + m_all[:, 1:4, :]
+            h2 = h2 + m_all[:, 4:9, :]
 
-            # SwiGLU scalar FFN + linear equivariant mixing on l=1,2
-            gate = _silu(tr, tr.matmul(h0, tr.asarray(blk.ffn_w_gate.astype(np_dt), dtype=dt)))
-            val = tr.matmul(h0, tr.asarray(blk.ffn_w_val.astype(np_dt), dtype=dt))
+            # Fused SwiGLU scalar FFN (gate + val in one (C, 4C) GEMM) + direct channel-last l=1,2 linear!
+            w_fgv = np.concatenate([blk.ffn_w_gate, blk.ffn_w_val], axis=1).astype(np_dt)
+            fgv = tr.matmul(h0, tr.asarray(w_fgv, dtype=dt))
+            gate = _silu(tr, fgv[:, 0 : 2 * C])
+            val = fgv[:, 2 * C : 4 * C]
             h0 = h0 + tr.matmul(gate * val, tr.asarray(blk.ffn_w_out.astype(np_dt), dtype=dt))
 
-            h1_lin = tr.permute_dims(
-                tr.reshape(
-                    tr.matmul(
-                        tr.reshape(tr.permute_dims(h1, (0, 2, 1)), (g.n_atoms * 3, C)),
-                        tr.asarray(blk.v1_lin.astype(np_dt), dtype=dt),
-                    ),
-                    (g.n_atoms, 3, C),
-                ),
-                (0, 2, 1),
-            )
-            h2_lin = tr.permute_dims(
-                tr.reshape(
-                    tr.matmul(
-                        tr.reshape(tr.permute_dims(h2, (0, 2, 1)), (g.n_atoms * 5, C)),
-                        tr.asarray(blk.v2_lin.astype(np_dt), dtype=dt),
-                    ),
-                    (g.n_atoms, 5, C),
-                ),
-                (0, 2, 1),
-            )
-            h1 = h1 + h1_lin
-            h2 = h2 + h2_lin
+            h1 = h1 + tr.matmul(h1, tr.asarray(blk.v1_lin.astype(np_dt), dtype=dt))
+            h2 = h2 + tr.matmul(h2, tr.asarray(blk.v2_lin.astype(np_dt), dtype=dt))
 
         hr = _silu(
             tr,
