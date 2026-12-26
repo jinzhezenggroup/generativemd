@@ -64,20 +64,57 @@ Pass the SM architecture number matching your NVIDIA GPU (or a semicolon-separat
 | `CMAKE_CUDA_COMPILER_LAUNCHER` | Auto `ccache` | Automatically set to `ccache` if `ccache` is on `PATH`. |
 
 :::{note}
-If `GenerativeQC` headers (`<generativeqc/c_api/mlip_cuda.h>`) live in an external checkout rather than `/usr/local/include`, pass `-DCMAKE_CXX_FLAGS="-I/path/to/generativeqc/include" -DCMAKE_CUDA_FLAGS="-I/path/to/generativeqc/include"`.
+`GenerativeMD` ships `<generativeqc/c_api/mlip_cuda.h>` directly inside `include/`, so building `libgmd_core.so` and `gmd` does **not** require a `GenerativeQC` source checkout on HPC compute nodes.
 :::
 
 ---
 
-## 2. Install the Python Package (`generativemd`)
+## 2. Install `generativemd` & the `GenerativeQC` TensorIR Compiler
 
-Install `generativemd` in editable mode (or standard wheel mode):
+### A. Install `generativemd`
 
 ```bash
 python -m pip install -e .
 ```
 
-### Optional Checkpoint Loader Extras
+### B. Install the `GenerativeQC` AOT Compiler (`generativeqc` + `generativeqc_compiler`)
+
+Whenever you AOT-compile an Array-API potential or MLIP checkpoint (`gmd.potential("model.pt")`, `gmd.potential("si", frontend="sw")`, or `gmd-py compile`) into a native CUDA `<model>.so` bundle, `GenerativeMD` calls the **`GenerativeQC` TensorIR compiler** plus `nvcc` from your local CUDA Toolkit (`which nvcc`).
+
+Choose **one** of the following three ways depending on your setup:
+
+1. **From PyPI (Recommended for Workstations & Cluster Login Nodes)**:
+   The lightweight `generativeqc` PyPI wheel already bundles the complete pure-Python `generativeqc.mlip` tracer and `generativeqc_compiler` TensorIR CUDA code generator (you do **not** need `generativeqc[cuda]` unless you also run quantum-chemistry HF/DFT calculations on GPU, because MLIP AOT compilation invokes your local `nvcc` directly):
+   ```bash
+   python -m pip install generativeqc
+   # Or install together with generativemd via the [compiler] extra:
+   python -m pip install -e ".[compiler]"
+   ```
+
+2. **From `GenerativeQC` GitHub Source (Tracking Latest `master` Compiler Passes)**:
+   - **Fast source install** (skips compiling `GenerativeQC`'s C++/CUDA quantum-chemistry integral kernels via `GENERATIVEQC_ENABLE_CUDA=OFF`, while installing the full Python `TensorIR` MLIP CUDA compiler):
+     ```bash
+     git clone https://github.com/jinzhezenggroup/generativeqc.git
+     GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc
+     ```
+   - **Zero-build pure-Python developer mode** (for directly editing `generativeqc_compiler` passes without running CMake at all):
+     ```bash
+     python -m pip install "numpy>=2.1.3" "array-api-compat>=1.15.0" "typing-extensions>=4.0"
+     export PYTHONPATH="/abs/path/to/generativeqc/python:${PYTHONPATH:-}"
+     ```
+
+3. **Air-Gapped Compute Nodes / Precompiled `.so` / Pure Classical MM (No Compiler Needed)**:
+   If a machine only executes precompiled `<model>.so` bundles (`gmd run sim.toml` or `gmd.potential("model.so")`) or classical AMBER / GROMACS / DMFF topologies, **skip installing `generativeqc` completely**.
+
+Verify that the compiler, `nvcc`, and all 18 `GenerativeMD` potential entry points are wired together:
+
+```bash
+nvcc --version
+python -c "import generativeqc.mlip, generativeqc_compiler; print(generativeqc.mlip.list_mlip_frontends())"
+# Outputs all registered frontends: ('ani', 'ani2x', 'born_mayer_tt', 'deepmd', ..., 'sw', 'tersoff')
+```
+
+### C. Optional Third-Party Checkpoint Loader Extras
 
 Core simulations, force fields (`lj`, `sw`, `eam`, `tersoff`, `reaxff`, `born_mayer_tt`), NEP `.txt` models, DMFF XML, FEP/MBAR, PIMD, enhanced sampling, and all 13 post-processing analyzers require **only `numpy`**.
 

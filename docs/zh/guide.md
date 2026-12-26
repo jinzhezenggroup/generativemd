@@ -49,13 +49,16 @@
 - **OpenMP**（多核 CPU 引擎）与可选 **MPI**（OpenMPI / MPICH / Intel MPI；若未安装 MPI，内置的 `TCP` 后端依然支持多机分布式运行！）
 - **Python $\ge 3.10$** 及 `[GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)`（用于将模型检查点编译为 `.so`，超算纯运行节点无需安装 Python）
 
-### 构建步骤
+### 构建与编译器安装步骤
+
+#### 第一步：编译 C++/CUDA 动力学核心（`libgmd_core.so` 与 `build/gmd`）
+
+仓库 `include/` 目录已内置 `<generativeqc/c_api/mlip_cuda.h>` C ABI 头文件，因此编译 C++/CUDA 引擎**不依赖** `GenerativeQC` 源码：
 
 ```bash
 git clone https://github.com/jinzhezenggroup/generativemd.git
 cd generativemd
 
-# 1. 编译 C++/CUDA 核心库 libgmd_core.so 与独立可执行文件 build/gmd
 # 将 CMAKE_CUDA_ARCHITECTURES 设为目标 GPU 架构（例如 A100=80, H100=90, RTX 4090=89, RTX 5090=120）
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
@@ -64,10 +67,44 @@ cmake -S . -B build \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
   -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 cmake --build build -j
-
-# 2. 安装 Python 包 generativemd 与命令行工具 gmd-py
-pip install -e ".[dev,docs]"
 ```
+
+#### 第二步：安装 `generativemd` 与 `GenerativeQC` TensorIR 编译器
+
+在需要把模型检查点或 Array-API 势函数 AOT 编译为 `<model>.so` 的机器（工作站或超算登录节点）上，除了确保 `nvcc` 在 `PATH` 中外，按需选择以下任一方式安装 **`GenerativeQC` 编译器**（含 `generativeqc.mlip` 与 `generativeqc_compiler`）：
+
+1. **方式 A — 从 PyPI 一键安装（推荐）**：
+   轻量的 `generativeqc` CPU wheel 已完整包含纯 Python 的 `generativeqc.mlip` 追踪器与 `generativeqc_compiler` TensorIR CUDA 代码生成器（MLIP 编译直接调用本机 `nvcc`，除非还需在 GPU 上跑 HF/DFT 量子化学计算，否则无需额外安装重型依赖）：
+   ```bash
+   # 一条命令同时安装 generativemd 与 GenerativeQC 编译器：
+   python -m pip install -e ".[compiler]"
+   # （等价于分别执行 pip install -e . 与 pip install generativeqc）
+   ```
+
+2. **方式 B — 从 `GenerativeQC` GitHub 源码安装（跟进最新 `master` 编译优化 Pass 时推荐）**：
+   - **快速源码安装**（设置 `GENERATIVEQC_ENABLE_CUDA=OFF` 可跳过量子化学双电子积分的漫长 CUDA 编译，仅用数秒即可装好完整的 `TensorIR` MLIP CUDA 编译器）：
+     ```bash
+     git clone https://github.com/jinzhezenggroup/generativeqc.git
+     GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc
+     python -m pip install -e ".[dev,docs]"
+     ```
+   - **零编译纯 Python 开发者模式**（直接修改调试 `generativeqc_compiler` 代码时使用）：
+     ```bash
+     python -m pip install "numpy>=2.1.3" "array-api-compat>=1.15.0" "typing-extensions>=4.0"
+     export PYTHONPATH="/abs/path/to/generativeqc/python:${PYTHONPATH:-}"
+     python -m pip install -e .
+     ```
+
+3. **方式 C — 纯运行节点 / 超算无外网计算节点（无需安装编译器）**：
+   如果计算节点只运行预先编译好的 `<model>.so`（`srun gmd run sim.toml`）或经典 AMBER/GROMACS/DMFF 拓扑，**完全不需要安装 `generativeqc` 或 Python**。
+
+安装完成后，可用一行命令验证编译器与 18 种势函数插件已就绪：
+
+```bash
+python -c "import generativeqc.mlip, generativeqc_compiler; print(generativeqc.mlip.list_mlip_frontends())"
+```
+
+如需加载基于 PyTorch 的第三方检查点（编译成 `.so` 时一次性读取权重，MD 运行期不再需要 PyTorch），按需安装对应可选依赖：`pip install -e ".[deepmd]"`、`".[mace]"` 或 `".[sevennet,orb]"`。
 
 :::{tip}
 如果 `build/libgmd_core.so` 位于非源码目录，可通过环境变量 `export GMD_CORE_LIB=/abs/path/to/libgmd_core.so` 指定动态库路径，并将 `build/` 加入 `PATH`。

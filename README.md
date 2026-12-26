@@ -48,13 +48,15 @@
 ## Build & Installation
 
 ```bash
-# 1. Build standalone pure-CUDA HPC engine (`build/gmd` & `build/libgmd_core.so`)
+# 1. Build standalone pure-CUDA / OpenMP / MPI+TCP HPC engine (`build/gmd` & `build/libgmd_core.so`)
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=120 \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 cmake --build build -j
 
-# 2. Install Python package (`generativemd` + `gmd-py` CLI + 18 Array-API potentials)
-pip install -e .
+# 2. Install Python package + GenerativeQC TensorIR AOT compiler (`generativeqc` + 18 Array-API potentials)
+python -m pip install -e ".[compiler]"
+# (Or track latest GenerativeQC master from source:
+#  GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install /path/to/generativeqc && python -m pip install -e .)
 ```
 
 ---

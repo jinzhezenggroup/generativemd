@@ -194,7 +194,17 @@ def potential(
             skin_ang=float(skin),
         )
 
-    from generativeqc.mlip.cuda_export import export_mlip_cuda
+    try:
+        from generativeqc.mlip.cuda_export import export_mlip_cuda
+    except ImportError as exc:
+        raise ImportError(
+            "AOT-compiling a potential requires the GenerativeQC TensorIR compiler "
+            "(`generativeqc` + `generativeqc_compiler`) and `nvcc` on PATH.\n"
+            "  • Install from PyPI:   python -m pip install generativeqc   "
+            "(or `python -m pip install \"generativemd[compiler]\"`)\n"
+            "  • Install from source: GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install /path/to/generativeqc\n"
+            "  • Or pass a precompiled `<model>.so` bundle, which requires zero compiler at runtime."
+        ) from exc
 
     out_dir.mkdir(parents=True, exist_ok=True)
     kwargs: dict[str, object] = {
