@@ -54,7 +54,7 @@ Every layer in `GenerativeMD` composes orthogonally — any potential works with
 
 ## Documentation Roadmap
 
-- **New to GenerativeMD?** Start with [Installation & Building](getting-started/installation.md) and the [5-Minute Quickstart](getting-started/quickstart.md).
+- **New to GenerativeMD?** Start with [Installation & Building](getting-started/installation.md), the [5-Minute Quickstart](getting-started/quickstart.md), and [Coupling Architecture with GenerativeQC](guide/gqc-coupling.md).
 - **Migrating from LAMMPS, GPUMD, GROMACS, or AMBER?** Check the side-by-side [Ecosystem Migration & File Formats Guide](getting-started/ecosystems.md).
 - **Running MLIPs or DMFF / PME / FEP?** Read [18 Potentials & Hybrid Composition](guide/potentials.md) and [DMFF, PME, Polarizable Force Fields & Alchemical FEP](guide/dmff-and-fep.md).
 - **Computing Thermal Conductivity, Phonons, or Reaction Barriers?** See [Thermal Transport, Mechanics, Phonons & CI-NEB](guide/thermal-and-mechanics.md).
@@ -76,6 +76,7 @@ getting-started/ecosystems
 :maxdepth: 2
 :caption: User Guide
 
+guide/gqc-coupling
 guide/potentials
 guide/dmff-and-fep
 guide/thermal-and-mechanics

@@ -24,6 +24,20 @@
    - 原生支持 `.extxyz`、`POSCAR`、LAMMPS `.data`、GROMACS `.gro` + `.top`、AMBER `.prmtop` + `.inpcrd`、`PDB`、GPUMD `run.in` 转换以及 `.extxyz` / 二进制 `.dcd` 轨迹。
    - `gmd.analyze` 统一轨迹分析流水线、13 种内置物理分析器与 `@gmd.register_analyzer` 插件机制。
 
+### 1.1 `GenerativeQC` 与 `GenerativeMD` 是如何耦合的？
+
+两个仓库采用 **“编译期双向深度耦合、运行期零依赖 C ABI 解耦”** 的架构设计：
+
+1. **编译期双向耦合（Python Entry-Point 插件 + 共享 `TensorIR` 编译器）**：
+   - **前端插件注册（`GenerativeMD` $\to$ `GenerativeQC`）**：`GenerativeQC` 核心库保持轻量与模型无关（仅保留符号边图追踪器 `trace_edge_mlip` 与原生 Array-API DeePMD 桥接）；`GenerativeMD` 在 `pyproject.toml` 中通过 `[project.entry-points."generativeqc.mlip.frontends"]` 向 `GenerativeQC` 注册全部 18 种 MLIP 与经典/反应力场前端。每个前端只写纯 Python Array-API 前向能量函数，不含任何手写 CUDA 代码。
+   - **统一 `TensorIR` 编译后端（`GenerativeQC` $\to$ `GenerativeMD`）**：当调用 `gmd.potential("model.pt")` 或 `gmd-py compile` 时，`generativemd.compiler` 调用 `generativeqc.mlip.cuda_export.export_mlip_cuda`，底层直接复用 **`GenerativeQC` 与量子化学 HF/DFT 共用的 `generativeqc_compiler.tensor` 编译器**（符号反向自动微分推导解析边梯度、共享 4-stream CUDA Graph DAG 调度器、NodeLocal SMEM 融合、CSR 样条边核融合、单核 FP32/FP16 Tensor Core 融合残差 MLP），AOT 生成独立的 `<model>.so`（约 `1 MB`）并缓存在 `~/.cache/generativemd`。
+2. **运行期零依赖 C ABI 与显存零拷贝耦合（`<generativeqc/c_api/mlip_cuda.h>`）**：
+   - 编译完成后，`GenerativeMD` 的 C++/CUDA 动力学核心 `libgmd_core.so` / `gmd` 通过 `dlopen` 加载 `<model>.so` 导出的 **5 个纯 C ABI 符号**（`gqc_mlip_cuda_abi_version`、`gqc_mlip_cuda_model_info`、`gqc_mlip_cuda_create`、`gqc_mlip_cuda_destroy`、`gqc_mlip_cuda_eval_device`），**在超算运行节点上完全不需要安装 `generativeqc`、`torch` 甚至 Python**。
+   - 每步 MD 积分直接通过 `gqc_mlip_cuda_nlist_view_t` 在 GPU 显存内**零拷贝传递设备指针**（`d_x`、`d_type`、`d_f`），支持编译产物内置的单趟 GPU 3D 格点邻居表构建（`GQC_MLIP_NLIST_LAYOUT_CELL_AUTO`）、非重建步（`ago > 0`）多流 **CUDA Graph Replay** 以及多机 `3D Brick DD` 下的 `newton_pair` 幽灵原子力计算与反向折叠。
+3. **当前物理层耦合边界说明（编译器耦合 vs. 在线量子化学波函数直连）**：
+   - 目前两者的线上耦合位于 **编译器与 AOT 势函数 C ABI 层**（此外 `GenerativeQC` 计算的 DFT 能量/力可离线喂给 `GenerativeMD` 的 `CommitteeEvaluator` 主动学习筛选与 `ForceFieldOptimizer` 力场参数拟合）。
+   - 当前 `libgmd_core.so` **尚未在每步 MD 循环内直接在线调用 `GenerativeQC` 的 SCF / HF / DFT / xTB 电子结构求解器**来运行第一性原理动力学（BOMD/AIMD）或实时波函数静电嵌入 DFT-QM/MM（若后续需要，可在 L0 层直接封装 `GenerativeQC` GPU 单点能量/梯度句柄而无需改动 L1–L3 任何采样与动力学代码）。
+
 ---
 
 ## 2. 编译与安装
