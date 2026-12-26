@@ -1,0 +1,628 @@
+"""Ahead-of-Time potential compilation, disk caching, and composable PotentialBundle API."""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import os
+import site
+import subprocess
+import sys
+import sysconfig
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, overload
+
+from ..potentials import POTENTIAL_MODULES
+
+_KNOWN_FRONTENDS = frozenset(POTENTIAL_MODULES)
+
+
+def detect_cuda_arch() -> str:
+    """Auto-detect local GPU SM compute capability (e.g. ``'120'`` for RTX 5090)."""
+    env_arch = os.environ.get("GMD_CUDA_ARCH")
+    if env_arch:
+        return env_arch.removeprefix("sm_")
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+        first = out.splitlines()[0].strip()
+        if "." in first:
+            maj, minr = first.split(".", 1)
+            return f"{int(maj)}{int(minr)}"
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    return "120"
+
+
+@dataclass(frozen=True)
+class PotentialBundle:
+    """Compiled potential bundle(s) and topology flag ready for ``gmd.Simulation``.
+
+    Supports full hybrid-potential composition on GPU:
+      - **Additive overlay (``hybrid/overlay``)**: ``pot_mlip + pot_d3 + pot_zbl + gmd.potential("topology")``
+      - **Weighted linear / alchemical mixing**: ``(1.0 - lam) * pot_a + lam * pot_b``
+      - **Species-region & atom-subset ``pair_style hybrid`` / ONIOM ML-MM**:
+        ``pot_si.on_species(["Si"]) + pot_wat.on_species(["O", "H"]) + pot_cross``
+        or ``pot_mm + pot_mlip.on_atoms(qm_idx) - pot_mm_sub.on_atoms(qm_idx)``
+    """
+
+    so_paths: tuple[Path, ...] = ()
+    weights_paths: tuple[Path | None, ...] = ()
+    scales: tuple[float, ...] = ()
+    active_species: tuple[tuple[str, ...] | None, ...] = ()
+    active_atoms: tuple[tuple[int, ...] | None, ...] = ()
+    include_topology: bool = True
+    skin_ang: float = 1.0
+
+    @property
+    def so_path(self) -> Path | None:
+        return self.so_paths[0] if self.so_paths else None
+
+    def resolved_scales(self) -> tuple[float, ...]:
+        return self.scales if len(self.scales) == len(self.so_paths) else (1.0,) * len(self.so_paths)
+
+    def resolved_active_species(self) -> tuple[tuple[str, ...] | None, ...]:
+        return (
+            self.active_species
+            if len(self.active_species) == len(self.so_paths)
+            else (None,) * len(self.so_paths)
+        )
+
+    def resolved_active_atoms(self) -> tuple[tuple[int, ...] | None, ...]:
+        return (
+            self.active_atoms
+            if len(self.active_atoms) == len(self.so_paths)
+            else (None,) * len(self.so_paths)
+        )
+
+    def on_species(self, species: str | list[str] | tuple[str, ...]) -> PotentialBundle:
+        """Restrict all compiled sub-models in this bundle to atoms matching ``species``."""
+        sp_tuple = (species,) if isinstance(species, str) else tuple(str(s) for s in species)
+        if not sp_tuple:
+            raise ValueError("on_species(...) requires at least one element symbol")
+        return PotentialBundle(
+            so_paths=self.so_paths,
+            weights_paths=self.weights_paths,
+            scales=self.resolved_scales(),
+            active_species=(sp_tuple,) * len(self.so_paths),
+            active_atoms=(None,) * len(self.so_paths),
+            include_topology=self.include_topology,
+            skin_ang=self.skin_ang,
+        )
+
+    def on_atoms(self, indices: list[int] | tuple[int, ...]) -> PotentialBundle:
+        """Restrict all compiled sub-models in this bundle to explicit 0-based atom ``indices``."""
+        idx_tuple = tuple(int(i) for i in indices)
+        if not idx_tuple:
+            raise ValueError("on_atoms(...) requires at least one atom index")
+        return PotentialBundle(
+            so_paths=self.so_paths,
+            weights_paths=self.weights_paths,
+            scales=self.resolved_scales(),
+            active_species=(None,) * len(self.so_paths),
+            active_atoms=(idx_tuple,) * len(self.so_paths),
+            include_topology=self.include_topology,
+            skin_ang=self.skin_ang,
+        )
+
+    def __mul__(self, factor: float) -> PotentialBundle:
+        if not isinstance(factor, (int, float)):
+            return NotImplemented
+        f = float(factor)
+        return PotentialBundle(
+            so_paths=self.so_paths,
+            weights_paths=self.weights_paths,
+            scales=tuple(s * f for s in self.resolved_scales()),
+            active_species=self.resolved_active_species(),
+            active_atoms=self.resolved_active_atoms(),
+            include_topology=self.include_topology,
+            skin_ang=self.skin_ang,
+        )
+
+    def __rmul__(self, factor: float) -> PotentialBundle:
+        return self.__mul__(factor)
+
+    def __neg__(self) -> PotentialBundle:
+        return self.__mul__(-1.0)
+
+    def __add__(self, other: PotentialBundle) -> PotentialBundle:
+        if not isinstance(other, PotentialBundle):
+            return NotImplemented
+        return PotentialBundle(
+            so_paths=self.so_paths + other.so_paths,
+            weights_paths=self.weights_paths + other.weights_paths,
+            scales=self.resolved_scales() + other.resolved_scales(),
+            active_species=self.resolved_active_species() + other.resolved_active_species(),
+            active_atoms=self.resolved_active_atoms() + other.resolved_active_atoms(),
+            include_topology=self.include_topology or other.include_topology,
+            skin_ang=max(self.skin_ang, other.skin_ang),
+        )
+
+    def __sub__(self, other: PotentialBundle) -> PotentialBundle:
+        if not isinstance(other, PotentialBundle):
+            return NotImplemented
+        return self + (-other)
+
+
+def hybrid(
+    *potentials: PotentialBundle,
+    include_topology: bool | None = None,
+) -> PotentialBundle:
+    """Combine multiple compiled/weighted/subset ``PotentialBundle`` instances into a hybrid potential."""
+    if not potentials:
+        raise ValueError("hybrid(...) requires at least one PotentialBundle")
+    acc = potentials[0]
+    for p in potentials[1:]:
+        acc = acc + p
+    if include_topology is not None:
+        acc = PotentialBundle(
+            so_paths=acc.so_paths,
+            weights_paths=acc.weights_paths,
+            scales=acc.resolved_scales(),
+            active_species=acc.resolved_active_species(),
+            active_atoms=acc.resolved_active_atoms(),
+            include_topology=bool(include_topology),
+            skin_ang=acc.skin_ang,
+        )
+    return acc
+
+
+def _infer_frontend(spec: str) -> tuple[str, str]:
+    """Infer `(frontend, target_arg)` from a file path, `frontend:target` URI, or preset string."""
+    if ":" in spec and not Path(spec).exists():
+        fe, arg = spec.split(":", 1)
+        if fe.lower() in _KNOWN_FRONTENDS:
+            return fe.lower(), arg
+
+    low = spec.lower()
+    if low == "airebo":
+        return "rebo", "airebo"
+    if low in _KNOWN_FRONTENDS:
+        default_presets = {
+            "lj": "ar",
+            "mie": "lj96_ar",
+            "buckingham": "nacl",
+            "morse": "cu",
+            "yukawa": "colloid",
+            "zbl": "si",
+            "born_mayer_tt": "ar_sapt",
+            "sw": "si",
+            "eam": "cu",
+            "eam_fs": "fe",
+            "meam": "si",
+            "vashishta": "sio2",
+            "tersoff": "si",
+            "rebo": "airebo",
+            "reaxff": "cho",
+            "dftd3": "pbe",
+            "dftd4": "r2scan",
+            "ani": "ani2x",
+            "grace": "grace-1l",
+            "uma": "uma-s-1",
+            "eqv2": "eqv2-m",
+            "mattersim": "mattersim-5m",
+            "pet": "pet-mad",
+            "allegro": "allegro-l2",
+        }
+        return low, default_presets.get(low, spec)
+
+    p = Path(spec)
+    suf = p.suffix.lower()
+    if suf in (".pt", ".pth", ".dp", ".pb", ".jax") or (
+        suf == ".json" and "deepmd" in p.name.lower()
+    ):
+        return "deepmd", spec
+    if suf == ".txt" or "nep" in p.name.lower():
+        return "nep", spec
+    if suf == ".sw":
+        return "sw", spec
+    if ".eam.fs" in p.name.lower():
+        return "eam_fs", spec
+    if ".eam" in p.name.lower():
+        return "eam", spec
+    if suf == ".tersoff":
+        return "tersoff", spec
+    if suf == ".vashishta":
+        return "vashishta", spec
+    if suf == ".reax" or p.name.lower().startswith("ffield.reax"):
+        return "reaxff", spec
+    if suf == ".model":
+        return "mace", spec
+    raise ValueError(
+        f"Cannot auto-infer potential frontend for {spec!r}; pass explicit `frontend=...` "
+        f"(one of {sorted(_KNOWN_FRONTENDS)}) or a precompiled `.so` bundle."
+    )
+
+
+def potential(
+    spec: str | Path | PotentialBundle | None = None,
+    *,
+    frontend: str | None = None,
+    species: list[str] | tuple[str, ...] | None = None,
+    precision: str = "fp16",
+    cuda_archs: tuple[str, ...] | list[str] | None = None,
+    cache_dir: str | Path | None = None,
+    weights_path: str | Path | None = None,
+    skin: float = 1.0,
+    include_topology: bool = True,
+    force_recompile: bool = False,
+    **frontend_kwargs: object,
+) -> PotentialBundle:
+    """Load a precompiled ``.so`` potential or AOT-compile & disk-cache any potential via GenerativeQC.
+
+    Examples
+    --------
+    - Precompiled bundle: ``gmd.potential("dpa4c_air_fp16.so")``
+    - Auto-compiled checkpoint: ``gmd.potential("DPA4C-Air.pt", precision="fp16")``
+    - Built-in Array-API force field: ``gmd.potential("si", frontend="sw", precision="fp32")``
+    - Pure AMBER / GROMACS molecular topology: ``gmd.potential("topology")`` (or ``None``)
+    """
+    if isinstance(spec, PotentialBundle):
+        return spec
+
+    if spec is None or str(spec).lower() in ("topology", "mm", "classical"):
+        return PotentialBundle(
+            so_paths=(),
+            weights_paths=(),
+            include_topology=True,
+            skin_ang=float(skin),
+        )
+
+    spec_str = str(spec)
+    p = Path(spec_str)
+    if p.suffix.lower() == ".so":
+        if not p.is_file():
+            raise FileNotFoundError(f"Precompiled potential shared library not found: {p}")
+        wp = Path(weights_path).resolve() if weights_path is not None else None
+        return PotentialBundle(
+            so_paths=(p.resolve(),),
+            weights_paths=(wp,),
+            include_topology=include_topology,
+            skin_ang=float(skin),
+        )
+
+    if frontend is None:
+        fe, target = _infer_frontend(spec_str)
+    else:
+        fe, target = frontend.lower(), spec_str
+
+    archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    sp_tuple = tuple(species) if species is not None else None
+
+    # Compute deterministic cache key including file digest (when target is an existing file).
+    file_sig = target
+    tp = Path(target)
+    if tp.is_file():
+        st = tp.stat()
+        file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+
+    key_payload = json.dumps(
+        {
+            "frontend": fe,
+            "target": file_sig,
+            "species": sp_tuple,
+            "precision": precision,
+            "archs": archs,
+            "extra": frontend_kwargs,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
+    root = Path(cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd"))
+    out_dir = root / f"{fe}_{precision}_{digest}"
+    model_id = f"gmd_{fe}_{digest}"
+    cached_so = out_dir / f"{model_id}.so"
+    cached_w = out_dir / f"{model_id}.weights.bin"
+
+    if not force_recompile and cached_so.is_file():
+        return PotentialBundle(
+            so_paths=(cached_so.resolve(),),
+            weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
+            include_topology=include_topology,
+            skin_ang=float(skin),
+        )
+
+    try:
+        from generativeqc.mlip.cuda_export import export_mlip_cuda
+    except ImportError as exc:
+        raise ImportError(
+            "AOT-compiling a potential requires the latest GenerativeQC TensorIR compiler "
+            "(`generativeqc.mlip` + `generativeqc_compiler` from GitHub `master`; note that "
+            "PyPI `generativeqc==0.1.1` predates `generativeqc.mlip`) and `nvcc` on PATH.\n"
+            "  • Fast 3-second GitHub `master` compiler setup (recommended):\n"
+            "      python -m pip install -e \".[compiler]\"\n"
+            "      gmd-py setup-compiler\n"
+            "  • Or full GenerativeQC wheel build from GitHub source:\n"
+            "      git clone https://github.com/jinzhezenggroup/generativeqc.git\n"
+            "      GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc\n"
+            "  • Or pass a precompiled `<model>.so` bundle, which requires zero compiler at runtime."
+        ) from exc
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kwargs: dict[str, object] = {
+        "frontend": fe,
+        "model_id": model_id,
+        "precision_mode": precision,
+        "cuda_archs": archs,
+        "edge_dtype": "float64" if precision == "fp64" else "float32",
+        **frontend_kwargs,
+    }
+    if sp_tuple is not None:
+        kwargs["species"] = sp_tuple
+
+    art = export_mlip_cuda(target, str(out_dir), **kwargs)  # type: ignore[arg-type]
+    so_out = Path(art.so_path).resolve()
+    w_cand = so_out.with_suffix(".weights.bin")
+    return PotentialBundle(
+        so_paths=(so_out,),
+        weights_paths=(w_cand if w_cand.is_file() else None,),
+        include_topology=include_topology,
+        skin_ang=float(skin),
+    )
+
+
+def _hash_custom_callable(fn: Callable[..., Any]) -> str:
+    """Build a deterministic digest from a user Python potential's source/bytecode & closure."""
+    h = hashlib.sha256()
+    try:
+        h.update(inspect.getsource(fn).encode("utf-8"))
+    except (OSError, TypeError):
+        code = getattr(fn, "__code__", None)
+        if code is not None:
+            h.update(code.co_code)
+            h.update(repr(code.co_consts).encode("utf-8"))
+            h.update(repr(code.co_names).encode("utf-8"))
+        else:
+            h.update(repr(fn).encode("utf-8"))
+    for cell in getattr(fn, "__closure__", None) or ():
+        try:
+            h.update(repr(cell.cell_contents).encode("utf-8"))
+        except ValueError:
+            pass
+    return h.hexdigest()[:16]
+
+
+@overload
+def custom_potential(
+    fn: Callable[..., Any],
+    *,
+    rcut: float,
+    species: list[str] | tuple[str, ...],
+    mode: str = "pair",
+    precision: str = "fp32",
+    cuda_archs: tuple[str, ...] | list[str] | None = None,
+    cache_dir: str | Path | None = None,
+    skin: float = 1.0,
+    include_topology: bool = False,
+    include_src_idx: bool = True,
+    name: str | None = None,
+    force_recompile: bool = False,
+) -> PotentialBundle: ...
+
+
+@overload
+def custom_potential(
+    fn: None = None,
+    *,
+    rcut: float,
+    species: list[str] | tuple[str, ...],
+    mode: str = "pair",
+    precision: str = "fp32",
+    cuda_archs: tuple[str, ...] | list[str] | None = None,
+    cache_dir: str | Path | None = None,
+    skin: float = 1.0,
+    include_topology: bool = False,
+    include_src_idx: bool = True,
+    name: str | None = None,
+    force_recompile: bool = False,
+) -> Callable[[Callable[..., Any]], PotentialBundle]: ...
+
+
+def custom_potential(
+    fn: Callable[..., Any] | None = None,
+    *,
+    rcut: float,
+    species: list[str] | tuple[str, ...],
+    mode: str = "pair",
+    precision: str = "fp32",
+    cuda_archs: tuple[str, ...] | list[str] | None = None,
+    cache_dir: str | Path | None = None,
+    skin: float = 1.0,
+    include_topology: bool = False,
+    include_src_idx: bool = True,
+    name: str | None = None,
+    force_recompile: bool = False,
+) -> PotentialBundle | Callable[[Callable[..., Any]], PotentialBundle]:
+    """JAX-MD-style decorator/compiler turning any Python Array-API energy function into a CUDA ``.so``.
+
+    You write only the forward energy expression; GenerativeQC's TensorIR compiler derives exact
+    analytical forces ``-grad(E)`` and 6-component stress virials via symbolic reverse-mode AD and
+    AOT-compiles a zero-dependency native CUDA ``PotentialBundle``.
+
+    Modes
+    -----
+    - ``mode="pair"`` *(default)*: ``fn(r, xp) -> pair_energy_e`` (distance ``r`` of shape ``(E,)``).
+    - ``mode="pair_species"``: ``fn(r, dst_type_e, src_type_e, xp) -> pair_energy_e``.
+    - ``mode="graph"``: ``fn(g) -> total_e`` or ``(total_e, atom_e)`` receiving ``EdgeGraphInputs``
+      (supports arbitrary many-body descriptors, EAM embeddings, or neural message passing).
+    """
+    sp_tuple = tuple(str(s) for s in species)
+    if not sp_tuple:
+        raise ValueError("custom_potential requires a non-empty `species` sequence")
+    rc = float(rcut)
+    if rc <= 0.0:
+        raise ValueError(f"custom_potential requires rcut > 0, got {rc}")
+    mode_l = str(mode).strip().lower()
+    if mode_l not in ("pair", "pair_species", "graph"):
+        raise ValueError(f"Unknown custom_potential mode {mode!r} (expected 'pair', 'pair_species', or 'graph')")
+
+    def _compile_fn(user_fn: Callable[..., Any]) -> PotentialBundle:
+        archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+        fn_tag = (name or getattr(user_fn, "__name__", "custom")).replace("<", "").replace(">", "")
+        fn_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag) or "custom"
+        fn_hash = _hash_custom_callable(user_fn)
+        key_payload = json.dumps(
+            {
+                "fn_hash": fn_hash,
+                "name": fn_tag,
+                "mode": mode_l,
+                "rcut": rc,
+                "species": sp_tuple,
+                "precision": precision,
+                "archs": archs,
+                "include_src_idx": bool(include_src_idx),
+            },
+            sort_keys=True,
+        )
+        digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
+        root = Path(
+            cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
+        )
+        out_dir = root / f"custom_{fn_tag}_{precision}_{digest}"
+        model_id = f"gmd_custom_{fn_tag}_{digest}"
+        cached_so = out_dir / f"{model_id}.so"
+        cached_w = out_dir / f"{model_id}.weights.bin"
+
+        if not force_recompile and cached_so.is_file():
+            return PotentialBundle(
+                so_paths=(cached_so.resolve(),),
+                weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
+                include_topology=include_topology,
+                skin_ang=float(skin),
+            )
+
+        try:
+            from generativeqc.mlip.cuda_export import compile_mlip_cuda_bundle
+            from generativeqc.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+        except ImportError as exc:
+            raise ImportError(
+                "Compiling a `@gmd.custom_potential` requires the GenerativeQC TensorIR compiler "
+                "(`gmd-py setup-compiler`) and `nvcc` on PATH."
+            ) from exc
+
+        edge_dt = "float64" if precision == "fp64" else "float32"
+
+        def _wrapped_energy(g: EdgeGraphInputs) -> tuple[Any, Any]:
+            xp = g.tracer
+            if mode_l == "graph":
+                res = user_fn(g)
+                if isinstance(res, tuple) and len(res) == 2:
+                    return res[0], res[1]
+                return res, xp.zeros((g.n_atoms,), dtype=edge_dt)
+            r2 = xp.sum(g.edge_vec * g.edge_vec, axis=-1)
+            r = xp.sqrt(xp.maximum(r2, 1e-16))
+            if mode_l == "pair":
+                v_raw = user_fn(r, xp)
+            else:
+                v_raw = user_fn(r, g.dst_type_e, g.src_type_e, xp)
+            v_edge = xp.where(r2 < (rc * rc), v_raw, 0.0)
+            atom_e = xp.scatter_add(
+                xp.zeros((g.n_atoms,), dtype=edge_dt), g.dst_idx, 0.5 * v_edge, axis=0
+            )
+            return xp.sum(atom_e), atom_e
+
+        traced, spec = trace_edge_mlip(
+            _wrapped_energy,
+            rcut=rc,
+            species=sp_tuple,
+            architecture=f"custom-{fn_tag}",
+            edge_dtype=edge_dt,
+            include_src_idx=(bool(include_src_idx) if mode_l == "graph" else False),
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        art = compile_mlip_cuda_bundle(
+            traced,
+            spec,
+            str(out_dir),
+            model_id=model_id,
+            species=sp_tuple,
+            precision_mode=precision,
+            cuda_archs=archs,
+        )
+        so_out = Path(art.so_path).resolve()
+        w_cand = so_out.with_suffix(".weights.bin")
+        return PotentialBundle(
+            so_paths=(so_out,),
+            weights_paths=(w_cand if w_cand.is_file() else None,),
+            include_topology=include_topology,
+            skin_ang=float(skin),
+        )
+
+    if fn is not None:
+        return _compile_fn(fn)
+    return _compile_fn
+
+
+def setup_gqc_compiler(
+    *,
+    src_dir: str | Path | None = None,
+    repo_url: str = "https://github.com/jinzhezenggroup/generativeqc.git",
+    branch: str = "master",
+    update: bool = False,
+    pth_dir: str | Path | None = None,
+) -> Path:
+    """Install/link the latest `GenerativeQC` Python TensorIR MLIP compiler from GitHub `master`.
+
+    Because `generativeqc.mlip` and `generativeqc_compiler` are 100% pure Python
+    (invoking local `nvcc` directly when compiling `<model>.so`), registering
+    `<generativeqc>/python` via a `.pth` file makes the full AOT compiler available
+    in ~3 seconds without waiting for `GenerativeQC`'s C++20 quantum-chemistry
+    integral build or waiting on a new PyPI release.
+    """
+    if src_dir is not None:
+        gqc_root = Path(src_dir).expanduser().resolve()
+    else:
+        data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        gqc_root = (data_home / "generativemd" / "generativeqc").resolve()
+        if not (gqc_root / ".git").exists():
+            gqc_root.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(gqc_root)],
+                check=True,
+            )
+        elif update:
+            subprocess.run(["git", "-C", str(gqc_root), "pull", "--ff-only"], check=True)
+
+    py_dir = gqc_root / "python"
+    if not (py_dir / "generativeqc" / "mlip").is_dir() or not (py_dir / "generativeqc_compiler").is_dir():
+        raise FileNotFoundError(
+            f"Expected `python/generativeqc/mlip` and `python/generativeqc_compiler` under {gqc_root}"
+        )
+
+    candidates: list[Path] = []
+    if pth_dir is not None:
+        candidates.append(Path(pth_dir).expanduser().resolve())
+    else:
+        purelib = sysconfig.get_path("purelib")
+        if purelib:
+            candidates.append(Path(purelib))
+        candidates.append(Path(site.getusersitepackages()))
+
+    pth_written: Path | None = None
+    for target_site in candidates:
+        try:
+            target_site.mkdir(parents=True, exist_ok=True)
+            cand = target_site / "generativemd_gqc_compiler.pth"
+            cand.write_text(f"{py_dir}\n", encoding="utf-8")
+            pth_written = cand
+            break
+        except OSError:
+            continue
+
+    if pth_written is None:
+        raise PermissionError(
+            f"Could not write `generativemd_gqc_compiler.pth` to any site-packages directory ({candidates}); "
+            f"set PYTHONPATH={py_dir} instead."
+        )
+
+    if str(py_dir) not in sys.path:
+        sys.path.insert(0, str(py_dir))
+    return pth_written

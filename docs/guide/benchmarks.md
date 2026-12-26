@@ -2,6 +2,10 @@
 
 All benchmarks below were measured end-to-end on a single **NVIDIA GeForce RTX 5090 (`32 GB`, `sm_120`, CUDA `12.9.1`)** under identical neighbor-list skin (`1.0 Å`), temperature (`300 K`), and physical accuracy gates (`compute-sanitizer --tool memcheck --report-api-errors=no`: **0 GPU memory errors** across every model and precision tier).
 
+![RTX 5090 MLIP Speedup and Artifact Footprint](../_static/benchmarks/rtx5090_mlip_speedup_and_footprint.svg)
+
+![RTX 5090 Multi-Scale and Classical FF Throughput](../_static/benchmarks/rtx5090_scaling_and_classical_ff.svg)
+
 :::{note}
 **How to read `ns/day` vs. `µs/step` and baseline speedups**:
 - **Timestep scaling**: $\text{ns/day} = \frac{86\,400 \times \Delta t\text{ (fs)}}{t_{\text{step}}\text{ (µs)}}$. Liquid water with flexible $\text{O–H}$ bonds uses the strict **$\Delta t = 0.5\text{ fs}$** timestep (`413.8 ns/day` at `104.4 µs/step` for `DPA4C-Air`, `520.0 ns/day` at `83.1 µs/step` for `DPA4C-Mini`), whereas solid-state crystals use **$\Delta t = 1.0\text{ fs}$** (`1,629.7 ns/day` = **`1.63 µs/day`** for `NEP89` Si; at `1.0 fs` / `2.0 fs` rigid-bond timesteps, the same `DPA4C-Air` step latency corresponds to **`0.83 µs/day` / `1.66 µs/day`**, and `DPA4C-Mini` exceeds **`1.04 µs/day` / `2.08 µs/day`** on a single trajectory).
@@ -61,7 +65,9 @@ Every model below is compiled through the **exact same model-agnostic Array-API 
 | **`DPA-4.5-Plus`** (`OMat24`, 12.4M params) | `fp16` (`4.30 MB`) | `N = 96 / 384` | **`1.45 / 0.32 ns/d`** | **`1.25× – 3.48×`** vs native PyTorch | `\|ΔE\|=0.35 meV/at`, `NVE=0.012` |
 | **`Orb-v3-25M`** (`inf-omat`, 25.5M + ZBL) | `fp16` (`1.65 MB`) | `N = 96 / 384 / 1,536` | **`4.78 / 1.12 / 0.36 ns/d`** | **`1.68× – 5.23×`** vs native PyTorch | `\|ΔE\|=0.013 meV/at`, `NVE=0.016` |
 | **`DPA4-Air`** (118-el 3-Block SO(3)+Lebedev) | `fp16` (`3.56 MB`) | `N = 96 / 1,536` | **`2.76 / 0.20 ns/d`** | **`4.38×`** (`N=96`); **`N=1,536` runs without OOM** *(PyTorch+Triton OOMs >31 GiB)* | `\|ΔE\|=0.016 meV/at`, `NVE=0.065` |
+| **`LJ 12-6` Ar** (Compiler CSR-Spline Fusion, $r_c=8.51\text{ Å}$) | `fp32` (`0.92 MB`, `slots=5`) | `N = 32,000 / 108,000` | **`216.5 / 266.6 M atom-step/s`** (`1.17 µs/d` @ `32k`) | **`9.39× – 14.80×`** vs unfused algebraic TensorIR (`slots=24`) | Zero HBM edge buffers, `< 1e-8 eV` spline parity |
 | **`Stillinger-Weber`** Si (Pure Array-API $O(E)$) | `fp32` (`1.02 MB`) | `N = 262,144` | **`76.75 M atom-step/s`** | Pure Array-API compiled kernel | `NVE drift = 0.030 meV/at` |
+| **`SPC/E` + `SETTLE`** (Subwarp-8 CUDA, $r_c=9.0\text{ Å}$) | `fp64` (`libgmd_core.so`) | `N = 31,944 / 128,625` | **`6.46 / 6.78 M atom-step/s`** (`34.9 ns/d` @ `32k`, `2 fs`) | 8-lane subwarp shuffle (zero `atomicAdd`, `~1.9B pairs/s`) | Exact analytical `SETTLE` + `< 2 ULP` FP64 parity |
 | **Multi-Core OpenMP CPU Engine** | `fp64` (`--device cpu`) | `16` threads vs `1` thread | **`13.2×` speedup** | Lock-free thread-local force buffers | `< 1e-12` parity vs GPU |
 | **Multi-Node 3D Brick DD (`MPI` & `TCP`)** | `fp64` + MLIP `.so` | `4` 3D bricks (`2×2×1`) | Exact linear halo decomposition | Reverse ghost-force folding | `< 1e-10` 60-step dynamic trajectory parity |
 

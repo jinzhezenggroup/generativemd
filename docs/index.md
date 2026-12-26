@@ -2,7 +2,7 @@
 
 **Compiler-Generated, GPU-Resident Molecular Dynamics across Force Fields, MLIPs, and Nuclear Quantum Dynamics.**
 
-`GenerativeMD` (Python package `generativemd`, standalone HPC executable `gmd`) combines a **zero-dependency CUDA / OpenMP / Multi-Node MPI+TCP core (`libgmd_core.so`)** with **18 ahead-of-time (AOT) compiled Array-API interatomic potentials**, native **LAMMPS / GPUMD / GROMACS / AMBER** compatibility, and an orthogonal scientific property & enhanced-sampling ecosystem.
+`GenerativeMD` (Python package `generativemd`, standalone HPC executable `gmd`) combines a **zero-dependency CUDA / OpenMP / Multi-Node MPI+TCP core (`libgmd_core.so`)** with **{{ n_potentials }} ahead-of-time (AOT) compiled Array-API interatomic potentials**, native **LAMMPS / GPUMD / GROMACS / AMBER / CHARMM / Class-II** compatibility, and an orthogonal scientific property & enhanced-sampling ecosystem.
 
 :::{tip}
 中文用户可直接阅读 **[中文完整用户指南（快速上手、生态迁移与全功能手册）](zh/guide.md)**，也可结合下方的分专题英文手册与 API 参考查阅完整参数说明。
@@ -14,7 +14,7 @@
 
 | Capability | How GenerativeMD Solves It |
 | :--- | :--- |
-| **Extreme MLIP & FF Speed without Runtime Bloat** | Compiles 18 Array-API potentials (DPA4C, DPA4, DPA-4.5, SeA, NEP89, MACE, SevenNet, Orb-v3, ANI, NequIP, PaiNN, GRACE, eSEN, LJ, SW, EAM, Tersoff, ReaxFF, Tang-Toennies `born_mayer_tt`) into standalone `~1 MB` CUDA `.so` bundles via [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc) (**2.0–3.5×** faster than `deepmd/kk .pt2`, **7.4–15.2×** faster than GPUMD/WPE on RTX 5090). |
+| **Extreme MLIP & FF Speed without Runtime Bloat** | Compiles {{ n_potentials }} canonical Array-API potential frontends (single unified `deepmd` covering DPA4C, DPA4, DPA-4.5, DPA3 & SeA, plus NEP89, MACE, SevenNet, Orb-v3, ANI, NequIP, PaiNN, GRACE, eSEN, LJ, Mie, Buckingham, Morse, Yukawa, ZBL, Tang-Toennies `born_mayer_tt`, SW, EAM, EAM-FS, MEAM, Vashishta, Tersoff, REBO/AIREBO, ReaxFF) into standalone `~1 MB` CUDA `.so` bundles via [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc) (**2.0–3.5×** faster than `deepmd/kk .pt2`, **7.4–15.2×** faster than GPUMD/WPE on RTX 5090). |
 | **Two Frontends, One Zero-Overhead Core** | Program interactively with `import generativemd as gmd` (zero Python per-step overhead via `ctypes`) **or** submit zero-Python supercomputer jobs via `srun gmd run sim.toml` / `gmd --model ... --data ...`. |
 | **Four-Ecosystem Native I/O** | Direct C++17 & Python readers for **GPUMD/ASE `.extxyz`**, **VASP `POSCAR`**, **LAMMPS `.data`**, **GROMACS `.gro` + `.top`**, **AMBER `.prmtop` + `.inpcrd`**, **`PDB`**, GPUMD `run.in` converter, and `.extxyz` / binary `.dcd` trajectories. |
 | **Multi-Core, Multi-GPU & Multi-Node Scaling** | Lock-free OpenMP CPU engine (`13.2×` on 16 cores), single-node Multi-GPU slab DD, and Multi-Node 3D Brick Spatial DD (`Px × Py × Pz` Plimpton 6-way halo + reverse MLIP ghost-force folding) over **native MPI** or **built-in zero-dependency POSIX TCP** with 2D `Replica × Spatial` communicator splitting. |
@@ -44,8 +44,8 @@ Every layer in `GenerativeMD` composes orthogonally — any potential works with
 │     • Multi-Node 3D Brick DD & 2D Replica×Spatial (Native MPI + Zero-Dep TCP)│
 ├────────────────────────────────────────────────────────────────────────────┤
 │ L0. Interatomic Potentials & Differentiable Physical Force Fields          │
-│     • 18 AOT-Compiled CUDA `.so` Potentials (`<generativeqc/c_api/...>`)   │
-│     • Bonded/Nonbonded MM: cuFFT Smooth PME, Virtual Sites, NBFix, LRC     │
+│     • AOT-Compiled CUDA `.so` Potentials (`<generativeqc/c_api/...>`)      │
+│     • MM: SETTLE/RATTLE, CHARMM CMAP, Class-II 9-6, cuFFT PME, VSites, LRC │
 │     • DMFF XML, Constant-Q/CONP QEq, Thole Dipoles, Softcore FEP + MBAR    │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -56,7 +56,7 @@ Every layer in `GenerativeMD` composes orthogonally — any potential works with
 
 - **New to GenerativeMD?** Start with [Installation & Building](getting-started/installation.md), the [5-Minute Quickstart](getting-started/quickstart.md), [Coupling Architecture with GenerativeQC](guide/gqc-coupling.md), and [Performance & Footprint Benchmarks](guide/benchmarks.md).
 - **Migrating from LAMMPS, GPUMD, GROMACS, or AMBER?** Check the side-by-side [Ecosystem Migration & File Formats Guide](getting-started/ecosystems.md).
-- **Running MLIPs or DMFF / PME / FEP?** Read [18 Potentials & Hybrid Composition](guide/potentials.md) and [DMFF, PME, Polarizable Force Fields & Alchemical FEP](guide/dmff-and-fep.md).
+- **Running MLIPs, Rigid Constraints, CHARMM/Class-II, or DMFF / PME / FEP?** Read [Interatomic Potentials & Hybrid Composition](guide/potentials.md), [DMFF, PME, Rigid Constraints, CHARMM/Class-II & Alchemical FEP](guide/dmff-and-fep.md), and the [Auto-Generated Supported Methods Catalog](reference/supported-methods.md).
 - **Computing Thermal Conductivity, Phonons, or Reaction Barriers?** See [Thermal Transport, Mechanics, Phonons & CI-NEB](guide/thermal-and-mechanics.md).
 - **Simulating Nuclear Quantum Effects or Free-Energy Surfaces?** Explore [Path-Integral Quantum Dynamics (`PIMD / RPMD / TRPMD / PA-CMD`)](guide/pimd.md) and [Collective Variables & Enhanced Sampling](guide/enhanced-sampling.md).
 - **Analyzing Trajectories or Scaling Across Multi-Node Supercomputers?** Read [Post-Processing Pipeline & 13 Physical Analyzers](guide/post-processing.md) and [Multi-Core, Multi-GPU & Multi-Node HPC Scaling](guide/parallel-and-hpc.md).
@@ -92,6 +92,7 @@ guide/parallel-and-hpc
 :maxdepth: 2
 :caption: Reference Manual
 
+reference/supported-methods
 reference/cli-and-toml
 reference/units-and-conventions
 reference/python-api

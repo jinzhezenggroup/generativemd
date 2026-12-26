@@ -52,6 +52,7 @@ def test_docs_toctree_targets_exist() -> None:
         "guide/enhanced-sampling.md",
         "guide/post-processing.md",
         "guide/parallel-and-hpc.md",
+        "reference/supported-methods.md",
         "reference/cli-and-toml.md",
         "reference/units-and-conventions.md",
         "reference/python-api.md",
@@ -99,7 +100,7 @@ def test_example_toml_templates_valid_in_python_and_cpp17(tmp_path: Path) -> Non
                 "-Wextra",
                 "-Werror",
                 f"-I{REPO_ROOT / 'include'}",
-                f"-I{REPO_ROOT / 'src'}",
+                f"-I{REPO_ROOT / 'src' / 'io'}",
                 str(cpp_src),
                 "-o",
                 str(exe),
@@ -111,7 +112,7 @@ def test_example_toml_templates_valid_in_python_and_cpp17(tmp_path: Path) -> Non
 
 def test_setup_gqc_compiler_links_pth_file(tmp_path: Path) -> None:
     """Verify setup_gqc_compiler validates layout and writes generativemd_gqc_compiler.pth."""
-    from generativemd.compiler import setup_gqc_compiler
+    from generativemd.core.compiler import setup_gqc_compiler
 
     fake_gqc = tmp_path / "fake_gqc"
     (fake_gqc / "python" / "generativeqc" / "mlip").mkdir(parents=True)
@@ -121,6 +122,45 @@ def test_setup_gqc_compiler_links_pth_file(tmp_path: Path) -> None:
     pth = setup_gqc_compiler(src_dir=fake_gqc, pth_dir=fake_site)
     assert pth == fake_site / "generativemd_gqc_compiler.pth"
     assert pth.read_text(encoding="utf-8").strip() == str(fake_gqc / "python")
+
+
+def test_auto_generated_method_catalog_and_readme_sync() -> None:
+    """Verify AST & live registry catalog covers every potential/analyzer/CV/bias and README sync."""
+    from generativemd.catalog import (
+        catalog_counts,
+        discover_analyzers,
+        discover_biases,
+        discover_cvs,
+        discover_potentials,
+        render_catalog_markdown,
+        sync_readme_catalog,
+    )
+    from generativemd.potentials import POTENTIAL_MODULES
+
+    pots = discover_potentials()
+    assert {p.name for p in pots} == set(POTENTIAL_MODULES)
+    assert len(pots) == 32
+    by_name = {p.name: p for p in pots}
+    # Live AST preset extraction checks
+    assert "sio2_bks" in by_name["buckingham"].presets
+    assert "airebo" in by_name["rebo"].presets
+    assert "fe" in by_name["eam_fs"].presets
+    assert "pbe" in by_name["dftd3"].presets
+    assert "r2scan" in by_name["dftd4"].presets
+    assert "uma-s-1" in by_name["uma"].presets
+
+    counts = catalog_counts()
+    assert counts["n_potentials"] == 32
+    assert counts["n_mlips"] == 15
+    assert counts["n_forcefields"] == 15
+    assert counts["n_dispersion"] == 2
+    assert counts["n_analyzers"] == len(discover_analyzers()) >= 13
+    assert counts["n_cvs"] == len(discover_cvs()) >= 8
+    assert counts["n_biases"] == len(discover_biases()) >= 9
+
+    md_zh = render_catalog_markdown("potentials", lang="zh")
+    assert "`deepmd`" in md_zh and "`vashishta`" in md_zh
+    assert sync_readme_catalog(REPO_ROOT / "README.md", check_only=True)
 
 
 def test_example_04_conp_qeq_and_alchemical_mbar_cpu() -> None:

@@ -29,10 +29,19 @@ if(GMD_ENABLE_MPI)
 endif()
 
 # Shared GPU + Multi-Core OpenMP + Multi-GPU / Multi-Node DD core library (`libgmd_core.so`).
+set(GMD_INTERNAL_INCLUDE_DIRS
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/engine"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/parallel"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/sampling"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/io"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli"
+)
+
 add_library(gmd_core SHARED
-  src/gmd_engine.cu
-  src/gmd_dd_engine.cu
-  src/gmd_dist_dd.cu
+  src/engine/gmd_engine.cu
+  src/parallel/gmd_dd_engine.cu
+  src/parallel/gmd_dist_dd.cu
 )
 
 set_target_properties(gmd_core PROPERTIES
@@ -40,10 +49,7 @@ set_target_properties(gmd_core PROPERTIES
   OUTPUT_NAME "gmd_core"
 )
 
-target_include_directories(gmd_core PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
+target_include_directories(gmd_core PUBLIC ${GMD_INTERNAL_INCLUDE_DIRS})
 
 # Keep strict IEEE-754 FP64 arithmetic in the MD integrator (no --use_fast_math)
 # so NVE energy conservation matches analytical mechanics to machine precision.
@@ -66,16 +72,13 @@ endif()
 # Standalone HPC executable (`gmd`), compiling the core directly
 # so a single binary runs across single-node & multi-node supercomputers (MPI + zero-dep TCP).
 add_executable(gmd
-  src/main.cu
-  src/gmd_engine.cu
-  src/gmd_dd_engine.cu
-  src/gmd_dist_dd.cu
+  src/cli/main.cu
+  src/engine/gmd_engine.cu
+  src/parallel/gmd_dd_engine.cu
+  src/parallel/gmd_dist_dd.cu
 )
 
-target_include_directories(gmd PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
+target_include_directories(gmd PRIVATE ${GMD_INTERNAL_INCLUDE_DIRS})
 
 target_compile_options(gmd PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fopenmp>
@@ -92,9 +95,3 @@ if(GMD_ENABLE_MPI AND MPI_CXX_FOUND)
   target_compile_definitions(gmd PRIVATE GMD_HAS_MPI=1)
   target_link_libraries(gmd PRIVATE MPI::MPI_CXX)
 endif()
-
-# Backward-compatible `gqc-md` symlink next to `gmd`.
-add_custom_command(TARGET gmd POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E create_symlink gmd "$<TARGET_FILE_DIR:gmd>/gqc-md"
-  COMMENT "Creating backward-compatible gqc-md symlink -> gmd"
-)

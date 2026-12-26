@@ -145,7 +145,7 @@ On supercomputer compute nodes, you can run complete multi-stage workflows (`min
 
 ## Way 3: Direct One-Line CLI (`gmd --model ... --data ...`)
 
-For quick benchmarks, structure relaxations, or drop-in replacement of `gqc-md` scripts:
+For quick single-command benchmarks or structure relaxations:
 
 ```bash
 # Compiled MLIP on LAMMPS .data

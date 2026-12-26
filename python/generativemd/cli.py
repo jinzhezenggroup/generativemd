@@ -6,10 +6,11 @@ import argparse
 import sys
 from pathlib import Path
 
-from .compiler import potential, setup_gqc_compiler
-from .simulation import run_toml
-from .system import load
-from .toml_io import convert_gpumd_run_in
+from .catalog import sync_readme_catalog
+from .core.compiler import potential, setup_gqc_compiler
+from .core.simulation import run_toml
+from .core.system import load
+from .core.toml_io import convert_gpumd_run_in
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,6 +59,13 @@ def main(argv: list[str] | None = None) -> int:
     p_conv.add_argument("output", help="Output file (.extxyz, .xyz, or .data)")
     p_conv.add_argument("--topology", default=None, help="Optional .top or .prmtop topology")
     p_conv.add_argument("--elements", default=None, help="Comma-separated elements for LAMMPS data")
+
+    p_docs = sub.add_parser(
+        "sync-docs",
+        help="Auto-generate or verify the supported-methods catalog in README.md from live registries",
+    )
+    p_docs.add_argument("--readme", default=None, help="Path to README.md (default: repository root)")
+    p_docs.add_argument("--check", action="store_true", help="Verify README.md is in sync without writing")
 
     args = parser.parse_args(argv)
     if args.cmd == "setup-compiler":
@@ -108,6 +116,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys_obj.write_lammps_data(out_p)
         print(f"Converted {sys_obj.n_atoms} atoms -> {out_p}")
+        return 0
+
+    if args.cmd == "sync-docs":
+        ok = sync_readme_catalog(args.readme, check_only=args.check)
+        if args.check:
+            if not ok:
+                print("README.md auto-catalog is out of sync; run `gmd-py sync-docs`.", file=sys.stderr)
+                return 1
+            print("README.md auto-catalog is up to date.")
+        else:
+            print("Synced auto-generated supported-methods catalog in README.md.")
         return 0
 
     return 1

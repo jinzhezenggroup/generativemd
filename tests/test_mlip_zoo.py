@@ -5,12 +5,17 @@ in gqc-potentials: ANI-2x, NequIP, PaiNN, GRACE-2L, and eSEN.
 from __future__ import annotations
 
 import numpy as np
+from generativemd.potentials.mlip.allegro import load_and_trace_allegro
+from generativemd.potentials.mlip.ani import load_and_trace_ani
+from generativemd.potentials.mlip.eqv2 import load_and_trace_eqv2
+from generativemd.potentials.mlip.esen import load_and_trace_esen
+from generativemd.potentials.mlip.grace import load_and_trace_grace
+from generativemd.potentials.mlip.mattersim import load_and_trace_mattersim
+from generativemd.potentials.mlip.nequip import load_and_trace_nequip
+from generativemd.potentials.mlip.painn import load_and_trace_painn
+from generativemd.potentials.mlip.pet import load_and_trace_pet
+from generativemd.potentials.mlip.uma import load_and_trace_uma
 from generativeqc_compiler.tensor import execute
-from gqc_potentials.ani import load_and_trace_ani
-from gqc_potentials.esen import load_and_trace_esen
-from gqc_potentials.grace import load_and_trace_grace
-from gqc_potentials.nequip import load_and_trace_nequip
-from gqc_potentials.painn import load_and_trace_painn
 
 
 def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):
@@ -106,7 +111,12 @@ def main() -> None:
     _check_fd("PaiNN", load_and_trace_painn, "painn", pos, types, sp, need_src=True)
     _check_fd("GRACE-2L", load_and_trace_grace, "grace-2l", pos, types, sp, need_src=True)
     _check_fd("eSEN (l=0,1,2)", load_and_trace_esen, "esen", pos, types, sp, need_src=True)
-    print("\nALL 5 NEW MLIP FRONTENDS (ANI, NequIP, PaiNN, GRACE-2L, eSEN) PASSED!")
+    _check_fd("UMA (MoLE)", load_and_trace_uma, "uma-s-1", pos, types, sp, need_src=True)
+    _check_fd("EquiformerV2", load_and_trace_eqv2, "eqv2-s", pos, types, sp, need_src=True)
+    _check_fd("MatterSim-1M", load_and_trace_mattersim, "mattersim-1m", pos, types, sp, need_src=True)
+    _check_fd("PET-MAD / UPET", load_and_trace_pet, "pet-mad", pos, types, sp, need_src=True)
+    _check_fd("Allegro (l=2)", load_and_trace_allegro, "allegro-l2", pos, types, sp, need_src=False)
+    print("\nALL 10 SOTA MLIP FRONTENDS (ANI, NequIP, PaiNN, GRACE, eSEN, UMA, eqV2, MatterSim, PET, Allegro) PASSED!")
 
 
 def test_mlip_zoo_frontends() -> None:

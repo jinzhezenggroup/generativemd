@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import ClassVar
+
+from docutils import nodes
+from docutils.parsers.rst import directives
+from docutils.statemachine import StringList
+from sphinx.application import Sphinx
+from sphinx.util.docutils import SphinxDirective
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_DIR = ROOT / "python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
+
+from generativemd.catalog import catalog_substitutions, render_catalog_markdown
 
 project = "GenerativeMD"
 author = "GenerativeMD Contributors"
@@ -56,7 +65,9 @@ myst_enable_extensions = [
     "deflist",
     "dollarmath",
     "fieldlist",
+    "substitution",
 ]
+myst_substitutions = catalog_substitutions()
 myst_heading_anchors = 3
 
 autodoc_member_order = "bysource"
@@ -71,3 +82,32 @@ autodoc_mock_imports = [
     "deepmd",
     "scipy",
 ]
+
+
+class GmdCatalogDirective(SphinxDirective):
+    """Live-introspected supported-methods table directive (`{gmd-catalog} <section>`)."""
+
+    required_arguments = 0
+    optional_arguments = 1
+    option_spec: ClassVar[dict[str, object]] = {
+        "lang": directives.unchanged,
+    }
+
+    def run(self) -> list[nodes.Node]:
+        section = self.arguments[0].strip() if self.arguments else "all"
+        lang = str(self.options.get("lang", "en")).strip()
+        md_text = render_catalog_markdown(section, lang=lang)
+        if hasattr(self, "parse_text_to_nodes"):
+            return list(self.parse_text_to_nodes(md_text))
+        container = nodes.Element()
+        self.state.nested_parse(
+            StringList(md_text.splitlines(), source="generativemd.catalog"),
+            self.content_offset,
+            container,
+        )
+        return list(container.children)
+
+
+def setup(app: Sphinx) -> dict[str, object]:
+    app.add_directive("gmd-catalog", GmdCatalogDirective)
+    return {"version": release, "parallel_read_safe": True, "parallel_write_safe": True}

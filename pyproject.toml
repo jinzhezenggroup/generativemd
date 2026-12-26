@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "generativemd"
 version = "0.2.0"
 description = "Compiler-generated, GPU-resident molecular dynamics across force fields, MLIPs, and QM/MM"
 readme = "README.md"
-license = {text = "MIT"}
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26"]
 
@@ -18,38 +19,47 @@ sevennet = ["torch>=2.1", "sevenn"]
 orb = ["torch>=2.1", "orb-models"]
 deepmd = ["torch>=2.1", "deepmd-kit>=3.2"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
-docs = ["sphinx>=7.0,<9.0", "myst-parser>=3.0,<5.0", "sphinx-book-theme>=1.1.0"]
+docs = ["sphinx>=7.0,<9.0", "myst-parser>=3.0", "sphinx-book-theme>=1.1.0"]
 
 [project.scripts]
 gmd-py = "generativemd.cli:main"
 
 [project.entry-points."generativeqc.mlip.frontends"]
-# Machine-learning interatomic potentials (MLIPs)
-deepmd = "generativemd.potentials.deepmd:load_and_trace_deepmd"
-dpa4 = "generativemd.potentials.deepmd:load_and_trace_deepmd"
-dpa4c = "generativemd.potentials.deepmd:load_and_trace_deepmd"
-dpa45 = "generativemd.potentials.dpa45:load_and_trace_dpa45"
-sea = "generativemd.potentials.deepmd_sea:_load_and_trace_sea"
-se_e2_a = "generativemd.potentials.deepmd_sea:_load_and_trace_sea"
-mace = "generativemd.potentials.mace:_load_and_trace_mace"
-nep = "generativemd.potentials.nep:_load_and_trace_nep"
-nep4 = "generativemd.potentials.nep:_load_and_trace_nep"
-sevennet = "generativemd.potentials.sevennet:load_and_trace_sevennet"
-orb_v3 = "generativemd.potentials.orb_v3:load_and_trace_orb_v3"
-ani = "generativemd.potentials.ani:load_and_trace_ani"
-ani2x = "generativemd.potentials.ani:load_and_trace_ani"
-nequip = "generativemd.potentials.nequip:load_and_trace_nequip"
-painn = "generativemd.potentials.painn:load_and_trace_painn"
-grace = "generativemd.potentials.grace:load_and_trace_grace"
-esen = "generativemd.potentials.esen:load_and_trace_esen"
-# Classical & reactive force fields
-lj = "generativemd.potentials.lj:load_and_trace_lj"
-sw = "generativemd.potentials.sw:load_and_trace_sw"
-eam = "generativemd.potentials.eam:load_and_trace_eam"
-tersoff = "generativemd.potentials.tersoff:load_and_trace_tersoff"
-reaxff = "generativemd.potentials.reaxff:load_and_trace_reaxff"
-born_mayer_tt = "generativemd.potentials.born_mayer_tt:load_and_trace_born_mayer_tt"
-dmff_tt = "generativemd.potentials.born_mayer_tt:load_and_trace_born_mayer_tt"
+# Machine-learning interatomic potentials (15 canonical frontends -> generativemd.potentials.mlip)
+allegro = "generativemd.potentials.mlip.allegro:load_and_trace_allegro"
+ani = "generativemd.potentials.mlip.ani:load_and_trace_ani"
+deepmd = "generativemd.potentials.mlip.deepmd:load_and_trace_deepmd"
+eqv2 = "generativemd.potentials.mlip.eqv2:load_and_trace_eqv2"
+esen = "generativemd.potentials.mlip.esen:load_and_trace_esen"
+grace = "generativemd.potentials.mlip.grace:load_and_trace_grace"
+mace = "generativemd.potentials.mlip.mace:_load_and_trace_mace"
+mattersim = "generativemd.potentials.mlip.mattersim:load_and_trace_mattersim"
+nep = "generativemd.potentials.mlip.nep:_load_and_trace_nep"
+nequip = "generativemd.potentials.mlip.nequip:load_and_trace_nequip"
+orb_v3 = "generativemd.potentials.mlip.orb_v3:load_and_trace_orb_v3"
+painn = "generativemd.potentials.mlip.painn:load_and_trace_painn"
+pet = "generativemd.potentials.mlip.pet:load_and_trace_pet"
+sevennet = "generativemd.potentials.mlip.sevennet:load_and_trace_sevennet"
+uma = "generativemd.potentials.mlip.uma:load_and_trace_uma"
+# Pairwise, many-body & reactive force fields (15 canonical frontends -> generativemd.potentials.ff)
+born_mayer_tt = "generativemd.potentials.ff.born_mayer_tt:load_and_trace_born_mayer_tt"
+buckingham = "generativemd.potentials.ff.buckingham:load_and_trace_buckingham"
+eam = "generativemd.potentials.ff.eam:load_and_trace_eam"
+eam_fs = "generativemd.potentials.ff.eam_fs:load_and_trace_eam_fs"
+lj = "generativemd.potentials.ff.lj:load_and_trace_lj"
+meam = "generativemd.potentials.ff.meam:load_and_trace_meam"
+mie = "generativemd.potentials.ff.mie:load_and_trace_mie"
+morse = "generativemd.potentials.ff.morse:load_and_trace_morse"
+reaxff = "generativemd.potentials.ff.reaxff:load_and_trace_reaxff"
+rebo = "generativemd.potentials.ff.rebo:load_and_trace_rebo"
+sw = "generativemd.potentials.ff.sw:load_and_trace_sw"
+tersoff = "generativemd.potentials.ff.tersoff:load_and_trace_tersoff"
+vashishta = "generativemd.potentials.ff.vashishta:load_and_trace_vashishta"
+yukawa = "generativemd.potentials.ff.yukawa:load_and_trace_yukawa"
+zbl = "generativemd.potentials.ff.zbl:load_and_trace_zbl"
+# Semiclassical DFT dispersion corrections (2 canonical frontends -> generativemd.potentials.dispersion)
+dftd3 = "generativemd.potentials.dispersion.dftd3:load_and_trace_dftd3"
+dftd4 = "generativemd.potentials.dispersion.dftd4:load_and_trace_dftd4"
 
 [tool.setuptools.packages.find]
 where = ["python"]
