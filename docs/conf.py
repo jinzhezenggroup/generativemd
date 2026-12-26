@@ -52,6 +52,7 @@ exclude_patterns = [
 
 html_theme = "sphinx_book_theme"
 html_title = "GenerativeMD Documentation"
+html_baseurl = "https://md.jinzhezeng.group/en/latest/"
 html_logo = "../assets/generativemd-logo.svg"
 html_favicon = "../assets/generativemd-icon.svg"
 html_static_path = ["_static"]
