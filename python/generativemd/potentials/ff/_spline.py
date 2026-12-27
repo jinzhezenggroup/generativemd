@@ -27,6 +27,78 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 
+def build_pair_hermite_spline(
+    pair_curves_fn: typing.Callable[[int, int, np.ndarray], np.ndarray],
+    *,
+    species: tuple[str, ...],
+    rcut: float,
+    n_channels: int,
+    edge_dtype: str = "float64",
+    spline_step: float = 0.004,
+    r_core: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Fraction]:
+    """Build a multi-channel `(P*P*n_int, C, 4)` C^1 Hermite cubic spline table for `(ti, tj, r)`.
+
+    ``pair_curves_fn(ti, tj, r_1d)`` must return shape ``(len(r_1d), n_channels)`` in FP64
+    (zeroed for ``r >= rcut``). Appends 3 zero-padded intervals per species pair so
+    ``BssInlineEdge`` auto-detects exact per-channel cutoff radii.
+    """
+    p_cnt = len(species)
+    step_frac = Fraction(str(spline_step))
+    step_f = float(step_frac)
+    inv_step_exact = Fraction(1) / step_frac
+
+    n_int_pair = math.ceil(float(rcut) / step_f) + 3
+    r_stride = n_int_pair * step_f
+    grid = np.linspace(0.0, r_stride, n_int_pair + 1, dtype=np.float64)
+    rc_safe = min(max(float(r_core), 2.5 * step_f), 0.45 * float(rcut))
+    dr_fd = 1.0e-4
+
+    def _eval_smooth(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+        r_clamped = np.maximum(r_pts, rc_safe)
+        y_hi = np.where(
+            (r_pts < rcut)[:, None],
+            np.asarray(pair_curves_fn(ti, tj, r_clamped), dtype=np.float64).reshape(-1, n_channels),
+            0.0,
+        )
+        if not np.any(r_pts < rc_safe):
+            return y_hi
+        pts_c = np.array([rc_safe, rc_safe + dr_fd, rc_safe + 2.0 * dr_fd], dtype=np.float64)
+        yc = np.asarray(pair_curves_fn(ti, tj, pts_c), dtype=np.float64).reshape(3, n_channels)
+        y0 = yc[0]
+        dy0 = (-3.0 * yc[0] + 4.0 * yc[1] - yc[2]) / (2.0 * dr_fd)
+        d2y0 = (yc[0] - 2.0 * yc[1] + yc[2]) / (dr_fd * dr_fd)
+        dt_c = (r_pts - rc_safe)[:, None]
+        y_core = y0[None, :] + dy0[None, :] * dt_c + 0.5 * d2y0[None, :] * (dt_c * dt_c)
+        return np.where((r_pts < rc_safe)[:, None], y_core, y_hi)
+
+    pair_blocks: list[np.ndarray] = []
+    for ti in range(p_cnt):
+        for tj in range(p_cnt):
+            y = _eval_smooth(ti, tj, grid)
+            yp1 = _eval_smooth(ti, tj, grid + dr_fd)
+            ym1 = _eval_smooth(ti, tj, grid - dr_fd)
+            yp2 = _eval_smooth(ti, tj, grid + 2.0 * dr_fd)
+            ym2 = _eval_smooth(ti, tj, grid - 2.0 * dr_fd)
+            dy = (-yp2 + 8.0 * yp1 - 8.0 * ym1 + ym2) / (12.0 * dr_fd)
+            mask_out = (grid >= rcut)[:, None]
+            dy = np.where(mask_out, 0.0, dy)
+            y = np.where(mask_out, 0.0, y)
+            y0, y1 = y[:-1], y[1:]
+            d0, d1 = dy[:-1] * step_f, dy[1:] * step_f
+            a0 = y0
+            a1 = d0
+            a2 = 3.0 * (y1 - y0) - (2.0 * d0 + d1)
+            a3 = 2.0 * (y0 - y1) + (d0 + d1)
+            pair_blocks.append(np.stack([a0, a1, a2, a3], axis=-1))
+
+    np_dt = np.float64 if edge_dtype == "float64" else np.float32
+    spline_packed_np = np.ascontiguousarray(np.concatenate(pair_blocks, axis=0), dtype=np_dt)
+    off_d_np = (np.arange(p_cnt, dtype=np.float64) * (p_cnt * r_stride)).astype(np_dt)
+    off_s_np = (np.arange(p_cnt, dtype=np.float64) * r_stride).astype(np_dt)
+    return spline_packed_np, off_d_np, off_s_np, inv_step_exact
+
+
 def trace_csr_fused_pair_potential(
     pair_edge_energy_fn: typing.Callable[[int, int, np.ndarray], np.ndarray],
     *,

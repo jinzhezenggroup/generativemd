@@ -25,6 +25,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._spline import build_pair_hermite_spline
 
 COULOMB_EV_ANG = 14.39964547842567
 
@@ -219,6 +220,119 @@ def load_and_trace_vashishta(
     active_rules = [
         rl for rl in params.triplets if (rl.center in sp and rl.nbr1 in sp and rl.nbr2 in sp)
     ]
+
+    # Fast exact single-scatter path when all 3-body rules are symmetric (nbr1==nbr2,
+    # r0_1==r0_2, gamma1==gamma2) with disjoint central species (covers SiO2, SiC, etc.):
+    # tabulates [0.5*v2_sf(r), w_3b(r)] into one 2-channel cubic_spline_1d and packs
+    # all 2-body + 3-body moments into ONE (E, C_sh+2) scatter_add.
+    can_fuse_rules = bool(active_rules) and (
+        len({rl.center for rl in active_rules}) == len(active_rules)
+        and all(
+            rl.nbr1 == rl.nbr2 and rl.r0_1 == rl.r0_2 and rl.gamma1 == rl.gamma2
+            for rl in active_rules
+        )
+    )
+
+    if can_fuse_rules:
+        c_sh = (lmax + 1) ** 2
+        rule_by_center = {sp.index(rl.center): rl for rl in active_rules}
+        cw_species_np = np.zeros((p_cnt, c_sh), dtype=np.float64)
+        half_b_np = np.zeros(p_cnt, dtype=np.float64)
+        half_b_fself_np = np.zeros(p_cnt, dtype=np.float64)
+        for ic, rl in rule_by_center.items():
+            a_l = _legendre_coeffs_vashishta_ang(rl.cos_theta0, rl.C, lmax)
+            cw_species_np[ic] = np.concatenate(
+                [np.full(2 * l + 1, a_l[l], dtype=np.float64) for l in range(lmax + 1)]
+            )
+            dx1_2 = (1.0 - rl.cos_theta0) ** 2
+            f_self = float(dx1_2 / (1.0 + rl.C * dx1_2))
+            half_b_np[ic] = 0.5 * rl.B
+            half_b_fself_np[ic] = 0.5 * rl.B * f_self
+
+        def _vash_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+            r_s = np.maximum(r_pts, 1e-6)
+            v2_raw = (
+                h_m[ti, tj] / (r_s ** eta_m[ti, tj])
+                + (zz_ke_m[ti, tj] / r_s) * np.exp(-r_s * inv_l1)
+                - (d_m[ti, tj] / (r_s**4)) * np.exp(-r_s * inv_l4)
+                - w_m[ti, tj] / (r_s**6)
+            )
+            v2_sf = v2_raw - v_rc_m[ti, tj] - (r_s - rcut) * dv_rc_m[ti, tj]
+            e2_half = np.where(r_pts < rcut, 0.5 * v2_sf, 0.0)
+            rl_c = rule_by_center.get(ti)
+            if rl_c is not None and sp[tj] == rl_c.nbr1:
+                denom = np.minimum(r_pts - rl_c.r0_1, -1e-4)
+                w3 = np.where(r_pts < (rl_c.r0_1 - 1e-4), np.exp(rl_c.gamma1 / denom), 0.0)
+            else:
+                w3 = np.zeros_like(r_pts)
+            return np.stack([e2_half, w3], axis=-1)
+
+        rad_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
+            _vash_curves,
+            species=sp,
+            rcut=rcut,
+            n_channels=2,
+            edge_dtype=edge_dtype,
+            spline_step=0.004,
+            r_core=0.35,
+        )
+        cw_species_t = cw_species_np.astype(np_dt)
+        half_b_t = half_b_np.astype(np_dt)
+        half_b_fself_t = half_b_fself_np.astype(np_dt)
+
+        def energy_fn(g: EdgeGraphInputs):
+            tr = g.tracer
+            dt = edge_dtype
+            r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+            r = tr.sqrt(tr.maximum(r2, 1e-12))
+            inv_r = 1.0 / r
+            r_pair = (
+                tr.clip(r, 0.0, rcut + 0.008)
+                + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
+                + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
+            )
+            rad_e = tr.cubic_spline_1d(
+                r_pair,
+                tr.asarray(rad_spl_np, dtype=dt),
+                lower=0,
+                inv_step=inv_step_exact,
+            )  # (E, 2): [0.5 * v2_sf, w_3b]
+            e2_half = rad_e[:, 0]
+            w_e = rad_e[:, 1]
+
+            ux = g.edge_vec[:, 0] * inv_r
+            uy = g.edge_vec[:, 1] * inv_r
+            uz = g.edge_vec[:, 2] * inv_r
+            basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
+            z_sh = _stack_channels(tr, [ch for row in basis for ch in row])  # (E, c_sh)
+
+            # Single packed scatter_add for 2-body energy, self-pair sum, and all 3-body moments
+            packed_e = tr.concat(
+                [e2_half[:, None], (w_e * w_e)[:, None], z_sh * w_e[:, None]],
+                axis=-1,
+            )  # (E, c_sh + 2)
+            acc_n = tr.scatter_add(
+                tr.zeros((g.n_atoms, c_sh + 2), dtype=dt), g.dst_idx, packed_e, axis=0
+            )
+            e2_i = acc_n[:, 0]
+            self_i = acc_n[:, 1]
+            m_i = acc_n[:, 2 : 2 + c_sh]
+            cw_i = tr.take(tr.asarray(cw_species_t, dtype=dt), g.dst_type, axis=0)
+            hb_i = tr.take(tr.asarray(half_b_t, dtype=dt), g.dst_type, axis=0)
+            hbs_i = tr.take(tr.asarray(half_b_fself_t, dtype=dt), g.dst_type, axis=0)
+            atom_e = e2_i + hb_i * tr.sum((m_i * m_i) * cw_i, axis=-1) - hbs_i * self_i
+            return tr.sum(atom_e), atom_e
+
+        return trace_edge_mlip(
+            energy_fn,
+            rcut=rcut,
+            species=sp,
+            architecture="classical-vashishta",
+            edge_dtype=edge_dtype,
+            trace_n_atoms=trace_n_atoms,
+            trace_n_edges=trace_n_edges,
+            include_src_idx=False,
+        )
 
     def energy_fn(g: EdgeGraphInputs):
         tr = g.tracer

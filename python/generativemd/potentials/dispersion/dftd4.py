@@ -30,6 +30,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ..ff._spline import build_pair_hermite_spline
 from .dftd3 import (
     _SYM_TO_Z,
     BOHR_TO_ANG,
@@ -192,6 +193,57 @@ def load_and_trace_dftd4(
     rcn_on = 0.80 * rcn
     inv_cnsw = 1.0 / max(rcn - rcn_on, 1e-8)
 
+    # Pre-tabulate pure 1D radial functions [f_d4_cn, dq*bond_w, k_disp, (k_atm)] into
+    # one Hermite cubic spline and pack scatters into 2 coalesced reductions!
+    rcov_f64 = (rcov_d4[:, None] + rcov_d4[None, :]).astype(np.float64)
+    ken_f64 = (4.10451 * np.exp(-(den_m * den_m) / (2.0 * 11.28174 * 11.28174))).astype(np.float64)
+    dq_f64 = (0.28 * (en_v[None, :] - en_v[:, None]) / (gam_v[:, None] + gam_v[None, :] + 0.25)).astype(np.float64)
+    qq_f64 = (3.0 * (r4r2[:, None] * r4r2[None, :]) * (BOHR_TO_ANG**2)).astype(np.float64)
+    r0_f64 = (params.a1 * np.sqrt(qq_f64) + params.a2 * BOHR_TO_ANG).astype(np.float64)
+    n_spl_ch = 4 if params.s9 > 0.0 else 3
+
+    def _d4_radial_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+        r_s = np.maximum(r_pts, 1e-6)
+        x_erf = -7.5 * (r_s / max(rcov_f64[ti, tj], 0.2) - 1.0)
+        erf_approx = np.tanh(1.1283791670955126 * x_erf * (1.0 + 0.08943 * (x_erf * x_erf)))
+        u_cn = np.clip((r_pts - rcn_on) * inv_cnsw, 0.0, 1.0)
+        sw_cn = np.where(r_pts < rcn, 1.0 - (u_cn * u_cn) * (3.0 - 2.0 * u_cn), 0.0)
+        bond_w = 0.5 * (1.0 + erf_approx) * sw_cn
+        f_d4_cn = ken_f64[ti, tj] * bond_w
+        dq_bw = dq_f64[ti, tj] * bond_w
+
+        r2 = r_s * r_s
+        r4 = r2 * r2
+        r6 = r4 * r2
+        r8 = r4 * r4
+        r0 = r0_f64[ti, tj]
+        r0_2 = r0 * r0
+        r0_6 = r0_2 * r0_2 * r0_2
+        r0_8 = r0_6 * r0_2
+        u_sw = np.clip((r_pts - r_on) * inv_sw, 0.0, 1.0)
+        u_sw2 = u_sw * u_sw
+        sw_cut = np.where(
+            r_pts < rc,
+            1.0 + (u_sw2 * u_sw) * (-10.0 + u_sw * (15.0 - 6.0 * u_sw)),
+            0.0,
+        )
+        k_disp = -0.5 * (params.s6 / (r6 + r0_6) + params.s8 * qq_f64[ti, tj] / (r8 + r0_8)) * sw_cut
+        if params.s9 > 0.0:
+            k_atm = sw_cn / (r_s * r2 + r0_2 * r0 + 1.0)
+            return np.stack([f_d4_cn, dq_bw, k_disp, k_atm], axis=-1)
+        return np.stack([f_d4_cn, dq_bw, k_disp], axis=-1)
+
+    rad_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
+        _d4_radial_curves,
+        species=sp,
+        rcut=rc,
+        n_channels=n_spl_ch,
+        edge_dtype=edge_dtype,
+        spline_step=0.005,
+        r_core=0.35,
+    )
+    del rcov_sum_m, ken_m, dq_pref_m, qq_ang2_m, r0_bj_m
+
     def energy_fn(g: EdgeGraphInputs):
         assert g.src_idx is not None
         tr = g.tracer
@@ -200,39 +252,32 @@ def load_and_trace_dftd4(
 
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-16))
-        inv_r = 1.0 / r
-
-        rcov_e = tr.indexed_select(tr.asarray(rcov_sum_m, dtype=dt), pidx)
-        ken_e = tr.indexed_select(tr.asarray(ken_m, dtype=dt), pidx)
-        dq_e = tr.indexed_select(tr.asarray(dq_pref_m, dtype=dt), pidx)
-
-        # 1. D4 erf-type electronegativity-weighted coordination number
-        # Smooth Padé-tanh erf approximation: erf(x) ≈ tanh(1.12837917 * x * (1 + 0.08943 * x^2)) (<3.5e-4 max err)
-        x_erf = -7.5 * (r / tr.maximum(rcov_e, 0.2) - 1.0)
-        erf_approx = tr.tanh(1.1283791670955126 * x_erf * (1.0 + 0.08943 * (x_erf * x_erf)))
-        u_cn = tr.clip((r - rcn_on) * inv_cnsw, 0.0, 1.0)
-        sw_cn = tr.where(r < rcn, 1.0 - (u_cn * u_cn) * (3.0 - 2.0 * u_cn), 0.0)
-        f_d4_cn = 0.5 * ken_e * (1.0 + erf_approx) * sw_cn
-
-        cn_atom = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, f_d4_cn, axis=0
+        r_pair = (
+            tr.clip(r, 0.0, rc + 0.01)
+            + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
+            + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
         )
+        rad_e = tr.cubic_spline_1d(
+            r_pair,
+            tr.asarray(rad_spl_np, dtype=dt),
+            lower=0,
+            inv_step=inv_step_exact,
+        )  # (E, 3 or 4): [f_d4_cn, dq_bw, k_disp, (k_atm)]
 
-        # 2. Conservative O(E) atomic partial charge q_A and D4 zeta(g_a, g_c*gamma, z_eff, z_eff - q_A)
-        # Cation q_A > 0 -> z_mod = z_eff - q_A < z_eff -> zeta < 1 (compressed polarizability);
-        # Anion  q_A < 0 -> z_mod = z_eff - q_A > z_eff -> zeta > 1 (expanded polarizability).
-        bond_w = 0.5 * (1.0 + erf_approx) * sw_cn
-        q_atom = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, dq_e * bond_w, axis=0
+        # 1-2. Single packed (N, 2) scatter for CN_A and EEQ partial charge q_A
+        cn_q = tr.scatter_add(
+            tr.zeros((g.n_atoms, 2), dtype=dt), g.dst_idx, rad_e[:, 0:2], axis=0
         )
+        cn_atom = cn_q[:, 0]
+        q_atom = cn_q[:, 1]
+
         zeff_a = tr.take(tr.asarray(zeff_t, dtype=dt), g.dst_type, axis=0)
         gam_a = tr.take(tr.asarray(gam_t, dtype=dt), g.dst_type, axis=0)
         z_mod = tr.maximum(zeff_a - q_atom, 0.15 * zeff_a)
-        # Caldeweyher 2019 Eq. (7): zeta = exp(g_a * (1 - exp(gamma_A * g_c * (1 - z_ref / z_mod))))
         inner_exp = tr.exp(tr.clip(gam_a * params.gc * (1.0 - zeff_a / z_mod), -12.0, 3.0))
         zeta_a = tr.exp(tr.clip(params.ga * (1.0 - inner_exp), -6.0, params.ga))
 
-        # 3. Gaussian reference weighting (wf = 6.0 in D4) * charge-scaling zeta_A * zeta_B
+        # 3. Gaussian reference weighting * charge-scaling zeta_A * zeta_B -> C6_AB
         cn_ref_a = tr.take(tr.asarray(cn_ref_t, dtype=dt), g.dst_type, axis=0)
         mask_a = tr.take(tr.asarray(ref_mask_t, dtype=dt), g.dst_type, axis=0)
         dcn = cn_atom[:, None] - cn_ref_a
@@ -244,56 +289,36 @@ def load_and_trace_dftd4(
         w_outer = tr.reshape(w_i[:, :, None] * w_j[:, None, :], (g.n_edges, m_max * m_max))
         c6_tbl_e = tr.indexed_select(tr.asarray(c6_flat_t, dtype=dt), pidx)
         c6_e = tr.sum(c6_tbl_e * w_outer, axis=-1)
+        e_edge = c6_e * rad_e[:, 2]
 
-        qq_e = tr.indexed_select(tr.asarray(qq_ang2_m, dtype=dt), pidx)
-        c8_e = c6_e * qq_e
-        r0_e = tr.indexed_select(tr.asarray(r0_bj_m, dtype=dt), pidx)
-
-        r4 = r2 * r2
-        r6 = r4 * r2
-        r8 = r4 * r4
-        r0_2 = r0_e * r0_e
-        r0_6 = r0_2 * r0_2 * r0_2
-        r0_8 = r0_6 * r0_2
-        e2_raw = -(
-            params.s6 * (c6_e / (r6 + r0_6))
-            + params.s8 * (c8_e / (r8 + r0_8))
-        )
-
-        u_sw = tr.clip((r - r_on) * inv_sw, 0.0, 1.0)
-        u_sw2 = u_sw * u_sw
-        sw_cut = tr.where(
-            r < rc,
-            1.0 + (u_sw2 * u_sw) * (-10.0 + u_sw * (15.0 - 6.0 * u_sw)),
-            0.0,
-        )
-        e_edge = 0.5 * e2_raw * sw_cut
-        atom_e = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, e_edge, axis=0
-        )
-
-        # 4. O(E) Axilrod-Teller-Muto 3-body dispersion (enabled by default in DFT-D4, s9 = 1.0)
+        # 4. O(E) ATM 3-body dispersion packed with e_edge into ONE (N, 8) scatter_add
         if params.s9 > 0.0:
+            inv_r = 1.0 / r
             ux = g.edge_vec[:, 0] * inv_r
             uy = g.edge_vec[:, 1] * inv_r
             uz = g.edge_vec[:, 2] * inv_r
-            r0_3 = r0_2 * r0_e
-            w_atm = (
-                tr.sqrt(tr.maximum(c6_e, 0.0))
-                / (r * r2 + r0_3 + 1.0)
-            ) * sw_cn
+            w_atm = tr.sqrt(tr.maximum(c6_e, 0.0)) * rad_e[:, 3]
             sh2 = _real_sph_harm_basis(tr, ux, uy, uz, 2)
-            z0 = sh2[0][0] * w_atm
             z2 = _stack_channels(tr, sh2[2]) * w_atm[:, None]
-            m0 = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, z0, axis=0)
-            m2 = tr.scatter_add(tr.zeros((g.n_atoms, 5), dtype=dt), g.dst_idx, z2, axis=0)
-            self_sq = tr.scatter_add(
-                tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, w_atm * w_atm, axis=0
+            packed = tr.concat(
+                [e_edge[:, None], w_atm[:, None], (w_atm * w_atm)[:, None], z2],
+                axis=-1,
+            )  # (E, 8)
+            acc_n = tr.scatter_add(
+                tr.zeros((g.n_atoms, 8), dtype=dt), g.dst_idx, packed, axis=0
             )
+            atom_e = acc_n[:, 0]
+            m0 = acc_n[:, 1]
+            self_sq = acc_n[:, 2]
+            m2 = acc_n[:, 3:8]
             e_atm = (0.12 * params.s9) * (
                 0.5 * (m0 * m0 - self_sq) - 0.25 * (tr.sum(m2 * m2, axis=-1) - self_sq)
             )
             atom_e = atom_e + e_atm
+        else:
+            atom_e = tr.scatter_add(
+                tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, e_edge, axis=0
+            )
 
         return tr.sum(atom_e), atom_e
 
