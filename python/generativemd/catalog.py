@@ -35,6 +35,7 @@ from .core.jax_adapters import JAX_ADAPTERS
 from .core.torch_adapters import TORCH_ADAPTERS
 from .sampling import bias as _sampling_mod
 from .sampling import cv as _cv_mod
+from .sampling import plumed as _plumed_mod  # noqa: F401 - register PlumedBias subclass
 from .workflows import analysis as _analysis_mod
 
 README_START_MARKER = "<!-- GMD-AUTO-CATALOG:START -->"
@@ -348,7 +349,7 @@ def discover_cvs() -> tuple[ClassMethodCatalogEntry, ...]:
     """Live-introspect all `@classmethod` collective-variable builders on `generativemd.cv.CV`."""
     out: list[ClassMethodCatalogEntry] = []
     for name, member in inspect.getmembers(_cv_mod.CV, predicate=inspect.ismethod):
-        if name.startswith("_"):
+        if name.startswith("_") or name == "from_dict":
             continue
         sig = str(inspect.signature(member))
         doc = _first_doc_line(inspect.getdoc(member)) or f"`CV.{name}` collective variable"

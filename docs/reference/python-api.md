@@ -55,7 +55,7 @@ All core symbols below are re-exported at the top level (`import generativemd as
 
 ```{eval-rst}
 .. automodule:: generativemd.core.parallel
-   :members: DomainDecomposedSimulation, ReplicaPool, RemdResult, run_replica_exchange_remd
+   :members: DomainDecomposedSimulation, ReplicaPool, RemdResult, PtwteWtmResult, remd_metropolis_delta, run_replica_exchange_remd, run_ptwte_wtm
    :undoc-members:
 ```
 
@@ -87,7 +87,13 @@ All core symbols below are re-exported at the top level (`import generativemd as
 
 ```{eval-rst}
 .. automodule:: generativemd.sampling.bias
-   :members: BiasPotential, CompositeBias, CustomBias, HarmonicRestraint, MovingRestraint, FlatBottomWall, Metadynamics, WellTemperedMetadynamics, OPES, ABF, GaMD, EnhancedSamplingResult, run_enhanced_md, run_umbrella_pmf, run_steered_md, solve_wham_1d, reweight_boltzmann_1d, reweight_cumulant_2nd_order
+   :members: BiasEvaluation, BiasPotential, CompositeBias, CustomBias, HarmonicRestraint, MovingRestraint, FlatBottomWall, Metadynamics, WellTemperedMetadynamics, OPES, OPESExpanded, OPESMultithermal, OPESMultiumbrella, ABF, GaMD, EnhancedSamplingResult, run_enhanced_md, run_umbrella_pmf, run_steered_md, solve_wham_1d, reweight_boltzmann_1d, reweight_cumulant_2nd_order
+   :undoc-members:
+```
+
+```{eval-rst}
+.. automodule:: generativemd.sampling.plumed
+   :members: PlumedBias
    :undoc-members:
 ```
 

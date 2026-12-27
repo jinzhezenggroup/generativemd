@@ -21,9 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import c_char_p, c_double, c_void_p
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self, TypeVar
+from typing import TYPE_CHECKING, Self, TypeVar
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from ..sampling.bias import BiasPotential, WellTemperedMetadynamics
+    from ..sampling.cv import CV
 
 from .compiler import PotentialBundle
 from .compiler import potential as make_potential
@@ -369,21 +373,124 @@ def run_windows(
 
 @dataclass(frozen=True)
 class RemdResult:
-    """Parallel-Tempering Replica-Exchange Molecular Dynamics (REMD) results."""
+    """Replica-Exchange Molecular Dynamics (PT-REMD, REUS, PT-WTE, PTWTE-WTM, PT-OPES) results."""
 
-    temperatures_k: np.ndarray        # (M,) sorted target temperatures [K]
+    temperatures_k: np.ndarray        # (M,) target temperatures [K]
     acceptance_rates: np.ndarray      # (M - 1,) neighbor-pair exchange acceptance fractions
-    potential_energy_traces: np.ndarray  # (M, n_exchanges) PE [eV] at each replica temperature
-    mean_potential_energies: np.ndarray  # (M,) mean PE [eV] per temperature
-    mean_temperatures_k: np.ndarray   # (M,) measured kinetic temperature [K] per replica
-    final_systems: list[System]       # Final atomic configurations at each temperature
+    potential_energy_traces: np.ndarray  # (M, n_exchanges) unbiased PE [eV] per replica slot
+    mean_potential_energies: np.ndarray  # (M,) mean unbiased PE [eV] per replica slot
+    mean_temperatures_k: np.ndarray   # (M,) measured kinetic temperature [K] per replica slot
+    final_systems: list[System]       # Final atomic configurations at each replica slot
+    bias_energy_traces: np.ndarray | None = None  # (M, n_exchanges) bias V_r(r_r, U_r) [eV]
+    biases: tuple[BiasPotential | None, ...] = ()  # Per-replica biases with updated state
+    exchange_mode: str = "pt"         # "pt", "reus", or "biased_pt"
+
+
+@dataclass(frozen=True)
+class PtwteWtmResult:
+    """Results of a two-stage PTWTE-WTM workflow (Stage 1 WTE -> freeze -> Stage 2 WTM)."""
+
+    stage1_wte: RemdResult
+    stage2_wtm: RemdResult
+    wte_biases: tuple[WellTemperedMetadynamics, ...]
+    wtm_biases: tuple[WellTemperedMetadynamics, ...]
+    checkpoint_paths: tuple[Path, ...] = ()
+
+
+def remd_metropolis_delta(
+    beta_i: float,
+    beta_j: float,
+    u_i: float,
+    u_j: float,
+    *,
+    vi_on_i: float = 0.0,
+    vi_on_j: float = 0.0,
+    vj_on_i: float = 0.0,
+    vj_on_j: float = 0.0,
+) -> float:
+    """Exact generalized Metropolis exchange exponent `Delta` for `P_acc = min(1, exp(-Delta))`.
+
+    Implements the exact Sugita-Okamoto / Bonomi-Parrinello cross-bias exchange criterion:
+
+        Delta = (beta_i - beta_j) * (U_j - U_i)
+                + beta_i * (V_i(r_j, U_j) - V_i(r_i, U_i))
+                + beta_j * (V_j(r_i, U_i) - V_j(r_j, U_j))
+
+    Accept the swap with probability `min(1, exp(-Delta))`.
+    """
+    return float(
+        (beta_i - beta_j) * (u_j - u_i)
+        + beta_i * (vi_on_j - vi_on_i)
+        + beta_j * (vj_on_i - vj_on_j)
+    )
+
+
+def _normalize_remd_inputs(
+    temperatures_k: Sequence[float] | float,
+    biases: Sequence[BiasPotential | None] | BiasPotential | None,
+    exchange_mode: str,
+) -> tuple[np.ndarray, list[BiasPotential | None], str]:
+    """Validate and align `(temperatures_k, biases, exchange_mode)` for PT, REUS, and biased REMD."""
+    from ..sampling.bias import BiasPotential as _BiasBase
+
+    if biases is None:
+        if isinstance(temperatures_k, (int, float)):
+            raise ValueError("Unbiased REMD requires a sequence of at least 2 temperatures")
+        temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
+        m_rep = int(temps.size)
+        bias_list: list[BiasPotential | None] = [None] * m_rep
+    elif isinstance(biases, _BiasBase):
+        if isinstance(temperatures_k, (int, float)):
+            raise ValueError(
+                "Passing a single BiasPotential requires a sequence of at least 2 temperatures"
+            )
+        temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
+        m_rep = int(temps.size)
+        # Clone per replica so stateful biases evolve independently per temperature slot
+        bias_list = [biases.clone() for _ in range(m_rep)]
+    else:
+        bias_list = list(biases)
+        m_rep = len(bias_list)
+        if m_rep < 2:
+            raise ValueError("REMD requires at least 2 replicas")
+        if isinstance(temperatures_k, (int, float)):
+            temps = np.full(m_rep, float(temperatures_k), dtype=np.float64)
+        else:
+            temps = np.asarray([float(t) for t in temperatures_k], dtype=np.float64)
+            if temps.size == 1:
+                temps = np.full(m_rep, float(temps[0]), dtype=np.float64)
+            elif temps.size != m_rep:
+                raise ValueError(
+                    f"Length of `temperatures_k` ({temps.size}) must match `biases` ({m_rep})"
+                )
+
+    if m_rep < 2:
+        raise ValueError("REMD requires at least 2 replicas")
+    if np.any(temps <= 0.0):
+        raise ValueError("All REMD temperatures must be strictly positive")
+
+    has_any_bias = any(b is not None for b in bias_list)
+    mode_l = str(exchange_mode).strip().lower()
+    if mode_l == "auto":
+        if not has_any_bias:
+            mode_resolved = "pt"
+        elif bool(np.allclose(temps, temps[0])):
+            mode_resolved = "reus"
+        else:
+            mode_resolved = "biased_pt"
+    else:
+        mode_resolved = mode_l
+
+    return temps, bias_list, mode_resolved
 
 
 def run_replica_exchange_remd(
     system: System,
     potential: PotentialBundle | str | Path | None = None,
-    temperatures_k: Sequence[float] = (300.0, 350.0, 400.0, 450.0),
+    temperatures_k: Sequence[float] | float = (300.0, 350.0, 400.0, 450.0),
     *,
+    biases: Sequence[BiasPotential | None] | BiasPotential | None = None,
+    exchange_mode: str = "auto",
     n_exchanges: int = 20,
     steps_per_exchange: int = 100,
     equil_steps: int = 200,
@@ -396,13 +503,22 @@ def run_replica_exchange_remd(
     comm: DistributedContext | None = None,
     seed: int = 12345,
 ) -> RemdResult:
-    """Run Parallel-Tempering REMD concurrently across multi-node ranks, GPUs, or OpenMP threads."""
+    """Run Parallel-Tempering or Biased REMD (PT-REMD, REUS, PT-WTE, PTWTE-WTM, PT-MetaD, PT-OPES).
+
+    Supports both unbiased temperature ladders (`biases=None`), uniform-temperature
+    Hamiltonian/umbrella replica exchange (`temperatures_k=300.0, biases=[...]`), and
+    combined temperature + bias ladders (`PTWTE-WTM`, `PT-MetaD`, `PT-OPES`) using the exact
+    generalized Metropolis cross-bias exchange criterion with static (non-depositing)
+    cross-evaluation of `V_i(r_j, U_j)` and `V_j(r_i, U_i)`.
+    """
     if comm is not None and comm.size > 1:
         return run_distributed_remd(
             system,
             potential,
             temperatures_k,
             comm=comm,
+            biases=biases,
+            exchange_mode=exchange_mode,
             n_exchanges=n_exchanges,
             steps_per_exchange=steps_per_exchange,
             equil_steps=equil_steps,
@@ -413,17 +529,21 @@ def run_replica_exchange_remd(
             threads_per_replica=threads_per_replica,
             seed=seed,
         )
-    temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
+
+    from ..sampling.bias import _propagate_biased_steps
+
+    temps, bias_list, mode_resolved = _normalize_remd_inputs(
+        temperatures_k, biases, exchange_mode
+    )
     m_rep = int(temps.size)
-    if m_rep < 2:
-        raise ValueError("REMD requires at least 2 replica temperatures")
-    if np.any(temps <= 0.0):
-        raise ValueError("All REMD temperatures must be strictly positive")
+    has_any_bias = any(b is not None for b in bias_list)
 
     bundle = make_potential(potential)
     dev_ids = tuple(int(d) for d in devices) if devices else (0,)
     betas = 1.0 / (BOLTZMANN_EV_K * temps)
     rng = np.random.default_rng(seed)
+    rep_rngs = [np.random.default_rng(seed + 17 + r * 104729) for r in range(m_rep)]
+    cur_systems = [system.copy() for _ in range(m_rep)]
 
     sims: list[Simulation] = []
     try:
@@ -436,7 +556,7 @@ def run_replica_exchange_remd(
             )
             sims.append(
                 Simulation(
-                    system,
+                    cur_systems[r],
                     bundle,
                     integrator=integ,
                     seed=seed + r * 104729,
@@ -446,41 +566,133 @@ def run_replica_exchange_remd(
                 )
             )
 
+        def _equil_one(r: int) -> None:
+            if equil_steps <= 0:
+                return
+            if bias_list[r] is None:
+                sims[r].run(equil_steps, init_temp=float(temps[r]))
+                cur_systems[r].positions = sims[r].positions
+                cur_systems[r].velocities = sims[r].velocities
+            else:
+                _propagate_biased_steps(
+                    sims[r],
+                    cur_systems[r],
+                    bias_list[r],  # type: ignore[arg-type]
+                    steps=0,
+                    warmup_steps=equil_steps,
+                    temp=float(temps[r]),
+                    dt_fs=dt_fs,
+                    tau_fs=tau_fs,
+                    ensemble=ensemble,
+                    rng=rep_rngs[r],
+                    step_offset=0,
+                    total_prod_steps=max(1, n_exchanges * steps_per_exchange),
+                    record_samples=False,
+                )
+
+        def _step_one(r: int, ex_idx: int) -> tuple[float, float, float]:
+            if bias_list[r] is None:
+                sr = sims[r].run(steps_per_exchange, thermo=steps_per_exchange)
+                cur_systems[r].positions = sims[r].positions
+                cur_systems[r].velocities = sims[r].velocities
+                return float(sr.final_pe_ev), 0.0, float(sr.final_temp_k)
+            pe_f, vb_f, kt_f, _ = _propagate_biased_steps(
+                sims[r],
+                cur_systems[r],
+                bias_list[r],  # type: ignore[arg-type]
+                steps=steps_per_exchange,
+                warmup_steps=0,
+                temp=float(temps[r]),
+                dt_fs=dt_fs,
+                tau_fs=tau_fs,
+                ensemble=ensemble,
+                rng=rep_rngs[r],
+                step_offset=ex_idx * steps_per_exchange,
+                total_prod_steps=max(1, n_exchanges * steps_per_exchange),
+                record_samples=False,
+            )
+            return pe_f, vb_f, kt_f
+
         with ThreadPoolExecutor(max_workers=m_rep) as pool:
             if equil_steps > 0:
-                list(
-                    pool.map(
-                        lambda r: sims[r].run(equil_steps, init_temp=float(temps[r])),
-                        range(m_rep),
-                    )
-                )
+                list(pool.map(_equil_one, range(m_rep)))
 
             attempts = np.zeros(m_rep - 1, dtype=np.int64)
             accepts = np.zeros(m_rep - 1, dtype=np.int64)
             pe_traces = np.zeros((m_rep, n_exchanges), dtype=np.float64)
+            vb_traces = np.zeros((m_rep, n_exchanges), dtype=np.float64)
             temp_acc = np.zeros(m_rep, dtype=np.float64)
 
             for ex in range(n_exchanges):
-                stage_res = list(
-                    pool.map(
-                        lambda r: sims[r].run(steps_per_exchange, thermo=steps_per_exchange),
-                        range(m_rep),
-                    )
-                )
-                energies = np.array([sr.final_pe_ev for sr in stage_res], dtype=np.float64)
+                step_out = list(pool.map(lambda r, ex_i=ex: _step_one(r, ex_i), range(m_rep)))
+                energies = np.array([row[0] for row in step_out], dtype=np.float64)
                 for r in range(m_rep):
                     pe_traces[r, ex] = energies[r]
-                    temp_acc[r] += stage_res[r].final_temp_k
+                    vb_traces[r, ex] = step_out[r][1]
+                    temp_acc[r] += step_out[r][2]
 
+                cur_step = (ex + 1) * steps_per_exchange
                 # Alternate even (0,1),(2,3)... and odd (1,2),(3,4)... adjacent pair swaps
                 parity = ex & 1
                 for i in range(parity, m_rep - 1, 2):
                     j = i + 1
                     attempts[i] += 1
-                    # Metropolis acceptance: Delta = (beta_i - beta_j) * (U_j - U_i)
-                    # Since T_i < T_j => beta_i > beta_j, if U_j < U_i then Delta > 0 => P_acc = 1!
-                    delta = (betas[i] - betas[j]) * (energies[j] - energies[i])
-                    if delta >= 0.0 or rng.random() < math.exp(max(delta, -700.0)):
+
+                    # Static (non-depositing) cross-evaluation of V_i and V_j on both replicas
+                    bi = bias_list[i]
+                    bj = bias_list[j]
+                    vi_on_i = (
+                        bi.potential(
+                            cur_systems[i],
+                            potential_energy_ev=float(energies[i]),
+                            temp_k=float(temps[i]),
+                            step=cur_step,
+                        )
+                        if bi is not None
+                        else 0.0
+                    )
+                    vi_on_j = (
+                        bi.potential(
+                            cur_systems[j],
+                            potential_energy_ev=float(energies[j]),
+                            temp_k=float(temps[i]),
+                            step=cur_step,
+                        )
+                        if bi is not None
+                        else 0.0
+                    )
+                    vj_on_i = (
+                        bj.potential(
+                            cur_systems[i],
+                            potential_energy_ev=float(energies[i]),
+                            temp_k=float(temps[j]),
+                            step=cur_step,
+                        )
+                        if bj is not None
+                        else 0.0
+                    )
+                    vj_on_j = (
+                        bj.potential(
+                            cur_systems[j],
+                            potential_energy_ev=float(energies[j]),
+                            temp_k=float(temps[j]),
+                            step=cur_step,
+                        )
+                        if bj is not None
+                        else 0.0
+                    )
+
+                    delta = remd_metropolis_delta(
+                        float(betas[i]),
+                        float(betas[j]),
+                        float(energies[i]),
+                        float(energies[j]),
+                        vi_on_i=vi_on_i,
+                        vi_on_j=vi_on_j,
+                        vj_on_i=vj_on_i,
+                        vj_on_j=vj_on_j,
+                    )
+                    if delta <= 0.0 or rng.random() < math.exp(max(-delta, -700.0)):
                         accepts[i] += 1
                         xi = sims[i].positions
                         xj = sims[j].positions
@@ -492,6 +704,10 @@ def run_replica_exchange_remd(
                         sims[j].positions = xi
                         sims[i].velocities = vj * scale_i
                         sims[j].velocities = vi * scale_j
+                        cur_systems[i].positions = xj.copy()
+                        cur_systems[j].positions = xi.copy()
+                        cur_systems[i].velocities = (vj * scale_i).copy()
+                        cur_systems[j].velocities = (vi * scale_j).copy()
                         energies[i], energies[j] = energies[j], energies[i]
 
         final_sys: list[System] = []
@@ -509,7 +725,148 @@ def run_replica_exchange_remd(
             mean_potential_energies=np.mean(pe_traces, axis=1),
             mean_temperatures_k=temp_acc / max(1, n_exchanges),
             final_systems=final_sys,
+            bias_energy_traces=vb_traces if has_any_bias else None,
+            biases=tuple(bias_list),
+            exchange_mode=mode_resolved,
         )
     finally:
         for s in sims:
             s.close()
+
+
+def run_ptwte_wtm(
+    system: System,
+    potential: PotentialBundle | str | Path | None,
+    cvs: CV | Sequence[CV],
+    temperatures_k: Sequence[float] = (300.0, 360.0, 430.0, 520.0),
+    *,
+    wte_sigma_ev: float = 0.05,
+    wte_height_ev: float = 0.015,
+    wte_bias_factor: float = 10.0,
+    wte_pace_steps: int = 25,
+    wte_exchanges: int = 20,
+    wte_steps_per_exchange: int = 50,
+    wtm_sigma: float | Sequence[float] = 0.1,
+    wtm_height_ev: float = 0.015,
+    wtm_bias_factor: float = 10.0,
+    wtm_pace_steps: int = 25,
+    wtm_exchanges: int = 30,
+    wtm_steps_per_exchange: int = 50,
+    equil_steps: int = 100,
+    dt_fs: float = 0.5,
+    tau_fs: float = 50.0,
+    ensemble: str = "nvt_langevin",
+    extra_bias: BiasPotential | None = None,
+    checkpoint_dir: str | Path | None = None,
+    device: str = "auto",
+    devices: Sequence[int] | None = None,
+    threads_per_replica: int = 1,
+    comm: DistributedContext | None = None,
+    seed: int = 12345,
+) -> PtwteWtmResult:
+    """Run the classic two-stage PTWTE-WTM workflow (Bonomi & Parrinello 2010; Deighan et al. 2012).
+
+    - **Stage 1 (PT-WTE)**: Builds per-replica Well-Tempered Ensemble biases on `CV.energy()`
+      across `temperatures_k` to widen potential-energy overlap and boost replica-exchange rates.
+    - **Checkpoint & Freeze**: Optionally saves each WTE bias to `checkpoint_dir` via `.save()`,
+      reloads via `BiasPotential.load()`, and freezes every WTE bias (`.freeze()`) so zero new
+      energy hills are deposited in Stage 2.
+    - **Stage 2 (PTWTE-WTM)**: Combines each frozen WTE bias with an active
+      `WellTemperedMetadynamics` bias on the target `cvs` (`wte_frozen[r] + wtm[r]`) inside
+      biased REMD.
+    """
+    from ..sampling.bias import BiasPotential as _BiasBase
+    from ..sampling.bias import WellTemperedMetadynamics as _WTM
+    from ..sampling.cv import CV as _CV
+
+    temps = sorted(float(t) for t in temperatures_k)
+    m_rep = len(temps)
+    if m_rep < 2:
+        raise ValueError("PTWTE-WTM requires at least 2 replica temperatures")
+
+    # Stage 1: Well-Tempered Ensemble (WTE) on CV.energy()
+    wte_list = [
+        _WTM(
+            _CV.energy(),
+            sigma=wte_sigma_ev,
+            height_ev=wte_height_ev,
+            bias_factor=wte_bias_factor,
+            pace_steps=wte_pace_steps,
+        )
+        for _ in range(m_rep)
+    ]
+    res_wte = run_replica_exchange_remd(
+        system,
+        potential,
+        temps,
+        biases=wte_list,
+        n_exchanges=wte_exchanges,
+        steps_per_exchange=wte_steps_per_exchange,
+        equil_steps=equil_steps,
+        dt_fs=dt_fs,
+        tau_fs=tau_fs,
+        ensemble=ensemble,
+        device=device,
+        devices=devices,
+        threads_per_replica=threads_per_replica,
+        comm=comm,
+        seed=seed,
+    )
+
+    ckpt_paths: list[Path] = []
+    frozen_wte: list[_WTM] = []
+    if checkpoint_dir is not None:
+        cdir = Path(checkpoint_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        for r, wte_b in enumerate(wte_list):
+            p = wte_b.save(cdir / f"wte_replica_{r}.json")
+            ckpt_paths.append(p)
+            loaded = _BiasBase.load(p)
+            assert isinstance(loaded, _WTM)
+            frozen_wte.append(loaded.freeze())
+    else:
+        for wte_b in wte_list:
+            frozen_wte.append(wte_b.freeze())
+
+    # Stage 2: Frozen WTE + Active WTM on target CVs (+ optional extra_bias e.g. walls)
+    wtm_list = [
+        _WTM(
+            cvs,
+            sigma=wtm_sigma,
+            height_ev=wtm_height_ev,
+            bias_factor=wtm_bias_factor,
+            pace_steps=wtm_pace_steps,
+        )
+        for _ in range(m_rep)
+    ]
+    stage2_biases: list[_BiasBase] = []
+    for r in range(m_rep):
+        b_r: _BiasBase = frozen_wte[r] + wtm_list[r]
+        if extra_bias is not None:
+            b_r = b_r + extra_bias.clone()
+        stage2_biases.append(b_r)
+
+    res_wtm = run_replica_exchange_remd(
+        res_wte.final_systems[0],
+        potential,
+        temps,
+        biases=stage2_biases,
+        n_exchanges=wtm_exchanges,
+        steps_per_exchange=wtm_steps_per_exchange,
+        equil_steps=0,
+        dt_fs=dt_fs,
+        tau_fs=tau_fs,
+        ensemble=ensemble,
+        device=device,
+        devices=devices,
+        threads_per_replica=threads_per_replica,
+        comm=comm,
+        seed=seed + 99991,
+    )
+    return PtwteWtmResult(
+        stage1_wte=res_wte,
+        stage2_wtm=res_wtm,
+        wte_biases=tuple(frozen_wte),
+        wtm_biases=tuple(wtm_list),
+        checkpoint_paths=tuple(ckpt_paths),
+    )

@@ -32,6 +32,9 @@ cv_rg   = CV.gyration_radius(atoms=range(20))
 
 # 7. Optimal quaternion Kabsch-aligned RMSD against a reference structure [Angstrom]
 cv_rmsd = CV.rmsd(reference=folded_ref_system, atoms=backbone_indices)
+
+# 8. Unbiased potential energy U(r) [eV] (Well-Tempered Ensemble / PT-WTE / PTWTE-WTM)
+cv_ene  = CV.energy()
 ```
 
 ### Algebraic Linear Combinations (`+`, `-`, `*`)
@@ -72,12 +75,18 @@ Any number of `BiasPotential` terms can be added together (`bias = metad + lower
 | `WellTemperedMetadynamics` | Barducci–Bussi–Parrinello WT-MetaD (1D or multi-CV) | `cvs`, `sigma`, `height_ev`, `bias_factor` ($\gamma$), `pace_steps` |
 | `Metadynamics` | Standard non-tempered Metadynamics | `cvs`, `sigma`, `height_ev`, `pace_steps` |
 | `OPES` | Invernizzi–Parrinello On-the-fly Probability Enhanced Sampling | `cvs`, `sigma`, `barrier_ev` ($\Delta E$), `bias_factor`, `pace_steps` |
+| `OPESExpanded` | Invernizzi–Piaggi–Parrinello (PRX 2020) OPES-Expanded generic target distribution | `expansions`, `temp_k`, `cvs`, `pace_steps`, `delta_f`, `n_eff` |
+| `OPESMultithermal` | Single-replica OPES-Expanded multithermal sampling over $[T_{\min}, T_{\max}]$ | `temp_ref`, `temp_min`, `temp_max`, `n_steps`, `pace_steps` |
+| `OPESMultiumbrella` | Single-replica OPES-Expanded multiumbrella sampling across CV windows | `cvs`, `centers`, `sigma`, `temp_k`, `pace_steps` |
 | `ABF` | Darve–Pohorille 1D Adaptive Biasing Force (includes exact $\nabla^2 \xi$ Jacobian curvature metric!) | `cv`, `grid_min`, `grid_max`, `grid_bins`, `full_samples`, `pace_steps` |
 | `GaMD` | **CV-free** Miao–McCammon Gaussian Accelerated MD potential boost | `sigma0_ev`, `search_steps`, `monitor_cvs` |
 | `HarmonicRestraint` | Static umbrella harmonic window $\frac{1}{2} k (\xi - \xi_0)^2$ | `cvs`, `k_spring`, `centers` |
 | `MovingRestraint` | Constant-velocity Steered MD $\xi_0(t) = \xi_{\text{start}} + (t/\tau)(\xi_{\text{end}} - \xi_{\text{start}})$ | `cvs`, `k_spring`, `target_start`, `target_end` |
 | `FlatBottomWall` | Half-harmonic confining walls outside $[\xi_{\min}, \xi_{\max}]$ | `cvs`, `k_spring`, `lower`, `upper` |
+| `PlumedBias` | Optional zero-bloat dynamic PLUMED 2 binding (`libplumedKernel.so` / `plumed`) | `script_or_path`, `dt_fs`, `temp_k`, `lib_path` |
 | `CustomBias` | Arbitrary Python callback `fn(step, system, cv_vals) -> (v_bias, f_bias)` | `fn`, `cvs` |
+
+All built-in biases support lossless checkpoint persistence (`bias.save("ckpt.json")` / `gmd.BiasPotential.load("ckpt.json")`) and static freezing (`bias.freeze()` / `bias.unfreeze()` / `bias.frozen`, recursively or selectively inside `CompositeBias`).
 
 ---
 
@@ -173,16 +182,71 @@ print("Total pulling work [eV]:", smd.cumulative_work_ev[-1])
 
 ---
 
-## 4. Multi-Node Multiple-Walkers & Parallel-Tempering `REMD`
+## 4. Checkpoint Restart, Static Freezing, `OPES-Expanded`, Biased `REMD` & Optional `PLUMED`
 
-- **Multiple-Walkers (`WT-MetaD`, `MetaD`, `OPES`, `ABF`, `GaMD`)**: Pass `comm=ctx` (`gmd.DistributedContext`) to `gmd.run_enhanced_md(..., comm=ctx)` so $W$ walkers across multiple nodes/GPUs share deposited kernels and ABF histograms in real time.
-- **Parallel-Tempering `REMD`**: Run `M` temperature replicas concurrently on 1 node or across multiple nodes (`comm=ctx`):
-  ```python
-  remd = gmd.run_replica_exchange_remd(
-      system, pot,
-      temperatures_k=[300.0, 340.0, 385.0, 435.0, 490.0, 550.0],
-      n_exchanges=500,
-      steps_per_exchange=400,
-  )
-  print("Neighbor swap acceptance rates:", remd.acceptance_rates)
-  ```
+### A. Lossless Bias Persistence (`save` / `load`) & Selective Freezing
+
+```python
+# Stage 1: accumulate bias and save lossless IEEE-754 checkpoint (.json or .npz)
+wte = gmd.WellTemperedMetadynamics(CV.energy(), sigma=0.08, height_ev=0.02, bias_factor=10.0)
+gmd.run_enhanced_md(system, pot, wte, steps=20_000, temp=300.0)
+wte.save("wte_stage1.json")
+
+# Stage 2: reload, freeze WTE (zero new energy hills), and compose with an active CV bias
+wte_static = gmd.BiasPotential.load("wte_stage1.json").freeze()
+wtm_active = gmd.WellTemperedMetadynamics(CV.dihedral(4, 6, 8, 14), sigma=0.25, height_ev=0.02, bias_factor=10.0)
+res2 = gmd.run_enhanced_md(system, pot, wte_static + wtm_active, steps=50_000, temp=300.0)
+```
+
+### B. `OPES-Expanded`: `OPESMultithermal`, `OPESMultiumbrella` & Joint Expansions
+
+```python
+# Single-replica multithermal sampling over [280 K, 600 K] (supersedes PT-WTE for small/medium systems)
+mt = gmd.OPESMultithermal(temp_ref=300.0, temp_min=280.0, temp_max=600.0, n_steps=12, pace_steps=50)
+res_mt = gmd.run_enhanced_md(system, pot, mt, steps=50_000, temp=300.0)
+weights_300k = mt.reweighting_weights(res_mt.bias_potential_ev)
+weights_450k = mt.reweight_to_temperature(res_mt.system_potential_ev, res_mt.bias_potential_ev, 450.0)
+
+# Multiumbrella or joint Multithermal-Multiumbrella expanded ensemble
+mu = gmd.OPESMultiumbrella(CV.distance(0, 1), centers=np.linspace(1.4, 2.8, 10), sigma=0.15, temp_k=300.0)
+joint = gmd.OPESExpanded.multithermal_multiumbrella(
+    CV.distance(0, 1), centers=[1.4, 1.8, 2.2, 2.6], sigma=0.2,
+    temp_ref=300.0, temp_min=300.0, temp_max=500.0, n_temp_steps=5,
+)
+```
+
+### C. Biased `REMD` (`REUS`, `PT-MetaD`, `PT-OPES`, and 2-Stage `PTWTE-WTM`)
+
+`gmd.run_replica_exchange_remd` (single-node multi-GPU/CPU or multi-node via `comm=ctx`) accepts per-replica `biases` and applies the exact generalized Metropolis cross-bias criterion
+$$\Delta = (\beta_i - \beta_j)(U_j - U_i) + \beta_i\bigl(V_i(\mathbf{r}_j, U_j) - V_i(\mathbf{r}_i, U_i)\bigr) + \beta_j\bigl(V_j(\mathbf{r}_i, U_i) - V_j(\mathbf{r}_j, U_j)\bigr)$$
+with static (non-depositing) cross-evaluation:
+
+```python
+# 1. Uniform-temperature Umbrella Replica Exchange (REUS)
+reus = gmd.run_replica_exchange_remd(
+    system, pot, temperatures_k=300.0,
+    biases=[gmd.HarmonicRestraint(CV.distance(0, 1), c, k_spring=25.0) for c in [1.4, 1.6, 1.8, 2.0]],
+    n_exchanges=200, steps_per_exchange=100,
+)
+
+# 2. Two-stage PTWTE-WTM (Stage 1 WTE -> save -> load+freeze -> Stage 2 WTM in biased REMD)
+ptwte = gmd.run_ptwte_wtm(
+    system, pot, cvs=CV.dihedral(4, 6, 8, 14),
+    temperatures_k=[300.0, 360.0, 430.0, 520.0],
+    checkpoint_dir="./wte_checkpoints",
+)
+```
+
+### D. Optional Zero-Bloat `PLUMED` 2 Binding (`PlumedBias`)
+
+When `libplumedKernel.so` (via `PLUMED_KERNEL` / `LD_LIBRARY_PATH` / `lib_path`) or the `plumed` Python package is installed, `PlumedBias` runs any PLUMED script with automatic CODATA unit conversion (`Å <-> nm`, `eV <-> kJ/mol`, forces & virial) and composes freely with `CompositeBias` and biased `REMD`:
+
+```python
+plumed_bias = gmd.PlumedBias(
+    "d: DISTANCE ATOMS=1,2\nMETAD ARG=d SIGMA=0.02 HEIGHT=1.5 PACE=100 BIASFACTOR=10 TEMP=300\n",
+    dt_fs=0.5, temp_k=300.0,
+)
+res_plumed = gmd.run_enhanced_md(system, pot, plumed_bias, steps=10_000, temp=300.0)
+```
+
+- **Multiple-Walkers (`WT-MetaD`, `MetaD`, `OPES`, `OPESExpanded`, `ABF`, `GaMD`)**: Pass `comm=ctx` (`gmd.DistributedContext`) to `gmd.run_enhanced_md(..., comm=ctx)` so $W$ walkers across multiple nodes/GPUs share deposited hills/kernels/$\Delta F_k$/ABF histograms in real time.
