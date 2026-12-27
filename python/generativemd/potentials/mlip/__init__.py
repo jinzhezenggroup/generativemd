@@ -26,28 +26,12 @@ MLIP_MODULES: tuple[str, ...] = (
 )
 
 # Production frontends that load published pretrained checkpoint files directly.
-PRETRAINED_MLIP_MODULES: tuple[str, ...] = (
-    "ani",
-    "deepmd",
-    "mace",
-    "mattersim",
-    "nep",
-    "orb_v3",
-    "painn",
-    "pet",
-    "sevennet",
-)
+PRETRAINED_MLIP_MODULES: tuple[str, ...] = MLIP_MODULES
 
-# Architecture-only templates requiring user-supplied `.npz`/`*Params` weights
-# (or explicit `allow_random_weights=True` for compiler/architecture benchmarking).
-ARCHITECTURE_ONLY_MLIP_MODULES: tuple[str, ...] = (
-    "allegro",
-    "eqv2",
-    "esen",
-    "grace",
-    "nequip",
-    "uma",
-)
+# Architecture-only templates without a published pretrained checkpoint loader.
+# All 15 MLIP frontends now ship official pretrained checkpoint loaders; synthetic
+# presets still fail closed unless ``allow_random_weights=True`` is explicitly passed.
+ARCHITECTURE_ONLY_MLIP_MODULES: tuple[str, ...] = ()
 
 __all__ = [
     "ARCHITECTURE_ONLY_MLIP_MODULES",
