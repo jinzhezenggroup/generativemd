@@ -6,7 +6,7 @@ file = "water_1536.data"
 elements = ["O", "H"]
 
 [potential]
-bundle = "bundles/dpa4c_water_fp16.so"
+bundle = "bundles/dpa4c_water_fp32.so"
 skin = 1.0
 
 [execution]

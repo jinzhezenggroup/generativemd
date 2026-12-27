@@ -57,7 +57,7 @@ file = "water.data"
 elements = ["O", "H"]   # maps LAMMPS atom types 1 -> O, 2 -> H
 
 [potential]
-bundle = "dpa4c_air_fp16.so"
+bundle = "dpa4c_air_fp32.so"
 skin = 1.0
 
 [[stage]]

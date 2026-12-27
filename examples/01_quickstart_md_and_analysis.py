@@ -5,7 +5,7 @@ without requiring external model downloads, using a 64-atom periodic liquid Argo
 force-field topology. To switch to any of the 18 compiled MLIPs (DPA4C, NEP89, MACE, ...),
 simply replace `pot = None` with:
 
-    pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
+    pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ def compute_mean_nn_distance(tv: gmd.TrajectoryView) -> float:
 
 def main(device: str = "cpu", steps_prod: int = 300) -> dict[str, object]:
     system = build_liquid_argon_fcc()
-    pot = None  # Pure topology LJ + LRC; or gmd.potential("model.pt", precision="fp16")
+    pot = None  # Pure topology LJ + LRC; or gmd.potential("model.pt", precision="fp32")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         traj_path = Path(tmpdir) / "ar_prod.extxyz"

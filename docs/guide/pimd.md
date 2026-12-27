@@ -30,7 +30,7 @@ Light nuclei (especially $\text{H}$, $\text{D}$, $\text{Li}$, and high-frequency
 import generativemd as gmd
 
 water = gmd.load("water_256.extxyz")
-pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
+pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
 
 # One-call equilibrium PIMD simulation
 res = gmd.run_pimd(
@@ -99,7 +99,7 @@ with gmd.DistributedContext.init("auto") as ctx:
 file = "water_256.extxyz"
 
 [potential]
-bundle = "dpa4c_air_fp16.so"
+bundle = "dpa4c_air_fp32.so"
 
 [[stage]]
 name = "classical_warmup"
