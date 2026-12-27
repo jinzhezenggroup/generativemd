@@ -747,7 +747,7 @@ struct gmd_dd_engine_t {
           gmd::nonbonded_csr_dsf_kernel<<<(dom.nlocal + 127) / 128, 128, 0, dom.stream>>>(
               dom.nlocal, comb_rule, coul_method, disp_lrc,
               n_lj_types, dom.d_atom_lj_type, dom.d_lj_sig_tab, dom.d_lj_eps_tab,
-              box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
+              gmd::GmdBox::ortho(lo, box, pbc),
               nb_rcut, coul_alpha, dom.d_row_ptr, dom.d_col_idx, dom.d_tag,
               dom.d_excl_row_ptr, dom.d_excl_col_idx, dom.d_q, dom.d_sigma, dom.d_epsilon,
               dom.d_x, dom.d_f, d_pe_ptr, d_vir_ptr);

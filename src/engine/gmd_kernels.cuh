@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "gmd_cell.hpp"
+
 namespace gmd {
 
 // Exact CODATA 2018 `metal` unit conversion constants:
@@ -34,7 +36,16 @@ constexpr double kEvAng3ToBar = 1602176.634;       // 1 eV / A^3 in bar
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoOverSqrtPi = 1.12837916709551257390;
 
-// Minimum-image displacement dr = r_b - r_a under orthogonal PBC flags.
+// Minimum-image displacement dr = r_b - r_a under general triclinic or orthogonal PBC.
+__device__ __forceinline__ void mic_delta(
+    double ax, double ay, double az,
+    double bx, double by, double bz,
+    const GmdBox& cell,
+    double& dx, double& dy, double& dz) {
+  cell.mic_delta(ax, ay, az, bx, by, bz, dx, dy, dz);
+}
+
+// Legacy orthogonal overload kept for callers with axis-aligned bounds.
 __device__ __forceinline__ void mic_delta(
     double ax, double ay, double az,
     double bx, double by, double bz,
@@ -80,13 +91,11 @@ __device__ __forceinline__ void accum_energy_warp(double e, double* __restrict__
   }
 }
 
-// Wrap local coordinates into [lo, hi) on periodic axes, snapshot x_hold for skin tracking,
-// and assign 1-based local tags d_tag[i] = i + 1 for single-rank ghost force folding.
+// Wrap local coordinates into primary fractional cell [0, 1)^3 on periodic axes,
+// snapshot x_hold for skin tracking, and assign 1-based local tags d_tag[i] = i + 1.
 inline __global__ void wrap_and_hold_kernel(
     int32_t nlocal,
-    double lx, double ly, double lz,
-    double lox, double loy, double loz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     double* __restrict__ d_x,
     double* __restrict__ d_x_hold,
     int32_t* __restrict__ d_tag) {
@@ -96,19 +105,7 @@ inline __global__ void wrap_and_hold_kernel(
   double x = d_x[3 * i + 0];
   double y = d_x[3 * i + 1];
   double z = d_x[3 * i + 2];
-
-  if (px && lx > 0.0) {
-    x -= lx * floor((x - lox) / lx);
-    if (x >= lox + lx) x -= lx;
-  }
-  if (py && ly > 0.0) {
-    y -= ly * floor((y - loy) / ly);
-    if (y >= loy + ly) y -= ly;
-  }
-  if (pz && lz > 0.0) {
-    z -= lz * floor((z - loz) / lz);
-    if (z >= loz + lz) z -= lz;
-  }
+  cell.wrap_point(x, y, z);
 
   d_x[3 * i + 0] = x;
   d_x[3 * i + 1] = y;
@@ -166,8 +163,7 @@ __device__ __forceinline__ bool image_in_slab(double u, double L, int s, double 
 
 inline __global__ void count_ghosts_kernel(
     int32_t nlocal,
-    double lx, double ly, double lz,
-    double lox, double loy, double loz,
+    GmdBox cell,
     int32_t nix, int32_t niy, int32_t niz,
     double r_list,
     const double* __restrict__ d_x,
@@ -175,19 +171,37 @@ inline __global__ void count_ghosts_kernel(
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal) return;
 
-  const double ux = d_x[3 * i + 0] - lox;
-  const double uy = d_x[3 * i + 1] - loy;
-  const double uz = d_x[3 * i + 2] - loz;
+  double ux, uy, uz, hx, hy, hz;
+  if (!cell.is_triclinic) {
+    ux = d_x[3 * i + 0] - cell.lo[0];
+    uy = d_x[3 * i + 1] - cell.lo[1];
+    uz = d_x[3 * i + 2] - cell.lo[2];
+    hx = cell.lx;
+    hy = cell.ly;
+    hz = cell.lz;
+  } else {
+    double sxf, syf, szf;
+    cell.cart_to_frac(d_x[3 * i + 0] - cell.lo[0],
+                      d_x[3 * i + 1] - cell.lo[1],
+                      d_x[3 * i + 2] - cell.lo[2],
+                      sxf, syf, szf);
+    hx = cell.h_perp[0];
+    hy = cell.h_perp[1];
+    hz = cell.h_perp[2];
+    ux = sxf * hx;
+    uy = syf * hy;
+    uz = szf * hz;
+  }
   const double r_pad = r_list + 1e-6;
 
   int32_t cnt = 0;
   for (int sz = -niz; sz <= niz; ++sz) {
-    if (!image_in_slab(uz, lz, sz, r_pad)) continue;
+    if (!image_in_slab(uz, hz, sz, r_pad)) continue;
     for (int sy = -niy; sy <= niy; ++sy) {
-      if (!image_in_slab(uy, ly, sy, r_pad)) continue;
+      if (!image_in_slab(uy, hy, sy, r_pad)) continue;
       for (int sx = -nix; sx <= nix; ++sx) {
         if (sx == 0 && sy == 0 && sz == 0) continue;
-        if (!image_in_slab(ux, lx, sx, r_pad)) continue;
+        if (!image_in_slab(ux, hx, sx, r_pad)) continue;
         ++cnt;
       }
     }
@@ -197,8 +211,7 @@ inline __global__ void count_ghosts_kernel(
 
 inline __global__ void fill_ghosts_kernel(
     int32_t nlocal,
-    double lx, double ly, double lz,
-    double lox, double loy, double loz,
+    GmdBox cell,
     int32_t nix, int32_t niy, int32_t niz,
     double r_list,
     double* __restrict__ d_x,
@@ -213,26 +226,44 @@ inline __global__ void fill_ghosts_kernel(
   const double xi = d_x[3 * i + 0];
   const double yi = d_x[3 * i + 1];
   const double zi = d_x[3 * i + 2];
-  const double ux = xi - lox;
-  const double uy = yi - loy;
-  const double uz = zi - loz;
+  double ux, uy, uz, hx, hy, hz;
+  if (!cell.is_triclinic) {
+    ux = xi - cell.lo[0];
+    uy = yi - cell.lo[1];
+    uz = zi - cell.lo[2];
+    hx = cell.lx;
+    hy = cell.ly;
+    hz = cell.lz;
+  } else {
+    double sxf, syf, szf;
+    cell.cart_to_frac(xi - cell.lo[0], yi - cell.lo[1], zi - cell.lo[2], sxf, syf, szf);
+    hx = cell.h_perp[0];
+    hy = cell.h_perp[1];
+    hz = cell.h_perp[2];
+    ux = sxf * hx;
+    uy = syf * hy;
+    uz = szf * hz;
+  }
   const double r_pad = r_list + 1e-6;
   const int32_t ti = d_sys_type[i];
 
   int32_t off = d_ghost_offsets[i];
   for (int sz = -niz; sz <= niz; ++sz) {
-    if (!image_in_slab(uz, lz, sz, r_pad)) continue;
+    if (!image_in_slab(uz, hz, sz, r_pad)) continue;
     for (int sy = -niy; sy <= niy; ++sy) {
-      if (!image_in_slab(uy, ly, sy, r_pad)) continue;
+      if (!image_in_slab(uy, hy, sy, r_pad)) continue;
       for (int sx = -nix; sx <= nix; ++sx) {
         if (sx == 0 && sy == 0 && sz == 0) continue;
-        if (!image_in_slab(ux, lx, sx, r_pad)) continue;
+        if (!image_in_slab(ux, hx, sx, r_pad)) continue;
         const int32_t g = nlocal + off;
         d_ghost_owner[off] = i;
         d_ghost_shift[off] = make_int4(sx, sy, sz, 0);
-        d_x[3 * g + 0] = xi + static_cast<double>(sx) * lx;
-        d_x[3 * g + 1] = yi + static_cast<double>(sy) * ly;
-        d_x[3 * g + 2] = zi + static_cast<double>(sz) * lz;
+        double shx, shy, shz;
+        cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
+                          static_cast<double>(sz), shx, shy, shz);
+        d_x[3 * g + 0] = xi + shx;
+        d_x[3 * g + 1] = yi + shy;
+        d_x[3 * g + 2] = zi + shz;
         d_sys_type[g] = ti;
         d_tag[g] = i + 1;
         ++off;
@@ -469,7 +500,7 @@ inline __global__ void check_skin_rebuild_kernel(
 inline __global__ void update_ghosts_and_zero_f_kernel(
     int32_t nlocal,
     int32_t nall,
-    double lx, double ly, double lz,
+    GmdBox cell,
     const int32_t* __restrict__ d_ghost_owner,
     const int4* __restrict__ d_ghost_shift,
     double* __restrict__ d_x,
@@ -485,9 +516,12 @@ inline __global__ void update_ghosts_and_zero_f_kernel(
     const int32_t g_idx = a - nlocal;
     const int32_t owner = d_ghost_owner[g_idx];
     const int4 s = d_ghost_shift[g_idx];
-    d_x[3 * a + 0] = d_x[3 * owner + 0] + static_cast<double>(s.x) * lx;
-    d_x[3 * a + 1] = d_x[3 * owner + 1] + static_cast<double>(s.y) * ly;
-    d_x[3 * a + 2] = d_x[3 * owner + 2] + static_cast<double>(s.z) * lz;
+    double shx, shy, shz;
+    cell.frac_to_cart(static_cast<double>(s.x), static_cast<double>(s.y),
+                      static_cast<double>(s.z), shx, shy, shz);
+    d_x[3 * a + 0] = d_x[3 * owner + 0] + shx;
+    d_x[3 * a + 1] = d_x[3 * owner + 1] + shy;
+    d_x[3 * a + 2] = d_x[3 * owner + 2] + shz;
   }
 }
 
@@ -536,6 +570,32 @@ inline __global__ void kinetic_energy_kernel(
   }
 }
 
+// Reduce 6-component kinetic tensor K_ab = sum_i kMvv2e * m_i * v_a * v_b in eV
+// ({xx, yy, zz, xy, xz, yz}; note KE = 0.5 * (K_xx + K_yy + K_zz)).
+inline __global__ void kinetic_tensor6_kernel(
+    int32_t nlocal,
+    const double* __restrict__ d_mass,
+    const double* __restrict__ d_v,
+    double* __restrict__ d_ke6_out) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  double kxx = 0.0, kyy = 0.0, kzz = 0.0, kxy = 0.0, kxz = 0.0, kyz = 0.0;
+  if (i < nlocal) {
+    const double m = kMvv2e * d_mass[i];
+    if (m > 0.0) {
+      const double vx = d_v[3 * i + 0];
+      const double vy = d_v[3 * i + 1];
+      const double vz = d_v[3 * i + 2];
+      kxx = m * vx * vx;
+      kyy = m * vy * vy;
+      kzz = m * vz * vz;
+      kxy = m * vx * vy;
+      kxz = m * vx * vz;
+      kyz = m * vy * vz;
+    }
+  }
+  accum_virial6_block(kxx, kyy, kzz, kxy, kxz, kyz, d_ke6_out);
+}
+
 inline __global__ void scale_velocities_kernel(
     int32_t nlocal,
     double alpha,
@@ -547,22 +607,32 @@ inline __global__ void scale_velocities_kernel(
   d_v[3 * i + 2] *= alpha;
 }
 
-// Isotropic C-rescale barostat coordinate + velocity affine scaling around box origin lo.
-inline __global__ void affine_scale_box_kernel(
+// General upper-triangular C-rescale barostat coordinate (r <- lo + mu * (r - lo))
+// and canonical inverse-transpose velocity (v <- mu^{-T} * v) affine scaling.
+inline __global__ void affine_scale_cell_kernel(
     int32_t nlocal,
     double lox, double loy, double loz,
-    double mu,
-    double inv_mu,
+    double m00, double m11, double m22,
+    double m01, double m02, double m12,
+    double im00, double im11, double im22,
+    double im10, double im20, double im21,
     double* __restrict__ d_x,
     double* __restrict__ d_v) {
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal) return;
-  d_x[3 * i + 0] = lox + mu * (d_x[3 * i + 0] - lox);
-  d_x[3 * i + 1] = loy + mu * (d_x[3 * i + 1] - loy);
-  d_x[3 * i + 2] = loz + mu * (d_x[3 * i + 2] - loz);
-  d_v[3 * i + 0] *= inv_mu;
-  d_v[3 * i + 1] *= inv_mu;
-  d_v[3 * i + 2] *= inv_mu;
+  const double rx = d_x[3 * i + 0] - lox;
+  const double ry = d_x[3 * i + 1] - loy;
+  const double rz = d_x[3 * i + 2] - loz;
+  d_x[3 * i + 0] = lox + m00 * rx + m01 * ry + m02 * rz;
+  d_x[3 * i + 1] = loy + m11 * ry + m12 * rz;
+  d_x[3 * i + 2] = loz + m22 * rz;
+
+  const double vx = d_v[3 * i + 0];
+  const double vy = d_v[3 * i + 1];
+  const double vz = d_v[3 * i + 2];
+  d_v[3 * i + 0] = im00 * vx;
+  d_v[3 * i + 1] = im10 * vx + im11 * vy;
+  d_v[3 * i + 2] = im20 * vx + im21 * vy + im22 * vz;
 }
 
 __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
@@ -731,8 +801,7 @@ inline __global__ void fire_mix_kick_step_kernel(
 // Harmonic bonds: E = 0.5 * k * (r - r0)^2
 inline __global__ void harmonic_bonds_kernel(
     int32_t n_bonds,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_bond_atoms,
     const double* __restrict__ d_bond_params,
     const double* __restrict__ d_x,
@@ -752,7 +821,7 @@ inline __global__ void harmonic_bonds_kernel(
     double dx, dy, dz;
     mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
               d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-              lx, ly, lz, px, py, pz, dx, dy, dz);
+              cell, dx, dy, dz);
     const double r2 = dx * dx + dy * dy + dz * dz;
     const double r = sqrt(fmax(r2, 1e-30));
     const double dr = r - r0;
@@ -787,8 +856,7 @@ inline __global__ void harmonic_bonds_kernel(
 // Harmonic angles: E = 0.5 * k * (theta - theta0)^2 around central vertex j.
 inline __global__ void harmonic_angles_kernel(
     int32_t n_angles,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_angle_atoms,
     const double* __restrict__ d_angle_params,
     const double* __restrict__ d_x,
@@ -810,10 +878,10 @@ inline __global__ void harmonic_angles_kernel(
     double ux, uy, uz, wx, wy, wz;
     mic_delta(d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
               d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
-              lx, ly, lz, px, py, pz, ux, uy, uz);
+              cell, ux, uy, uz);
     mic_delta(d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
               d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
-              lx, ly, lz, px, py, pz, wx, wy, wz);
+              cell, wx, wy, wz);
 
     const double ru = sqrt(fmax(ux * ux + uy * uy + uz * uz, 1e-30));
     const double rw = sqrt(fmax(wx * wx + wy * wy + wz * wz, 1e-30));
@@ -862,8 +930,7 @@ inline __global__ void harmonic_angles_kernel(
 //   E = k * (1 + cos(n * phi - phase))
 inline __global__ void periodic_dihedrals_kernel(
     int32_t n_dihedrals,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_dih_atoms,
     const double* __restrict__ d_dih_params,
     const double* __restrict__ d_x,
@@ -887,13 +954,13 @@ inline __global__ void periodic_dihedrals_kernel(
     double b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z;
     mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
               d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-              lx, ly, lz, px, py, pz, b1x, b1y, b1z);
+              cell, b1x, b1y, b1z);
     mic_delta(d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
               d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
-              lx, ly, lz, px, py, pz, b2x, b2y, b2z);
+              cell, b2x, b2y, b2z);
     mic_delta(d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
               d_x[3 * l + 0], d_x[3 * l + 1], d_x[3 * l + 2],
-              lx, ly, lz, px, py, pz, b3x, b3y, b3z);
+              cell, b3x, b3y, b3z);
 
     // m = b1 x b2, n = b2 x b3
     const double mx = b1y * b2z - b1z * b2y;
@@ -970,8 +1037,7 @@ inline __global__ void periodic_dihedrals_kernel(
 // Shared singularity-free Blondel-Karplus dihedral angle phi in [-pi, pi] and exact +grad(phi).
 __device__ __forceinline__ double dihedral_geom_dev(
     int32_t i, int32_t j, int32_t k, int32_t l,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    const GmdBox& cell,
     const double* __restrict__ d_x,
     double& b1x, double& b1y, double& b1z,
     double& b2x, double& b2y, double& b2z,
@@ -982,13 +1048,13 @@ __device__ __forceinline__ double dihedral_geom_dev(
     double& glx, double& gly, double& glz) {
   mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
             d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-            lx, ly, lz, px, py, pz, b1x, b1y, b1z);
+            cell, b1x, b1y, b1z);
   mic_delta(d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
             d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
-            lx, ly, lz, px, py, pz, b2x, b2y, b2z);
+            cell, b2x, b2y, b2z);
   mic_delta(d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
             d_x[3 * l + 0], d_x[3 * l + 1], d_x[3 * l + 2],
-            lx, ly, lz, px, py, pz, b3x, b3y, b3z);
+            cell, b3x, b3y, b3z);
 
   const double mx = b1y * b2z - b1z * b2y;
   const double my = b1z * b2x - b1x * b2z;
@@ -1027,8 +1093,7 @@ __device__ __forceinline__ double dihedral_geom_dev(
 // CHARMM harmonic improper torsion: E = 0.5 * k * (psi - psi0)^2 with wrapped delta in (-pi, pi].
 inline __global__ void harmonic_impropers_kernel(
     int32_t n_impropers,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_imp_atoms,
     const double* __restrict__ d_imp_params,
     const double* __restrict__ d_x,
@@ -1050,7 +1115,7 @@ inline __global__ void harmonic_impropers_kernel(
     double b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z;
     double gix, giy, giz, gjx, gjy, gjz, gkx, gky, gkz, glx, gly, glz;
     const double psi = dihedral_geom_dev(
-        i, j, k, l, lx, ly, lz, px, py, pz, d_x,
+        i, j, k, l, cell, d_x,
         b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z,
         gix, giy, giz, gjx, gjy, gjz, gkx, gky, gkz, glx, gly, glz);
 
@@ -1094,8 +1159,7 @@ inline __global__ void harmonic_impropers_kernel(
 inline __global__ void cmap_torsions_kernel(
     int32_t n_cmaps,
     int32_t grid_dim,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_cmap_atoms,
     const double* __restrict__ d_cmap_tables,
     const double* __restrict__ d_x,
@@ -1116,14 +1180,14 @@ inline __global__ void cmap_torsions_kernel(
     double a1x, a1y, a1z, a2x, a2y, a2z, a3x, a3y, a3z;
     double gi1x, gi1y, gi1z, gj1x, gj1y, gj1z, gk1x, gk1y, gk1z, gl1x, gl1y, gl1z;
     const double phi = dihedral_geom_dev(
-        i1, j1, k1, l1, lx, ly, lz, px, py, pz, d_x,
+        i1, j1, k1, l1, cell, d_x,
         a1x, a1y, a1z, a2x, a2y, a2z, a3x, a3y, a3z,
         gi1x, gi1y, gi1z, gj1x, gj1y, gj1z, gk1x, gk1y, gk1z, gl1x, gl1y, gl1z);
 
     double c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z;
     double gi2x, gi2y, gi2z, gj2x, gj2y, gj2z, gk2x, gk2y, gk2z, gl2x, gl2y, gl2z;
     const double psi = dihedral_geom_dev(
-        i2, j2, k2, l2, lx, ly, lz, px, py, pz, d_x,
+        i2, j2, k2, l2, cell, d_x,
         c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z,
         gi2x, gi2y, gi2z, gj2x, gj2y, gj2z, gk2x, gk2y, gk2z, gl2x, gl2y, gl2z);
 
@@ -1201,8 +1265,7 @@ inline __global__ void cmap_torsions_kernel(
 // Class-II (COMPASS / PCFF) anharmonic quartic bonds: E = k2*dr^2 + k3*dr^3 + k4*dr^4
 inline __global__ void quartic_bonds_kernel(
     int32_t n_qbonds,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_qbond_atoms,
     const double* __restrict__ d_qbond_params,
     const double* __restrict__ d_x,
@@ -1224,7 +1287,7 @@ inline __global__ void quartic_bonds_kernel(
     double dx, dy, dz;
     mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
               d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-              lx, ly, lz, px, py, pz, dx, dy, dz);
+              cell, dx, dy, dz);
     const double r = sqrt(fmax(dx * dx + dy * dy + dz * dz, 1e-30));
     const double dr = r - r0;
     const double dr2 = dr * dr;
@@ -1256,8 +1319,7 @@ inline __global__ void quartic_bonds_kernel(
 //   E = [k_ba1 * (r_ij - r10) + k_ba2 * (r_kj - r20)] * (theta_ijk - theta0)
 inline __global__ void bond_angle_cross_kernel(
     int32_t n_ba,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_ba_atoms,
     const double* __restrict__ d_ba_params,
     const double* __restrict__ d_x,
@@ -1281,10 +1343,10 @@ inline __global__ void bond_angle_cross_kernel(
     double ux, uy, uz, wx, wy, wz;
     mic_delta(d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
               d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
-              lx, ly, lz, px, py, pz, ux, uy, uz);
+              cell, ux, uy, uz);
     mic_delta(d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
               d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
-              lx, ly, lz, px, py, pz, wx, wy, wz);
+              cell, wx, wy, wz);
 
     const double ru = sqrt(fmax(ux * ux + uy * uy + uz * uz, 1e-30));
     const double rw = sqrt(fmax(wx * wx + wy * wy + wz * wz, 1e-30));
@@ -1375,8 +1437,7 @@ __device__ __forceinline__ void lookup_lj_dev(
 inline __global__ void place_vsites_kernel(
     int32_t n_vsites,
     int32_t update_hold,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_vsite_types,
     const int32_t* __restrict__ d_vsite_atoms,
     const double* __restrict__ d_vsite_params,
@@ -1396,7 +1457,7 @@ inline __global__ void place_vsites_kernel(
   const double x0 = d_x[3 * p0 + 0], y0 = d_x[3 * p0 + 1], z0 = d_x[3 * p0 + 2];
   double u1x, u1y, u1z;
   mic_delta(x0, y0, z0, d_x[3 * p1 + 0], d_x[3 * p1 + 1], d_x[3 * p1 + 2],
-            lx, ly, lz, px, py, pz, u1x, u1y, u1z);
+            cell, u1x, u1y, u1z);
 
   double xv = x0, yv = y0, zv = z0;
   if (vt == 1) {
@@ -1410,7 +1471,7 @@ inline __global__ void place_vsites_kernel(
     // 3-body DMFF unit bisector of (p0-p1) and (p0-p2) at distance w1
     double u2x, u2y, u2z;
     mic_delta(x0, y0, z0, d_x[3 * p2 + 0], d_x[3 * p2 + 1], d_x[3 * p2 + 2],
-              lx, ly, lz, px, py, pz, u2x, u2y, u2z);
+              cell, u2x, u2y, u2z);
     const double ir1 = rsqrt(fmax(u1x * u1x + u1y * u1y + u1z * u1z, 1e-30));
     const double ir2 = rsqrt(fmax(u2x * u2x + u2y * u2y + u2z * u2z, 1e-30));
     const double bx_v = -(u1x * ir1 + u2x * ir2);
@@ -1424,7 +1485,7 @@ inline __global__ void place_vsites_kernel(
     // 3-body linear site (TIP4P/OPC water M-site): r0 + w1*(r1-r0) + w2*(r2-r0)
     double u2x, u2y, u2z;
     mic_delta(x0, y0, z0, d_x[3 * p2 + 0], d_x[3 * p2 + 1], d_x[3 * p2 + 2],
-              lx, ly, lz, px, py, pz, u2x, u2y, u2z);
+              cell, u2x, u2y, u2z);
     xv = x0 + w1 * u1x + w2 * u2x;
     yv = y0 + w1 * u1y + w2 * u2y;
     zv = z0 + w1 * u1z + w2 * u2z;
@@ -1443,8 +1504,7 @@ inline __global__ void place_vsites_kernel(
 // Project forces on virtual sites onto parent real atoms via exact chain-rule Jacobian.
 inline __global__ void redistribute_vsite_forces_kernel(
     int32_t n_vsites,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_vsite_types,
     const int32_t* __restrict__ d_vsite_atoms,
     const double* __restrict__ d_vsite_params,
@@ -1471,7 +1531,7 @@ inline __global__ void redistribute_vsite_forces_kernel(
     const double x0 = d_x[3 * p0 + 0], y0 = d_x[3 * p0 + 1], z0 = d_x[3 * p0 + 2];
     double u1x, u1y, u1z;
     mic_delta(x0, y0, z0, d_x[3 * p1 + 0], d_x[3 * p1 + 1], d_x[3 * p1 + 2],
-              lx, ly, lz, px, py, pz, u1x, u1y, u1z);
+              cell, u1x, u1y, u1z);
 
     if (vt == 1) {
       const double ux = -u1x, uy = -u1y, uz = -u1z;
@@ -1499,7 +1559,7 @@ inline __global__ void redistribute_vsite_forces_kernel(
     } else if (vt == 2) {
       double u2x, u2y, u2z;
       mic_delta(x0, y0, z0, d_x[3 * p2 + 0], d_x[3 * p2 + 1], d_x[3 * p2 + 2],
-                lx, ly, lz, px, py, pz, u2x, u2y, u2z);
+                cell, u2x, u2y, u2z);
       const double r1_2 = fmax(u1x * u1x + u1y * u1y + u1z * u1z, 1e-30);
       const double r2_2 = fmax(u2x * u2x + u2y * u2y + u2z * u2z, 1e-30);
       const double ir1 = rsqrt(r1_2), ir2 = rsqrt(r2_2);
@@ -1595,8 +1655,7 @@ inline __global__ void pairs14_kernel(
     const int32_t* __restrict__ d_atom_lj_type,
     const double* __restrict__ d_lj_sig_tab,
     const double* __restrict__ d_lj_eps_tab,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_p14_atoms,
     const double* __restrict__ d_p14_scales,
     const double* __restrict__ d_q,
@@ -1619,7 +1678,7 @@ inline __global__ void pairs14_kernel(
     double dx, dy, dz;
     mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
               d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-              lx, ly, lz, px, py, pz, dx, dy, dz);
+              cell, dx, dy, dz);
     const double r2 = fmax(dx * dx + dy * dy + dz * dz, 1e-24);
     const double inv_r2 = 1.0 / r2;
     const double inv_r = sqrt(inv_r2);
@@ -1694,8 +1753,7 @@ inline __global__ void nonbonded_csr_dsf_kernel(
     const int32_t* __restrict__ d_atom_lj_type,
     const double* __restrict__ d_lj_sig_tab,
     const double* __restrict__ d_lj_eps_tab,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     double rcut,
     double alpha,
     const int32_t* __restrict__ d_row_ptr,
@@ -1744,9 +1802,6 @@ inline __global__ void nonbonded_csr_dsf_kernel(
 
     const int32_t ex_beg = d_excl_row_ptr ? __ldg(d_excl_row_ptr + owner_i) : 0;
     const int32_t ex_end = d_excl_row_ptr ? __ldg(d_excl_row_ptr + owner_i + 1) : 0;
-    const double half_lx = 0.5 * lx + 1e-6;
-    const double half_ly = 0.5 * ly + 1e-6;
-    const double half_lz = 0.5 * lz + 1e-6;
 
     double fix = 0.0, fiy = 0.0, fiz = 0.0;
     const int32_t beg = __ldg(d_row_ptr + i);
@@ -1762,25 +1817,19 @@ inline __global__ void nonbonded_csr_dsf_kernel(
 
       const int32_t owner_j = __ldg(d_tag + j) - 1;
       if (ex_end > ex_beg) {
-        const bool nearest_img =
-            (!px || fabs(dx) <= half_lx) &&
-            (!py || fabs(dy) <= half_ly) &&
-            (!pz || fabs(dz) <= half_lz);
-        if (nearest_img) {
-          int32_t lo_k = ex_beg, hi_k = ex_end - 1;
-          bool excluded = false;
-          while (lo_k <= hi_k) {
-            const int32_t mid = (lo_k + hi_k) >> 1;
-            const int32_t ex_j = __ldg(d_excl_col_idx + mid);
-            if (ex_j == owner_j) {
-              excluded = true;
-              break;
-            }
-            if (ex_j < owner_j) lo_k = mid + 1;
-            else hi_k = mid - 1;
+        int32_t lo_k = ex_beg, hi_k = ex_end - 1;
+        bool in_excl = false;
+        while (lo_k <= hi_k) {
+          const int32_t mid = (lo_k + hi_k) >> 1;
+          const int32_t ex_j = __ldg(d_excl_col_idx + mid);
+          if (ex_j == owner_j) {
+            in_excl = true;
+            break;
           }
-          if (excluded) continue;
+          if (ex_j < owner_j) lo_k = mid + 1;
+          else hi_k = mid - 1;
         }
+        if (in_excl && cell.is_nearest_image(dx, dy, dz)) continue;
       }
 
       const double inv_r = rsqrt(r2);
@@ -1898,8 +1947,7 @@ inline __global__ void settle_positions_kernel(
     int32_t n_settle,
     int32_t update_vel,
     double dt_ps,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_settle_atoms,
     const double* __restrict__ d_settle_params,
     const double* __restrict__ d_mass,
@@ -1931,20 +1979,20 @@ inline __global__ void settle_positions_kernel(
 
     double d1x0, d1y0, d1z0, d2x0, d2y0, d2z0;
     mic_delta(ox0, oy0, oz0, d_x_prev[3 * ih1 + 0], d_x_prev[3 * ih1 + 1], d_x_prev[3 * ih1 + 2],
-              lx, ly, lz, px, py, pz, d1x0, d1y0, d1z0);
+              cell, d1x0, d1y0, d1z0);
     mic_delta(ox0, oy0, oz0, d_x_prev[3 * ih2 + 0], d_x_prev[3 * ih2 + 1], d_x_prev[3 * ih2 + 2],
-              lx, ly, lz, px, py, pz, d2x0, d2y0, d2z0);
+              cell, d2x0, d2y0, d2z0);
 
     const double h1x0 = ox0 + d1x0, h1y0 = oy0 + d1y0, h1z0 = oz0 + d1z0;
     const double h2x0 = ox0 + d2x0, h2y0 = oy0 + d2y0, h2z0 = oz0 + d2z0;
 
     double dox, doy, doz, dh1x, dh1y, dh1z, dh2x, dh2y, dh2z;
     mic_delta(ox0, oy0, oz0, d_x[3 * io + 0], d_x[3 * io + 1], d_x[3 * io + 2],
-              lx, ly, lz, px, py, pz, dox, doy, doz);
+              cell, dox, doy, doz);
     mic_delta(ox0, oy0, oz0, d_x[3 * ih1 + 0], d_x[3 * ih1 + 1], d_x[3 * ih1 + 2],
-              lx, ly, lz, px, py, pz, dh1x, dh1y, dh1z);
+              cell, dh1x, dh1y, dh1z);
     mic_delta(ox0, oy0, oz0, d_x[3 * ih2 + 0], d_x[3 * ih2 + 1], d_x[3 * ih2 + 2],
-              lx, ly, lz, px, py, pz, dh2x, dh2y, dh2z);
+              cell, dh2x, dh2y, dh2z);
 
     const double oxp = ox0 + dox, oyp = oy0 + doy, ozp = oz0 + doz;
     const double h1xp = ox0 + dh1x, h1yp = oy0 + dh1y, h1zp = oz0 + dh1z;
@@ -2089,8 +2137,7 @@ inline __global__ void settle_positions_kernel(
 // Analytical closed-form 3x3 velocity projection onto the rigid water tangent space.
 inline __global__ void settle_velocities_kernel(
     int32_t n_settle,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_settle_atoms,
     const double* __restrict__ d_inv_mass,
     const double* __restrict__ d_x,
@@ -2106,13 +2153,13 @@ inline __global__ void settle_velocities_kernel(
   double e01x, e01y, e01z, e02x, e02y, e02z, e12x, e12y, e12z;
   mic_delta(d_x[3 * i0 + 0], d_x[3 * i0 + 1], d_x[3 * i0 + 2],
             d_x[3 * i1 + 0], d_x[3 * i1 + 1], d_x[3 * i1 + 2],
-            lx, ly, lz, px, py, pz, e01x, e01y, e01z);
+            cell, e01x, e01y, e01z);
   mic_delta(d_x[3 * i0 + 0], d_x[3 * i0 + 1], d_x[3 * i0 + 2],
             d_x[3 * i2 + 0], d_x[3 * i2 + 1], d_x[3 * i2 + 2],
-            lx, ly, lz, px, py, pz, e02x, e02y, e02z);
+            cell, e02x, e02y, e02z);
   mic_delta(d_x[3 * i1 + 0], d_x[3 * i1 + 1], d_x[3 * i1 + 2],
             d_x[3 * i2 + 0], d_x[3 * i2 + 1], d_x[3 * i2 + 2],
-            lx, ly, lz, px, py, pz, e12x, e12y, e12z);
+            cell, e12x, e12y, e12z);
 
   const double ir01 = rsqrt(fmax(e01x * e01x + e01y * e01y + e01z * e01z, 1e-30));
   const double ir02 = rsqrt(fmax(e02x * e02x + e02y * e02y + e02z * e02z, 1e-30));
@@ -2170,8 +2217,7 @@ inline __global__ void rattle_positions_kernel(
     double dt_ps,
     double tol_ang,
     int32_t max_iter,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_cluster_ptr,
     const int32_t* __restrict__ d_cluster_atoms,
     const double* __restrict__ d_cluster_dists,
@@ -2205,7 +2251,7 @@ inline __global__ void rattle_positions_kernel(
         double rx, ry, rz;
         mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
                   d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-                  lx, ly, lz, px, py, pz, rx, ry, rz);
+                  cell, rx, ry, rz);
         const double r2 = rx * rx + ry * ry + rz * rz;
         const double diff = d_target * d_target - r2;
         if (fabs(diff) <= 2.0 * d_target * tol_ang) continue;
@@ -2214,7 +2260,7 @@ inline __global__ void rattle_positions_kernel(
         double r0x, r0y, r0z;
         mic_delta(d_x_prev[3 * i + 0], d_x_prev[3 * i + 1], d_x_prev[3 * i + 2],
                   d_x_prev[3 * j + 0], d_x_prev[3 * j + 1], d_x_prev[3 * j + 2],
-                  lx, ly, lz, px, py, pz, r0x, r0y, r0z);
+                  cell, r0x, r0y, r0z);
         const double a = fmax(r0x * r0x + r0y * r0y + r0z * r0z, 1e-30);
         const double b = rx * r0x + ry * r0y + rz * r0z;
         const double disc = b * b + a * diff;
@@ -2261,8 +2307,7 @@ inline __global__ void rattle_velocities_kernel(
     int32_t n_clusters,
     double tol_aps,
     int32_t max_iter,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_cluster_ptr,
     const int32_t* __restrict__ d_cluster_atoms,
     const double* __restrict__ d_cluster_dists,
@@ -2289,7 +2334,7 @@ inline __global__ void rattle_velocities_kernel(
       double rx, ry, rz;
       mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
                 d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-                lx, ly, lz, px, py, pz, rx, ry, rz);
+                cell, rx, ry, rz);
       const double r2 = fmax(rx * rx + ry * ry + rz * rz, 1e-30);
       const double dvx = d_v[3 * j + 0] - d_v[3 * i + 0];
       const double dvy = d_v[3 * j + 1] - d_v[3 * i + 1];
@@ -2454,8 +2499,7 @@ inline __global__ void nemd_bin_profile_kernel(
 inline __global__ void cv_harmonic_bias_kernel(
     int32_t cv_kind,
     int32_t a0, int32_t a1, int32_t a2, int32_t a3,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     double k_spring,
     double target_now,
     double d_target_step,
@@ -2476,7 +2520,7 @@ inline __global__ void cv_harmonic_bias_kernel(
     double dx, dy, dz;
     mic_delta(d_x[3 * a0 + 0], d_x[3 * a0 + 1], d_x[3 * a0 + 2],
               d_x[3 * a1 + 0], d_x[3 * a1 + 1], d_x[3 * a1 + 2],
-              lx, ly, lz, px, py, pz, dx, dy, dz);
+              cell, dx, dy, dz);
     xi = sqrt(fmax(dx * dx + dy * dy + dz * dz, 1e-30));
     dxi = xi - target_now;
     const double f_over_r = -k_spring * dxi / xi;
@@ -2492,10 +2536,10 @@ inline __global__ void cv_harmonic_bias_kernel(
     double ux, uy, uz, wx, wy, wz;
     mic_delta(d_x[3 * a1 + 0], d_x[3 * a1 + 1], d_x[3 * a1 + 2],
               d_x[3 * a0 + 0], d_x[3 * a0 + 1], d_x[3 * a0 + 2],
-              lx, ly, lz, px, py, pz, ux, uy, uz);
+              cell, ux, uy, uz);
     mic_delta(d_x[3 * a1 + 0], d_x[3 * a1 + 1], d_x[3 * a1 + 2],
               d_x[3 * a2 + 0], d_x[3 * a2 + 1], d_x[3 * a2 + 2],
-              lx, ly, lz, px, py, pz, wx, wy, wz);
+              cell, wx, wy, wz);
     const double ru = sqrt(fmax(ux * ux + uy * uy + uz * uz, 1e-30));
     const double rw = sqrt(fmax(wx * wx + wy * wy + wz * wz, 1e-30));
     const double inv_ru = 1.0 / ru, inv_rw = 1.0 / rw;
@@ -2524,13 +2568,13 @@ inline __global__ void cv_harmonic_bias_kernel(
     double b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z;
     mic_delta(d_x[3 * a0 + 0], d_x[3 * a0 + 1], d_x[3 * a0 + 2],
               d_x[3 * a1 + 0], d_x[3 * a1 + 1], d_x[3 * a1 + 2],
-              lx, ly, lz, px, py, pz, b1x, b1y, b1z);
+              cell, b1x, b1y, b1z);
     mic_delta(d_x[3 * a1 + 0], d_x[3 * a1 + 1], d_x[3 * a1 + 2],
               d_x[3 * a2 + 0], d_x[3 * a2 + 1], d_x[3 * a2 + 2],
-              lx, ly, lz, px, py, pz, b2x, b2y, b2z);
+              cell, b2x, b2y, b2z);
     mic_delta(d_x[3 * a2 + 0], d_x[3 * a2 + 1], d_x[3 * a2 + 2],
               d_x[3 * a3 + 0], d_x[3 * a3 + 1], d_x[3 * a3 + 2],
-              lx, ly, lz, px, py, pz, b3x, b3y, b3z);
+              cell, b3x, b3y, b3z);
     const double mx = b1y * b2z - b1z * b2y;
     const double my = b1z * b2x - b1x * b2z;
     const double mz = b1x * b2y - b1y * b2x;

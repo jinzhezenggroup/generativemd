@@ -99,7 +99,9 @@ A `gmd.toml` workflow contains configuration tables (`[system]`, `[potential]`, 
 | `topology` *(or `top`, `prmtop`)* | string | `""` | Optional GROMACS `.top` or AMBER `.prmtop` path. |
 | `elements` | array of strings | `[]` | Element list for numeric LAMMPS atom types (e.g. `["O", "H"]`). |
 | `format` | string | auto | Optional format override (`"extxyz"`, `"poscar"`, `"lammps_data"`, `"gro"`, `"amber"`). |
-| `box` | `[Lx, Ly, Lz]` | from file | Override orthogonal periodic box dimensions in `Å`. |
+| `box` | `[Lx, Ly, Lz]` or `[Lx, Ly, Lz, xy, xz, yz]` | from file | Override periodic box diagonal lengths (and optional LAMMPS tilt factors) in `Å`. |
+| `tilt` | `[xy, xz, yz]` | `[0, 0, 0]` | Optional LAMMPS upper-triangular triclinic tilt factors in `Å`. |
+| `cell` | `[[ax, ay, az], [bx, by, bz], [cx, cy, cz]]` | from file | General 3×3 row-vector lattice matrix in `Å` (auto-canonicalized to LAMMPS upper-triangular frame). |
 | `pbc` | `bool` or `[bx, by, bz]` | `[true, true, true]` | Periodic boundary flags along `(x, y, z)`. |
 
 ### `[potential]` Table
@@ -146,7 +148,9 @@ temp = 300.0
 tau_fs = 100.0
 init_temp = 300.0           # Optional override; defaults to `temp` on 1st MD stage, `-1` (keep velocities) thereafter
 zero_vel = false
-press_bar = 1.0             # For npt_crescale [bar]
+press_bar = 1.0             # Scalar P, [P_xy, P_z], [Px, Py, Pz], or [Pxx, Pyy, Pzz, Pxy, Pxz, Pyz] in bar
+barostat_mode = "isotropic" # "isotropic" | "semiisotropic" | "anisotropic" | "triclinic" (alias: `coupling`)
+surface_tension = 0.0       # Optional total box surface tension gamma = L_z*(P_zz - P_xy) [mN/m] for semiisotropic
 tau_p_fs = 1000.0           # Barostat relaxation time [fs]
 compressibility = 4.5e-5    # Isothermal compressibility [1/bar]
 fmax = 0.05                 # For minimize [eV/A]

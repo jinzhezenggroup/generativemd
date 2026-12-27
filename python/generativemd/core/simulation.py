@@ -27,7 +27,45 @@ import numpy as np
 
 from .compiler import PotentialBundle
 from .compiler import potential as make_potential
-from .system import System, Topology
+from .system import System, Topology, canonicalize_cell, cell_from_box_tilt
+
+BARO_ISOTROPIC = 0
+BARO_SEMIISOTROPIC = 1
+BARO_ANISOTROPIC = 2
+BARO_TRICLINIC = 3
+
+_BARO_MODE_MAP: dict[str, int] = {
+    "isotropic": BARO_ISOTROPIC,
+    "iso": BARO_ISOTROPIC,
+    "semiisotropic": BARO_SEMIISOTROPIC,
+    "semi-isotropic": BARO_SEMIISOTROPIC,
+    "semi": BARO_SEMIISOTROPIC,
+    "anisotropic": BARO_ANISOTROPIC,
+    "aniso": BARO_ANISOTROPIC,
+    "triclinic": BARO_TRICLINIC,
+    "tri": BARO_TRICLINIC,
+}
+
+
+def _normalize_barostat_mode(mode: str | int) -> str:
+    if isinstance(mode, int):
+        rev = {
+            BARO_ISOTROPIC: "isotropic",
+            BARO_SEMIISOTROPIC: "semiisotropic",
+            BARO_ANISOTROPIC: "anisotropic",
+            BARO_TRICLINIC: "triclinic",
+        }
+        if mode not in rev:
+            raise ValueError(f"Unknown barostat_mode code {mode!r}")
+        return rev[mode]
+    key = str(mode).strip().lower()
+    if key not in _BARO_MODE_MAP:
+        raise ValueError(
+            f"Unknown barostat coupling/mode {mode!r}; expected 'isotropic', "
+            "'semiisotropic', 'anisotropic', or 'triclinic'"
+        )
+    code = _BARO_MODE_MAP[key]
+    return ("isotropic", "semiisotropic", "anisotropic", "triclinic")[code]
 
 
 # ============================================================================
@@ -46,6 +84,7 @@ class _CSystemDesc(ctypes.Structure):
         ("lo", c_double * 3),
         ("box", c_double * 3),
         ("pbc", c_int32 * 3),
+        ("tilt", c_double * 3),
     ]
 
 
@@ -162,6 +201,10 @@ class _CStageDesc(ctypes.Structure):
         ("traj_append", c_int32),
         ("dump_forces_path", c_char_p),
         ("verbose", c_int32),
+        ("barostat_mode", c_int32),
+        ("has_press_tensor", c_int32),
+        ("press_target6_bar", c_double * 6),
+        ("surface_tension_bar_ang", c_double),
     ]
 
 
@@ -181,6 +224,9 @@ class _CStageResult(ctypes.Structure):
         ("nve_drift_mev_per_atom", c_double),
         ("virial6_ev", c_double * 6),
         ("converged", c_int32),
+        ("final_press6_bar", c_double * 6),
+        ("final_box_ang", c_double * 3),
+        ("final_tilt_ang", c_double * 3),
     ]
 
 
@@ -382,6 +428,22 @@ def _load_core_lib() -> ctypes.CDLL:
     lib.gmd_engine_set_box.argtypes = [c_void_p, POINTER(c_double), POINTER(c_double)]
     lib.gmd_engine_set_box.restype = c_int32
 
+    lib.gmd_engine_get_cell.argtypes = [
+        c_void_p,
+        POINTER(c_double),
+        POINTER(c_double),
+        POINTER(c_double),
+    ]
+    lib.gmd_engine_get_cell.restype = c_int32
+
+    lib.gmd_engine_set_cell.argtypes = [
+        c_void_p,
+        POINTER(c_double),
+        POINTER(c_double),
+        POINTER(c_double),
+    ]
+    lib.gmd_engine_set_cell.restype = c_int32
+
     lib.gmd_engine_last_error.argtypes = [c_void_p]
     lib.gmd_engine_last_error.restype = c_char_p
 
@@ -407,6 +469,9 @@ class Integrator:
     press_bar: float = 1.0
     tau_p_fs: float = 1000.0
     compressibility_bar_inv: float = 4.5e-5
+    barostat_mode: str = "isotropic"
+    press_target6_bar: tuple[float, float, float, float, float, float] | None = None
+    surface_tension: float = 0.0  # total box surface tension in mN/m (1 mN/m = 100 bar*A)
 
 
 def NVE(*, dt_fs: float = 0.5) -> Integrator:
@@ -427,20 +492,70 @@ def Langevin(*, temp: float = 300.0, dt_fs: float = 0.5, tau_fs: float = 100.0) 
 def CRescale(
     *,
     temp: float = 300.0,
-    press_bar: float = 1.0,
+    press_bar: float | tuple[float, ...] | list[float] | np.ndarray | None = None,
+    pressure: float | tuple[float, ...] | list[float] | np.ndarray | None = None,
+    coupling: str | int | None = None,
+    barostat_mode: str | int | None = None,
+    surface_tension: float = 0.0,
     dt_fs: float = 0.5,
     tau_fs: float = 100.0,
     tau_p_fs: float = 1000.0,
     compressibility: float = 4.5e-5,
 ) -> Integrator:
+    """Stochastic cell-rescaling (C-rescale) NPT / NPγT barostat (Bernetti & Bussi 2020).
+
+    Args:
+        temp: Target temperature in K.
+        press_bar / pressure: Target pressure in bar. Accepts a scalar ``P``, 2-tuple ``(P_xy, P_z)``
+            (for semi-isotropic coupling), 3-tuple ``(P_x, P_y, P_z)`` (anisotropic), or 6-tuple
+            ``(P_xx, P_yy, P_zz, P_xy, P_xz, P_yz)`` (triclinic).
+        coupling / barostat_mode: One of ``"isotropic"``, ``"semiisotropic"``, ``"anisotropic"``,
+            or ``"triclinic"``. If omitted, inferred from ``pressure`` shape or ``surface_tension``.
+        surface_tension: Optional total box surface tension ``gamma = L_z * (P_zz - P_xy)`` in
+            ``mN/m`` (``1 mN/m = 100 bar*Angstrom``) for semi-isotropic interface/membrane runs.
+    """
+    p_raw = pressure if pressure is not None else (press_bar if press_bar is not None else 1.0)
+    mode_arg = coupling if coupling is not None else barostat_mode
+
+    p_tensor: tuple[float, float, float, float, float, float] | None = None
+    inferred_mode = "semiisotropic" if abs(float(surface_tension)) > 0.0 else "isotropic"
+    if isinstance(p_raw, (int, float, np.floating, np.integer)):
+        p_scalar = float(p_raw)
+    else:
+        p_arr = np.asarray(p_raw, dtype=np.float64).reshape(-1)
+        if p_arr.size == 1:
+            p_scalar = float(p_arr[0])
+        elif p_arr.size == 2:
+            pxy, pz = float(p_arr[0]), float(p_arr[1])
+            p_tensor = (pxy, pxy, pz, 0.0, 0.0, 0.0)
+            p_scalar = (2.0 * pxy + pz) / 3.0
+            inferred_mode = "semiisotropic"
+        elif p_arr.size == 3:
+            px, py, pz = float(p_arr[0]), float(p_arr[1]), float(p_arr[2])
+            p_tensor = (px, py, pz, 0.0, 0.0, 0.0)
+            p_scalar = (px + py + pz) / 3.0
+            inferred_mode = "anisotropic"
+        elif p_arr.size == 6:
+            p_tensor = tuple(float(v) for v in p_arr)  # type: ignore[assignment]
+            p_scalar = float((p_arr[0] + p_arr[1] + p_arr[2]) / 3.0)
+            inferred_mode = "triclinic"
+        else:
+            raise ValueError(
+                f"pressure must be scalar or length 2, 3, or 6; got length {p_arr.size}"
+            )
+
+    mode_str = _normalize_barostat_mode(mode_arg if mode_arg is not None else inferred_mode)
     return Integrator(
         ensemble="npt_crescale",
         dt_fs=dt_fs,
         temp_k=temp,
         tau_fs=tau_fs,
-        press_bar=press_bar,
+        press_bar=p_scalar,
         tau_p_fs=tau_p_fs,
         compressibility_bar_inv=compressibility,
+        barostat_mode=mode_str,
+        press_target6_bar=p_tensor,
+        surface_tension=float(surface_tension),
     )
 
 
@@ -463,6 +578,16 @@ class StageResult:
     nve_drift_mev_per_atom: float
     virial6_ev: np.ndarray
     converged: bool
+    final_press6_bar: np.ndarray | None = None
+    final_box_ang: np.ndarray | None = None
+    final_tilt_ang: np.ndarray | None = None
+
+    @property
+    def final_cell(self) -> np.ndarray:
+        """Return final ``(3, 3)`` row-vector cell matrix after the stage."""
+        b = self.final_box_ang if self.final_box_ang is not None else np.zeros(3, dtype=np.float64)
+        t = self.final_tilt_ang if self.final_tilt_ang is not None else np.zeros(3, dtype=np.float64)
+        return cell_from_box_tilt(b, t)
 
     @classmethod
     def _from_c(cls, cr: _CStageResult) -> StageResult:
@@ -481,6 +606,9 @@ class StageResult:
             nve_drift_mev_per_atom=float(cr.nve_drift_mev_per_atom),
             virial6_ev=np.array([cr.virial6_ev[i] for i in range(6)], dtype=np.float64),
             converged=bool(cr.converged),
+            final_press6_bar=np.array([cr.final_press6_bar[i] for i in range(6)], dtype=np.float64),
+            final_box_ang=np.array([cr.final_box_ang[i] for i in range(3)], dtype=np.float64),
+            final_tilt_ang=np.array([cr.final_tilt_ang[i] for i in range(3)], dtype=np.float64),
         )
 
 
@@ -597,6 +725,7 @@ class Simulation:
         for a in range(3):
             csys.lo[a] = float(self.system.lo[a])
             csys.box[a] = float(self.system.box[a])
+            csys.tilt[a] = float(self.system.tilt[a])
             csys.pbc[a] = 1 if self.system.pbc[a] else 0
 
         so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]
@@ -755,6 +884,61 @@ class Simulation:
         bx = np.ascontiguousarray(new_box, dtype=np.float64).reshape(3)
         self._check_rc(self._lib.gmd_engine_set_box(self._handle, _ptr_f64(lo), _ptr_f64(bx)))
 
+    @property
+    def tilt(self) -> np.ndarray:
+        lo = np.empty(3, dtype=np.float64)
+        bx = np.empty(3, dtype=np.float64)
+        tl = np.empty(3, dtype=np.float64)
+        self._check_rc(
+            self._lib.gmd_engine_get_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+        )
+        return tl
+
+    @tilt.setter
+    def tilt(self, new_tilt: np.ndarray | tuple[float, float, float]) -> None:
+        lo = np.empty(3, dtype=np.float64)
+        bx = np.empty(3, dtype=np.float64)
+        cur_tl = np.empty(3, dtype=np.float64)
+        self._check_rc(
+            self._lib.gmd_engine_get_cell(
+                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(cur_tl)
+            )
+        )
+        tl = np.ascontiguousarray(new_tilt, dtype=np.float64).reshape(3)
+        self._check_rc(
+            self._lib.gmd_engine_set_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+        )
+
+    @property
+    def cell(self) -> np.ndarray:
+        """Return live ``(3, 3)`` row-vector cell matrix ``[[lx, 0, 0], [xy, ly, 0], [xz, yz, lz]]``."""
+        lo = np.empty(3, dtype=np.float64)
+        bx = np.empty(3, dtype=np.float64)
+        tl = np.empty(3, dtype=np.float64)
+        self._check_rc(
+            self._lib.gmd_engine_get_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+        )
+        return cell_from_box_tilt(bx, tl)
+
+    @cell.setter
+    def cell(self, new_cell: np.ndarray | list[list[float]]) -> None:
+        lo = np.empty(3, dtype=np.float64)
+        cur_bx = np.empty(3, dtype=np.float64)
+        cur_tl = np.empty(3, dtype=np.float64)
+        self._check_rc(
+            self._lib.gmd_engine_get_cell(
+                self._handle, _ptr_f64(lo), _ptr_f64(cur_bx), _ptr_f64(cur_tl)
+            )
+        )
+        bx, tl, _, _, _, rot = canonicalize_cell(np.asarray(new_cell, dtype=np.float64))
+        if not np.allclose(rot, np.eye(3), atol=1e-12):
+            self.positions = self.positions @ rot.T
+            self.velocities = self.velocities @ rot.T
+            lo = np.ascontiguousarray(rot @ lo, dtype=np.float64)
+        self._check_rc(
+            self._lib.gmd_engine_set_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+        )
+
     def minimize(
         self,
         *,
@@ -836,6 +1020,15 @@ class Simulation:
         sd.press_bar = float(integ.press_bar)
         sd.tau_p_fs = float(integ.tau_p_fs)
         sd.compressibility_bar_inv = float(integ.compressibility_bar_inv)
+        sd.barostat_mode = _BARO_MODE_MAP[_normalize_barostat_mode(integ.barostat_mode)]
+        if integ.press_target6_bar is not None:
+            sd.has_press_tensor = 1
+            for c_i in range(6):
+                sd.press_target6_bar[c_i] = float(integ.press_target6_bar[c_i])
+        else:
+            sd.has_press_tensor = 0
+        # Surface tension in Python API is mN/m (1 mN/m = 100 bar*Angstrom).
+        sd.surface_tension_bar_ang = float(integ.surface_tension) * 100.0
         sd.seed = int(seed if seed is not None else self.seed)
         sd.thermo_every = int(thermo)
         sd.check_every = int(check_every)

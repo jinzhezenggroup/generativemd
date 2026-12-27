@@ -43,14 +43,9 @@ namespace enh_detail {
 
 inline void host_mic_delta(double ax, double ay, double az,
                            double bx, double by, double bz,
-                           const double box[3], const int32_t pbc[3],
+                           const GmdBox& cell,
                            double& dx, double& dy, double& dz) {
-  dx = bx - ax;
-  dy = by - ay;
-  dz = bz - az;
-  if (pbc[0] && box[0] > 0.0) dx -= box[0] * std::nearbyint(dx / box[0]);
-  if (pbc[1] && box[1] > 0.0) dy -= box[1] * std::nearbyint(dy / box[1]);
-  if (pbc[2] && box[2] > 0.0) dz -= box[2] * std::nearbyint(dz / box[2]);
+  cell.mic_delta(ax, ay, az, bx, by, bz, dx, dy, dz);
 }
 
 inline double wrap_diff(double d, bool periodic, double period) {
@@ -123,8 +118,7 @@ struct CvPrimitive {
   double evaluate(int32_t n_atoms,
                   const double* x,
                   const double* mass,
-                  const double box[3],
-                  const int32_t pbc[3],
+                  const GmdBox& cell,
                   double scale,
                   double* grad_3n,
                   double& out_laplacian) const {
@@ -136,7 +130,7 @@ struct CvPrimitive {
       double dx, dy, dz;
       enh_detail::host_mic_delta(x[3 * a0 + 0], x[3 * a0 + 1], x[3 * a0 + 2],
                                  x[3 * a1 + 0], x[3 * a1 + 1], x[3 * a1 + 2],
-                                 box, pbc, dx, dy, dz);
+                                 cell, dx, dy, dz);
       const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
       out_laplacian = 4.0 / r;  // nabla_0^2 r + nabla_1^2 r = 2/r + 2/r = 4/r
       if (grad_3n && scale != 0.0) {
@@ -156,10 +150,10 @@ struct CvPrimitive {
       double ux, uy, uz, wx, wy, wz;
       enh_detail::host_mic_delta(x[3 * a1 + 0], x[3 * a1 + 1], x[3 * a1 + 2],
                                  x[3 * a0 + 0], x[3 * a0 + 1], x[3 * a0 + 2],
-                                 box, pbc, ux, uy, uz);
+                                 cell, ux, uy, uz);
       enh_detail::host_mic_delta(x[3 * a1 + 0], x[3 * a1 + 1], x[3 * a1 + 2],
                                  x[3 * a2 + 0], x[3 * a2 + 1], x[3 * a2 + 2],
-                                 box, pbc, wx, wy, wz);
+                                 cell, wx, wy, wz);
       const double iru = 1.0 / std::sqrt(std::max(ux * ux + uy * uy + uz * uz, 1e-30));
       const double irw = 1.0 / std::sqrt(std::max(wx * wx + wy * wy + wz * wz, 1e-30));
       const double c = std::clamp((ux * wx + uy * wy + uz * wz) * iru * irw, -1.0, 1.0);
@@ -192,13 +186,13 @@ struct CvPrimitive {
       double b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z;
       enh_detail::host_mic_delta(x[3 * a0 + 0], x[3 * a0 + 1], x[3 * a0 + 2],
                                  x[3 * a1 + 0], x[3 * a1 + 1], x[3 * a1 + 2],
-                                 box, pbc, b1x, b1y, b1z);
+                                 cell, b1x, b1y, b1z);
       enh_detail::host_mic_delta(x[3 * a1 + 0], x[3 * a1 + 1], x[3 * a1 + 2],
                                  x[3 * a2 + 0], x[3 * a2 + 1], x[3 * a2 + 2],
-                                 box, pbc, b2x, b2y, b2z);
+                                 cell, b2x, b2y, b2z);
       enh_detail::host_mic_delta(x[3 * a2 + 0], x[3 * a2 + 1], x[3 * a2 + 2],
                                  x[3 * a3 + 0], x[3 * a3 + 1], x[3 * a3 + 2],
-                                 box, pbc, b3x, b3y, b3z);
+                                 cell, b3x, b3y, b3z);
       const double mx = b1y * b2z - b1z * b2y, my = b1z * b2x - b1x * b2z,
                    mz = b1x * b2y - b1y * b2x;
       const double nx = b2y * b3z - b2z * b3y, ny = b2z * b3x - b2x * b3z,
@@ -248,7 +242,7 @@ struct CvPrimitive {
           double dx, dy, dz;
           enh_detail::host_mic_delta(x[3 * ia + 0], x[3 * ia + 1], x[3 * ia + 2],
                                      x[3 * jb + 0], x[3 * jb + 1], x[3 * jb + 2],
-                                     box, pbc, dx, dy, dz);
+                                     cell, dx, dy, dz);
           const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
           const double u = r * inv_r0;
           double s_val = 0.0, ds_dr = 0.0;
@@ -304,7 +298,7 @@ struct CvPrimitive {
         cb[a] /= mb;
       }
       double dx, dy, dz;
-      enh_detail::host_mic_delta(ca[0], ca[1], ca[2], cb[0], cb[1], cb[2], box, pbc, dx, dy, dz);
+      enh_detail::host_mic_delta(ca[0], ca[1], ca[2], cb[0], cb[1], cb[2], cell, dx, dy, dz);
       const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
       if (grad_3n && scale != 0.0) {
         for (int32_t ia : group_a) {
@@ -619,8 +613,7 @@ struct EnhancedSamplingWorkspace {
                      const double* x,
                      const double* sys_f,
                      const double* mass,
-                     const double box[3],
-                     const int32_t pbc[3],
+                     const GmdBox& cell,
                      double& out_v_bias_ev,
                      double& out_force_scale) {
     out_v_bias_ev = 0.0;
@@ -644,7 +637,7 @@ struct EnhancedSamplingWorkspace {
         const int32_t pid = macro_cvs[m].prim_indices[t];
         const double w = macro_cvs[m].weights[t];
         double lap = 0.0;
-        const double pv = prims[pid].evaluate(n_atoms, x, mass, box, pbc, w, gvec.data(), lap);
+        const double pv = prims[pid].evaluate(n_atoms, x, mass, cell, w, gvec.data(), lap);
         prim_vals[pid] = pv;
         prim_laps[pid] = lap;
         val += w * pv;

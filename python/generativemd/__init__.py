@@ -46,6 +46,10 @@ from .core.parallel import (
     run_windows,
 )
 from .core.simulation import (
+    BARO_ANISOTROPIC,
+    BARO_ISOTROPIC,
+    BARO_SEMIISOTROPIC,
+    BARO_TRICLINIC,
     CSVR,
     NPT,
     NVE,
@@ -70,6 +74,9 @@ from .core.system import (
     VSITE_LINEAR3,
     System,
     Topology,
+    canonicalize_cell,
+    cell_from_box_tilt,
+    cell_from_lengths_angles,
     element_mass,
     load,
     read,
@@ -172,6 +179,10 @@ __version__ = "0.2.0"
 
 __all__ = [
     "ABF",
+    "BARO_ANISOTROPIC",
+    "BARO_ISOTROPIC",
+    "BARO_SEMIISOTROPIC",
+    "BARO_TRICLINIC",
     "COMB_RULE_GEOMETRIC",
     "COMB_RULE_LORENTZ_BERTHELOT",
     "COMB_RULE_SIXTHPOWER",
@@ -235,6 +246,9 @@ __all__ = [
     "analysis",
     "analyze",
     "available_analyzers",
+    "canonicalize_cell",
+    "cell_from_box_tilt",
+    "cell_from_lengths_angles",
     "compiler",
     "compute_adf",
     "compute_density_profile",

@@ -8,14 +8,18 @@
 
 | Format | Extensions | Python Reader / Writer | C++ `gmd` CLI / TOML | Carries Force-Field Topology? |
 | :--- | :--- | :--- | :--- | :--- |
-| **Extended XYZ** (ASE / GPUMD) | `.extxyz`, `.xyz` | `gmd.load` / `read_extxyz` / `sys.write_extxyz` | `--data model.xyz` | Coordinates, `Lattice="..."`, velocities |
-| **VASP POSCAR / CONTCAR** | `POSCAR`, `.vasp` | `gmd.load` / `read_poscar` | `--data POSCAR` | Orthogonal lattice, species, direct/Cartesian coords |
-| **LAMMPS Data** (`atomic`, `charge`, `full`) | `.data`, `.lmp` | `gmd.load(..., elements=...)` / `sys.write_lammps_data` | `--data in.data --elements O,H` | Box, masses, charges, velocities |
-| **GROMACS Coordinate + Topology** | `.gro` + `.top` | `gmd.load("conf.gro", topology="topol.top")` | `--data conf.gro --topology topol.top` | Full bonds, angles, proper/RB dihedrals, 1-4 pairs, exclusions, LJ + charges (converted nm/kJ → Å/eV) |
-| **AMBER Parm7 + Restart** | `.prmtop` + `.inpcrd`/`.rst7` | `gmd.load("crd.inpcrd", topology="sys.prmtop")` | `--data crd.inpcrd --topology sys.prmtop` | Full bonds, angles, dihedrals, `SCEE`/`SCNB` 1-4 scaling, exclusions, LJ $A_{ij}/B_{ij}$ + charges (kcal → eV) |
-| **Protein Data Bank** | `.pdb` | `gmd.load` / `read_pdb` | Python `gmd-py convert` | `CRYST1` box, `ATOM`/`HETATM` elements & coords |
+| **Extended XYZ** (ASE / GPUMD) | `.extxyz`, `.xyz` | `gmd.load` / `read_extxyz` / `sys.write_extxyz` | `--data model.xyz` | Coordinates, full 3×3 triclinic `Lattice="..."`, velocities |
+| **VASP POSCAR / CONTCAR** | `POSCAR`, `.vasp` | `gmd.load` / `read_poscar` / `sys.write_poscar` | `--data POSCAR` | Full 3×3 triclinic lattice, species, direct/Cartesian coords |
+| **LAMMPS Data** (`atomic`, `charge`, `full`) | `.data`, `.lmp` | `gmd.load(..., elements=...)` / `sys.write_lammps_data` | `--data in.data --elements O,H` | Orthorhombic & triclinic (`xy xz yz`) box, masses, charges, velocities |
+| **GROMACS Coordinate + Topology** | `.gro` + `.top` | `gmd.load("conf.gro", topology="topol.top")` / `sys.write_gro` | `--data conf.gro --topology topol.top` | Full 9-component triclinic `.gro` box, bonds, angles, proper/RB dihedrals, 1-4 pairs, exclusions, LJ + charges (converted nm/kJ → Å/eV) |
+| **AMBER Parm7 + Restart** | `.prmtop` + `.inpcrd`/`.rst7` | `gmd.load("crd.inpcrd", topology="sys.prmtop")` | `--data crd.inpcrd --topology sys.prmtop` | Orthorhombic & triclinic (`a b c alpha beta gamma`), bonds, angles, dihedrals, `SCEE`/`SCNB` 1-4 scaling, exclusions, LJ $A_{ij}/B_{ij}$ + charges (kcal → eV) |
+| **Protein Data Bank** | `.pdb` | `gmd.load` / `read_pdb` | Python `gmd-py convert` | Orthorhombic & triclinic `CRYST1` cell, `ATOM`/`HETATM` elements & coords |
 | **OpenMM / DMFF XML** | `.xml` | `gmd.load_dmff_xml("ff.xml")` | Python API | Atom types, harmonic bonds/angles, periodic torsions, LJ + `NBFixPair`, charges |
-| **CHARMM / NAMD / VMD Binary Trajectory** | `.dcd` | `gmd.read_dcd("traj.dcd", top_sys)` | `--traj traj.dcd` | Compact IEEE-754 FP32 coordinates + unit-cell lengths |
+| **CHARMM / NAMD / VMD Binary Trajectory** | `.dcd` | `gmd.read_dcd("traj.dcd", return_cell=True)` | `--traj traj.dcd` | Compact IEEE-754 FP32 coordinates + full triclinic unit-cell records |
+
+### Triclinic Simulation Cells
+
+All four ecosystems support **general 3×3 triclinic cells** (hexagonal, monoclinic, truncated octahedron, sheared crystals). Internally `GenerativeMD` canonicalizes any right-handed 3×3 lattice into the LAMMPS upper-triangular frame (`a = (lx, 0, 0)`, `b = (xy, ly, 0)`, `c = (xz, yz, lz)`), rotating atomic coordinates and velocities by the exact proper `SO(3)` rotation when needed and keeping an orthorhombic zero-overhead fast path whenever `xy == xz == yz == 0`.
 
 ---
 

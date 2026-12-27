@@ -450,6 +450,7 @@ class DistributedSimulation:
         for a in range(3):
             csys.lo[a] = float(self.system.lo[a])
             csys.box[a] = float(self.system.box[a])
+            csys.tilt[a] = float(self.system.tilt[a])
             csys.pbc[a] = 1 if self.system.pbc[a] else 0
 
         so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]

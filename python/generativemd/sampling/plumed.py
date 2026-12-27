@@ -333,7 +333,7 @@ class PlumedBias(BiasPotential):
 
         pos_nm = np.ascontiguousarray(system.positions * ANG_TO_NM, dtype=np.float64)
         box_3x3_nm = np.ascontiguousarray(
-            np.diag(np.asarray(system.box, dtype=np.float64) * ANG_TO_NM), dtype=np.float64
+            np.asarray(system.cell, dtype=np.float64) * ANG_TO_NM, dtype=np.float64
         )
         masses_amu = np.ascontiguousarray(
             system.masses if system.masses is not None else np.ones(system.n_atoms),

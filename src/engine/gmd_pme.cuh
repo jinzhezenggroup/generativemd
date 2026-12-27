@@ -39,12 +39,12 @@ __host__ __device__ __forceinline__ void bspline4_weights_and_derivs(
   dm[3] = -0.5 * omw * omw;
 }
 
-// Spread atomic charges q_i onto 3D real mesh Q(n0, n1, n2) of shape (K0, K1, K2).
+// Spread atomic charges q_i onto 3D real mesh Q(n0, n1, n2) of shape (K0, K1, K2)
+// in fractional cell coordinates s = H^{-1} (r - lo).
 inline __global__ void pme_spread_bspline4_kernel(
     int32_t nlocal,
     int32_t k0, int32_t k1, int32_t k2,
-    double lox, double loy, double loz,
-    double lx, double ly, double lz,
+    GmdBox cell,
     const double* __restrict__ d_x,
     const double* __restrict__ d_q,
     double* __restrict__ d_q_grid) {
@@ -53,9 +53,11 @@ inline __global__ void pme_spread_bspline4_kernel(
   const double qi = d_q[i];
   if (qi == 0.0) return;
 
-  double fx = (d_x[3 * i + 0] - lox) / lx;
-  double fy = (d_x[3 * i + 1] - loy) / ly;
-  double fz = (d_x[3 * i + 2] - loz) / lz;
+  double fx, fy, fz;
+  cell.cart_to_frac(d_x[3 * i + 0] - cell.lo[0],
+                    d_x[3 * i + 1] - cell.lo[1],
+                    d_x[3 * i + 2] - cell.lo[2],
+                    fx, fy, fz);
   fx -= floor(fx);
   fy -= floor(fy);
   fz -= floor(fz);
@@ -96,12 +98,13 @@ inline __global__ void pme_spread_bspline4_kernel(
 }
 
 // Reciprocal-space influence convolution in R2C half-spectrum (K0 x K1 x (K2/2 + 1)):
+//   k(m) = 2*pi * (H^{-1})^T * m
 //   Q_hat(m) <- G(m) * Q_hat(m)
 //   E_rec = 0.5 * sum_{m != 0} mult(m2) * G(m) * |Q_hat(m)|^2
 //   W_ab^rec = 0.5 * sum_{m != 0} mult(m2) * G(m) * |Q_hat(m)|^2 * [delta_ab - 2*(1/k^2 + 1/(4*beta^2)) * k_a * k_b]
 inline __global__ void pme_reciprocal_convolution_kernel(
     int32_t k0, int32_t k1, int32_t k2,
-    double lx, double ly, double lz,
+    GmdBox cell,
     double beta,
     const double* __restrict__ d_bm0,
     const double* __restrict__ d_bm1,
@@ -129,12 +132,15 @@ inline __global__ void pme_reciprocal_convolution_kernel(
       const int32_t mp1 = (m1 <= k1 / 2) ? m1 : (m1 - k1);
       const int32_t mp2 = m2;  // 0 <= m2 <= k2/2
 
-      const double kx = (2.0 * kPi / lx) * static_cast<double>(mp0);
-      const double ky = (2.0 * kPi / ly) * static_cast<double>(mp1);
-      const double kz = (2.0 * kPi / lz) * static_cast<double>(mp2);
+      const double fm0 = static_cast<double>(mp0);
+      const double fm1 = static_cast<double>(mp1);
+      const double fm2 = static_cast<double>(mp2);
+      const double kx = 2.0 * kPi * (cell.inv_lx * fm0);
+      const double ky = 2.0 * kPi * (cell.hinv_xy * fm0 + cell.inv_ly * fm1);
+      const double kz = 2.0 * kPi * (cell.hinv_xz * fm0 + cell.hinv_yz * fm1 + cell.inv_lz * fm2);
       const double k2_sq = kx * kx + ky * ky + kz * kz;
 
-      const double vol = lx * ly * lz;
+      const double vol = cell.volume();
       const double b2_prod = d_bm0[m0] * d_bm1[m1] * d_bm2[m2];
       const double inv_4beta2 = 0.25 / (beta * beta);
       const double g_val =
@@ -165,12 +171,11 @@ inline __global__ void pme_reciprocal_convolution_kernel(
   if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
 }
 
-// Interpolate reciprocal electrostatic forces F_i^rec = -q_i * grad Phi(r_i) from C2R mesh d_phi.
+// Interpolate reciprocal electrostatic forces F_i^rec = -q_i * (H^{-1})^T * grad_s Phi(s_i).
 inline __global__ void pme_gather_forces_bspline4_kernel(
     int32_t nlocal,
     int32_t k0, int32_t k1, int32_t k2,
-    double lox, double loy, double loz,
-    double lx, double ly, double lz,
+    GmdBox cell,
     const double* __restrict__ d_x,
     const double* __restrict__ d_q,
     const double* __restrict__ d_phi_grid,
@@ -180,9 +185,11 @@ inline __global__ void pme_gather_forces_bspline4_kernel(
   const double qi = d_q[i];
   if (qi == 0.0) return;
 
-  double fx = (d_x[3 * i + 0] - lox) / lx;
-  double fy = (d_x[3 * i + 1] - loy) / ly;
-  double fz = (d_x[3 * i + 2] - loz) / lz;
+  double fx, fy, fz;
+  cell.cart_to_frac(d_x[3 * i + 0] - cell.lo[0],
+                    d_x[3 * i + 1] - cell.lo[1],
+                    d_x[3 * i + 2] - cell.lo[2],
+                    fx, fy, fz);
   fx -= floor(fx);
   fy -= floor(fy);
   fz -= floor(fz);
@@ -226,17 +233,19 @@ inline __global__ void pme_gather_forces_bspline4_kernel(
     }
   }
 
-  d_f[3 * i + 0] -= qi * (static_cast<double>(k0) / lx) * dphi_dux;
-  d_f[3 * i + 1] -= qi * (static_cast<double>(k1) / ly) * dphi_duy;
-  d_f[3 * i + 2] -= qi * (static_cast<double>(k2) / lz) * dphi_duz;
+  const double dphi_ds0 = static_cast<double>(k0) * dphi_dux;
+  const double dphi_ds1 = static_cast<double>(k1) * dphi_duy;
+  const double dphi_ds2 = static_cast<double>(k2) * dphi_duz;
+  d_f[3 * i + 0] -= qi * (cell.inv_lx * dphi_ds0);
+  d_f[3 * i + 1] -= qi * (cell.hinv_xy * dphi_ds0 + cell.inv_ly * dphi_ds1);
+  d_f[3 * i + 2] -= qi * (cell.hinv_xz * dphi_ds0 + cell.hinv_yz * dphi_ds1 + cell.inv_lz * dphi_ds2);
 }
 
 // Subtract reciprocal Gaussian interaction -k_e * q_i * q_j * erf(beta * r) / r for excluded pairs.
 inline __global__ void pme_excluded_erf_correction_kernel(
     int32_t n_excl,
     double beta,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
+    GmdBox cell,
     const int32_t* __restrict__ d_excl_pairs,
     const double* __restrict__ d_q,
     const double* __restrict__ d_x,
@@ -255,7 +264,7 @@ inline __global__ void pme_excluded_erf_correction_kernel(
       double dx, dy, dz;
       mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
                 d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-                lx, ly, lz, px, py, pz, dx, dy, dz);
+                cell, dx, dy, dz);
       const double r2 = dx * dx + dy * dy + dz * dz;
       const double r = sqrt(fmax(r2, 1e-24));
       double f_over_r = 0.0;
@@ -333,6 +342,13 @@ struct GpuPmeState {
     return bm;
   }
 
+  void init(const GmdBox& cell, double rcut, double ewald_beta, double grid_spacing,
+            const std::vector<double>& h_q, cudaStream_t stream) {
+    double abc[3];
+    cell.lattice_lengths(abc);
+    init(abc, rcut, ewald_beta, grid_spacing, h_q, stream);
+  }
+
   void init(const double box[3], double rcut, double ewald_beta, double grid_spacing,
             const std::vector<double>& h_q, cudaStream_t stream) {
     destroy();
@@ -376,9 +392,7 @@ struct GpuPmeState {
   }
 
   void eval_reciprocal(int32_t nlocal,
-                       const double lo[3],
-                       const double box[3],
-                       const int32_t pbc[3],
+                       const GmdBox& cell,
                        const double* d_x,
                        const double* d_q,
                        int32_t n_excl_pairs,
@@ -394,31 +408,28 @@ struct GpuPmeState {
 
     cudaMemsetAsync(d_q_grid, 0, n_real * sizeof(double), stream);
     pme_spread_bspline4_kernel<<<(nlocal + 127) / 128, 128, 0, stream>>>(
-        nlocal, k0, k1, k2, lo[0], lo[1], lo[2], box[0], box[1], box[2], d_x, d_q, d_q_grid);
+        nlocal, k0, k1, k2, cell, d_x, d_q, d_q_grid);
 
     if (cufftExecD2Z(plan_fwd, d_q_grid, d_q_hat) != CUFFT_SUCCESS) {
       throw std::runtime_error("cufftExecD2Z failed in PME");
     }
 
     pme_reciprocal_convolution_kernel<<<(n_cplx + 127) / 128, 128, 0, stream>>>(
-        k0, k1, k2, box[0], box[1], box[2], beta, d_bm0, d_bm1, d_bm2,
-        d_q_hat, d_pe_ptr, d_vir_ptr);
+        k0, k1, k2, cell, beta, d_bm0, d_bm1, d_bm2, d_q_hat, d_pe_ptr, d_vir_ptr);
 
     if (cufftExecZ2D(plan_inv, d_q_hat, d_phi_grid) != CUFFT_SUCCESS) {
       throw std::runtime_error("cufftExecZ2D failed in PME");
     }
 
     pme_gather_forces_bspline4_kernel<<<(nlocal + 127) / 128, 128, 0, stream>>>(
-        nlocal, k0, k1, k2, lo[0], lo[1], lo[2], box[0], box[1], box[2],
-        d_x, d_q, d_phi_grid, d_f);
+        nlocal, k0, k1, k2, cell, d_x, d_q, d_phi_grid, d_f);
 
     if (n_excl_pairs > 0 && d_excl_pairs != nullptr) {
       pme_excluded_erf_correction_kernel<<<(n_excl_pairs + 127) / 128, 128, 0, stream>>>(
-          n_excl_pairs, beta, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-          d_excl_pairs, d_q, d_x, d_f, d_pe_ptr, d_vir_ptr);
+          n_excl_pairs, beta, cell, d_excl_pairs, d_q, d_x, d_f, d_pe_ptr, d_vir_ptr);
     }
 
-    const double vol = box[0] * box[1] * box[2];
+    const double vol = cell.volume();
     const double e_bg =
         (std::fabs(total_q) > 1e-12)
             ? (-(kPi * kCoulombEvAng / (2.0 * beta * beta * vol)) * (total_q * total_q))
@@ -430,6 +441,24 @@ struct GpuPmeState {
       host_const_vir6[1] = e_bg;
       host_const_vir6[2] = e_bg;
     }
+  }
+
+  void eval_reciprocal(int32_t nlocal,
+                       const double lo[3],
+                       const double box[3],
+                       const int32_t pbc[3],
+                       const double* d_x,
+                       const double* d_q,
+                       int32_t n_excl_pairs,
+                       const int32_t* d_excl_pairs,
+                       double* d_f,
+                       double* d_pe_ptr,
+                       double* d_vir_ptr,
+                       double& host_const_pe,
+                       double host_const_vir6[6],
+                       cudaStream_t stream) {
+    eval_reciprocal(nlocal, GmdBox::ortho(lo, box, pbc), d_x, d_q, n_excl_pairs, d_excl_pairs,
+                    d_f, d_pe_ptr, d_vir_ptr, host_const_pe, host_const_vir6, stream);
   }
 
   void destroy() {

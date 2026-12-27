@@ -19,7 +19,7 @@
    - 超算运行时**零 PyTorch、零 Kokkos、零 Python 依赖**（仅链接 CUDA Runtime / `cuFFT`、OpenMP 与可选 `libmpi`）。
    - 支持**单卡 CUDA**、**多核无锁 OpenMP CPU**、**单机多卡域分解**，以及基于**原生 MPI** 或**内置零依赖 POSIX TCP 套接字**的**多机三维块空间域分解（`3D Brick DD`）**与二维 `Replica × Spatial` 正交分组。
 3. **L2 动力学、路径积分量子动力学、增强采样与物性求解层**：
-   - 经典系综：`FIRE 2.0` 结构弛豫、`NVE`、`NVT`（`CSVR` / `Langevin`）、`NPT`（`C-rescale`）。
+   - 经典系综：`FIRE 2.0` 结构弛豫、`NVE`、`NVT`（`CSVR` / `Langevin`）、全功能 `NPT` / $NP\gamma T$（`C-rescale`，支持各向同性 `isotropic`、半各向同性 `semiisotropic` + 表面张力 $\gamma$、各向异性 `anisotropic` 与全 3×3 三斜晶胞 `triclinic` 四种耦合模式，以及正交快速路径零开销的通用三斜周期边界条件与光滑 PME/Ewald）。
    - 核量子效应：统一的环状聚合物简正模 `OBABO` 引擎，支持 **`PIMD`**（`PILE-G`/`PILE-L`）、**`RPMD`**、**`TRPMD`** 与绝热质心动力学 **`PA-CMD`**。
    - 增强采样：通用代数集体变量 `CV` DAG + 可叠加偏置势（`WT-MetaD`、`MetaD`、`OPES`、`ABF`、`GaMD`、伞形采样 + `WHAM`、拉伸 `SMD`、边界墙与多副本 `REMD`）。
    - 旗舰物性：GPU 双温区 `NEMD` 热导率与界面 Kapitza 热导、Green-Kubo 热导率、弹性张量 $C_{ij}$、Birch-Murnaghan 物态方程、简谐声子热力学、`CI-NEB` 过渡态搜索与委员会主动学习 `model_devi`。
@@ -209,7 +209,9 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
    name = "equil_npt"
    ensemble = "npt_crescale"
    temp = 300.0
-   press_bar = 1.0
+   press_bar = 1.0              # 亦支持 [P_xy, P_z]、[Px, Py, Pz] 或 6 分量 [Pxx, Pyy, Pzz, Pxy, Pxz, Pyz]
+   barostat_mode = "isotropic"  # "isotropic" | "semiisotropic" | "anisotropic" | "triclinic"
+   surface_tension = 0.0        # 半各向同性膜/界面总表面张力 [mN/m]
    tau_fs = 50.0
    tau_p_fs = 500.0
    dt_fs = 0.5
@@ -236,7 +238,8 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 | **AMBER** | `system.prmtop` + `system.inpcrd` | `gmd.load("system.inpcrd", topology="system.prmtop")` | `file = "system.inpcrd"` + `topology = "system.prmtop"` |
 | **生物大分子 / 轨迹** | `protein.pdb` / `traj.dcd` | `gmd.read_pdb("protein.pdb")`；`gmd.read_dcd("traj.dcd", sys)` | `dump = { file = "traj.dcd", every = 100 }` |
 
-- **GPUMD `run.in` 一键迁移**：运行 `gmd-py from-gpumd run.in --structure model.xyz --bundle nep.so -o sim.toml` 即可自动将 GPUMD 的时间步、控温控压参数（包括 GPa $\to$ bar 单位换算）转换为多阶段 `gmd.toml`。
+- **GPUMD `run.in` 一键迁移**：运行 `gmd-py from-gpumd run.in --structure model.xyz --bundle nep.so -o sim.toml` 即可自动将 GPUMD 的时间步、控温控压参数（包括 GPa $\to$ bar 单位换算与各向异性/三斜控压）转换为多阶段 `gmd.toml`。
+- **全生态通用三斜晶胞支持**：`.extxyz` 9 分量 `Lattice="..."`、VASP `POSCAR`、LAMMPS `.data`（`xy xz yz` 倾斜因子）、GROMACS `.gro` 9 分量晶胞、AMBER `.inpcrd` 晶胞角、PDB `CRYST1` 以及 `.dcd` 轨迹均完整读写通用三斜晶胞，并在内部自动规范化为 LAMMPS 上三角晶胞约定（正交体系保持零开销快速路径）。
 
 ---
 

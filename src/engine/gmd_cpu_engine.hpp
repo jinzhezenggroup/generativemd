@@ -104,8 +104,24 @@ struct CpuEngine {
   int32_t num_threads = 1;
   double lo[3] = {0.0, 0.0, 0.0};
   double box[3] = {100.0, 100.0, 100.0};
+  double tilt[3] = {0.0, 0.0, 0.0};
   int32_t pbc[3] = {1, 1, 1};
+  GmdBox cell = GmdBox::ortho(lo, box, pbc);
   double skin = 1.0;
+
+  void sync_cell() {
+    cell = GmdBox::make(lo, box, tilt, pbc);
+  }
+
+  void sync_arrays_from_cell() {
+    for (int a = 0; a < 3; ++a) lo[a] = cell.lo[a];
+    box[0] = cell.lx;
+    box[1] = cell.ly;
+    box[2] = cell.lz;
+    tilt[0] = cell.xy;
+    tilt[1] = cell.xz;
+    tilt[2] = cell.yz;
+  }
 
   std::vector<std::string> species_names;
   std::vector<int32_t> atom_species;
@@ -191,16 +207,11 @@ struct CpuEngine {
   // Thread-local scratch [num_threads][3 * n_atoms]
   std::vector<std::vector<double>> tls_f;
 
-  static inline void host_mic(double ax, double ay, double az,
-                              double bx, double by, double bz,
-                              const double box[3], const int32_t pbc[3],
-                              double& dx, double& dy, double& dz) {
-    dx = bx - ax;
-    dy = by - ay;
-    dz = bz - az;
-    if (pbc[0] && box[0] > 0.0) dx -= box[0] * std::nearbyint(dx / box[0]);
-    if (pbc[1] && box[1] > 0.0) dy -= box[1] * std::nearbyint(dy / box[1]);
-    if (pbc[2] && box[2] > 0.0) dz -= box[2] * std::nearbyint(dz / box[2]);
+  inline void host_mic(double ax, double ay, double az,
+                       double bx, double by, double bz,
+                       const double /*box*/[3], const int32_t /*pbc*/[3],
+                       double& dx, double& dy, double& dz) const {
+    cell.mic_delta(ax, ay, az, bx, by, bz, dx, dy, dz);
   }
 
   void place_virtual_sites() {
@@ -350,15 +361,17 @@ struct CpuEngine {
   }
 
   void rebuild_neighbors() {
+    sync_cell();
     #pragma omp parallel for num_threads(num_threads) schedule(static)
     for (int32_t i = 0; i < n_atoms; ++i) {
-      for (int a = 0; a < 3; ++a) {
-        if (pbc[a] && box[a] > 0.0) {
-          x[3 * i + a] -= box[a] * std::floor((x[3 * i + a] - lo[a]) / box[a]);
-          if (x[3 * i + a] >= lo[a] + box[a]) x[3 * i + a] -= box[a];
-        }
-        x_hold[3 * i + a] = x[3 * i + a];
-      }
+      double xi = x[3 * i + 0], yi = x[3 * i + 1], zi = x[3 * i + 2];
+      cell.wrap_point(xi, yi, zi);
+      x[3 * i + 0] = xi;
+      x[3 * i + 1] = yi;
+      x[3 * i + 2] = zi;
+      x_hold[3 * i + 0] = xi;
+      x_hold[3 * i + 1] = yi;
+      x_hold[3 * i + 2] = zi;
     }
     place_virtual_sites();
 
@@ -372,19 +385,22 @@ struct CpuEngine {
     const double r_list2 = (r_list + 1e-3) * (r_list + 1e-3);
     int32_t n_img[3] = {0, 0, 0};
     int32_t nc[3] = {1, 1, 1};
-    double inv_h[3] = {};
     for (int a = 0; a < 3; ++a) {
-      if (pbc[a]) n_img[a] = std::max(1, static_cast<int32_t>(std::ceil((r_list + 1e-6) / box[a])));
-      nc[a] = std::max(1, static_cast<int32_t>(std::floor(box[a] / std::max(r_list, 1.0))));
-      inv_h[a] = static_cast<double>(nc[a]) / box[a];
+      if (pbc[a]) {
+        n_img[a] = std::max(1, static_cast<int32_t>(std::ceil((r_list + 1e-6) / cell.h_perp[a])));
+      }
+      nc[a] = std::max(1, static_cast<int32_t>(std::floor(cell.h_perp[a] / std::max(r_list, 1.0))));
     }
 
     const int32_t ncells = nc[0] * nc[1] * nc[2];
     std::vector<int32_t> head(ncells, -1), next(n_atoms, -1), atom_cid(n_atoms, 0);
     for (int32_t i = 0; i < n_atoms; ++i) {
-      int32_t cx = std::clamp(static_cast<int32_t>(std::floor((x[3 * i + 0] - lo[0]) * inv_h[0])), 0, nc[0] - 1);
-      int32_t cy = std::clamp(static_cast<int32_t>(std::floor((x[3 * i + 1] - lo[1]) * inv_h[1])), 0, nc[1] - 1);
-      int32_t cz = std::clamp(static_cast<int32_t>(std::floor((x[3 * i + 2] - lo[2]) * inv_h[2])), 0, nc[2] - 1);
+      double s0, s1, s2;
+      cell.cart_to_frac(x[3 * i + 0] - lo[0], x[3 * i + 1] - lo[1], x[3 * i + 2] - lo[2],
+                        s0, s1, s2);
+      int32_t cx = std::clamp(static_cast<int32_t>(std::floor(s0 * nc[0])), 0, nc[0] - 1);
+      int32_t cy = std::clamp(static_cast<int32_t>(std::floor(s1 * nc[1])), 0, nc[1] - 1);
+      int32_t cz = std::clamp(static_cast<int32_t>(std::floor(s2 * nc[2])), 0, nc[2] - 1);
       int32_t cid = (cz * nc[1] + cy) * nc[0] + cx;
       atom_cid[i] = cid;
       next[i] = head[cid];
@@ -441,12 +457,15 @@ struct CpuEngine {
                 cx -= nc[0];
                 sx = 1;
               }
+              double shx, shy, shz;
+              cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
+                                static_cast<double>(sz), shx, shy, shz);
               int32_t ncid = (cz * nc[1] + cy) * nc[0] + cx;
               for (int32_t j = head[ncid]; j >= 0; j = next[j]) {
                 if (j == i && sx == 0 && sy == 0 && sz == 0) continue;
-                const double rx = (x[3 * j + 0] + sx * box[0]) - xi;
-                const double ry = (x[3 * j + 1] + sy * box[1]) - yi;
-                const double rz = (x[3 * j + 2] + sz * box[2]) - zi;
+                const double rx = (x[3 * j + 0] + shx) - xi;
+                const double ry = (x[3 * j + 1] + shy) - yi;
+                const double rz = (x[3 * j + 2] + shz) - zi;
                 if (rx * rx + ry * ry + rz * rz < r_list2) {
                   row.push_back({j, sx, sy, sz});
                 }
@@ -458,11 +477,14 @@ struct CpuEngine {
         for (int sz = -n_img[2]; sz <= n_img[2]; ++sz) {
           for (int sy = -n_img[1]; sy <= n_img[1]; ++sy) {
             for (int sx = -n_img[0]; sx <= n_img[0]; ++sx) {
+              double shx, shy, shz;
+              cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
+                                static_cast<double>(sz), shx, shy, shz);
               for (int32_t j = 0; j < n_atoms; ++j) {
                 if (j == i && sx == 0 && sy == 0 && sz == 0) continue;
-                const double rx = (x[3 * j + 0] + sx * box[0]) - xi;
-                const double ry = (x[3 * j + 1] + sy * box[1]) - yi;
-                const double rz = (x[3 * j + 2] + sz * box[2]) - zi;
+                const double rx = (x[3 * j + 0] + shx) - xi;
+                const double ry = (x[3 * j + 1] + shy) - yi;
+                const double rz = (x[3 * j + 2] + shz) - zi;
                 if (rx * rx + ry * ry + rz * rz < r_list2) {
                   row.push_back({j, static_cast<int8_t>(sx), static_cast<int8_t>(sy),
                                  static_cast<int8_t>(sz)});
@@ -596,16 +618,19 @@ struct CpuEngine {
     return e_lrc;
   }
 
-  // Exact OpenMP reciprocal Ewald sum for CPU PME/Ewald mode (`coul_method == 1`).
+  // Exact OpenMP reciprocal Ewald sum for CPU PME/Ewald mode (`coul_method == 1`),
+  // generalized to arbitrary triclinic cells via k(m) = 2*pi * (H^{-1})^T * m.
   void evaluate_cpu_ewald_reciprocal(double& pe_out, double vir6_out[6], bool need_v) {
     const double beta =
         (coul_alpha > 0.0) ? coul_alpha : (std::sqrt(-std::log(1e-5)) / std::max(nb_rcut, 4.0));
-    const double vol = box[0] * box[1] * box[2];
+    const double vol = cell.volume();
     // K_max such that exp(-k^2 / (4*beta^2)) < 1e-6 -> k_max ~ 2 * beta * 3.8
     const double k_cut = 2.0 * beta * 3.8;
-    const int32_t m0_max = std::max(1, static_cast<int32_t>(std::ceil(k_cut * box[0] / (2.0 * kCpuPi))));
-    const int32_t m1_max = std::max(1, static_cast<int32_t>(std::ceil(k_cut * box[1] / (2.0 * kCpuPi))));
-    const int32_t m2_max = std::max(1, static_cast<int32_t>(std::ceil(k_cut * box[2] / (2.0 * kCpuPi))));
+    double abc[3];
+    cell.lattice_lengths(abc);
+    const int32_t m0_max = std::max(1, static_cast<int32_t>(std::ceil(k_cut * abc[0] / (2.0 * kCpuPi))));
+    const int32_t m1_max = std::max(1, static_cast<int32_t>(std::ceil(k_cut * abc[1] / (2.0 * kCpuPi))));
+    const int32_t m2_max = std::max(1, static_cast<int32_t>(std::ceil(k_cut * abc[2] / (2.0 * kCpuPi))));
 
     struct KVec {
       double kx, ky, kz, g_val, mult;
@@ -617,9 +642,13 @@ struct CpuEngine {
         for (int32_t m2 = 0; m2 <= m2_max; ++m2) {
           if (m0 == 0 && m1 == 0 && m2 == 0) continue;
           if (m2 == 0 && (m0 < 0 || (m0 == 0 && m1 < 0))) continue;
-          const double kx = (2.0 * kCpuPi / box[0]) * m0;
-          const double ky = (2.0 * kCpuPi / box[1]) * m1;
-          const double kz = (2.0 * kCpuPi / box[2]) * m2;
+          const double fm0 = static_cast<double>(m0);
+          const double fm1 = static_cast<double>(m1);
+          const double fm2 = static_cast<double>(m2);
+          const double kx = 2.0 * kCpuPi * (cell.inv_lx * fm0);
+          const double ky = 2.0 * kCpuPi * (cell.hinv_xy * fm0 + cell.inv_ly * fm1);
+          const double kz =
+              2.0 * kCpuPi * (cell.hinv_xz * fm0 + cell.hinv_yz * fm1 + cell.inv_lz * fm2);
           const double k2 = kx * kx + ky * ky + kz * kz;
           if (k2 > k_cut * k_cut) continue;
           const double g = (4.0 * kCpuPi * kCpuCoulEvAng / (vol * k2)) * std::exp(-k2 * inv_4b2);
@@ -1207,17 +1236,19 @@ struct CpuEngine {
           for (int32_t e = nlist_row_ptr[i]; e < nlist_row_ptr[i + 1]; ++e) {
             const auto& ed = nlist_edges[e];
             const int32_t j = ed.j;
-            const double dx = (x[3 * j + 0] + ed.sx * box[0]) - xi;
-            const double dy = (x[3 * j + 1] + ed.sy * box[1]) - yi;
-            const double dz = (x[3 * j + 2] + ed.sz * box[2]) - zi;
+            double shx, shy, shz;
+            cell.frac_to_cart(static_cast<double>(ed.sx), static_cast<double>(ed.sy),
+                              static_cast<double>(ed.sz), shx, shy, shz);
+            const double dx = (x[3 * j + 0] + shx) - xi;
+            const double dy = (x[3 * j + 1] + shy) - yi;
+            const double dz = (x[3 * j + 2] + shz) - zi;
             const double r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= rc2 || r2 <= 1e-24) continue;
 
-            const bool nearest =
-                (!pbc[0] || std::fabs(dx) <= 0.5 * box[0] + 1e-6) &&
-                (!pbc[1] || std::fabs(dy) <= 0.5 * box[1] + 1e-6) &&
-                (!pbc[2] || std::fabs(dz) <= 0.5 * box[2] + 1e-6);
-            if (nearest && std::binary_search(ex_row.begin(), ex_row.end(), j)) continue;
+            if (!ex_row.empty() && std::binary_search(ex_row.begin(), ex_row.end(), j) &&
+                cell.is_nearest_image(dx, dy, dz)) {
+              continue;
+            }
 
             const double r = std::sqrt(r2);
             const double ir = 1.0 / r, ir2 = ir * ir;
@@ -1335,9 +1366,11 @@ struct CpuEngine {
     for (int a = 0; a < 3; ++a) {
       lo[a] = sys.lo[a];
       box[a] = sys.box[a];
+      tilt[a] = sys.tilt[a];
       pbc[a] = sys.pbc[a] ? 1 : 0;
       if (box[a] <= 0.0) throw std::runtime_error("System box dimensions must be positive");
     }
+    sync_cell();
     species_names.resize(sys.n_species);
     for (int32_t s = 0; s < sys.n_species; ++s) {
       species_names[s] = sys.species_names[s] ? sys.species_names[s] : "";
@@ -1509,6 +1542,24 @@ struct CpuEngine {
       ke += 0.5 * kCpuMvv2e * mass[i] * v2;
     }
     return ke;
+  }
+
+  void compute_ke_tensor6(double ke6[6]) const {
+    double k0 = 0.0, k1 = 0.0, k2 = 0.0, k3 = 0.0, k4 = 0.0, k5 = 0.0;
+    #pragma omp parallel for num_threads(num_threads) reduction(+ : k0, k1, k2, k3, k4, k5) schedule(static)
+    for (int32_t i = 0; i < n_atoms; ++i) {
+      if (mass[i] <= 0.0) continue;
+      const double m = kCpuMvv2e * mass[i];
+      const double vx = v[3 * i + 0], vy = v[3 * i + 1], vz = v[3 * i + 2];
+      k0 += m * vx * vx;
+      k1 += m * vy * vy;
+      k2 += m * vz * vz;
+      k3 += m * vx * vy;
+      k4 += m * vx * vz;
+      k5 += m * vy * vz;
+    }
+    ke6[0] = k0; ke6[1] = k1; ke6[2] = k2;
+    ke6[3] = k3; ke6[4] = k4; ke6[5] = k5;
   }
 
   bool check_need_rebuild() const {
@@ -2009,7 +2060,8 @@ struct CpuEngine {
         }
         done_steps = st;
         if (traj && (st % stage.traj_every == 0)) {
-          traj->write_frame(st, 0.0, pe, lo, box, pbc, species_names, atom_species, x.data(), nullptr);
+          traj->write_frame(st, 0.0, pe, lo, box, pbc, species_names, atom_species, x.data(),
+                            nullptr, tilt);
         }
       }
 
@@ -2033,6 +2085,10 @@ struct CpuEngine {
       res.final_volume_ang3 = box[0] * box[1] * box[2];
       res.converged = converged ? 1 : 0;
       for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+      for (int a = 0; a < 3; ++a) {
+        res.final_box_ang[a] = box[a];
+        res.final_tilt_ang[a] = tilt[a];
+      }
       return;
     }
 
@@ -2058,12 +2114,18 @@ struct CpuEngine {
     double pe0 = 0.0, vir6[6] = {};
     const bool want_vir0 = (stage.compute_virial != 0) || use_npt;
     evaluate(true, want_vir0, pe0, vir6);
-    const double ke0 = compute_ke();
+    double ke6_0[6] = {};
+    compute_ke_tensor6(ke6_0);
+    const double ke0 = 0.5 * (ke6_0[0] + ke6_0[1] + ke6_0[2]);
     const double temp0 = 2.0 * ke0 / (static_cast<double>(ndof) * kCpuBoltzEv);
-    const double vol0 = box[0] * box[1] * box[2];
-    double press_bar =
-        want_vir0 ? ((2.0 * ke0 + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol0) * kCpuEvAng3ToBar)
-                  : 0.0;
+    const double vol0 = cell.volume();
+    double press6_bar[6] = {};
+    double press_bar = 0.0;
+    if (want_vir0) {
+      const double conv0 = kCpuEvAng3ToBar / vol0;
+      for (int c = 0; c < 6; ++c) press6_bar[c] = (ke6_0[c] + vir6[c]) * conv0;
+      press_bar = (press6_bar[0] + press6_bar[1] + press6_bar[2]) / 3.0;
+    }
 
     if (stage.steps == 0 && stage.warmup == 0) {
       res.final_pe_ev = pe0;
@@ -2071,7 +2133,14 @@ struct CpuEngine {
       res.final_temp_k = temp0;
       res.final_press_bar = press_bar;
       res.final_volume_ang3 = vol0;
-      for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+      for (int c = 0; c < 6; ++c) {
+        res.virial6_ev[c] = vir6[c];
+        res.final_press6_bar[c] = press6_bar[c];
+      }
+      for (int a = 0; a < 3; ++a) {
+        res.final_box_ang[a] = box[a];
+        res.final_tilt_ang[a] = tilt[a];
+      }
       return;
     }
 
@@ -2180,25 +2249,26 @@ struct CpuEngine {
       }
 
       if (need_baro) {
-        const double ke_now = compute_ke();
-        const double vol = box[0] * box[1] * box[2];
-        press_bar =
-            (2.0 * ke_now + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol) * kCpuEvAng3ToBar;
+        double ke6_now[6] = {};
+        compute_ke_tensor6(ke6_now);
         const double dt_baro_fs = dt_fs * static_cast<double>(check_every);
-        const double kbt_bar_ang3 = kCpuBoltzEv * temp_k * kCpuEvAng3ToBar;
-        const double dv_det =
-            -(beta_t * dt_baro_fs / tau_p_fs) * vol * (stage.press_bar - press_bar);
-        const double dv_stoch =
-            std::sqrt(2.0 * kbt_bar_ang3 * beta_t * vol * dt_baro_fs / tau_p_fs) * std_norm(rng);
-        const double mu = std::cbrt(std::clamp(1.0 + (dv_det + dv_stoch) / vol, 0.85, 1.15));
-        for (int a = 0; a < 3; ++a) box[a] *= mu;
-        const double inv_mu = 1.0 / mu;
+        const CRescaleStep bstep = compute_crescale_step(
+            cell, ke6_now, vir6, stage, temp_k, dt_baro_fs, tau_p_fs, beta_t, rng);
+        sync_arrays_from_cell();
+        press_bar = bstep.press_iso_bar;
+        for (int c = 0; c < 6; ++c) press6_bar[c] = bstep.press6_bar[c];
         #pragma omp parallel for num_threads(num_threads) schedule(static)
         for (int32_t i = 0; i < n_atoms; ++i) {
-          for (int a = 0; a < 3; ++a) {
-            x[3 * i + a] = lo[a] + (x[3 * i + a] - lo[a]) * mu;
-            v[3 * i + a] *= inv_mu;
-          }
+          const double rx = x[3 * i + 0] - lo[0];
+          const double ry = x[3 * i + 1] - lo[1];
+          const double rz = x[3 * i + 2] - lo[2];
+          x[3 * i + 0] = lo[0] + bstep.m00 * rx + bstep.m01 * ry + bstep.m02 * rz;
+          x[3 * i + 1] = lo[1] + bstep.m11 * ry + bstep.m12 * rz;
+          x[3 * i + 2] = lo[2] + bstep.m22 * rz;
+          const double vx = v[3 * i + 0], vy = v[3 * i + 1], vz = v[3 * i + 2];
+          v[3 * i + 0] = bstep.im00 * vx;
+          v[3 * i + 1] = bstep.im10 * vx + bstep.im11 * vy;
+          v[3 * i + 2] = bstep.im20 * vx + bstep.im21 * vy + bstep.im22 * vz;
         }
         if (has_constraints()) {
           project_initial_positions();
@@ -2210,19 +2280,22 @@ struct CpuEngine {
 
       if (need_traj) {
         traj->write_frame(prod_step, static_cast<double>(prod_step) * dt_fs, pe, lo, box, pbc,
-                          species_names, atom_species, x.data(), v.data());
+                          species_names, atom_species, x.data(), v.data(), tilt);
       }
       if (need_thermo) {
-        const double ke = compute_ke();
+        double ke6[6] = {};
+        compute_ke_tensor6(ke6);
+        const double ke = 0.5 * (ke6[0] + ke6[1] + ke6[2]);
         const double etot = pe + ke;
         const double temp = 2.0 * ke / (static_cast<double>(ndof) * kCpuBoltzEv);
         last_pe = pe;
         last_ke = ke;
         last_temp = temp;
         if (need_v) {
-          const double vol = box[0] * box[1] * box[2];
-          press_bar =
-              (2.0 * ke + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol) * kCpuEvAng3ToBar;
+          const double vol = cell.volume();
+          const double conv = kCpuEvAng3ToBar / vol;
+          for (int c = 0; c < 6; ++c) press6_bar[c] = (ke6[c] + vir6[c]) * conv;
+          press_bar = (press6_bar[0] + press6_bar[1] + press6_bar[2]) / 3.0;
         }
         if (in_prod) {
           prod_etot_min = std::min(prod_etot_min, etot);
@@ -2268,9 +2341,16 @@ struct CpuEngine {
     res.final_ke_ev = last_ke;
     res.final_temp_k = last_temp;
     res.final_press_bar = press_bar;
-    res.final_volume_ang3 = box[0] * box[1] * box[2];
+    res.final_volume_ang3 = cell.volume();
     res.nve_drift_mev_per_atom = drift_mev;
-    for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+    for (int c = 0; c < 6; ++c) {
+      res.virial6_ev[c] = vir6[c];
+      res.final_press6_bar[c] = press6_bar[c];
+    }
+    for (int a = 0; a < 3; ++a) {
+      res.final_box_ang[a] = box[a];
+      res.final_tilt_ang[a] = tilt[a];
+    }
   }
 };
 

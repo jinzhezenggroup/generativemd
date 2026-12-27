@@ -71,6 +71,13 @@ enum {
   GMD_PIMD_CMD = 3             // Partially Adiabatic Centroid MD (Hone, Rossky & Voth 2006)
 };
 
+enum {
+  GMD_BARO_ISOTROPIC = 0,      // Scalar mu from Tr(P)/3
+  GMD_BARO_SEMIISOTROPIC = 1,  // Coupled xy from (Pxx+Pyy)/2 + independent z (+ optional surface tension)
+  GMD_BARO_ANISOTROPIC = 2,    // Independent diagonal mu_x, mu_y, mu_z from Pxx, Pyy, Pzz
+  GMD_BARO_TRICLINIC = 3       // Full upper-triangular 3x3 cell scaling from 6-component P tensor
+};
+
 typedef struct gmd_system_desc_t {
   int32_t n_atoms;
   int32_t n_species;
@@ -81,8 +88,9 @@ typedef struct gmd_system_desc_t {
   const double* velocities;          // nullable; [3 * n_atoms] in Angstrom/ps
   const int32_t* atom_ids;           // nullable; [n_atoms] 1-based tags
   double lo[3];                      // box origin in Angstrom
-  double box[3];                     // orthogonal box lengths (Lx, Ly, Lz) in Angstrom
+  double box[3];                     // diagonal box lengths (lx, ly, lz) in Angstrom
   int32_t pbc[3];                    // {1, 1, 1} for 3D periodic
+  double tilt[3];                    // LAMMPS upper-triangular tilt factors (xy, xz, yz) in Angstrom
 } gmd_system_desc_t;
 
 typedef struct gmd_model_bundle_t {
@@ -218,6 +226,10 @@ typedef struct gmd_stage_desc_t {
   int32_t traj_append;
   const char* dump_forces_path;    // nullable; writes step-end forces "id fx fy fz"
   int32_t verbose;
+  int32_t barostat_mode;            // GMD_BARO_ISOTROPIC..GMD_BARO_TRICLINIC
+  int32_t has_press_tensor;         // 0 = use scalar press_bar; 1 = use press_target6_bar
+  double press_target6_bar[6];      // {Pxx, Pyy, Pzz, Pxy, Pxz, Pyz} in bar
+  double surface_tension_bar_ang;   // Optional total box surface tension gamma in bar*A (1 mN/m = 100 bar*A)
 } gmd_stage_desc_t;
 
 typedef struct gmd_stage_result_t {
@@ -235,6 +247,9 @@ typedef struct gmd_stage_result_t {
   double nve_drift_mev_per_atom;
   double virial6_ev[6];
   int32_t converged;  // 1 if minimize hit fmax_ev_ang
+  double final_press6_bar[6];  // {Pxx, Pyy, Pzz, Pxy, Pxz, Pyz} in bar
+  double final_box_ang[3];     // {lx, ly, lz} in Angstrom
+  double final_tilt_ang[3];    // {xy, xz, yz} in Angstrom
 } gmd_stage_result_t;
 
 typedef struct gmd_exec_options_t {
@@ -279,6 +294,14 @@ int32_t gmd_engine_set_velocities(gmd_engine_handle_t handle, const double* vel)
 int32_t gmd_engine_get_forces(gmd_engine_handle_t handle, double* out_forces);
 int32_t gmd_engine_get_box(gmd_engine_handle_t handle, double out_lo[3], double out_box[3]);
 int32_t gmd_engine_set_box(gmd_engine_handle_t handle, const double lo[3], const double box[3]);
+int32_t gmd_engine_get_cell(gmd_engine_handle_t handle,
+                            double out_lo[3],
+                            double out_box[3],
+                            double out_tilt[3]);
+int32_t gmd_engine_set_cell(gmd_engine_handle_t handle,
+                            const double lo[3],
+                            const double box[3],
+                            const double tilt[3]);
 
 const char* gmd_engine_last_error(gmd_engine_handle_t handle);
 
