@@ -98,7 +98,7 @@ Every `Simulation.run(...)` stage and `gmd run sim.toml` execution reports exact
 import generativemd as gmd
 
 sys = gmd.load("water_1536.data", elements=["O", "H"])
-pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
+pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
 
 with gmd.Simulation(sys, pot, device="cuda", skin=1.0) as sim:
     # Warmup 200 steps (captures CUDA Graph), then time 5,000 production steps

@@ -70,7 +70,7 @@ See the **[Installation Guide](https://md.jinzhezeng.group/en/latest/getting-sta
 import generativemd as gmd
 
 # Dispersion-corrected foundation MLIP (`hybrid/overlay`)
-pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16") + gmd.potential("dftd4:r2scan", species=["O", "H"])
+pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32") + gmd.potential("dftd4:r2scan", species=["O", "H"])
 
 # Species-region `pair_style hybrid`, linear alchemical mixing, & custom Array-API potentials
 pot_hybrid = gmd.hybrid(pot_si.on_species("Si"), pot_water.on_species(["O", "H"]))

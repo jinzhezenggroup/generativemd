@@ -32,7 +32,7 @@ system = gmd.System(
 )
 
 # 2. AOT-compile (and cache on disk) any MLIP checkpoint or built-in Array-API force field:
-#    e.g. gmd.potential("DPA4C-Air.pt", precision="fp16")
+#    e.g. gmd.potential("DPA4C-Air.pt", precision="fp32")
 #    or   gmd.potential("nep89.txt", precision="fp32")
 #    or   built-in Stillinger-Weber silicon:
 pot = gmd.potential("si", frontend="sw", precision="fp32")
@@ -93,7 +93,7 @@ On supercomputer compute nodes, you can run complete multi-stage workflows (`min
 
 1. Compile your checkpoint once on a login node or workstation:
    ```bash
-   gmd-py compile DPA4C-Air.pt --species O,H --precision fp16 --arch 120 --out-dir ./bundles
+   gmd-py compile DPA4C-Air.pt --species O,H --precision fp32 --arch 120 --out-dir ./bundles
    ```
 2. Write `water_sim.toml`:
    ```toml
@@ -150,7 +150,7 @@ For quick single-command benchmarks or structure relaxations:
 ```bash
 # Compiled MLIP on LAMMPS .data
 ./build/gmd \
-  --model dpa4c_air_fp16.so \
+  --model dpa4c_air_fp32.so \
   --data water_1536.data \
   --elements O,H \
   --ensemble nvt_csvr \

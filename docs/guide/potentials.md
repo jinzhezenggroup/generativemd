@@ -19,17 +19,17 @@ Every potential in `GenerativeMD` — whether an unmodified PyTorch/JAX foundati
 import generativemd as gmd
 
 # 1. Auto-detect built-in Array-API frontend from checkpoint extension (.pt/.pth/.dp -> unified deepmd, .txt -> nep)
-pot_dpa   = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
-pot_dpa45 = gmd.potential("DPA-4.5-Mini.pt", head="Omat24", species=["Si", "O"], precision="fp16")
-pot_sea   = gmd.potential("water_se_e2_a.pth", precision="fp16")
+pot_dpa   = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
+pot_dpa45 = gmd.potential("DPA-4.5-Mini.pt", head="Omat24", species=["Si", "O"], precision="fp32")
+pot_sea   = gmd.potential("water_se_e2_a.pth", precision="fp32")
 pot_nep   = gmd.potential("nep89.txt", precision="fp32")
 
 # 2. Zero-Array-API PyTorch & JAX/Flax MLIP compilation (MACE, NequIP, Allegro, GRACE, Flax, custom)
-pot_mace  = gmd.torch_potential(mace_model, precision="fp16")   # rcut & species auto-inferred!
+pot_mace  = gmd.torch_potential(mace_model, precision="fp32")   # rcut & species auto-inferred!
 pot_flax  = gmd.jax_potential(flax_mod, params=variables, rcut=5.0, species=["O", "H"], precision="fp32")
 
 # 3. Load a precompiled .so bundle directly (zero compiler or Python ML packages needed!)
-pot_pre = gmd.potential("bundles/dpa4c_air_fp16.so")
+pot_pre = gmd.potential("bundles/dpa4c_air_fp32.so")
 
 # 3. Built-in analytical, metal/ceramic many-body & reactive Array-API presets
 pot_sw     = gmd.potential("si", frontend="sw", precision="fp32")
@@ -59,10 +59,10 @@ Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordi
 
 | Mode | Description | Recommended Use Case |
 | :--- | :--- | :--- |
-| `"fp32"` | Strict IEEE-754 FP32 internal activations & GEMMs | Phonons, elastic constants, NEP, classical force fields, tight NVE benchmarks |
-| `"tf32"` | TensorFloat-32 TensorCore GEMMs with FP32 accumulation | High-speed equivariant / descriptor MLIPs requiring wide dynamic range |
-| `"fp16"` | TensorCore FP16 GEMMs with FP32 accumulation *(default)* | Production DPA4C / DPA4 / MACE MD (`3.3–3.5×` faster than native `deepmd/kk .pt2`, `< 0.4 meV/atom` error) |
-| `"fp16_fast"` | Full fused TensorCore FP16 datapath | Large-scale (`> 50,000` atom) screening & exploratory sampling |
+| `"fp32"` | Strict IEEE-754 FP32 internal activations & GEMMs *(default)* | General production MD (NVT/NPT/NVE), geometry optimization, phonons, elastic constants, NEP, classical force fields |
+| `"tf32"` | TensorFloat-32 TensorCore GEMMs with FP32 exponent range & accumulation | High-speed large equivariant / descriptor MLIPs on Ampere+ GPUs without FP16 overflow risk |
+| `"fp16"` | Mixed-precision TensorCore FP16 GEMMs with FP32 accumulation *(opt-in)* | Optional large-scale (`> 10,000` atom) equilibrated NVT/NPT throughput after verifying energy/force accuracy |
+| `"fp16_fast"` | Full fused TensorCore FP16 datapath *(opt-in)* | Exploratory screening only after explicit stability & accuracy validation |
 
 ---
 
@@ -127,7 +127,7 @@ Compute nodes on large HPC clusters often restrict internet access and heavy Pyt
 gmd-py compile DPA4C-Air.pt \
   --frontend deepmd \
   --species O,H \
-  --precision fp16 \
+  --precision fp32 \
   --arch 90 \
   --out-dir ./hpc_bundles
 ```

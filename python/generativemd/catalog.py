@@ -749,7 +749,7 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
             '    print(f"{res.ns_per_day:.2f} ns/day")\n'
         )
     elif is_arch_only:
-        spec_arg = f'"trained_{entry.name}.npz", frontend="{entry.name}", species=["O", "H"], precision="fp16"'
+        spec_arg = f'"trained_{entry.name}.npz", frontend="{entry.name}", species=["O", "H"], precision="fp32"'
         toml_model = f"trained_{entry.name}.npz"
         bench_preset = first_preset or entry.name
         py_example = (
@@ -765,10 +765,10 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
         )
     else:
         if first_preset is not None:
-            spec_arg = f'"{entry.name}:{first_preset}", species=["O", "H"], precision="fp16"'
+            spec_arg = f'"{entry.name}:{first_preset}", species=["O", "H"], precision="fp32"'
             toml_model = f"{entry.name}:{first_preset}"
         else:
-            spec_arg = f'"model_checkpoint", frontend="{entry.name}", species=["O", "H"], precision="fp16"'
+            spec_arg = f'"model_checkpoint", frontend="{entry.name}", species=["O", "H"], precision="fp32"'
             toml_model = "model_checkpoint"
         py_example = (
             "import generativemd as gmd\n\n"
@@ -795,7 +795,7 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
             "[potential]",
             f'model = "{toml_model}"',
             f'frontend = "{entry.name}"',
-            'precision = "fp16"',
+            'precision = "fp32"',
             "",
             "[simulation]",
             'input = "structure.extxyz"',
@@ -957,9 +957,9 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "import generativemd as gmd",
             "",
             "# 1. Unmodified mace-torch MACE / ScaleShiftMACE (rcut & species auto-inferred!)",
-            "pot_mace = gmd.torch_potential(mace_model, precision=\"fp16\")",
+            "pot_mace = gmd.torch_potential(mace_model, precision=\"fp32\")",
             "# Equivalent shorthand:",
-            "pot_mace = gmd.potential(mace_model, precision=\"fp16\")",
+            "pot_mace = gmd.potential(mace_model, precision=\"fp32\")",
             "",
             "# 2. Unmodified NequIP / Allegro / SevenNet / Orb / MatterSim / PET / FAIRChem / TorchANI",
             "pot_nequip = gmd.torch_potential(nequip_model, rcut=5.0, species=[\"O\", \"H\"], precision=\"fp32\")",

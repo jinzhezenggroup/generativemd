@@ -143,7 +143,7 @@ import generativemd as gmd
 sys = gmd.load("water_1536.data", elements=["O", "H"])
 
 # 2. 一键 AOT 编译模型检查点（编译结果自动缓存，二次加载毫秒级完成）
-pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
+pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
 
 # 3. GPU 常驻多阶段模拟（底层在 C++/CUDA 内核连续推进，每步零 Python 开销）
 with gmd.Simulation(sys, pot, device="cuda", skin=1.0) as sim:
@@ -175,7 +175,7 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 
 1. 在登录节点或工作站提前编译生成 `.so` 势函数包：
    ```bash
-   gmd-py compile DPA4C-Air.pt --species O,H --precision fp16 --arch 120 --out-dir ./bundles
+   gmd-py compile DPA4C-Air.pt --species O,H --precision fp32 --arch 120 --out-dir ./bundles
    ```
 2. 编写多阶段 `sim.toml`：
    ```toml
@@ -253,10 +253,10 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 
 ### 四档数值精度与混合势叠加（`pot1 + pot2`）
 
-- `precision="fp16"`：生产模拟首选（Tensor Core 加速 + FP32 能量/力归约累加，能量误差 $< 0.5\text{ meV/atom}$）。
-- `precision="fp16_fast"`：超大规模体系极限吞吐模式。
-- `precision="fp32"`：声子谱、弹性常数、`CI-NEB` 等对二阶导数敏感任务推荐。
-- `precision="fp64"`：有限差分梯度校验与高精度基准测试。
+- `precision="fp32"`：**默认与通用生产首选**（严苛 IEEE-754 单精度计算 + FP64 坐标/力归约/积分，力误差 $< 10^{-6}\text{ eV/\AA}$，适用于常规 NVT/NPT/NVE、结构弛豫、声子谱、弹性常数与 `CI-NEB`）。
+- `precision="tf32"`：Ampere/Hopper/Blackwell GPU 上大型等变/描述符模型的无痛 Tensor Core 加速模式（保持 FP32 8-bit 指数动态范围，无 FP16 溢出风险）。
+- `precision="fp16"` / `"fp16_fast"`：仅作显式可选的大体系吞吐模式（须在确认目标体系无数值溢出且力/能量误差可接受后再启用）。
+- `precision="fp64"`：有限差分梯度校验、极严苛长时 NVE 基准测试与高阶力常数计算。
 - **混合势（$\Delta$-ML / 物理基线叠加）**：任意两个已编译的 `PotentialBundle` 可直接相加 `pot_hybrid = pot_mlip + pot_zbl_or_dispersion`（在 `gmd.toml` 中通过 `extra_bundles = ["disp.so"]` 配置），在同一邻居表上融合求值。
 
 ---
@@ -439,4 +439,4 @@ enh = gmd.run_enhanced_md(sys, pot, bias, steps=100_000, temp=300.0, dt_fs=0.5)
 2. **如何在超算无外网计算节点上使用机器学习势？**
    在有 Python 环境的登录节点或本地机器上运行一次 `gmd-py compile model.pt --arch <目标GPU架构> --out-dir ./bundles`，将生成的轻量 `.so` 文件与 `sim.toml` 拷入计算目录，计算节点直接通过 `srun gmd run sim.toml` 运行即可，无需联网或加载 Python/PyTorch。
 3. **NVE 模拟出现轻微能量漂移怎么办？**
-   检查时间步长 `dt_fs`（含轻氢体系经典模拟建议 $\le 0.5\text{ fs}$，路径积分 `PIMD` 建议 $0.20\text{–}0.25\text{ fs}$）、邻居表缓冲层 `skin`（推荐 $0.8\text{–}1.2\text{ \AA}$），或在对力精度要求极高的任务中将 `precision="fp16"` 切换为 `precision="fp32"`。
+   检查时间步长 `dt_fs`（含轻氢体系经典模拟建议 $\le 0.5\text{ fs}$，路径积分 `PIMD` 建议 $0.20\text{–}0.25\text{ fs}$）、邻居表缓冲层 `skin`（推荐 $0.8\text{–}1.2\text{ \AA}$），确保使用默认的 `precision="fp32"`（或在极端严苛的长时 NVE 校验中使用 `precision="fp64"`）。

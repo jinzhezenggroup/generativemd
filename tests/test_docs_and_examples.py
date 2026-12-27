@@ -197,3 +197,39 @@ def test_examples_01_and_04_end_to_end_cpu_md() -> None:
     assert pimd_res.mean_potential_ev > 0.05  # quantum ZPE >> classical 0.0129 eV
     enh_res = ex04.demo_enhanced_sampling_metad()
     assert enh_res.cv_values.shape == (300, 2)
+
+
+def test_default_precision_is_fp32(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default compilation precision must be IEEE fp32 across Python API, CLI, and generated docs."""
+    import inspect
+
+    import generativemd as gmd
+    import generativemd.cli as cli_mod
+    from generativemd.catalog import generate_potential_docs
+
+    assert inspect.signature(gmd.potential).parameters["precision"].default == "fp32"
+    assert inspect.signature(gmd.torch_potential).parameters["precision"].default == "fp32"
+    assert inspect.signature(gmd.jax_potential).parameters["precision"].default == "fp32"
+
+    captured: dict[str, object] = {}
+
+    class _FakeBundle:
+        so_path = Path("fake.so")
+        weights_path = None
+        so_paths = (Path("fake.so"),)
+        weights_paths = (None,)
+
+    def _fake_potential(target: str, **kwargs: object) -> _FakeBundle:
+        captured["target"] = target
+        captured.update(kwargs)
+        return _FakeBundle()
+
+    monkeypatch.setattr(cli_mod, "potential", _fake_potential)
+    assert cli_mod.main(["compile", "DPA4C-Air.pt"]) == 0
+    assert captured["precision"] == "fp32"
+
+    generate_potential_docs(tmp_path / "potentials")
+    deepmd_doc = (tmp_path / "potentials" / "deepmd.md").read_text(encoding="utf-8")
+    assert 'precision="fp32"' in deepmd_doc
+    assert 'precision = "fp32"' in deepmd_doc
+    assert "fp16" not in deepmd_doc

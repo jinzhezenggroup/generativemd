@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     p_comp.add_argument("target", help="Checkpoint file or preset name (e.g. dpa4c.pt, nep.txt, si, cho)")
     p_comp.add_argument("--frontend", default=None, help="Explicit frontend (deepmd, nep, sw, reaxff, mace, ...)")
     p_comp.add_argument("--species", default=None, help="Comma-separated element list (e.g. O,H)")
-    p_comp.add_argument("--precision", default="fp16", choices=("fp32", "tf32", "fp16", "fp16_fast"))
+    p_comp.add_argument("--precision", default="fp32", choices=("fp32", "tf32", "fp16", "fp16_fast"))
     p_comp.add_argument("--arch", default=None, help="CUDA SM architecture (e.g. 120, 90, 89)")
     p_comp.add_argument("--out-dir", default=None, help="Output cache directory")
 

@@ -238,7 +238,7 @@ def potential(
     *,
     frontend: str | None = None,
     species: list[str] | tuple[str, ...] | None = None,
-    precision: str = "fp16",
+    precision: str = "fp32",
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     weights_path: str | Path | None = None,
@@ -251,13 +251,13 @@ def potential(
 
     Dispatches automatically across all four potential input forms:
 
-    - Precompiled bundle: ``gmd.potential("dpa4c_air_fp16.so")``
+    - Precompiled bundle: ``gmd.potential("dpa4c_air_fp32.so")``
     - Unmodified PyTorch ``nn.Module`` (auto-dispatches to :func:`torch_potential`):
-      ``gmd.potential(mace_model, precision="fp16")``
+      ``gmd.potential(mace_model, precision="fp32")``
     - Unmodified Flax / JAX module (auto-dispatches to :func:`jax_potential`):
       ``gmd.potential(flax_mod, params=variables, rcut=5.0, species=["O", "H"])``
     - Native Array-API checkpoint or preset:
-      ``gmd.potential("DPA4C-Air.pt", precision="fp16")`` / ``gmd.potential("si", frontend="sw")``
+      ``gmd.potential("DPA4C-Air.pt", precision="fp32")`` / ``gmd.potential("si", frontend="sw")``
     - Pure AMBER / GROMACS molecular topology: ``gmd.potential("topology")`` (or ``None``)
     """
     if isinstance(spec, PotentialBundle):
@@ -641,7 +641,7 @@ def torch_potential(
     rcut: float | None = None,
     species: list[str] | tuple[str, ...] | None = None,
     adapter: str = "auto",
-    precision: str = "fp16",
+    precision: str = "fp32",
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     skin: float = 1.0,
@@ -758,7 +758,7 @@ def jax_potential(
     rcut: float | None = None,
     species: list[str] | tuple[str, ...] | None = None,
     adapter: str = "auto",
-    precision: str = "fp16",
+    precision: str = "fp32",
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     skin: float = 1.0,

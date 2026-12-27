@@ -109,7 +109,7 @@ import generativemd as gmd
 
 with gmd.DistributedContext.init("auto") as ctx:  # auto-detects MPI or TCP!
     sys = gmd.load("water_1M.data", elements=["O", "H"])
-    pot = gmd.potential("dpa4c_air_fp16.so")
+    pot = gmd.potential("dpa4c_air_fp32.so")
 
     with gmd.DistributedSimulation(
         sys,
