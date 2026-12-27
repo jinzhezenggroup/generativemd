@@ -17,6 +17,7 @@
 #define GENERATIVEMD_GMD_COMM_HPP
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -798,6 +799,37 @@ class CommBackend {
       if (group[i].old_rank == rank_) sub->rank_ = i;
     }
     return sub;
+  }
+
+  bool cuda_aware_mpi() const {
+#if defined(GMD_HAS_MPI) && GMD_HAS_MPI
+    if (kind != Kind::kMpi) return false;
+    static const bool supported = []() -> bool {
+      if (const char* env = std::getenv("GMD_CUDA_AWARE_MPI")) {
+        if (env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y') {
+          return true;
+        }
+        if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N') {
+          return false;
+        }
+      }
+      // Runtime-probe OpenMPI (`MPIX_Query_cuda_support`) and MPICH (`MPIX_GPU_query_support`)
+      // via dlsym so libgmd_core has zero link-time dependency on vendor-specific MPIX symbols.
+      using OmpiQueryFn = int (*)();
+      if (auto* fn = reinterpret_cast<OmpiQueryFn>(dlsym(RTLD_DEFAULT, "MPIX_Query_cuda_support"))) {
+        if (fn() == 1) return true;
+      }
+      using MpichQueryFn = int (*)(int, int*);
+      if (auto* fn = reinterpret_cast<MpichQueryFn>(dlsym(RTLD_DEFAULT, "MPIX_GPU_query_support"))) {
+        int flag = 0;
+        if (fn(0 /* MPIX_GPU_SUPPORT_CUDA */, &flag) == MPI_SUCCESS && flag != 0) return true;
+      }
+      return false;
+    }();
+    return supported;
+#else
+    return false;
+#endif
   }
 
   void sendrecv_fixed(const void* send_buf,

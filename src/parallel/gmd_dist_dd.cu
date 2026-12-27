@@ -66,6 +66,37 @@ thread_local std::string g_comm_last_error;
 thread_local std::string g_dist_dd_last_error;
 
 #ifdef GMD_HAS_CUDA
+// Pack shifted coordinates `d_x[d_idx[k]] + (sx, sy, sz)` contiguously on GPU.
+inline __global__ void dist_pack_pos_kernel(
+    int32_t count,
+    const double* __restrict__ d_x,
+    const int32_t* __restrict__ d_idx,
+    double sx,
+    double sy,
+    double sz,
+    double* __restrict__ d_out) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= count) return;
+  const int32_t src = d_idx[k];
+  d_out[3 * k + 0] = d_x[3 * src + 0] + sx;
+  d_out[3 * k + 1] = d_x[3 * src + 1] + sy;
+  d_out[3 * k + 2] = d_x[3 * src + 2] + sz;
+}
+
+// Scatter-add incoming reverse ghost forces directly into `d_f[d_idx[k]]` on GPU.
+inline __global__ void dist_scatter_add_force_kernel(
+    int32_t count,
+    const double* __restrict__ d_in_f,
+    const int32_t* __restrict__ d_idx,
+    double* __restrict__ d_f) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= count) return;
+  const int32_t dst = d_idx[k];
+  atomicAdd(d_f + 3 * dst + 0, d_in_f[3 * k + 0]);
+  atomicAdd(d_f + 3 * dst + 1, d_in_f[3 * k + 1]);
+  atomicAdd(d_f + 3 * dst + 2, d_in_f[3 * k + 2]);
+}
+
 // Tag-seeded Langevin thermostat kernel so stochastic thermal noise depends ONLY on
 // `(seed, step, global_atom_tag)` — making distributed trajectories invariant to brick count!
 inline __global__ void langevin_global_tag_kernel(
@@ -169,6 +200,7 @@ struct PlimptonSwap {
   int32_t src_rank = -1;
   double shift[3] = {0.0, 0.0, 0.0};
   std::vector<int32_t> send_indices;  // indices in `[0 .. nall)` packed during forward pass
+  int32_t gpu_idx_offset = 0;         // offset into flat `d_swap_send_idx` on GPU
   int32_t recv_start = 0;
   int32_t recv_count = 0;
   std::vector<double> send_pos_buf;
@@ -530,10 +562,19 @@ struct gmd_dist_dd_t {
 
 #ifdef GMD_HAS_CUDA
   // GPU device buffers (when `use_cuda`)
+  bool use_gpu_direct_mpi = false;
   int32_t cap_local = 0;
   int32_t cap_nall = 0;
   int32_t cap_cells = 0;
   int32_t cap_edges = 0;
+  int32_t cap_swap_idx = 0;
+  int32_t cap_swap_atoms = 0;
+  int32_t cap_pin_atoms = 0;
+  int32_t* d_swap_send_idx = nullptr;
+  double* d_swap_send_buf = nullptr;
+  double* d_swap_recv_buf = nullptr;
+  double* h_pin_send_buf = nullptr;
+  double* h_pin_recv_buf = nullptr;
   int32_t nc[3] = {1, 1, 1};
   double cell_origin[3] = {};
   double inv_cell_h[3] = {};
@@ -705,6 +746,37 @@ struct gmd_dist_dd_t {
     cap_edges = req_edges + req_edges / 4 + 1024;
     GMD_DIST_CUDA_TRY(cudaMalloc(&d_col_idx, static_cast<size_t>(cap_edges) * sizeof(int32_t)));
   }
+
+  void ensure_gpu_swap_caps(int32_t req_idx, int32_t req_dev_atoms, int32_t req_pin_atoms) {
+    if (!use_cuda) return;
+    GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
+    if (req_idx > cap_swap_idx) {
+      if (d_swap_send_idx) cudaFree(d_swap_send_idx);
+      cap_swap_idx = req_idx + req_idx / 4 + 256;
+      GMD_DIST_CUDA_TRY(
+          cudaMalloc(&d_swap_send_idx, static_cast<size_t>(cap_swap_idx) * sizeof(int32_t)));
+    }
+    if (req_dev_atoms > cap_swap_atoms) {
+      if (d_swap_send_buf) cudaFree(d_swap_send_buf);
+      if (d_swap_recv_buf) cudaFree(d_swap_recv_buf);
+      cap_swap_atoms = req_dev_atoms + req_dev_atoms / 4 + 128;
+      GMD_DIST_CUDA_TRY(
+          cudaMalloc(&d_swap_send_buf, static_cast<size_t>(cap_swap_atoms) * 3 * sizeof(double)));
+      GMD_DIST_CUDA_TRY(
+          cudaMalloc(&d_swap_recv_buf, static_cast<size_t>(cap_swap_atoms) * 3 * sizeof(double)));
+    }
+    if (req_pin_atoms > cap_pin_atoms) {
+      if (h_pin_send_buf) cudaFreeHost(h_pin_send_buf);
+      if (h_pin_recv_buf) cudaFreeHost(h_pin_recv_buf);
+      cap_pin_atoms = req_pin_atoms + req_pin_atoms / 4 + 128;
+      GMD_DIST_CUDA_TRY(cudaHostAlloc(&h_pin_send_buf,
+                                      static_cast<size_t>(cap_pin_atoms) * 3 * sizeof(double),
+                                      cudaHostAllocDefault));
+      GMD_DIST_CUDA_TRY(cudaHostAlloc(&h_pin_recv_buf,
+                                      static_cast<size_t>(cap_pin_atoms) * 3 * sizeof(double),
+                                      cudaHostAllocDefault));
+    }
+  }
 #endif
 
   void destroy() {
@@ -718,6 +790,9 @@ struct gmd_dist_dd_t {
         if (p) cudaFree(p);
         p = nullptr;
       };
+      fr(d_swap_send_idx);
+      fr(d_swap_send_buf);
+      fr(d_swap_recv_buf);
       fr(d_v);
       fr(d_x_hold);
       fr(d_mass);
@@ -749,6 +824,11 @@ struct gmd_dist_dd_t {
       fr(d_ke);
       fr(d_topo_ev7);
       fr(d_fire4);
+
+      if (h_pin_send_buf) cudaFreeHost(h_pin_send_buf);
+      if (h_pin_recv_buf) cudaFreeHost(h_pin_recv_buf);
+      h_pin_send_buf = nullptr;
+      h_pin_recv_buf = nullptr;
 
       if (h_need_rebuild) cudaFreeHost(h_need_rebuild);
       if (h_scalar_i32) cudaFreeHost(h_scalar_i32);
@@ -1192,6 +1272,32 @@ struct gmd_dist_dd_t {
       } else {
         total_edges = 0;
       }
+
+      // Upload flat Plimpton swap send-index table once per rebuild for GPU-resident halo exchange.
+      std::vector<int32_t> flat_swap_idx;
+      int32_t max_remote_dev = 0;
+      int32_t max_remote_pin = 0;
+      const int32_t my_rank = comm->rank();
+      for (auto& sw : swaps) {
+        sw.gpu_idx_offset = static_cast<int32_t>(flat_swap_idx.size());
+        flat_swap_idx.insert(flat_swap_idx.end(), sw.send_indices.begin(), sw.send_indices.end());
+        const bool is_self = (sw.dst_rank == my_rank && sw.src_rank == my_rank);
+        if (!is_self) {
+          const int32_t ns = static_cast<int32_t>(sw.send_indices.size());
+          const int32_t nr = sw.recv_count;
+          max_remote_dev = std::max(max_remote_dev, ns);
+          if (!use_gpu_direct_mpi) {
+            max_remote_pin = std::max(max_remote_pin, std::max(ns, nr));
+          }
+        }
+      }
+      ensure_gpu_swap_caps(static_cast<int32_t>(flat_swap_idx.size()), max_remote_dev,
+                           max_remote_pin);
+      if (!flat_swap_idx.empty()) {
+        GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_swap_send_idx, flat_swap_idx.data(),
+                                          flat_swap_idx.size() * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream));
+      }
       GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
     } else
 #endif
@@ -1275,14 +1381,59 @@ struct gmd_dist_dd_t {
   }
 
   // Plimpton 6-way fixed-size forward ghost position exchange on non-rebuild MD steps.
+  // On CUDA:
+  //   - Self-periodic swaps (same rank) run 100% on-GPU with zero PCIe traffic or host sync.
+  //   - Remote cross-rank swaps pack ONLY the O((N/P)^{2/3}) boundary surface on GPU and transfer
+  //     either directly via CUDA-aware MPI (zero host staging) or via pinned surface-only staging.
   void exchange_forward_ghost_positions() {
 #ifdef GMD_HAS_CUDA
-    if (use_cuda && nlocal > 0) {
+    if (use_cuda) {
+      if (swaps.empty()) return;
       GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-      GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_x_all.data(), d_x,
-                                        static_cast<size_t>(nlocal) * 3 * sizeof(double),
-                                        cudaMemcpyDeviceToHost, stream));
-      GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+      const int32_t my_rank = comm->rank();
+      for (size_t s_idx = 0; s_idx < swaps.size(); ++s_idx) {
+        const auto& sw = swaps[s_idx];
+        const int32_t n_send = static_cast<int32_t>(sw.send_indices.size());
+        const int32_t n_recv = sw.recv_count;
+        const bool is_self = (sw.dst_rank == my_rank && sw.src_rank == my_rank);
+        if (is_self) {
+          if (n_send > 0) {
+            dist_pack_pos_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
+                n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, sw.shift[0], sw.shift[1],
+                sw.shift[2], d_x + static_cast<size_t>(sw.recv_start) * 3);
+          }
+          continue;
+        }
+        if (n_send > 0) {
+          dist_pack_pos_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
+              n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, sw.shift[0], sw.shift[1],
+              sw.shift[2], d_swap_send_buf);
+        }
+        const size_t send_bytes = static_cast<size_t>(n_send) * 3 * sizeof(double);
+        const size_t recv_bytes = static_cast<size_t>(n_recv) * 3 * sizeof(double);
+        double* dst_dev_ptr =
+            (n_recv > 0) ? (d_x + static_cast<size_t>(sw.recv_start) * 3) : nullptr;
+        if (use_gpu_direct_mpi) {
+          GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+          comm->sendrecv_fixed(n_send > 0 ? d_swap_send_buf : nullptr, send_bytes, sw.dst_rank,
+                               dst_dev_ptr, recv_bytes, sw.src_rank,
+                               2000 + static_cast<int32_t>(s_idx));
+        } else {
+          if (n_send > 0) {
+            GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_pin_send_buf, d_swap_send_buf, send_bytes,
+                                              cudaMemcpyDeviceToHost, stream));
+          }
+          GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+          comm->sendrecv_fixed(n_send > 0 ? h_pin_send_buf : nullptr, send_bytes, sw.dst_rank,
+                               n_recv > 0 ? h_pin_recv_buf : nullptr, recv_bytes, sw.src_rank,
+                               2000 + static_cast<int32_t>(s_idx));
+          if (n_recv > 0) {
+            GMD_DIST_CUDA_TRY(cudaMemcpyAsync(dst_dev_ptr, h_pin_recv_buf, recv_bytes,
+                                              cudaMemcpyHostToDevice, stream));
+          }
+        }
+      }
+      return;
     }
 #endif
 
@@ -1300,16 +1451,6 @@ struct gmd_dist_dd_t {
                            recv_ptr, static_cast<size_t>(sw.recv_count) * 3 * sizeof(double),
                            sw.src_rank, 2000 + static_cast<int32_t>(s_idx));
     }
-
-#ifdef GMD_HAS_CUDA
-    if (use_cuda && nghost > 0) {
-      GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-      GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_x + static_cast<size_t>(nlocal) * 3,
-                                        h_x_all.data() + static_cast<size_t>(nlocal) * 3,
-                                        static_cast<size_t>(nghost) * 3 * sizeof(double),
-                                        cudaMemcpyHostToDevice, stream));
-    }
-#endif
   }
 
   void evaluate_local_bonded(bool need_e,
@@ -1562,13 +1703,52 @@ struct gmd_dist_dd_t {
         }
       }
 
-      if (has_mlip_models && nghost > 0) {
-        GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_df_all.data() + static_cast<size_t>(nlocal) * 3,
-                                          d_f + static_cast<size_t>(nlocal) * 3,
-                                          static_cast<size_t>(nghost) * 3 * sizeof(double),
-                                          cudaMemcpyDeviceToHost, stream));
+      // GPU-resident Plimpton 6-way reverse remote-ghost force folding directly into `d_f`.
+      if (has_mlip_models && !swaps.empty()) {
+        const int32_t my_rank = comm->rank();
+        for (int s_idx = static_cast<int>(swaps.size()) - 1; s_idx >= 0; --s_idx) {
+          const auto& sw = swaps[s_idx];
+          const int32_t n_send_back = sw.recv_count;
+          const int32_t n_recv_back = static_cast<int32_t>(sw.send_indices.size());
+          const bool is_self = (sw.dst_rank == my_rank && sw.src_rank == my_rank);
+          const double* src_f_dev =
+              (n_send_back > 0) ? (d_f + static_cast<size_t>(sw.recv_start) * 3) : nullptr;
+          if (is_self) {
+            if (n_recv_back > 0) {
+              dist_scatter_add_force_kernel<<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
+                  n_recv_back, src_f_dev, d_swap_send_idx + sw.gpu_idx_offset, d_f);
+            }
+            continue;
+          }
+          const size_t send_bytes = static_cast<size_t>(n_send_back) * 3 * sizeof(double);
+          const size_t recv_bytes = static_cast<size_t>(n_recv_back) * 3 * sizeof(double);
+          if (use_gpu_direct_mpi) {
+            GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+            comm->sendrecv_fixed(src_f_dev, send_bytes, sw.src_rank,
+                                 n_recv_back > 0 ? d_swap_recv_buf : nullptr, recv_bytes,
+                                 sw.dst_rank, 2500 + s_idx);
+            if (n_recv_back > 0) {
+              dist_scatter_add_force_kernel<<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
+                  n_recv_back, d_swap_recv_buf, d_swap_send_idx + sw.gpu_idx_offset, d_f);
+            }
+          } else {
+            if (n_send_back > 0) {
+              GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_pin_send_buf, src_f_dev, send_bytes,
+                                                cudaMemcpyDeviceToHost, stream));
+            }
+            GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+            comm->sendrecv_fixed(n_send_back > 0 ? h_pin_send_buf : nullptr, send_bytes,
+                                 sw.src_rank, n_recv_back > 0 ? h_pin_recv_buf : nullptr,
+                                 recv_bytes, sw.dst_rank, 2500 + s_idx);
+            if (n_recv_back > 0) {
+              GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_swap_recv_buf, h_pin_recv_buf, recv_bytes,
+                                                cudaMemcpyHostToDevice, stream));
+              dist_scatter_add_force_kernel<<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
+                  n_recv_back, d_swap_recv_buf, d_swap_send_idx + sw.gpu_idx_offset, d_f);
+            }
+          }
+        }
       }
-      GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
     } else
 #endif
     {
@@ -1700,12 +1880,23 @@ struct gmd_dist_dd_t {
       }
     }
 
-    // Plimpton 6-way reverse remote-ghost force folding + local bonded evaluation
-    if (has_mlip_models || has_bonded ||
-        (enable_nonbonded && coul_method == GMD_COUL_PME)) {
+    // Host-side bonded / PME offload (and CPU-only MLIP reverse folding fallback when `!use_cuda`)
+    const bool need_host_bonded_or_pme =
+        has_bonded || (enable_nonbonded && coul_method == GMD_COUL_PME);
+    const bool need_cpu_mlip_reverse = (!use_cuda && has_mlip_models);
+    if (need_cpu_mlip_reverse || need_host_bonded_or_pme) {
+#ifdef GMD_HAS_CUDA
+      if (use_cuda && nall > 0) {
+        GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
+        GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_x_all.data(), d_x,
+                                          static_cast<size_t>(nall) * 3 * sizeof(double),
+                                          cudaMemcpyDeviceToHost, stream));
+        GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+      }
+#endif
       std::fill(h_df_all.begin(), h_df_all.begin() + static_cast<size_t>(nlocal) * 3, 0.0);
 
-      if (has_mlip_models) {
+      if (need_cpu_mlip_reverse) {
         for (int s_idx = static_cast<int>(swaps.size()) - 1; s_idx >= 0; --s_idx) {
           auto& sw = swaps[s_idx];
           const size_t n_send_back = static_cast<size_t>(sw.recv_count);
@@ -2151,7 +2342,8 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
                            ? (desc->device_id % n_cuda_devs)
                            : (eng->comm->local_rank() % n_cuda_devs);
       GMD_DIST_CUDA_TRY(cudaSetDevice(eng->device_id));
-      GMD_DIST_CUDA_TRY(cudaStreamCreate(&eng->stream));
+      GMD_DIST_CUDA_TRY(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
+      eng->use_gpu_direct_mpi = eng->comm->cuda_aware_mpi();
     }
 #else
     if (req_be == "cuda" || req_be == "gpu") {
@@ -2939,6 +3131,12 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     const int64_t total_steps = stage->warmup + stage->steps;
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
+#ifdef GMD_HAS_CUDA
+        if (handle->use_cuda) {
+          GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
+          GMD_DIST_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        }
+#endif
         rebuild_count = 0;
         t_prod_start = std::chrono::steady_clock::now();
       }
