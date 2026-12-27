@@ -2615,6 +2615,145 @@ inline __global__ void cv_harmonic_bias_kernel(
   }
 }
 
+// ============================================================================
+// GPU-Native Dynamic DPRc Center-Group Halo Extraction & Compact CSR Builder
+// ============================================================================
+// Unwrap `n_center` center atoms continuously around `d_center_atoms[0]` via MIC.
+inline __global__ void dprc_unwrap_centers_kernel(
+    int32_t n_center,
+    GmdBox cell,
+    const int32_t* __restrict__ d_center_atoms,
+    const double* __restrict__ d_x,
+    double* __restrict__ d_center_x) {
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= n_center) return;
+  const int32_t a0 = d_center_atoms[0];
+  const double x0 = d_x[3 * a0 + 0];
+  const double y0 = d_x[3 * a0 + 1];
+  const double z0 = d_x[3 * a0 + 2];
+  if (c == 0) {
+    d_center_x[0] = x0;
+    d_center_x[1] = y0;
+    d_center_x[2] = z0;
+    return;
+  }
+  const int32_t ai = d_center_atoms[c];
+  double dx, dy, dz;
+  mic_delta(x0, y0, z0, d_x[3 * ai + 0], d_x[3 * ai + 1], d_x[3 * ai + 2], cell, dx, dy, dz);
+  d_center_x[3 * c + 0] = x0 + dx;
+  d_center_x[3 * c + 1] = y0 + dy;
+  d_center_x[3 * c + 2] = z0 + dz;
+}
+
+// Select every center atom plus every MM atom with `d_dprc_types[i] >= 0` within
+// `env_cut_sq` (minimum-image distance) of any center atom, writing unwrapped
+// non-periodic cluster coordinates around `d_center_x[0..2]`.
+inline __global__ void dprc_select_halo_kernel(
+    int32_t nlocal,
+    int32_t n_center,
+    double env_cut_sq,
+    GmdBox cell,
+    const double* __restrict__ d_x,
+    const double* __restrict__ d_center_x,
+    const uint8_t* __restrict__ d_is_center,
+    const int32_t* __restrict__ d_dprc_types,
+    int32_t* __restrict__ d_halo_count,
+    int32_t* __restrict__ d_halo_idx,
+    int32_t* __restrict__ d_halo_type,
+    double* __restrict__ d_halo_x) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nlocal) return;
+  const int32_t tp = d_dprc_types[i];
+  if (tp < 0) return;
+
+  const double x0 = d_center_x[0];
+  const double y0 = d_center_x[1];
+  const double z0 = d_center_x[2];
+  double dx0, dy0, dz0;
+  mic_delta(x0, y0, z0, d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2], cell, dx0, dy0, dz0);
+  const double px = x0 + dx0;
+  const double py = y0 + dy0;
+  const double pz = z0 + dz0;
+
+  bool keep = (d_is_center[i] != 0);
+  if (!keep) {
+    for (int32_t c = 0; c < n_center; ++c) {
+      const double rx = px - d_center_x[3 * c + 0];
+      const double ry = py - d_center_x[3 * c + 1];
+      const double rz = pz - d_center_x[3 * c + 2];
+      if (rx * rx + ry * ry + rz * rz < env_cut_sq) {
+        keep = true;
+        break;
+      }
+    }
+  }
+  if (!keep) return;
+
+  const int32_t slot = atomicAdd(d_halo_count, 1);
+  d_halo_idx[slot] = i;
+  d_halo_type[slot] = tp;
+  d_halo_x[3 * slot + 0] = px;
+  d_halo_x[3 * slot + 1] = py;
+  d_halo_x[3 * slot + 2] = pz;
+}
+
+// Build exact non-periodic CSR neighbor list over a compact unwrapped DPRc halo [0..nhalo).
+inline __global__ void dprc_halo_csr_count_kernel(
+    int32_t nhalo,
+    double rcut_sq,
+    const double* __restrict__ d_halo_x,
+    int32_t* __restrict__ d_counts) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nhalo) return;
+  const double xi = d_halo_x[3 * i + 0];
+  const double yi = d_halo_x[3 * i + 1];
+  const double zi = d_halo_x[3 * i + 2];
+  int32_t cnt = 0;
+  for (int32_t j = 0; j < nhalo; ++j) {
+    if (j == i) continue;
+    const double dx = d_halo_x[3 * j + 0] - xi;
+    const double dy = d_halo_x[3 * j + 1] - yi;
+    const double dz = d_halo_x[3 * j + 2] - zi;
+    if (dx * dx + dy * dy + dz * dz < rcut_sq) ++cnt;
+  }
+  d_counts[i] = cnt;
+}
+
+inline __global__ void dprc_halo_csr_fill_kernel(
+    int32_t nhalo,
+    double rcut_sq,
+    const double* __restrict__ d_halo_x,
+    const int32_t* __restrict__ d_row_ptr,
+    int32_t* __restrict__ d_col_idx) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nhalo) return;
+  const double xi = d_halo_x[3 * i + 0];
+  const double yi = d_halo_x[3 * i + 1];
+  const double zi = d_halo_x[3 * i + 2];
+  int32_t pos = d_row_ptr[i];
+  for (int32_t j = 0; j < nhalo; ++j) {
+    if (j == i) continue;
+    const double dx = d_halo_x[3 * j + 0] - xi;
+    const double dy = d_halo_x[3 * j + 1] - yi;
+    const double dz = d_halo_x[3 * j + 2] - zi;
+    if (dx * dx + dy * dy + dz * dz < rcut_sq) {
+      d_col_idx[pos++] = j;
+    }
+  }
+}
+
+inline __global__ void dprc_init_identity_tags_kernel(
+    int32_t n,
+    int32_t* __restrict__ d_tag,
+    int32_t* __restrict__ d_map) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i == 0) d_map[0] = -1;
+  if (i < n) {
+    d_tag[i] = i + 1;
+    d_map[i + 1] = i;
+  }
+}
+
 }  // namespace gmd
 
 #endif  // GENERATIVEMD_GMD_KERNELS_CUH

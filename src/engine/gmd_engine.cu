@@ -11,6 +11,7 @@
 #include "gmd_enhanced.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_pimd.hpp"
+#include "gmd_qmmm.hpp"
 #include "gmd_toml.hpp"
 #ifdef GMD_HAS_CUDA
 #include <generativeqc/c_api/mlip_cuda.h>
@@ -73,6 +74,26 @@ struct LoadedBundle {
   int32_t* d_active_atoms = nullptr;
   gmd_engine_handle_t sub_eng = nullptr;
 
+  // Optional dynamic DPRc center_group halo state (evaluates AOT MLIP on QM + env_cutoff halo)
+  bool dprc_mode = false;
+  double dprc_env_cutoff = 6.0;
+  int32_t dprc_n_center = 0;
+  int32_t* d_dprc_centers = nullptr;
+  double* d_dprc_center_x = nullptr;
+  uint8_t* d_dprc_is_center = nullptr;
+  int32_t* d_dprc_types = nullptr;
+  int32_t* d_dprc_count = nullptr;
+  int32_t* d_halo_idx = nullptr;
+  int32_t* d_halo_type = nullptr;
+  double* d_halo_x = nullptr;
+  double* d_halo_f = nullptr;
+  int32_t* d_halo_tag = nullptr;
+  int32_t* d_halo_map = nullptr;
+  int32_t* d_halo_cnt = nullptr;
+  int32_t* d_halo_row_ptr = nullptr;
+  int32_t* d_halo_col_idx = nullptr;
+  int32_t cap_halo_edges = 0;
+
   // Scratch force buffer used only for negative-scale subtractive potentials (e.g. ONIOM A - B)
   double* d_tmp_f = nullptr;
   int32_t cap_tmp_f = 0;
@@ -82,15 +103,30 @@ struct LoadedBundle {
   int32_t* d_model_type = nullptr;  // allocated only when n_models > 1
 
   void close() {
-    if (d_sys_to_model) cudaFree(d_sys_to_model);
-    if (d_model_type) cudaFree(d_model_type);
-    if (d_active_atoms) cudaFree(d_active_atoms);
-    if (d_tmp_f) cudaFree(d_tmp_f);
-    d_sys_to_model = nullptr;
-    d_model_type = nullptr;
-    d_active_atoms = nullptr;
-    d_tmp_f = nullptr;
+    auto fr = [](auto*& p) {
+      if (p) cudaFree(p);
+      p = nullptr;
+    };
+    fr(d_sys_to_model);
+    fr(d_model_type);
+    fr(d_active_atoms);
+    fr(d_tmp_f);
+    fr(d_dprc_centers);
+    fr(d_dprc_center_x);
+    fr(d_dprc_is_center);
+    fr(d_dprc_types);
+    fr(d_dprc_count);
+    fr(d_halo_idx);
+    fr(d_halo_type);
+    fr(d_halo_x);
+    fr(d_halo_f);
+    fr(d_halo_tag);
+    fr(d_halo_map);
+    fr(d_halo_cnt);
+    fr(d_halo_row_ptr);
+    fr(d_halo_col_idx);
     cap_tmp_f = 0;
+    cap_halo_edges = 0;
     if (sub_eng) {
       gmd_engine_destroy(sub_eng);
       sub_eng = nullptr;
@@ -276,6 +312,18 @@ struct gmd_engine_t {
   int32_t n_excl_pairs_pme = 0;
   int32_t* d_excl_pairs_pme = nullptr;
   gmd::GpuPmeState pme;
+  std::vector<double> h_q;  // Host copy of atomic charges for QM/MM embedding
+
+  // Optional native QM/MM electrostatic-embedding manager & reusable device staging
+  gmd::qmmm::QmmmManager qmmm;
+  double* d_qmmm_qm_x = nullptr;
+  double* d_qmmm_qm_q = nullptr;
+  double* d_qmmm_phi = nullptr;
+  double* d_qmmm_efield = nullptr;
+  int32_t* d_qmmm_f_idx = nullptr;
+  double* d_qmmm_f_xyz = nullptr;
+  int32_t cap_qmmm_f = 0;
+  std::vector<double> h_qmmm_x;
 
   int32_t n_lj_types = 0;
   int32_t* d_atom_lj_type = nullptr;
@@ -473,7 +521,7 @@ struct gmd_engine_t {
     if (!single_model_direct_types && !models.empty()) {
       const int blk_all = (nall + 255) / 256;
       for (auto& m : models) {
-        if (m.has_subset) continue;
+        if (m.has_subset || m.dprc_mode) continue;
         gmd::remap_model_types_kernel<<<blk_all, 256, 0, stream>>>(
             nall, d_sys_type, m.d_sys_to_model, m.d_model_type);
       }
@@ -680,6 +728,90 @@ struct gmd_engine_t {
       if (m.scale == 0.0) continue;
       double pe_m = 0.0;
       double vir_m[6] = {};
+      if (m.dprc_mode) {
+        // Dynamic DPRc center_group halo: extract QM center + MM atoms within env_cutoff
+        // unwrapped around center[0], build exact compact CSR, run AOT CUDA MLIP, scatter forces.
+        GMD_CUDA_TRY(cudaMemsetAsync(m.d_dprc_count, 0, sizeof(int32_t), stream));
+        gmd::dprc_unwrap_centers_kernel<<<(m.dprc_n_center + 63) / 64, 64, 0, stream>>>(
+            m.dprc_n_center, cell, m.d_dprc_centers, d_x, m.d_dprc_center_x);
+        gmd::dprc_select_halo_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
+            nlocal, m.dprc_n_center, m.dprc_env_cutoff * m.dprc_env_cutoff, cell,
+            d_x, m.d_dprc_center_x, m.d_dprc_is_center, m.d_dprc_types,
+            m.d_dprc_count, m.d_halo_idx, m.d_halo_type, m.d_halo_x);
+        GMD_CUDA_TRY(cudaMemcpyAsync(h_scalar_i32, m.d_dprc_count, sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream));
+        GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+        const int32_t nhalo = *h_scalar_i32;
+        if (nhalo <= 0) continue;
+
+        const double rc_m = m.info->rcut_angstrom + 1e-4;
+        const double rc_m2 = rc_m * rc_m;
+        const int blk_h = (nhalo + 127) / 128;
+        GMD_CUDA_TRY(cudaMemsetAsync(m.d_halo_cnt + nhalo, 0, sizeof(int32_t), stream));
+        gmd::dprc_halo_csr_count_kernel<<<blk_h, 128, 0, stream>>>(
+            nhalo, rc_m2, m.d_halo_x, m.d_halo_cnt);
+        ensure_cub_cap(nhalo + 1);
+        size_t tmp_bytes = cub_tmp_bytes;
+        GMD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
+            d_cub_tmp, tmp_bytes, m.d_halo_cnt, m.d_halo_row_ptr, nhalo + 1, stream));
+        GMD_CUDA_TRY(cudaMemcpyAsync(h_scalar_i32, m.d_halo_row_ptr + nhalo, sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream));
+        GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+        const int32_t halo_edges = *h_scalar_i32;
+        if (halo_edges > m.cap_halo_edges) {
+          if (m.d_halo_col_idx) cudaFree(m.d_halo_col_idx);
+          m.cap_halo_edges = std::max(halo_edges + halo_edges / 4 + 256, 256);
+          GMD_CUDA_TRY(cudaMalloc(&m.d_halo_col_idx,
+                                  static_cast<size_t>(m.cap_halo_edges) * sizeof(int32_t)));
+        }
+        if (halo_edges > 0) {
+          gmd::dprc_halo_csr_fill_kernel<<<blk_h, 128, 0, stream>>>(
+              nhalo, rc_m2, m.d_halo_x, m.d_halo_row_ptr, m.d_halo_col_idx);
+        }
+        GMD_CUDA_TRY(cudaMemsetAsync(m.d_halo_f, 0,
+                                     static_cast<size_t>(nhalo) * 3 * sizeof(double), stream));
+
+        gqc_mlip_cuda_nlist_view_t nv{};
+        nv.nlocal = nhalo;
+        nv.nall = nhalo;
+        nv.inum = nhalo;
+        nv.d_neighbors = m.d_halo_col_idx;
+        nv.d_row_ptr = m.d_halo_row_ptr;
+        nv.neigh_stride = halo_edges;
+        nv.neigh_layout = GQC_MLIP_NLIST_LAYOUT_CSR;
+        nv.d_x = m.d_halo_x;
+        nv.x_is_f32 = 0;
+        nv.d_type = m.d_halo_type;
+        nv.d_tag = m.d_halo_tag;
+        nv.d_map_array = m.d_halo_map;
+        nv.tag_size = static_cast<int32_t>(sizeof(int32_t));
+        nv.map_tag_max = nhalo;
+        nv.coord_to_angstrom = 1.0;
+        nv.energy_from_ev = 1.0;
+        nv.force_from_ev_ang = 1.0;
+        nv.virial_from_ev = 1.0;
+        nv.ago = 0;
+        nv.compute_energy = need_e ? 1 : 0;
+        nv.compute_virial = need_v ? 1 : 0;
+        nv.newton_pair = 0;
+
+        const int32_t rc = m.eval_dev(m.handle, &nv, m.d_halo_f, nullptr,
+                                      need_e ? &pe_m : nullptr,
+                                      need_v ? vir_m : nullptr,
+                                      stream);
+        if (rc != 0) {
+          const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
+          throw std::runtime_error(std::string("DPRc gqc_mlip_cuda_eval_device failed: ") +
+                                   (msg ? msg : "unknown"));
+        }
+        gmd::scatter_add_subset_forces_kernel<<<blk_h, 128, 0, stream>>>(
+            nhalo, m.scale, m.d_halo_idx, m.d_halo_f, d_f);
+        if (need_e) pe_sum += m.scale * pe_m;
+        if (need_v) {
+          for (int c = 0; c < 6; ++c) vir_sum[c] += m.scale * vir_m[c];
+        }
+        continue;
+      }
       if (m.has_subset && m.sub_eng) {
         auto* se = m.sub_eng;
         bool box_changed = false;
@@ -855,6 +987,9 @@ struct gmd_engine_t {
           }
         }
       }
+      if (qmmm.active) {
+        evaluate_qmmm_gpu(pe_sum);
+      }
       if (n_vsites > 0) {
         gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
             n_vsites, cell, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr);
@@ -868,14 +1003,86 @@ struct gmd_engine_t {
           for (int c = 0; c < 6; ++c) vir_sum[c] += h_topo_ev7[1 + c];
         }
       }
-    } else if (n_vsites > 0) {
-      gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, cell, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, nullptr);
+    } else {
+      if (qmmm.active) {
+        evaluate_qmmm_gpu(pe_sum);
+      }
+      if (n_vsites > 0) {
+        gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
+            n_vsites, cell, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, nullptr);
+      }
     }
 
     if (out_pe) *out_pe = pe_sum;
     if (out_vir6) {
       for (int c = 0; c < 6; ++c) out_vir6[c] = vir_sum[c];
+    }
+  }
+
+  void evaluate_qmmm_gpu(double& pe_sum) {
+    h_qmmm_x.resize(static_cast<size_t>(nlocal) * 3);
+    GMD_CUDA_TRY(cudaMemcpyAsync(h_qmmm_x.data(), d_x,
+                                 static_cast<size_t>(nlocal) * 3 * sizeof(double),
+                                 cudaMemcpyDeviceToHost, stream));
+    GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+
+    std::vector<double> qm_all_x;
+    qmmm.build_qm_and_link_coords(cell, h_qmmm_x, qm_all_x);
+
+    std::vector<double> h_phi;
+    std::vector<double> h_efield;
+    if (qmmm.periodic) {
+      if (!enable_nonbonded || coul_method != GMD_COUL_PME) {
+        throw std::runtime_error(
+            "Periodic QM/MM requires classical nonbonded topology with coul_method=PME");
+      }
+      const int32_t nqt = qmmm.n_qm_total;
+      h_phi.resize(static_cast<size_t>(nqt));
+      h_efield.resize(static_cast<size_t>(3 * nqt));
+      GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_qm_x, qm_all_x.data(),
+                                   static_cast<size_t>(3 * nqt) * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream));
+      pme.eval_phi_and_efield_at_sites(nqt, cell, d_qmmm_qm_x, d_qmmm_phi, d_qmmm_efield, stream);
+      GMD_CUDA_TRY(cudaMemcpyAsync(h_phi.data(), d_qmmm_phi,
+                                   static_cast<size_t>(nqt) * sizeof(double),
+                                   cudaMemcpyDeviceToHost, stream));
+      GMD_CUDA_TRY(cudaMemcpyAsync(h_efield.data(), d_qmmm_efield,
+                                   static_cast<size_t>(3 * nqt) * sizeof(double),
+                                   cudaMemcpyDeviceToHost, stream));
+      GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+    }
+
+    const auto qres = qmmm.evaluate(cell, nlocal, h_qmmm_x, h_q, qm_all_x, h_phi, h_efield,
+                                    pme.beta, pme.total_q);
+    pe_sum += qres.energy_ev;
+
+    const int32_t nf = static_cast<int32_t>(qres.force_atom_indices.size());
+    if (nf > 0) {
+      if (nf > cap_qmmm_f) {
+        if (d_qmmm_f_idx) cudaFree(d_qmmm_f_idx);
+        if (d_qmmm_f_xyz) cudaFree(d_qmmm_f_xyz);
+        cap_qmmm_f = std::max(nf + nf / 4 + 64, 64);
+        GMD_CUDA_TRY(cudaMalloc(&d_qmmm_f_idx, static_cast<size_t>(cap_qmmm_f) * sizeof(int32_t)));
+        GMD_CUDA_TRY(
+            cudaMalloc(&d_qmmm_f_xyz, static_cast<size_t>(cap_qmmm_f) * 3 * sizeof(double)));
+      }
+      GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_f_idx, qres.force_atom_indices.data(),
+                                   static_cast<size_t>(nf) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+      GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_f_xyz, qres.force_xyz_ev_ang.data(),
+                                   static_cast<size_t>(nf) * 3 * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream));
+      gmd::scatter_add_subset_forces_kernel<<<(nf + 127) / 128, 128, 0, stream>>>(
+          nf, 1.0, d_qmmm_f_idx, d_qmmm_f_xyz, d_f);
+    }
+
+    if (qmmm.periodic) {
+      const int32_t nqt = qmmm.n_qm_total;
+      GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_qm_q, qres.qm_scf_charges.data(),
+                                   static_cast<size_t>(nqt) * sizeof(double),
+                                   cudaMemcpyHostToDevice, stream));
+      pme.eval_qm_reaction_forces_on_mm(nqt, d_qmmm_qm_x, d_qmmm_qm_q, nlocal, cell, d_x, d_q, d_f,
+                                        stream);
     }
   }
 
@@ -1031,6 +1238,13 @@ struct gmd_engine_t {
     free_dev(d_ke6);
     free_dev(d_topo_ev7);
     free_dev(d_fire4);
+    free_dev(d_qmmm_qm_x);
+    free_dev(d_qmmm_qm_q);
+    free_dev(d_qmmm_phi);
+    free_dev(d_qmmm_efield);
+    free_dev(d_qmmm_f_idx);
+    free_dev(d_qmmm_f_xyz);
+    cap_qmmm_f = 0;
 
     if (h_need_rebuild) cudaFreeHost(h_need_rebuild);
     if (h_ke) cudaFreeHost(h_ke);
@@ -1193,7 +1407,8 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
 
       // Active-atom subset hybrid path (pair_style hybrid / species-region / ONIOM ML-MM):
       // Spin up a compact sub-engine on the exact active subset sharing `eng->stream`.
-      if (pot->models[m].n_active_atoms > 0 && pot->models[m].active_atoms != nullptr) {
+      if (pot->models[m].dprc_mode == 0 && pot->models[m].n_active_atoms > 0 &&
+          pot->models[m].active_atoms != nullptr) {
         const int32_t n_act = pot->models[m].n_active_atoms;
         std::vector<int32_t> act(pot->models[m].active_atoms,
                                  pot->models[m].active_atoms + n_act);
@@ -1296,6 +1511,81 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         lb.close();
         throw std::runtime_error(std::string("gqc_mlip_cuda_create failed for ") + so_path +
                                  ": " + diag);
+      }
+
+      if (pot->models[m].dprc_mode != 0) {
+        if (pot->models[m].n_active_atoms <= 0 || !pot->models[m].active_atoms) {
+          lb.close();
+          throw std::runtime_error("dprc_mode=1 requires n_active_atoms > 0 (center_group)");
+        }
+        lb.dprc_mode = true;
+        lb.dprc_n_center = pot->models[m].n_active_atoms;
+        lb.dprc_env_cutoff = (pot->models[m].dprc_env_cutoff > 0.0)
+                                 ? pot->models[m].dprc_env_cutoff
+                                 : lb.info->rcut_angstrom;
+        std::vector<int32_t> h_centers(pot->models[m].active_atoms,
+                                       pot->models[m].active_atoms + lb.dprc_n_center);
+        std::vector<uint8_t> h_is_c(eng->nlocal, 0u);
+        for (int32_t idx : h_centers) {
+          if (idx < 0 || idx >= eng->nlocal) {
+            lb.close();
+            throw std::runtime_error("DPRc center_group atom index out of range");
+          }
+          h_is_c[idx] = 1u;
+        }
+        std::vector<int32_t> h_dt(eng->nlocal, -1);
+        if (pot->models[m].dprc_atom_types != nullptr) {
+          for (int32_t i = 0; i < eng->nlocal; ++i) {
+            const int32_t t = pot->models[m].dprc_atom_types[i];
+            if (t >= lb.info->n_types) {
+              lb.close();
+              throw std::runtime_error("dprc_atom_types entry out of range for model");
+            }
+            h_dt[i] = t;
+          }
+        } else {
+          for (int32_t i = 0; i < eng->nlocal; ++i) {
+            const std::string& sym = eng->species_names[eng->h_atom_species[i]];
+            int found = -1;
+            for (int32_t a = 0; a < lb.info->n_types; ++a) {
+              if (sym == lb.info->type_names[a]) {
+                found = a;
+                break;
+              }
+            }
+            h_dt[i] = found;  // -1 skips virtual sites (e.g. TIP4P M-sites)
+          }
+        }
+        const int32_t nloc = eng->nlocal;
+        GMD_CUDA_TRY(
+            cudaMalloc(&lb.d_dprc_centers, static_cast<size_t>(lb.dprc_n_center) * sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_center_x,
+                                static_cast<size_t>(lb.dprc_n_center) * 3 * sizeof(double)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_is_center, static_cast<size_t>(nloc) * sizeof(uint8_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_types, static_cast<size_t>(nloc) * sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_count, sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_idx, static_cast<size_t>(nloc) * sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_type, static_cast<size_t>(nloc) * sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_x, static_cast<size_t>(nloc) * 3 * sizeof(double)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_f, static_cast<size_t>(nloc) * 3 * sizeof(double)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_tag, static_cast<size_t>(nloc) * sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_map, static_cast<size_t>(nloc + 1) * sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_cnt, static_cast<size_t>(nloc + 1) * sizeof(int32_t)));
+        GMD_CUDA_TRY(
+            cudaMalloc(&lb.d_halo_row_ptr, static_cast<size_t>(nloc + 1) * sizeof(int32_t)));
+        GMD_CUDA_TRY(cudaMemcpy(lb.d_dprc_centers, h_centers.data(),
+                                static_cast<size_t>(lb.dprc_n_center) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice));
+        GMD_CUDA_TRY(cudaMemcpy(lb.d_dprc_is_center, h_is_c.data(),
+                                static_cast<size_t>(nloc) * sizeof(uint8_t),
+                                cudaMemcpyHostToDevice));
+        GMD_CUDA_TRY(cudaMemcpy(lb.d_dprc_types, h_dt.data(),
+                                static_cast<size_t>(nloc) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice));
+        gmd::dprc_init_identity_tags_kernel<<<(nloc + 255) / 256, 256, 0, eng->stream>>>(
+            nloc, lb.d_halo_tag, lb.d_halo_map);
+        eng->models.push_back(lb);
+        continue;
       }
 
       // Map system species -> model type indices (fall back to ordinal if species names unspecified).
@@ -1465,7 +1755,9 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         GMD_CUDA_TRY(
             cudaMalloc(&eng->d_epsilon, static_cast<size_t>(eng->nlocal) * sizeof(double)));
         std::vector<double> zeros(eng->nlocal, 0.0);
-        GMD_CUDA_TRY(cudaMemcpy(eng->d_q, tp.charges ? tp.charges : zeros.data(),
+        eng->h_q.assign(tp.charges ? tp.charges : zeros.data(),
+                        (tp.charges ? tp.charges : zeros.data()) + eng->nlocal);
+        GMD_CUDA_TRY(cudaMemcpy(eng->d_q, eng->h_q.data(),
                                 static_cast<size_t>(eng->nlocal) * sizeof(double),
                                 cudaMemcpyHostToDevice));
         GMD_CUDA_TRY(cudaMemcpy(eng->d_sigma, tp.sigma ? tp.sigma : zeros.data(),
@@ -1675,14 +1967,28 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       }
     }
 
-    if (eng->models.empty() && !eng->has_topology) {
+    if (pot->qmmm != nullptr) {
+      eng->qmmm.init(*pot->qmmm, eng->nlocal, eng->h_q, /*engine_is_cuda=*/true, eng->device_id);
+      if (eng->qmmm.periodic && (!eng->enable_nonbonded || eng->coul_method != GMD_COUL_PME)) {
+        throw std::runtime_error(
+            "Periodic QM/MM requires classical nonbonded topology with coul_method=PME");
+      }
+      const int32_t nqt = eng->qmmm.n_qm_total;
+      GMD_CUDA_TRY(cudaMalloc(&eng->d_qmmm_qm_x, static_cast<size_t>(3 * nqt) * sizeof(double)));
+      GMD_CUDA_TRY(cudaMalloc(&eng->d_qmmm_qm_q, static_cast<size_t>(nqt) * sizeof(double)));
+      GMD_CUDA_TRY(cudaMalloc(&eng->d_qmmm_phi, static_cast<size_t>(nqt) * sizeof(double)));
+      GMD_CUDA_TRY(cudaMalloc(&eng->d_qmmm_efield, static_cast<size_t>(3 * nqt) * sizeof(double)));
+    }
+
+    if (eng->models.empty() && !eng->has_topology && !eng->qmmm.active) {
       throw std::runtime_error(
-          "Potential specification has neither compiled model .so nor molecular topology");
+          "Potential specification has neither compiled model .so, molecular topology, nor QM/MM");
     }
 
     eng->ghost_rcut = max_rcut;
     eng->engine_csr_rcut = max_csr_rcut;
-    eng->single_model_direct_types = (eng->models.size() == 1 && !eng->models[0].has_subset);
+    eng->single_model_direct_types =
+        (eng->models.size() == 1 && !eng->models[0].has_subset && !eng->models[0].dprc_mode);
 
     // 3. Allocate local GPU buffers & upload initial coordinates/velocities/masses.
     const int32_t n = eng->nlocal;
@@ -3757,9 +4063,13 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
 
     const bool is_cpu = (handle->cpu_eng != nullptr);
     const int32_t n = handle->nlocal;
-    const int32_t n_vs = is_cpu ? handle->cpu_eng->n_vsites : handle->n_vsites;
-    const int32_t n_real = std::max<int32_t>(1, n - n_vs);
-    const int64_t ndof = std::max<int64_t>(1, 3LL * n_real - 3LL);
+    const int64_t ndof =
+        is_cpu ? handle->cpu_eng->constrained_ndof()
+#ifdef GMD_HAS_CUDA
+               : handle->constrained_ndof();
+#else
+               : std::max<int64_t>(1, 3LL * std::max<int32_t>(1, n - handle->n_vsites) - 3LL);
+#endif
 
     gmd::EnhancedSamplingWorkspace ws;
     if (walker_comm && walker_comm->impl) ws.walker_comm = walker_comm->impl;
@@ -3874,12 +4184,14 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
 #endif
       };
 
-      // Initial neighbor build + step-0 force & bias evaluation
+      // Initial constraint projection + neighbor build + step-0 force & bias evaluation
       if (is_cpu) {
+        handle->cpu_eng->project_initial_positions();
         handle->cpu_eng->rebuild_neighbors();
       }
 #ifdef GMD_HAS_CUDA
       else {
+        handle->project_initial_positions();
         handle->rebuild_neighbors();
         GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
                                      static_cast<size_t>(handle->nall) * 3 * sizeof(double),
@@ -3980,9 +4292,22 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
         }
 #ifdef GMD_HAS_CUDA
         else {
+          const bool has_cons = handle->has_constraints();
+          if (has_cons) {
+            GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x_prev, handle->d_x,
+                                         static_cast<size_t>(n) * 3 * sizeof(double),
+                                         cudaMemcpyDeviceToDevice, handle->stream));
+          }
           gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
               n, dt_ps, half_dt_ftm2v, half_skin_sq, handle->d_inv_mass, handle->d_f,
-              handle->d_x_hold, handle->d_x, handle->d_v, handle->d_need_rebuild);
+              handle->d_x_hold, handle->d_x, handle->d_v,
+              has_cons ? nullptr : handle->d_need_rebuild);
+          if (has_cons) {
+            handle->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
+            gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
+                n, half_skin_sq, handle->d_inv_mass,
+                handle->d_x_hold, handle->d_x, handle->d_need_rebuild);
+          }
 
           bool do_rebuild = false;
           if (handle->skin <= 0.0) {
@@ -4011,11 +4336,13 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
 
           gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
               n, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+          if (has_cons) handle->apply_velocity_constraints();
 
           if (use_langevin) {
             gmd::langevin_kernel<<<blk_n, 256, 0, handle->stream>>>(
                 n, seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL),
                 lang_c1, lang_c2_base, handle->d_inv_mass, handle->d_v);
+            if (has_cons) handle->apply_velocity_constraints();
           } else if (use_csvr) {
             const double alpha =
                 bussi_csvr_alpha(handle->compute_ke_sync(), target_ke, ndof, dt_over_tau, rng);

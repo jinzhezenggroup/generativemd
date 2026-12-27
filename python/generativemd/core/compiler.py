@@ -42,8 +42,48 @@ def detect_cuda_arch() -> str:
 
 
 @dataclass(frozen=True)
+class QMMMConfig:
+    """Native QM/MM electrostatic-embedding configuration (APCE periodic PBC or open boundary).
+
+    External native QM engines (`libxtbloom.so` and `libgenerativeqc.so`) are loaded lazily via
+    `dlopen` inside `libgmd_core.so`, preserving zero hard link dependencies.
+    """
+
+    engine: str = "xtbloom"
+    qm_atoms: tuple[int, ...] = ()
+    qm_atomic_numbers: tuple[int, ...] = ()
+    method: str = "gfn2-xtb"
+    basis: str = ""
+    aux_basis: str = ""
+    df_mode: str = "none"
+    precision: str = "fp64"
+    initial_guess: str = "core"
+    backend: str = "auto"
+    device_id: int = 0
+    lib_path: str = ""
+    charge: int = 0
+    multiplicity: int = 1
+    etemp_k: float = 300.0
+    max_iterations: int = 0
+    energy_tol: float = 0.0
+    density_tol: float = 0.0
+    mm_hardness: float = 0.0
+    cutoff_ang: float = -1.0
+    periodic: bool = True
+    image_alpha: float = -1.0
+    image_kmax: tuple[int, int, int] = (8, 8, 8)
+    image_ksqmax: int = 64
+    link_qm_atoms: tuple[int, ...] = ()
+    link_mm_atoms: tuple[int, ...] = ()
+    link_atomic_number: int = 1
+    link_use_scale: bool = False
+    link_distance: float = 1.09
+    link_scale: float = 0.723
+
+
+@dataclass(frozen=True)
 class PotentialBundle:
-    """Compiled potential bundle(s) and topology flag ready for ``gmd.Simulation``.
+    """Compiled potential bundle(s), optional QM/MM embedding, and topology flag for ``gmd.Simulation``.
 
     Supports full hybrid-potential composition on GPU:
       - **Additive overlay (``hybrid/overlay``)**: ``pot_mlip + pot_d3 + pot_zbl + gmd.potential("topology")``
@@ -51,6 +91,8 @@ class PotentialBundle:
       - **Species-region & atom-subset ``pair_style hybrid`` / ONIOM ML-MM**:
         ``pot_si.on_species(["Si"]) + pot_wat.on_species(["O", "H"]) + pot_cross``
         or ``pot_mm + pot_mlip.on_atoms(qm_idx) - pot_mm_sub.on_atoms(qm_idx)``
+      - **Native periodic QM/MM + DPRc**:
+        ``gmd.qmmm(engine="xtbloom", qm_atoms=qm_idx, ...) + pot_dprc.dprc(qm_idx, env_cutoff_ang=6.0)``
     """
 
     so_paths: tuple[Path, ...] = ()
@@ -58,6 +100,10 @@ class PotentialBundle:
     scales: tuple[float, ...] = ()
     active_species: tuple[tuple[str, ...] | None, ...] = ()
     active_atoms: tuple[tuple[int, ...] | None, ...] = ()
+    dprc_modes: tuple[bool, ...] = ()
+    dprc_env_cutoffs: tuple[float, ...] = ()
+    dprc_atom_types: tuple[tuple[int, ...] | None, ...] = ()
+    qmmm: QMMMConfig | None = None
     include_topology: bool = True
     skin_ang: float = 1.0
 
@@ -82,6 +128,59 @@ class PotentialBundle:
             else (None,) * len(self.so_paths)
         )
 
+    def resolved_dprc_modes(self) -> tuple[bool, ...]:
+        return (
+            self.dprc_modes
+            if len(self.dprc_modes) == len(self.so_paths)
+            else (False,) * len(self.so_paths)
+        )
+
+    def resolved_dprc_env_cutoffs(self) -> tuple[float, ...]:
+        return (
+            self.dprc_env_cutoffs
+            if len(self.dprc_env_cutoffs) == len(self.so_paths)
+            else (0.0,) * len(self.so_paths)
+        )
+
+    def resolved_dprc_atom_types(self) -> tuple[tuple[int, ...] | None, ...]:
+        return (
+            self.dprc_atom_types
+            if len(self.dprc_atom_types) == len(self.so_paths)
+            else (None,) * len(self.so_paths)
+        )
+
+    def dprc(
+        self,
+        center_atoms: list[int] | tuple[int, ...],
+        *,
+        env_cutoff_ang: float = 6.0,
+        atom_types: list[int] | tuple[int, ...] | None = None,
+    ) -> PotentialBundle:
+        """Configure compiled sub-model(s) as dynamic DPRc halo potentials around ``center_atoms``.
+
+        At every MD step, extracts ``center_atoms`` plus all MM atoms (with ``atom_types[i] >= 0``)
+        within ``env_cutoff_ang`` minimum-image distance, evaluates the AOT CUDA MLIP on the compact
+        unwrapped cluster, and scatters forces back to the full periodic system.
+        """
+        c_tuple = tuple(int(i) for i in center_atoms)
+        if not c_tuple:
+            raise ValueError("dprc(...) requires at least one center atom index")
+        t_tuple = tuple(int(t) for t in atom_types) if atom_types is not None else None
+        n = len(self.so_paths)
+        return PotentialBundle(
+            so_paths=self.so_paths,
+            weights_paths=self.weights_paths,
+            scales=self.resolved_scales(),
+            active_species=(None,) * n,
+            active_atoms=(c_tuple,) * n,
+            dprc_modes=(True,) * n,
+            dprc_env_cutoffs=(float(env_cutoff_ang),) * n,
+            dprc_atom_types=(t_tuple,) * n,
+            qmmm=self.qmmm,
+            include_topology=self.include_topology,
+            skin_ang=self.skin_ang,
+        )
+
     def on_species(self, species: str | list[str] | tuple[str, ...]) -> PotentialBundle:
         """Restrict all compiled sub-models in this bundle to atoms matching ``species``."""
         sp_tuple = (species,) if isinstance(species, str) else tuple(str(s) for s in species)
@@ -93,6 +192,10 @@ class PotentialBundle:
             scales=self.resolved_scales(),
             active_species=(sp_tuple,) * len(self.so_paths),
             active_atoms=(None,) * len(self.so_paths),
+            dprc_modes=(False,) * len(self.so_paths),
+            dprc_env_cutoffs=(0.0,) * len(self.so_paths),
+            dprc_atom_types=(None,) * len(self.so_paths),
+            qmmm=self.qmmm,
             include_topology=self.include_topology,
             skin_ang=self.skin_ang,
         )
@@ -108,6 +211,10 @@ class PotentialBundle:
             scales=self.resolved_scales(),
             active_species=(None,) * len(self.so_paths),
             active_atoms=(idx_tuple,) * len(self.so_paths),
+            dprc_modes=(False,) * len(self.so_paths),
+            dprc_env_cutoffs=(0.0,) * len(self.so_paths),
+            dprc_atom_types=(None,) * len(self.so_paths),
+            qmmm=self.qmmm,
             include_topology=self.include_topology,
             skin_ang=self.skin_ang,
         )
@@ -122,6 +229,10 @@ class PotentialBundle:
             scales=tuple(s * f for s in self.resolved_scales()),
             active_species=self.resolved_active_species(),
             active_atoms=self.resolved_active_atoms(),
+            dprc_modes=self.resolved_dprc_modes(),
+            dprc_env_cutoffs=self.resolved_dprc_env_cutoffs(),
+            dprc_atom_types=self.resolved_dprc_atom_types(),
+            qmmm=self.qmmm,
             include_topology=self.include_topology,
             skin_ang=self.skin_ang,
         )
@@ -135,12 +246,18 @@ class PotentialBundle:
     def __add__(self, other: PotentialBundle) -> PotentialBundle:
         if not isinstance(other, PotentialBundle):
             return NotImplemented
+        if self.qmmm is not None and other.qmmm is not None:
+            raise ValueError("Cannot combine two PotentialBundles that both specify a QM/MM engine")
         return PotentialBundle(
             so_paths=self.so_paths + other.so_paths,
             weights_paths=self.weights_paths + other.weights_paths,
             scales=self.resolved_scales() + other.resolved_scales(),
             active_species=self.resolved_active_species() + other.resolved_active_species(),
             active_atoms=self.resolved_active_atoms() + other.resolved_active_atoms(),
+            dprc_modes=self.resolved_dprc_modes() + other.resolved_dprc_modes(),
+            dprc_env_cutoffs=self.resolved_dprc_env_cutoffs() + other.resolved_dprc_env_cutoffs(),
+            dprc_atom_types=self.resolved_dprc_atom_types() + other.resolved_dprc_atom_types(),
+            qmmm=self.qmmm if self.qmmm is not None else other.qmmm,
             include_topology=self.include_topology or other.include_topology,
             skin_ang=max(self.skin_ang, other.skin_ang),
         )
@@ -149,6 +266,77 @@ class PotentialBundle:
         if not isinstance(other, PotentialBundle):
             return NotImplemented
         return self + (-other)
+
+
+def qmmm(
+    *,
+    engine: str = "xtbloom",
+    qm_atoms: list[int] | tuple[int, ...],
+    qm_atomic_numbers: list[int] | tuple[int, ...],
+    method: str = "gfn2-xtb",
+    basis: str = "",
+    aux_basis: str = "",
+    df_mode: str = "none",
+    precision: str = "fp64",
+    initial_guess: str = "core",
+    backend: str = "auto",
+    device_id: int = 0,
+    lib_path: str | Path = "",
+    charge: int = 0,
+    multiplicity: int = 1,
+    etemp_k: float = 300.0,
+    max_iterations: int = 0,
+    energy_tol: float = 0.0,
+    density_tol: float = 0.0,
+    mm_hardness: float = 0.0,
+    cutoff_ang: float = -1.0,
+    periodic: bool = True,
+    image_alpha: float = -1.0,
+    image_kmax: tuple[int, int, int] = (8, 8, 8),
+    image_ksqmax: int = 64,
+    link_qm_atoms: list[int] | tuple[int, ...] = (),
+    link_mm_atoms: list[int] | tuple[int, ...] = (),
+    link_atomic_number: int = 1,
+    link_use_scale: bool = False,
+    link_distance: float = 1.09,
+    link_scale: float = 0.723,
+    include_topology: bool = True,
+    skin: float = 1.0,
+) -> PotentialBundle:
+    """Create a composable ``PotentialBundle`` with native QM/MM electrostatic embedding."""
+    cfg = QMMMConfig(
+        engine=str(engine),
+        qm_atoms=tuple(int(i) for i in qm_atoms),
+        qm_atomic_numbers=tuple(int(z) for z in qm_atomic_numbers),
+        method=str(method),
+        basis=str(basis),
+        aux_basis=str(aux_basis),
+        df_mode=str(df_mode),
+        precision=str(precision),
+        initial_guess=str(initial_guess),
+        backend=str(backend),
+        device_id=int(device_id),
+        lib_path=str(lib_path) if lib_path else "",
+        charge=int(charge),
+        multiplicity=int(multiplicity),
+        etemp_k=float(etemp_k),
+        max_iterations=int(max_iterations),
+        energy_tol=float(energy_tol),
+        density_tol=float(density_tol),
+        mm_hardness=float(mm_hardness),
+        cutoff_ang=float(cutoff_ang),
+        periodic=bool(periodic),
+        image_alpha=float(image_alpha),
+        image_kmax=(int(image_kmax[0]), int(image_kmax[1]), int(image_kmax[2])),
+        image_ksqmax=int(image_ksqmax),
+        link_qm_atoms=tuple(int(i) for i in link_qm_atoms),
+        link_mm_atoms=tuple(int(i) for i in link_mm_atoms),
+        link_atomic_number=int(link_atomic_number),
+        link_use_scale=bool(link_use_scale),
+        link_distance=float(link_distance),
+        link_scale=float(link_scale),
+    )
+    return PotentialBundle(qmmm=cfg, include_topology=bool(include_topology), skin_ang=float(skin))
 
 
 def hybrid(
@@ -168,6 +356,10 @@ def hybrid(
             scales=acc.resolved_scales(),
             active_species=acc.resolved_active_species(),
             active_atoms=acc.resolved_active_atoms(),
+            dprc_modes=acc.resolved_dprc_modes(),
+            dprc_env_cutoffs=acc.resolved_dprc_env_cutoffs(),
+            dprc_atom_types=acc.resolved_dprc_atom_types(),
+            qmmm=acc.qmmm,
             include_topology=bool(include_topology),
             skin_ang=acc.skin_ang,
         )

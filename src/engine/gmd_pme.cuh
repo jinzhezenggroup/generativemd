@@ -317,6 +317,79 @@ inline __global__ void pme_gather_forces_bspline4_kernel(
   d_f[3 * i + 2] -= qi * (cell.hinv_xz * dphi_ds0 + cell.hinv_yz * dphi_ds1 + cell.inv_lz * dphi_ds2);
 }
 
+// Interpolate reciprocal electrostatic potential Phi(r_I) [eV/e] and electric field
+// E(r_I) = -grad_r Phi(r_I) [eV/(e*A)] at arbitrary site positions using the exact
+// 4th-order B-spline weights and derivatives of the already-solved PME mesh `d_phi_grid`.
+inline __global__ void pme_eval_phi_and_efield_at_sites_kernel(
+    int32_t n_sites,
+    int32_t k0, int32_t k1, int32_t k2,
+    GmdBox cell,
+    const double* __restrict__ d_site_x,
+    const double* __restrict__ d_phi_grid,
+    double* __restrict__ d_site_phi,
+    double* __restrict__ d_site_efield) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n_sites) return;
+
+  double fx, fy, fz;
+  cell.cart_to_frac(d_site_x[3 * i + 0] - cell.lo[0],
+                    d_site_x[3 * i + 1] - cell.lo[1],
+                    d_site_x[3 * i + 2] - cell.lo[2],
+                    fx, fy, fz);
+  fx -= floor(fx);
+  fy -= floor(fy);
+  fz -= floor(fz);
+  if (fx >= 1.0) fx -= 1.0;
+  if (fy >= 1.0) fy -= 1.0;
+  if (fz >= 1.0) fz -= 1.0;
+
+  const double ux = fx * static_cast<double>(k0);
+  const double uy = fy * static_cast<double>(k1);
+  const double uz = fz * static_cast<double>(k2);
+
+  const int32_t g0x = min(k0 - 1, max(0, static_cast<int32_t>(floor(ux))));
+  const int32_t g0y = min(k1 - 1, max(0, static_cast<int32_t>(floor(uy))));
+  const int32_t g0z = min(k2 - 1, max(0, static_cast<int32_t>(floor(uz))));
+
+  double mx[4], my[4], mz[4], dmx[4], dmy[4], dmz[4];
+  bspline4_weights_and_derivs(ux - static_cast<double>(g0x), mx, dmx);
+  bspline4_weights_and_derivs(uy - static_cast<double>(g0y), my, dmy);
+  bspline4_weights_and_derivs(uz - static_cast<double>(g0z), mz, dmz);
+
+  double phi_val = 0.0;
+  double dphi_dux = 0.0, dphi_duy = 0.0, dphi_duz = 0.0;
+  for (int a = 0; a < 4; ++a) {
+    int32_t nx = g0x - a;
+    if (nx < 0) nx += k0;
+    for (int b = 0; b < 4; ++b) {
+      int32_t ny = g0y - b;
+      if (ny < 0) ny += k1;
+      const int32_t row_base = (nx * k1 + ny) * k2;
+      const double mx_my = mx[a] * my[b];
+      const double dmx_my = dmx[a] * my[b];
+      const double mx_dmy = mx[a] * dmy[b];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        int32_t nz = g0z - c;
+        if (nz < 0) nz += k2;
+        const double phi = d_phi_grid[row_base + nz];
+        phi_val += phi * mx_my * mz[c];
+        dphi_dux += phi * dmx_my * mz[c];
+        dphi_duy += phi * mx_dmy * mz[c];
+        dphi_duz += phi * mx_my * dmz[c];
+      }
+    }
+  }
+
+  const double dphi_ds0 = static_cast<double>(k0) * dphi_dux;
+  const double dphi_ds1 = static_cast<double>(k1) * dphi_duy;
+  const double dphi_ds2 = static_cast<double>(k2) * dphi_duz;
+  d_site_phi[i] = phi_val;
+  d_site_efield[3 * i + 0] = -(cell.inv_lx * dphi_ds0);
+  d_site_efield[3 * i + 1] = -(cell.hinv_xy * dphi_ds0 + cell.inv_ly * dphi_ds1);
+  d_site_efield[3 * i + 2] = -(cell.hinv_xz * dphi_ds0 + cell.hinv_yz * dphi_ds1 + cell.inv_lz * dphi_ds2);
+}
+
 // Subtract reciprocal Gaussian interaction -k_e * q_i * q_j * erf(beta * r) / r for excluded pairs.
 inline __global__ void pme_excluded_erf_correction_kernel(
     int32_t n_excl,
@@ -537,6 +610,55 @@ struct GpuPmeState {
                        cudaStream_t stream) {
     eval_reciprocal(nlocal, GmdBox::ortho(lo, box, pbc), d_x, d_q, n_excl_pairs, d_excl_pairs,
                     d_f, d_pe_ptr, d_vir_ptr, host_const_pe, host_const_vir6, stream);
+  }
+
+  // Interpolate Phi_MM^rec(r_I) [eV/e] and E_MM^rec(r_I) = -grad Phi_MM^rec(r_I) [eV/(e*A)]
+  // directly from `d_phi_grid` computed by the immediately preceding `eval_reciprocal(...)`.
+  void eval_phi_and_efield_at_sites(int32_t n_sites,
+                                    const GmdBox& cell,
+                                    const double* d_site_x,
+                                    double* d_site_phi,
+                                    double* d_site_efield,
+                                    cudaStream_t stream) const {
+    if (n_sites <= 0) return;
+    pme_eval_phi_and_efield_at_sites_kernel<<<(n_sites + 127) / 128, 128, 0, stream>>>(
+        n_sites, k0, k1, k2, cell, d_site_x, d_phi_grid, d_site_phi, d_site_efield);
+  }
+
+  // Spread QM SCF charges `d_qm_q` onto the PME mesh, solve Phi_QM^rec via one FFT pair,
+  // and gather reciprocal reaction forces F_j = -q_j * grad Phi_QM^rec(r_j) onto all MM
+  // atoms (including explicit TIP4P virtual M-sites; atoms with d_mm_q[j]==0 are skipped).
+  void eval_qm_reaction_forces_on_mm(int32_t n_qm_sites,
+                                     const double* d_qm_x,
+                                     const double* d_qm_q,
+                                     int32_t nlocal,
+                                     const GmdBox& cell,
+                                     const double* d_mm_x,
+                                     const double* d_mm_q,
+                                     double* d_f,
+                                     cudaStream_t stream) {
+    if (n_qm_sites <= 0 || nlocal <= 0) return;
+    const size_t n_real = static_cast<size_t>(k0) * k1 * k2;
+    const int32_t n_cplx = k0 * k1 * (k2 / 2 + 1);
+
+    cudaMemsetAsync(d_q_grid, 0, n_real * sizeof(double), stream);
+    pme_spread_bspline4_kernel<<<(n_qm_sites + 127) / 128, 128, 0, stream>>>(
+        n_qm_sites, k0, k1, k2, cell, d_qm_x, d_qm_q, d_q_grid);
+
+    const auto& cufft = load_cufft_api();
+    if (cufft.exec_d2z(plan_fwd, d_q_grid, d_q_hat) != CUFFT_SUCCESS) {
+      throw std::runtime_error("cufftExecD2Z failed in QM/MM reaction-field PME");
+    }
+
+    pme_reciprocal_convolution_kernel<<<(n_cplx + 127) / 128, 128, 0, stream>>>(
+        k0, k1, k2, cell, beta, d_bm0, d_bm1, d_bm2, d_q_hat, nullptr, nullptr);
+
+    if (cufft.exec_z2d(plan_inv, d_q_hat, d_phi_grid) != CUFFT_SUCCESS) {
+      throw std::runtime_error("cufftExecZ2D failed in QM/MM reaction-field PME");
+    }
+
+    pme_gather_forces_bspline4_kernel<<<(nlocal + 127) / 128, 128, 0, stream>>>(
+        nlocal, k0, k1, k2, cell, d_mm_x, d_mm_q, d_phi_grid, d_f);
   }
 
   void destroy() {

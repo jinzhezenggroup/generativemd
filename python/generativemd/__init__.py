@@ -22,11 +22,13 @@ from . import core, forcefields, potentials, sampling, workflows
 from .core import compiler, distributed, parallel, simulation, system, toml_io
 from .core.compiler import (
     PotentialBundle,
+    QMMMConfig,
     custom_potential,
     detect_cuda_arch,
     hybrid,
     jax_potential,
     potential,
+    qmmm,
     setup_gqc_compiler,
     torch_potential,
 )
@@ -230,6 +232,7 @@ __all__ = [
     "PotentialBundle",
     "PtwteWtmResult",
     "QEqResult",
+    "QMMMConfig",
     "RemdResult",
     "ReplicaPool",
     "Simulation",
@@ -291,6 +294,7 @@ __all__ = [
     "plumed",
     "potential",
     "potentials",
+    "qmmm",
     "read",
     "read_amber",
     "read_dcd",
