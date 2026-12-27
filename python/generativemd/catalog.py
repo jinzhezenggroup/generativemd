@@ -1034,11 +1034,11 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
 
 def sync_readme_catalog(readme_path: str | Path | None = None, *, check_only: bool = False) -> bool:
     """Update (or verify when `check_only=True`) the auto-generated catalog block in `README.md`."""
-    path = (
-        Path(readme_path)
-        if readme_path is not None
-        else Path(__file__).resolve().parents[2] / "README.md"
-    )
+    if readme_path is not None:
+        path = Path(readme_path)
+    else:
+        repo_readme = Path(__file__).resolve().parents[2] / "README.md"
+        path = repo_readme if repo_readme.is_file() else Path.cwd() / "README.md"
     text = path.read_text(encoding="utf-8")
     if README_START_MARKER not in text or README_END_MARKER not in text:
         raise ValueError(

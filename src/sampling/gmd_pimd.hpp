@@ -33,9 +33,9 @@
 #include <vector>
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_cell.hpp"
 #include "gmd_comm.hpp"
 #include "gmd_formats.hpp"
-#include "gmd_kernels.cuh"
 
 namespace gmd {
 

@@ -11,9 +11,11 @@
 
 #include <cufft.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,6 +23,80 @@
 #include "gmd_kernels.cuh"
 
 namespace gmd {
+
+// Lazily resolved cuFFT C API symbols via dlopen so libgmd_core.so has ZERO hard DT_NEEDED
+// dependency on libcufft.so and loads cleanly on CPU-only hosts (or GPU hosts without cuFFT
+// until GPU Smooth PME is explicitly requested).
+struct CufftApi {
+  using Plan3dFn = cufftResult (*)(cufftHandle*, int, int, int, cufftType);
+  using SetStreamFn = cufftResult (*)(cufftHandle, cudaStream_t);
+  using ExecD2ZFn = cufftResult (*)(cufftHandle, cufftDoubleReal*, cufftDoubleComplex*);
+  using ExecZ2DFn = cufftResult (*)(cufftHandle, cufftDoubleComplex*, cufftDoubleReal*);
+  using DestroyFn = cufftResult (*)(cufftHandle);
+
+  void* handle = nullptr;
+  Plan3dFn plan3d = nullptr;
+  SetStreamFn set_stream = nullptr;
+  ExecD2ZFn exec_d2z = nullptr;
+  ExecZ2DFn exec_z2d = nullptr;
+  DestroyFn destroy = nullptr;
+};
+
+inline const CufftApi& load_cufft_api() {
+  static const CufftApi api = []() -> CufftApi {
+    CufftApi a{};
+    auto bind_from = [&](void* h) -> bool {
+      a.plan3d = reinterpret_cast<CufftApi::Plan3dFn>(dlsym(h, "cufftPlan3d"));
+      a.set_stream = reinterpret_cast<CufftApi::SetStreamFn>(dlsym(h, "cufftSetStream"));
+      a.exec_d2z = reinterpret_cast<CufftApi::ExecD2ZFn>(dlsym(h, "cufftExecD2Z"));
+      a.exec_z2d = reinterpret_cast<CufftApi::ExecZ2DFn>(dlsym(h, "cufftExecZ2D"));
+      a.destroy = reinterpret_cast<CufftApi::DestroyFn>(dlsym(h, "cufftDestroy"));
+      return a.plan3d && a.set_stream && a.exec_d2z && a.exec_z2d && a.destroy;
+    };
+
+    // 1. Reuse already-loaded libcufft (e.g. preloaded by Python from `nvidia-cufft-cu12`).
+    if (bind_from(RTLD_DEFAULT)) return a;
+
+    std::vector<std::string> candidates;
+    if (const char* env = std::getenv("GMD_CUFFT_LIB"); env && env[0]) {
+      candidates.emplace_back(env);
+    }
+    candidates.emplace_back("libcufft.so.11");
+    candidates.emplace_back("libcufft.so.12");
+    candidates.emplace_back("libcufft.so");
+    for (const char* env_cuda : {"CUDA_HOME", "CUDA_PATH"}) {
+      if (const char* root = std::getenv(env_cuda); root && root[0]) {
+        candidates.emplace_back(std::string(root) + "/lib64/libcufft.so.11");
+        candidates.emplace_back(std::string(root) + "/lib64/libcufft.so.12");
+        candidates.emplace_back(std::string(root) + "/lib64/libcufft.so");
+      }
+    }
+    candidates.emplace_back("/usr/local/cuda/lib64/libcufft.so.11");
+    candidates.emplace_back("/usr/local/cuda/lib64/libcufft.so.12");
+    candidates.emplace_back("/usr/local/cuda/lib64/libcufft.so");
+
+    for (const auto& name : candidates) {
+      void* h = dlopen(name.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+      if (h) {
+        if (bind_from(h)) {
+          a.handle = h;
+          return a;
+        }
+        dlclose(h);
+      }
+    }
+    return CufftApi{};
+  }();
+
+  if (!api.plan3d) {
+    throw std::runtime_error(
+        "GPU Smooth PME requires libcufft, which could not be loaded via dlopen. "
+        "Install it with `pip install \"generativemd[cuda]\"` (provides nvidia-cufft-cu12), "
+        "set GMD_CUFFT_LIB=/path/to/libcufft.so.11, or add the CUDA Toolkit lib64 directory "
+        "to LD_LIBRARY_PATH.");
+  }
+  return api;
+}
 
 // Order-4 Cardinal B-spline weights M_4(w + k) and derivatives d/dw M_4(w + k) for w in [0, 1), k=0..3.
 __host__ __device__ __forceinline__ void bspline4_weights_and_derivs(
@@ -382,12 +458,13 @@ struct GpuPmeState {
     cudaMemcpy(d_bm1, b1.data(), k1 * sizeof(double), cudaMemcpyHostToDevice);
     cudaMemcpy(d_bm2, b2.data(), k2 * sizeof(double), cudaMemcpyHostToDevice);
 
-    if (cufftPlan3d(&plan_fwd, k0, k1, k2, CUFFT_D2Z) != CUFFT_SUCCESS ||
-        cufftPlan3d(&plan_inv, k0, k1, k2, CUFFT_Z2D) != CUFFT_SUCCESS) {
+    const auto& cufft = load_cufft_api();
+    if (cufft.plan3d(&plan_fwd, k0, k1, k2, CUFFT_D2Z) != CUFFT_SUCCESS ||
+        cufft.plan3d(&plan_inv, k0, k1, k2, CUFFT_Z2D) != CUFFT_SUCCESS) {
       throw std::runtime_error("cufftPlan3d failed in GpuPmeState::init");
     }
-    cufftSetStream(plan_fwd, stream);
-    cufftSetStream(plan_inv, stream);
+    cufft.set_stream(plan_fwd, stream);
+    cufft.set_stream(plan_inv, stream);
     plans_ready = true;
   }
 
@@ -410,14 +487,15 @@ struct GpuPmeState {
     pme_spread_bspline4_kernel<<<(nlocal + 127) / 128, 128, 0, stream>>>(
         nlocal, k0, k1, k2, cell, d_x, d_q, d_q_grid);
 
-    if (cufftExecD2Z(plan_fwd, d_q_grid, d_q_hat) != CUFFT_SUCCESS) {
+    const auto& cufft = load_cufft_api();
+    if (cufft.exec_d2z(plan_fwd, d_q_grid, d_q_hat) != CUFFT_SUCCESS) {
       throw std::runtime_error("cufftExecD2Z failed in PME");
     }
 
     pme_reciprocal_convolution_kernel<<<(n_cplx + 127) / 128, 128, 0, stream>>>(
         k0, k1, k2, cell, beta, d_bm0, d_bm1, d_bm2, d_q_hat, d_pe_ptr, d_vir_ptr);
 
-    if (cufftExecZ2D(plan_inv, d_q_hat, d_phi_grid) != CUFFT_SUCCESS) {
+    if (cufft.exec_z2d(plan_inv, d_q_hat, d_phi_grid) != CUFFT_SUCCESS) {
       throw std::runtime_error("cufftExecZ2D failed in PME");
     }
 
@@ -463,8 +541,9 @@ struct GpuPmeState {
 
   void destroy() {
     if (plans_ready) {
-      cufftDestroy(plan_fwd);
-      cufftDestroy(plan_inv);
+      const auto& cufft = load_cufft_api();
+      cufft.destroy(plan_fwd);
+      cufft.destroy(plan_inv);
       plans_ready = false;
     }
     auto fr = [](auto*& p) {

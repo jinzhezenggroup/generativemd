@@ -14,6 +14,8 @@
 
 #include "generativemd/gmd_c_api.h"
 
+#ifdef GMD_HAS_CUDA
+
 #include <generativeqc/c_api/mlip_cuda.h>
 #include "gmd_formats.hpp"
 #include "gmd_kernels.cuh"
@@ -1633,3 +1635,102 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
 }
 
 }  // extern "C"
+
+#else  // !GMD_HAS_CUDA
+
+#include <string>
+
+namespace {
+
+thread_local std::string g_dd_last_global_error;
+constexpr const char* kDdNoCudaMsg =
+    "CUDA backend was not enabled in this CPU-only build of libgmd_core";
+
+}  // namespace
+
+struct gmd_dd_engine_t {
+  std::string last_error;
+};
+
+extern "C" {
+
+const char* gmd_dd_engine_last_error(gmd_dd_engine_handle_t handle) {
+  return handle ? handle->last_error.c_str() : g_dd_last_global_error.c_str();
+}
+
+void gmd_dd_engine_destroy(gmd_dd_engine_handle_t handle) { delete handle; }
+
+int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
+                             const gmd_potential_desc_t* pot,
+                             int32_t n_domains,
+                             const int32_t* device_ids,
+                             gmd_dd_engine_handle_t* out_handle) {
+  (void)sys;
+  (void)pot;
+  (void)n_domains;
+  (void)device_ids;
+  if (out_handle) *out_handle = nullptr;
+  g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+int32_t gmd_dd_engine_eval(gmd_dd_engine_handle_t handle,
+                           double* out_pe_ev,
+                           double* out_forces_ev_ang,
+                           double* out_virial6_ev) {
+  (void)out_pe_ev;
+  (void)out_forces_ev_ang;
+  (void)out_virial6_ev;
+  if (handle) handle->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+int32_t gmd_dd_engine_get_positions(gmd_dd_engine_handle_t handle, double* out_xyz) {
+  (void)out_xyz;
+  if (handle) handle->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+int32_t gmd_dd_engine_set_positions(gmd_dd_engine_handle_t handle, const double* xyz) {
+  (void)xyz;
+  if (handle) handle->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+int32_t gmd_dd_engine_get_velocities(gmd_dd_engine_handle_t handle, double* out_vel) {
+  (void)out_vel;
+  if (handle) handle->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+int32_t gmd_dd_engine_set_velocities(gmd_dd_engine_handle_t handle, const double* vel) {
+  (void)vel;
+  if (handle) handle->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+int32_t gmd_dd_engine_get_forces(gmd_dd_engine_handle_t handle, double* out_forces) {
+  (void)out_forces;
+  if (handle) handle->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
+                                const gmd_stage_desc_t* stage,
+                                gmd_stage_result_t* out_result) {
+  (void)stage;
+  (void)out_result;
+  if (handle) handle->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
+}  // extern "C"
+
+#endif  // GMD_HAS_CUDA

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
+import sysconfig
 from ctypes import (
     POINTER,
     c_char_p,
@@ -297,6 +299,91 @@ class _CCvStageResult(ctypes.Structure):
 
 
 _CORE_LIB: ctypes.CDLL | None = None
+_CORE_LIB_NAMES = ("libgmd_core.so", "libgmd_core.dylib", "gmd_core.dll")
+
+
+def _find_core_lib() -> Path | None:
+    """Locate the compiled ``libgmd_core`` shared library across env, wheel, and CMake paths."""
+    env_path = os.environ.get("GMD_CORE_LIB")
+    if env_path:
+        p = Path(env_path)
+        if p.is_file():
+            return p
+
+    pkg_core_dir = Path(__file__).resolve().parent
+    repo_root = Path(__file__).resolve().parents[3]
+    search_dirs: list[Path] = [pkg_core_dir]
+
+    platlib = sysconfig.get_path("platlib")
+    if platlib:
+        search_dirs.append(Path(platlib) / "generativemd" / "core")
+    search_dirs.append(repo_root / "build")
+
+    for directory in search_dirs:
+        for name in _CORE_LIB_NAMES:
+            cand = directory / name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _find_gmd_cli() -> Path | None:
+    """Locate the standalone ``gmd`` CLI executable next to ``libgmd_core`` or on ``PATH``."""
+    core_lib = _find_core_lib()
+    if core_lib is not None:
+        sibling = core_lib.parent / "gmd"
+        if sibling.is_file():
+            return sibling
+    on_path = shutil.which("gmd")
+    if on_path:
+        return Path(on_path)
+    repo_root = Path(__file__).resolve().parents[3]
+    build_bin = repo_root / "build" / "gmd"
+    if build_bin.is_file():
+        return build_bin
+    return None
+
+
+def _core_has_cuda() -> bool:
+    """Return ``True`` if the loaded ``libgmd_core`` library was compiled with CUDA support."""
+    if _find_core_lib() is None:
+        return False
+    lib = _load_core_lib()
+    if hasattr(lib, "gmd_has_cuda"):
+        return bool(lib.gmd_has_cuda())
+    return True
+
+
+def _preload_nvidia_cufft() -> None:
+    """Preload ``libcufft`` into global symbol scope when available via ``nvidia-cufft-cu12`` or env.
+
+    ``libgmd_core.so`` intentionally has zero hard ``DT_NEEDED`` dependency on ``libcufft.so`` so
+    a single universal wheel loads cleanly on CPU-only Linux machines. Preloading the pip-installed
+    ``nvidia.cufft`` shared library with ``RTLD_GLOBAL`` lets ``gmd_pme.cuh`` resolve cuFFT symbols
+    automatically on GPU hosts without requiring ``LD_LIBRARY_PATH`` configuration.
+    """
+    candidates: list[Path] = []
+    env_cufft = os.environ.get("GMD_CUFFT_LIB")
+    if env_cufft:
+        candidates.append(Path(env_cufft))
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("nvidia.cufft")
+    except (ImportError, ValueError):
+        spec = None
+    if spec and spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            lib_dir = Path(loc) / "lib"
+            if lib_dir.is_dir():
+                candidates.extend(sorted(lib_dir.glob("libcufft.so*")))
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                ctypes.CDLL(str(cand), mode=ctypes.RTLD_GLOBAL)
+                return
+            except OSError:
+                continue
 
 
 def _load_core_lib() -> ctypes.CDLL:
@@ -305,25 +392,22 @@ def _load_core_lib() -> ctypes.CDLL:
         return _CORE_LIB
 
     repo_root = Path(__file__).resolve().parents[3]
-    candidates = []
-    if os.environ.get("GMD_CORE_LIB"):
-        candidates.append(Path(os.environ["GMD_CORE_LIB"]))
-    candidates.extend(
-        [
-            Path(__file__).resolve().parent / "libgmd_core.so",
-            repo_root / "build" / "libgmd_core.so",
-        ]
-    )
-    lib_path = next((p for p in candidates if p.is_file()), None)
+    lib_path = _find_core_lib()
     if lib_path is None:
         raise RuntimeError(
-            "libgmd_core.so not found. Build the CUDA core with:\n"
-            f"  cmake -S {repo_root} -B {repo_root}/build && cmake --build {repo_root}/build -j"
+            "libgmd_core.so not found. Build the native core with:\n"
+            f"  cmake -S {repo_root} -B {repo_root}/build && cmake --build {repo_root}/build -j\n"
+            "(pass -DGMD_ENABLE_CUDA=OFF for a CPU-only OpenMP build)"
         )
 
+    _preload_nvidia_cufft()
     lib = ctypes.CDLL(str(lib_path))
     lib.gmd_api_version.argtypes = []
     lib.gmd_api_version.restype = c_uint32
+
+    if hasattr(lib, "gmd_has_cuda"):
+        lib.gmd_has_cuda.argtypes = []
+        lib.gmd_has_cuda.restype = c_int32
 
     lib.gmd_engine_create.argtypes = [POINTER(_CSystemDesc), POINTER(_CPotentialDesc), POINTER(c_void_p)]
     lib.gmd_engine_create.restype = c_int32

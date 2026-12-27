@@ -33,6 +33,17 @@
 
 namespace gmd {
 
+// Exact CODATA 2018 `metal` unit conversion constants shared across CPU and CUDA backends:
+//   Length: Angstrom, Energy: eV, Force: eV/Angstrom, Mass: amu (g/mol),
+//   Time: ps, Velocity: Angstrom/ps, Charge: elementary charge e.
+constexpr double kMvv2e = 1.0364269656262174e-4;
+constexpr double kFtm2v = 1.0 / kMvv2e;            // 9648.533212331002
+constexpr double kBoltzEv = 8.617333262145179e-5;  // eV / K
+constexpr double kCoulombEvAng = 14.39964547842567;
+constexpr double kEvAng3ToBar = 1602176.634;       // 1 eV / A^3 in bar
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kTwoOverSqrtPi = 1.12837916709551257390;
+
 struct GmdBox {
   double lo[3];
   double lx, ly, lz;
@@ -450,12 +461,9 @@ inline CRescaleStep compute_crescale_step(
     double tau_p_fs,
     double beta_t,
     std::mt19937_64& rng) {
-  constexpr double kBoltzEvLocal = 8.617333262145179e-5;
-  constexpr double kEvAng3ToBarLocal = 1602176.634;
-
   CRescaleStep out{};
   const double vol = cell.volume();
-  const double conv = kEvAng3ToBarLocal / vol;
+  const double conv = kEvAng3ToBar / vol;
   for (int c = 0; c < 6; ++c) {
     out.press6_bar[c] = (ke_tensor6_ev[c] + virial6_ev[c]) * conv;
   }
@@ -467,7 +475,7 @@ inline CRescaleStep compute_crescale_step(
   }
 
   std::normal_distribution<double> norm(0.0, 1.0);
-  const double kbt_bar_ang3 = kBoltzEvLocal * temp_k * kEvAng3ToBarLocal;
+  const double kbt_bar_ang3 = kBoltzEv * temp_k * kEvAng3ToBar;
   const double c_drift = (beta_t * dt_baro_fs) / tau_p_fs;
   const double c_noise_base = (kbt_bar_ang3 * beta_t * dt_baro_fs) / (vol * tau_p_fs);
 

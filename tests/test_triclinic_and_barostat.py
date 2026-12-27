@@ -14,8 +14,9 @@ import pytest
 
 
 def _has_cuda_and_core() -> bool:
-    repo_root = Path(__file__).resolve().parents[1]
-    if not (repo_root / "build" / "libgmd_core.so").is_file():
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda():
         return False
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
     if cvd is not None and cvd.strip() in ("", "-1", "NoDevFiles"):

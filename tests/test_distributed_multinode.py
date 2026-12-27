@@ -38,11 +38,15 @@ def _repo_root() -> Path:
 
 
 def _has_core_lib() -> bool:
-    return (_repo_root() / "build" / "libgmd_core.so").is_file()
+    from generativemd.core.simulation import _find_core_lib
+
+    return _find_core_lib() is not None
 
 
 def _has_gpu_and_gqc() -> bool:
-    if not _has_core_lib() or shutil.which("nvcc") is None:
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda() or shutil.which("nvcc") is None:
         return False
     try:
         import generativeqc  # noqa: F401
@@ -690,7 +694,10 @@ def test_mpi_4rank_cpu_3d_brick_dd_pimd_and_toml_cli(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    gmd_bin = _repo_root() / "build" / "gmd"
+    from generativemd.core.simulation import _find_gmd_cli
+
+    gmd_bin = _find_gmd_cli()
+    assert gmd_bin is not None, "gmd CLI executable not found"
     subprocess.run(
         ["mpirun", "-launcher", "fork", "-np", "4", str(gmd_bin), "run", str(toml_cfg)],
         check=True,
@@ -859,7 +866,10 @@ def test_mpi_4rank_gpu_mlip_3d_brick_dd_and_toml_cli(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    gmd_bin = _repo_root() / "build" / "gmd"
+    from generativemd.core.simulation import _find_gmd_cli
+
+    gmd_bin = _find_gmd_cli()
+    assert gmd_bin is not None, "gmd CLI executable not found"
     subprocess.run(
         ["mpirun", "-launcher", "fork", "-np", "4", str(gmd_bin), "run", str(toml_cfg)],
         check=True,

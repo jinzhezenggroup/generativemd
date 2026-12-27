@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -89,8 +90,9 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (arg1 == "--version" || arg1 == "version") {
-    std::printf("GenerativeMD (gmd) 0.2.0 (ABI v%u, MPI=%s)\n",
-                gmd_api_version(), gmd_comm_has_mpi() ? "enabled" : "tcp-only");
+    std::printf("GenerativeMD (gmd) 0.2.0 (ABI v%u, CUDA=%s, MPI=%s)\n",
+                gmd_api_version(), gmd_has_cuda() ? "enabled" : "cpu-only",
+                gmd_comm_has_mpi() ? "enabled" : "tcp-only");
     return 0;
   }
 

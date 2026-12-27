@@ -19,8 +19,9 @@ import pytest
 
 
 def _has_gpu_and_compiler() -> bool:
-    repo_root = Path(__file__).resolve().parents[1]
-    if not (repo_root / "build" / "libgmd_core.so").is_file():
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda():
         return False
     if shutil.which("nvcc") is None:
         return False

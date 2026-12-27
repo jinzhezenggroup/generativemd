@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "generativemd"
@@ -10,7 +10,10 @@ readme = "README.md"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26"]
+dependencies = [
+    "numpy>=1.26",
+    "generative-compiler",
+]
 
 [project.urls]
 Homepage = "https://md.jinzhezeng.group/"
@@ -19,6 +22,9 @@ Repository = "https://github.com/jinzhezenggroup/generativemd"
 Issues = "https://github.com/jinzhezenggroup/generativemd/issues"
 
 [project.optional-dependencies]
+cuda = [
+    "nvidia-cufft-cu12",
+]
 compiler = [
     "generative-compiler",
 ]
@@ -84,8 +90,30 @@ zbl = "generativemd.potentials.ff.zbl:load_and_trace_zbl"
 dftd3 = "generativemd.potentials.dispersion.dftd3:load_and_trace_dftd3"
 dftd4 = "generativemd.potentials.dispersion.dftd4:load_and_trace_dftd4"
 
-[tool.setuptools.packages.find]
-where = ["python"]
+[tool.scikit-build]
+cmake.build-type = "Release"
+wheel.packages = ["python/generativemd"]
+wheel.py-api = "py3"
+editable.mode = "inplace"
+sdist.include = [
+    "CMakeLists.txt",
+    "LICENSE",
+    "README.md",
+    "include/**",
+    "src/**",
+    "python/**",
+]
+sdist.exclude = [
+    "build",
+    "build-*",
+    "dist",
+    "docs/_build",
+    "docs/potentials",
+    ".git",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["python", "tests"]

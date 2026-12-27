@@ -13,7 +13,7 @@
 - **Compilers & Build Tools**:
   - C++17 host compiler (`GCC >= 10` or `Clang >= 14`) with OpenMP.
   - `CMake >= 3.20`.
-  - `CUDA Toolkit >= 11.8` (`CUDA 12.4–12.9+` recommended; `CUDA >= 12.8` required for Blackwell `sm_120`).
+  - *(Optional for GPU acceleration)* `CUDA Toolkit >= 11.8` (`CUDA 12.4–12.9+` recommended; `CUDA >= 12.8` required for Blackwell `sm_120`). When CUDA is absent or disabled (`-DGMD_ENABLE_CUDA=OFF`), CMake automatically builds the full-featured multi-core OpenMP CPU `libgmd_core.so` & `gmd` CLI.
   - *(Optional)* `ccache` (automatically detected by CMake to accelerate repeated C++/CUDA builds).
   - *(Optional)* Any MPI implementation (`OpenMPI`, `MPICH`, `Intel MPI`, or `Cray MPICH`) for native MPI multi-node execution. Even without MPI, `GenerativeMD` includes a **built-in zero-dependency POSIX TCP multi-node backend** out of the box.
 - **Python** *(optional on air-gapped compute nodes when running `gmd` with precompiled `.so` bundles)*:
@@ -23,23 +23,27 @@
 
 ## 1. Build the Native Engine (`libgmd_core.so` & `gmd`)
 
-Clone the repository and configure CMake with your target GPU compute capability:
+Clone the repository and configure CMake (CUDA is auto-detected with portable multi-architecture defaults when `CMAKE_CUDA_ARCHITECTURES` is omitted, or pass `-DGMD_ENABLE_CUDA=OFF` for a pure CPU OpenMP build):
 
 ```bash
 git clone https://github.com/jinzhezenggroup/generativemd.git
 cd generativemd
 
-cmake -S . -B build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=120
+# Auto-detect CUDA (defaults to "80-real;86-real;89-real;90-real;120-real;120-virtual" on CUDA >= 12.8,
+# or "70-real;80-real;86-real;89-real;90-real;90-virtual" on older CUDA)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 8
+
+# Or build a CPU-only OpenMP core on laptops / CI runners without CUDA:
+cmake -S . -B build-cpu -DGMD_ENABLE_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cpu -j 8
 ```
 
 Verify the standalone executable:
 
 ```bash
 ./build/gmd --version
-# GenerativeMD (gmd) 0.2.0 (ABI v1, MPI=enabled)
+# GenerativeMD (gmd) 0.2.0 (ABI v1, CUDA=enabled, MPI=enabled)
 ```
 
 ### Selecting `CMAKE_CUDA_ARCHITECTURES`
@@ -58,7 +62,8 @@ Pass the SM architecture number matching your NVIDIA GPU (or a semicolon-separat
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `CMAKE_CUDA_ARCHITECTURES` | `120` | Target CUDA SM architecture(s) (`80`, `89`, `90`, `120`, etc.). |
+| `GMD_ENABLE_CUDA` | `ON` | Auto-detect the CUDA compiler and toolkit; set `OFF` to force a CPU-only OpenMP build even when CUDA is installed. |
+| `CMAKE_CUDA_ARCHITECTURES` | Auto multi-arch (`"80-real;86-real;89-real;90-real;120-real;120-virtual"` for CUDA $\ge 12.8$, else `"70-real;80-real;86-real;89-real;90-real;90-virtual"`) | Target CUDA SM architecture(s) (`80`, `89`, `90`, `120`, etc.). |
 | `GMD_ENABLE_MPI` | `ON` | Auto-detect `MPI_CXX` (`find_package(MPI QUIET)`); compiles native MPI transport when found and gracefully falls back to zero-dep TCP when absent. |
 | `CMAKE_CXX_COMPILER_LAUNCHER` | Auto `ccache` | Automatically set to `ccache` if `ccache` is on `PATH`. |
 | `CMAKE_CUDA_COMPILER_LAUNCHER` | Auto `ccache` | Automatically set to `ccache` if `ccache` is on `PATH`. |
@@ -71,10 +76,16 @@ Pass the SM architecture number matching your NVIDIA GPU (or a semicolon-separat
 
 ## 2. Install `generativemd` & `generative-compiler`
 
-### A. Install `generativemd`
+### A. Install `generativemd` (Universal Multi-Arch CUDA + CPU Wheel via `scikit-build-core`)
+
+`pip install` automatically compiles and bundles `libgmd_core.so` (linking `libcudart` statically and loading `libcufft` lazily so one wheel works on both CPU-only and NVIDIA GPU Linux hosts) and `gmd` into your Python environment, along with `generative-compiler`:
 
 ```bash
 python -m pip install -e .
+# Optional: bundle pip-managed cuFFT for GPU Smooth PME on systems without a system CUDA Toolkit
+python -m pip install "generativemd[cuda]"
+# Pass CMake options via CMAKE_ARGS if desired (e.g. CPU-only build):
+CMAKE_ARGS="-DGMD_ENABLE_CUDA=OFF" python -m pip install -e .
 ```
 
 ### B. Install the Standalone TensorIR Compiler (`generative-compiler`)
