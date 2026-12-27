@@ -1,11 +1,12 @@
-"""Collective variables (`cv`), enhanced-sampling biases (`bias`), quantum `pimd`, and `neb`."""
+"""Collective variables (`cv`), enhanced-sampling biases (`bias`, `plumed`), quantum `pimd`, and `neb`."""
 
 from __future__ import annotations
 
-from . import bias, cv, neb, pimd
+from . import bias, cv, neb, pimd, plumed
 from .bias import (
     ABF,
     OPES,
+    BiasEvaluation,
     BiasPotential,
     CompositeBias,
     CustomBias,
@@ -15,6 +16,9 @@ from .bias import (
     HarmonicRestraint,
     Metadynamics,
     MovingRestraint,
+    OPESExpanded,
+    OPESMultithermal,
+    OPESMultiumbrella,
     WellTemperedMetadynamics,
     reweight_boltzmann_1d,
     reweight_cumulant_2nd_order,
@@ -26,11 +30,13 @@ from .bias import (
 from .cv import CV
 from .neb import run_cineb
 from .pimd import PimdResult, PimdSimulation, run_pimd
+from .plumed import PlumedBias
 
 __all__ = [
     "ABF",
     "CV",
     "OPES",
+    "BiasEvaluation",
     "BiasPotential",
     "CompositeBias",
     "CustomBias",
@@ -40,13 +46,18 @@ __all__ = [
     "HarmonicRestraint",
     "Metadynamics",
     "MovingRestraint",
+    "OPESExpanded",
+    "OPESMultithermal",
+    "OPESMultiumbrella",
     "PimdResult",
     "PimdSimulation",
+    "PlumedBias",
     "WellTemperedMetadynamics",
     "bias",
     "cv",
     "neb",
     "pimd",
+    "plumed",
     "reweight_boltzmann_1d",
     "reweight_cumulant_2nd_order",
     "run_cineb",

@@ -337,7 +337,7 @@ print("质子量子离域回转半径 R_g [Å]:", pimd_res.mean_radius_of_gyrati
 
 ### 代数 `CV` 表达式图（自动微分精确传递原子偏置力与维里）
 
-内置原语：`CV.distance(i, j)`、`CV.angle(i, j, k)`、`CV.dihedral(i, j, k, l)`、`CV.coordination(group_a, group_b, r0=...)`、`CV.com_distance(group_a, group_b)`、`CV.gyration_radius(indices)`、Kabsch 对齐 `CV.rmsd(reference_positions, indices=...)` 以及自定义 `CV.custom(fn, name=...)`。
+内置原语：`CV.distance(i, j)`、`CV.angle(i, j, k)`、`CV.dihedral(i, j, k, l)`、`CV.coordination(group_a, group_b, r0=...)`、`CV.com_distance(group_a, group_b)`、`CV.gyration_radius(indices)`、Kabsch 对齐 `CV.rmsd(reference_positions, indices=...)`、势能集体变量 **`CV.energy()`**（支持 `WTE` / `PT-WTE` / `PTWTE-WTM` 精确力缩放 $\mathbf{F}_{\text{eff}}=(1+\partial V/\partial U)\mathbf{F}$）以及自定义 `CV.custom(fn, name=...)`。
 
 所有 `CV` 支持直接加减乘除与幂次组合——例如不对称质子转移反应坐标：
 
@@ -349,12 +349,12 @@ s_pt = gmd.CV.distance(0, 2) - gmd.CV.distance(1, 2)
 
 支持 `+` 自由叠加（如 `bias = metad + upper_wall`）：
 
-- **Well-Tempered Metadynamics (`gmd.WellTemperedMetadynamics`)** 与标准 **`gmd.Metadynamics`**
-- **On-the-Fly Probability Enhanced Sampling (`gmd.OPES`)**（核密度概率自适应压缩，收敛更快、参数更少）
+- **Well-Tempered Metadynamics (`gmd.WellTemperedMetadynamics`)** 与标准 **`gmd.Metadynamics`**（支持 `bias.save()` / `BiasPotential.load()` 断点续算与 `bias.freeze()` 静态冻结）
+- **On-the-Fly Probability Enhanced Sampling (`gmd.OPES`)** 与广义目标分布 **`gmd.OPESExpanded` / `gmd.OPESMultithermal` / `gmd.OPESMultiumbrella`**（Invernizzi–Piaggi–Parrinello PRX 2020，单副本覆盖多温/多伞/联合扩展系综，支持精确重加权）
 - **自适应偏置力 (`gmd.ABF`)**（含广义坐标雅可比几何度量力修正 $F_{\text{geom}}$，直接积分平均力得到 PMF）
 - **高斯加速分子动力学 (`gmd.GaMD`)**（无需预设 CV，配合 `gmd.reweight_cumulant_2nd_order` 二阶累积量展开恢复无偏自由能面）
 - **伞形采样 + 对数空间 `WHAM` (`gmd.run_umbrella_pmf`, `gmd.solve_wham_1d`)** 与 **拉伸动力学 (`gmd.run_steered_md`)**
-- **平底边界墙 (`gmd.FlatBottomWall`)**、**自定义偏置势 (`gmd.CustomBias`)** 与 **并行回火副本交换 (`gmd.run_replica_exchange_remd`)**
+- **平底边界墙 (`gmd.FlatBottomWall`)**、**自定义偏置势 (`gmd.CustomBias`)**、可选零依赖 **PLUMED 2 绑定 (`gmd.PlumedBias`)**，以及支持任意偏置势的 **广义副本交换 (`gmd.run_replica_exchange_remd`, `REUS`, `PT-MetaD`, `PT-OPES`, 两阶段 `gmd.run_ptwte_wtm`)**
 
 ```python
 phi = gmd.CV.dihedral(4, 6, 8, 14)

@@ -696,9 +696,11 @@ class DistributedSimulation:
 def run_distributed_remd(
     system: System,
     potential: PotentialBundle | str | Path | None = None,
-    temperatures_k: Sequence[float] = (300.0, 350.0, 400.0, 450.0),
+    temperatures_k: Sequence[float] | float = (300.0, 350.0, 400.0, 450.0),
     *,
     comm: DistributedContext,
+    biases: Sequence[object] | object | None = None,
+    exchange_mode: str = "auto",
     n_exchanges: int = 20,
     steps_per_exchange: int = 100,
     equil_steps: int = 200,
@@ -710,21 +712,23 @@ def run_distributed_remd(
     threads_per_replica: int = 1,
     seed: int = 12345,
 ):
-    """Multi-node Temperature-Exchange Parallel-Tempering REMD across `comm` ranks.
+    """Multi-node Parallel-Tempering or Biased REMD (PT-REMD, REUS, PT-WTE, PTWTE-WTM, PT-OPES).
 
-    Unlike naive coordinate-exchange REMD (which ships `O(N)` coordinates/velocities across nodes),
-    each walker keeps its coordinates resident on its local GPU/CPU and exchanges ONLY scalar
-    potential energies (`O(M)` doubles!) via `comm.allreduce_sum`, updating its assigned temperature
-    index `t_slot` and rescaling local velocities by `sqrt(T_new / T_old)` on accepted swaps.
+    When `biases=None`, uses pure `O(M)` scalar temperature-exchange with zero coordinate
+    network traffic. When `biases` is provided, keeps each slot's bias resident on its owning
+    rank and uses deadlock-free pairwise `sendrecv` cross-evaluation for the exact generalized
+    Metropolis cross-bias acceptance criterion.
     """
-    from .parallel import RemdResult
+    from ..sampling.bias import _propagate_biased_steps
+    from .parallel import RemdResult, _normalize_remd_inputs, remd_metropolis_delta
 
-    temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
+    temps, bias_list, mode_resolved = _normalize_remd_inputs(
+        temperatures_k,
+        biases,  # type: ignore[arg-type]
+        exchange_mode,
+    )
     m_rep = int(temps.size)
-    if m_rep < 2:
-        raise ValueError("REMD requires at least 2 replica temperatures")
-    if np.any(temps <= 0.0):
-        raise ValueError("All REMD temperatures must be strictly positive")
+    has_any_bias = any(b is not None for b in bias_list)
 
     bundle = make_potential(potential)
     betas = 1.0 / (BOLTZMANN_EV_K * temps)
@@ -740,11 +744,248 @@ def run_distributed_remd(
             return Langevin(temp=t_val, dt_fs=dt_fs, tau_fs=tau_fs)
         return CSVR(temp=t_val, dt_fs=dt_fs, tau_fs=tau_fs)
 
+    # --- Biased Multi-Node REMD Path (REUS / PT-WTE / PTWTE-WTM / PT-MetaD / PT-OPES) ---
+    if has_any_bias:
+        n_at = system.n_atoms
+        local_sims: dict[int, Simulation] = {}
+        local_sys: dict[int, System] = {}
+        local_rngs: dict[int, np.random.Generator] = {}
+        try:
+            for slot in owned_walkers:
+                t_s = float(temps[slot])
+                local_sys[slot] = system.copy()
+                local_rngs[slot] = np.random.default_rng(seed + 17 + slot * 104729)
+                local_sims[slot] = Simulation(
+                    local_sys[slot],
+                    bundle,
+                    integrator=_make_integ(t_s),
+                    seed=seed + slot * 104729,
+                    device=device,
+                    threads=threads_per_replica,
+                    device_id=dev_ord,
+                )
+                if equil_steps > 0:
+                    if bias_list[slot] is None:
+                        local_sims[slot].run(equil_steps, init_temp=t_s)
+                        local_sys[slot].positions = local_sims[slot].positions
+                        local_sys[slot].velocities = local_sims[slot].velocities
+                    else:
+                        _propagate_biased_steps(
+                            local_sims[slot],
+                            local_sys[slot],
+                            bias_list[slot],  # type: ignore[arg-type]
+                            steps=0,
+                            warmup_steps=equil_steps,
+                            temp=t_s,
+                            dt_fs=dt_fs,
+                            tau_fs=tau_fs,
+                            ensemble=ensemble,
+                            rng=local_rngs[slot],
+                            step_offset=0,
+                            total_prod_steps=max(1, n_exchanges * steps_per_exchange),
+                            record_samples=False,
+                        )
+
+            attempts = np.zeros(m_rep - 1, dtype=np.int64)
+            accepts = np.zeros(m_rep - 1, dtype=np.int64)
+            pe_traces = np.zeros((m_rep, n_exchanges), dtype=np.float64)
+            vb_traces = np.zeros((m_rep, n_exchanges), dtype=np.float64)
+            temp_acc = np.zeros(m_rep, dtype=np.float64)
+            tmp_peer_sys = system.copy()
+
+            for ex in range(n_exchanges):
+                pe_loc = np.zeros(m_rep, dtype=np.float64)
+                vb_loc = np.zeros(m_rep, dtype=np.float64)
+                kt_loc = np.zeros(m_rep, dtype=np.float64)
+                for slot in owned_walkers:
+                    if bias_list[slot] is None:
+                        sr = local_sims[slot].run(steps_per_exchange, thermo=steps_per_exchange)
+                        local_sys[slot].positions = local_sims[slot].positions
+                        local_sys[slot].velocities = local_sims[slot].velocities
+                        pe_loc[slot] = float(sr.final_pe_ev)
+                        vb_loc[slot] = 0.0
+                        kt_loc[slot] = float(sr.final_temp_k)
+                    else:
+                        pe_f, vb_f, kt_f, _ = _propagate_biased_steps(
+                            local_sims[slot],
+                            local_sys[slot],
+                            bias_list[slot],  # type: ignore[arg-type]
+                            steps=steps_per_exchange,
+                            warmup_steps=0,
+                            temp=float(temps[slot]),
+                            dt_fs=dt_fs,
+                            tau_fs=tau_fs,
+                            ensemble=ensemble,
+                            rng=local_rngs[slot],
+                            step_offset=ex * steps_per_exchange,
+                            total_prod_steps=max(1, n_exchanges * steps_per_exchange),
+                            record_samples=False,
+                        )
+                        pe_loc[slot] = pe_f
+                        vb_loc[slot] = vb_f
+                        kt_loc[slot] = kt_f
+
+                packed_g = comm.allreduce_sum(np.concatenate([pe_loc, vb_loc, kt_loc]))
+                slot_pe = packed_g[:m_rep]
+                slot_vb = packed_g[m_rep : 2 * m_rep]
+                slot_kt = packed_g[2 * m_rep :]
+                pe_traces[:, ex] = slot_pe
+                vb_traces[:, ex] = slot_vb
+                temp_acc += slot_kt
+
+                cur_step = (ex + 1) * steps_per_exchange
+                parity = ex & 1
+                delta_loc = np.zeros(m_rep - 1, dtype=np.float64)
+                peer_pos_cache: dict[int, np.ndarray] = {}
+
+                for i in range(parity, m_rep - 1, 2):
+                    j = i + 1
+                    attempts[i] += 1
+                    oi = i % R
+                    oj = j % R
+                    if oi == oj:
+                        if rk == oi:
+                            bi, bj = bias_list[i], bias_list[j]
+                            vi_i = bi.potential(local_sys[i], potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[i]), step=cur_step) if bi is not None else 0.0
+                            vi_j = bi.potential(local_sys[j], potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[i]), step=cur_step) if bi is not None else 0.0
+                            vj_i = bj.potential(local_sys[i], potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[j]), step=cur_step) if bj is not None else 0.0
+                            vj_j = bj.potential(local_sys[j], potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[j]), step=cur_step) if bj is not None else 0.0
+                            delta_loc[i] = remd_metropolis_delta(
+                                float(betas[i]),
+                                float(betas[j]),
+                                float(slot_pe[i]),
+                                float(slot_pe[j]),
+                                vi_on_i=vi_i,
+                                vi_on_j=vi_j,
+                                vj_on_i=vj_i,
+                                vj_on_j=vj_j,
+                            )
+                    else:
+                        if rk == oi:
+                            rx_pos = comm.sendrecv(
+                                local_sys[i].positions,
+                                dst_rank=oj,
+                                recv_shape=(n_at, 3),
+                                src_rank=oj,
+                                tag=200 + i,
+                            )
+                            peer_pos_cache[i] = rx_pos
+                            bi = bias_list[i]
+                            if bi is not None:
+                                vi_i = bi.potential(local_sys[i], potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[i]), step=cur_step)
+                                tmp_peer_sys.positions = rx_pos
+                                vi_j = bi.potential(tmp_peer_sys, potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[i]), step=cur_step)
+                            else:
+                                vi_i = vi_j = 0.0
+                            delta_loc[i] = (
+                                (float(betas[i]) - float(betas[j])) * (float(slot_pe[j]) - float(slot_pe[i]))
+                                + float(betas[i]) * (vi_j - vi_i)
+                            )
+                        elif rk == oj:
+                            rx_pos = comm.sendrecv(
+                                local_sys[j].positions,
+                                dst_rank=oi,
+                                recv_shape=(n_at, 3),
+                                src_rank=oi,
+                                tag=200 + i,
+                            )
+                            peer_pos_cache[j] = rx_pos
+                            bj = bias_list[j]
+                            if bj is not None:
+                                vj_j = bj.potential(local_sys[j], potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[j]), step=cur_step)
+                                tmp_peer_sys.positions = rx_pos
+                                vj_i = bj.potential(tmp_peer_sys, potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[j]), step=cur_step)
+                            else:
+                                vj_i = vj_j = 0.0
+                            delta_loc[i] = float(betas[j]) * (vj_i - vj_j)
+
+                delta_glob = comm.allreduce_sum(delta_loc)
+                for i in range(parity, m_rep - 1, 2):
+                    j = i + 1
+                    d_ij = float(delta_glob[i])
+                    if d_ij <= 0.0 or rng.random() < math.exp(max(-d_ij, -700.0)):
+                        accepts[i] += 1
+                        oi = i % R
+                        oj = j % R
+                        scale_i = math.sqrt(temps[i] / temps[j])
+                        scale_j = math.sqrt(temps[j] / temps[i])
+                        if oi == oj:
+                            if rk == oi:
+                                xi, xj = local_sims[i].positions, local_sims[j].positions
+                                vi, vj = local_sims[i].velocities, local_sims[j].velocities
+                                local_sims[i].positions = xj
+                                local_sims[j].positions = xi
+                                local_sims[i].velocities = vj * scale_i
+                                local_sims[j].velocities = vi * scale_j
+                                local_sys[i].positions = xj.copy()
+                                local_sys[j].positions = xi.copy()
+                                local_sys[i].velocities = (vj * scale_i).copy()
+                                local_sys[j].velocities = (vi * scale_j).copy()
+                        else:
+                            if rk == oi:
+                                rx_vel = comm.sendrecv(
+                                    local_sims[i].velocities,
+                                    dst_rank=oj,
+                                    recv_shape=(n_at, 3),
+                                    src_rank=oj,
+                                    tag=400 + i,
+                                )
+                                new_pos = peer_pos_cache[i]
+                                new_vel = rx_vel * scale_i
+                                local_sims[i].positions = new_pos
+                                local_sims[i].velocities = new_vel
+                                local_sys[i].positions = new_pos.copy()
+                                local_sys[i].velocities = new_vel.copy()
+                            elif rk == oj:
+                                rx_vel = comm.sendrecv(
+                                    local_sims[j].velocities,
+                                    dst_rank=oi,
+                                    recv_shape=(n_at, 3),
+                                    src_rank=oi,
+                                    tag=400 + i,
+                                )
+                                new_pos = peer_pos_cache[j]
+                                new_vel = rx_vel * scale_j
+                                local_sims[j].positions = new_pos
+                                local_sims[j].velocities = new_vel
+                                local_sys[j].positions = new_pos.copy()
+                                local_sys[j].velocities = new_vel.copy()
+
+            xv_partial = np.zeros((m_rep, 2, n_at, 3), dtype=np.float64)
+            for slot in owned_walkers:
+                xv_partial[slot, 0] = local_sims[slot].positions
+                xv_partial[slot, 1] = local_sims[slot].velocities
+            xv_glob = comm.allreduce_sum(xv_partial)
+
+            final_sys: list[System] = []
+            for slot in range(m_rep):
+                s_out = system.copy()
+                s_out.positions = xv_glob[slot, 0]
+                s_out.velocities = xv_glob[slot, 1]
+                final_sys.append(s_out)
+
+            acc_rates = np.where(attempts > 0, accepts / np.maximum(attempts, 1), 0.0)
+            return RemdResult(
+                temperatures_k=temps,
+                acceptance_rates=acc_rates,
+                potential_energy_traces=pe_traces,
+                mean_potential_energies=np.mean(pe_traces, axis=1),
+                mean_temperatures_k=temp_acc / max(1, n_exchanges),
+                final_systems=final_sys,
+                bias_energy_traces=vb_traces,
+                biases=tuple(bias_list),
+                exchange_mode=mode_resolved,
+            )
+        finally:
+            for sim in local_sims.values():
+                sim.close()
+
+    # --- Fast O(M) Scalar Unbiased Temperature-Exchange Path ---
     # Map: walker_id w -> current temperature slot t_idx (initially identity: w -> w)
     walker_to_tslot = np.arange(m_rep, dtype=np.int32)
     tslot_to_walker = np.arange(m_rep, dtype=np.int32)
 
-    local_sims: dict[int, Simulation] = {}
+    local_sims = {}
     try:
         for w in owned_walkers:
             t_w = float(temps[walker_to_tslot[w]])
@@ -798,8 +1039,13 @@ def run_distributed_remd(
                 attempts[i] += 1
                 wi = int(tslot_to_walker[i])
                 wj = int(tslot_to_walker[j])
-                delta = (betas[i] - betas[j]) * (walker_pe[wj] - walker_pe[wi])
-                if delta >= 0.0 or rng.random() < math.exp(max(delta, -700.0)):
+                delta = remd_metropolis_delta(
+                    float(betas[i]),
+                    float(betas[j]),
+                    float(walker_pe[wi]),
+                    float(walker_pe[wj]),
+                )
+                if delta <= 0.0 or rng.random() < math.exp(max(-delta, -700.0)):
                     accepts[i] += 1
                     tslot_to_walker[i], tslot_to_walker[j] = wj, wi
                     walker_to_tslot[wi] = j
@@ -820,7 +1066,7 @@ def run_distributed_remd(
             xv_partial[t_slot, 1] = sim.velocities
         xv_glob = comm.allreduce_sum(xv_partial)
 
-        final_sys: list[System] = []
+        final_sys = []
         for t_slot in range(m_rep):
             s_out = system.copy()
             s_out.positions = xv_glob[t_slot, 0]
@@ -835,6 +1081,9 @@ def run_distributed_remd(
             mean_potential_energies=np.mean(pe_traces, axis=1),
             mean_temperatures_k=temp_acc / max(1, n_exchanges),
             final_systems=final_sys,
+            bias_energy_traces=None,
+            biases=tuple(bias_list),
+            exchange_mode=mode_resolved,
         )
     finally:
         for sim in local_sims.values():

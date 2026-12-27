@@ -107,7 +107,7 @@ srun gmd run sim.toml
 | **$O(E)$ Many-Body & Reactive FFs (8)** (`potentials.ff`) | `sw`, `eam`, `eam_fs`, `meam`, `vashishta`, `tersoff`, `rebo`, `reaxff` |
 | **DFT Dispersion Overlays (2)** (`potentials.dispersion`) | `dftd3`, `dftd4` *(composable with any MLIP: `pot_mlip + gmd.potential("dftd3:pbe")`)* |
 | **Subwarp-CUDA MM, Constraints & Polarizable/FEP** | `SETTLE` & `RATTLE`, CHARMM (`Urey-Bradley`, Improper, 2D `CMAP`), Class-II (`9-6` LJ, 6th-power, quartic, cross), `cuFFT` PME, Virtual Sites, `NBFix`, `QEq` (`const_q`/`conp`), `Thole`, Softcore `FEP` + `BAR`/`MBAR` |
-| **Collective Variables (8) & Biases (9)** (`sampling`) | `CV.angle`, `CV.com_distance`, `CV.coordination`, `CV.custom`, `CV.dihedral`, `CV.distance`, `CV.gyration_radius`, `CV.rmsd` · `HarmonicRestraint`, `MovingRestraint`, `FlatBottomWall`, `Metadynamics`, `WellTemperedMetadynamics`, `OPES`, `ABF`, `GaMD`, `CustomBias` |
+| **Collective Variables (9) & Biases (13)** (`sampling`) | `CV.angle`, `CV.com_distance`, `CV.coordination`, `CV.custom`, `CV.dihedral`, `CV.distance`, `CV.energy`, `CV.gyration_radius`, `CV.rmsd` · `HarmonicRestraint`, `MovingRestraint`, `FlatBottomWall`, `Metadynamics`, `WellTemperedMetadynamics`, `OPES`, `OPESExpanded`, `OPESMultithermal`, `OPESMultiumbrella`, `ABF`, `GaMD`, `CustomBias`, `PlumedBias` |
 | **Post-Processing Analyzers (13)** (`workflows.analysis`) | `adf`, `density_profile`, `hbonds`, `ionic_conductivity`, `ir_spectrum`, `msd`, `rdf`, `rmsd`, `shape`, `sq`, `steinhardt`, `vdos`, `viscosity` |
 <!-- GMD-AUTO-CATALOG:END -->
 
