@@ -42,7 +42,7 @@ from generativemd.potentials.mlip.ani import (
 from generativemd.potentials.mlip.painn import load_and_trace_painn, make_painn_preset
 
 torch = pytest.importorskip("torch")
-gqc_exec = pytest.importorskip("generativeqc_compiler.tensor")
+gqc_exec = pytest.importorskip("generative_compiler.tensor")
 execute = gqc_exec.execute
 
 _Z_MAP: dict[str, int] = {"H": 1, "C": 6, "N": 7, "O": 8, "S": 16, "F": 9, "Cl": 17}

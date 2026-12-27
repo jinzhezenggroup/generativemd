@@ -166,7 +166,7 @@ def _build_dense_nlist_inputs(atoms, species: tuple[str, ...], rcut: float, nsel
 
 
 def _eval_mattersim_traced(traced, atoms, species: tuple[str, ...], rcut: float):
-    from generativeqc_compiler.tensor import execute
+    from generative_compiler.tensor import execute
 
     types, i_idx, j_idx, ev = _build_edge_graph_inputs(atoms, species, rcut)
     feeds = {
@@ -201,7 +201,7 @@ def _eval_pet_traced(
     nl_rcut: float,
     nsel: int,
 ):
-    from generativeqc_compiler.tensor import execute
+    from generative_compiler.tensor import execute
 
     ext_coords, ext_types, types, nlist, nmask, ext_map = _build_dense_nlist_inputs(
         atoms, species, nl_rcut, nsel
@@ -245,7 +245,7 @@ def test_mattersim_pretrained_oracle_parity_and_npz(
     atoms_factory,
     species: tuple[str, ...],
 ) -> None:
-    pytest.importorskip("generativeqc_compiler.tensor")
+    pytest.importorskip("generative_compiler.tensor")
     pytest.importorskip("vesin")
     mattersim_ff = pytest.importorskip("mattersim.forcefield")
 
@@ -318,7 +318,7 @@ def test_pet_pretrained_oracle_parity_and_npz(
     nl_rcut: float,
     nsel: int,
 ) -> None:
-    pytest.importorskip("generativeqc_compiler.tensor")
+    pytest.importorskip("generative_compiler.tensor")
     pytest.importorskip("vesin")
     torch = pytest.importorskip("torch")
     upet_ase = pytest.importorskip("upet.ase")
@@ -406,7 +406,7 @@ def test_mattersim_and_pet_fail_closed_without_optional_packages(
         load_and_trace_pet(tmp_path / "does_not_exist.ckpt", species=("O", "H"))
 
     # Explicit allow_random_weights=True still works with zero PyTorch dependency and warns.
-    pytest.importorskip("generativeqc_compiler.tensor")
+    pytest.importorskip("generative_compiler.tensor")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         _, sp_ms = load_and_trace_mattersim(

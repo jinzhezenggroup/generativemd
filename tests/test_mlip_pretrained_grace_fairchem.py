@@ -75,7 +75,7 @@ def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):
 
 
 def _eval_traced(traced, pos: np.ndarray, types: np.ndarray, rcut: float, dtype: str):
-    from generativeqc_compiler.tensor import execute
+    from generative_compiler.tensor import execute
 
     src, dst, ev, dte, ste = _build_edges(pos, types, rcut)
     np_dt = np.float64 if dtype == "float64" else np.float32
@@ -159,7 +159,7 @@ def test_missing_checkpoint_paths_fail_closed_with_actionable_errors(
 def test_esen_real_fairchem_core_parity(
     tmp_path: Path, act_type: str, ff_type: str, norm_type: str
 ) -> None:
-    pytest.importorskip("generativeqc_compiler")
+    pytest.importorskip("generative_compiler")
     torch = pytest.importorskip("torch")
     escn_md = pytest.importorskip("fairchem.core.models.uma.escn_md")
 
@@ -247,7 +247,7 @@ def test_esen_real_fairchem_core_parity(
 def test_uma_mole_real_fairchem_core_parity(
     tmp_path: Path, lmax: int, mmax: int, moe_norm: str
 ) -> None:
-    pytest.importorskip("generativeqc_compiler")
+    pytest.importorskip("generative_compiler")
     torch = pytest.importorskip("torch")
     escn_md = pytest.importorskip("fairchem.core.models.uma.escn_md")
     escn_moe = pytest.importorskip("fairchem.core.models.uma.escn_moe")
@@ -357,7 +357,7 @@ def test_eqv2_v1_checkpoint_parity(
     share_atom_edge: bool,
 ) -> None:
     """Verify EquiformerV2 v1 ``{"config", "state_dict"}`` loader against PyTorch oracle."""
-    pytest.importorskip("generativeqc_compiler")
+    pytest.importorskip("generative_compiler")
     torch = pytest.importorskip("torch")
     pytest.importorskip("e3nn")
     fc_so2 = pytest.importorskip("fairchem.core.models.uma.nn.so2_layers")
@@ -674,7 +674,7 @@ def test_eqv2_v1_checkpoint_parity(
 
 
 def test_grace_real_tensorpotential_checkpoint_parity(tmp_path: Path) -> None:
-    pytest.importorskip("generativeqc_compiler")
+    pytest.importorskip("generative_compiler")
     os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
     pytest.importorskip("tensorpotential")
     import tensorflow as tf
@@ -805,7 +805,7 @@ def test_grace_real_tensorpotential_checkpoint_parity(tmp_path: Path) -> None:
 )
 def test_grace_official_foundation_checkpoints_if_cached(ckpt_dirname: str) -> None:
     """Verify official downloaded GRACE-FS/1L/2L-OAM checkpoints when present locally."""
-    pytest.importorskip("generativeqc_compiler")
+    pytest.importorskip("generative_compiler")
     os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
     pytest.importorskip("tensorpotential")
 

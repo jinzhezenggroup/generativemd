@@ -22,19 +22,19 @@ def main(argv: list[str] | None = None) -> int:
 
     p_setup = sub.add_parser(
         "setup-compiler",
-        help="Clone or link the latest GenerativeQC TensorIR MLIP compiler from GitHub master",
+        help="Clone or link the standalone Generative Compiler from GitHub main",
     )
     p_setup.add_argument(
         "--src",
         default=None,
-        help="Existing local GenerativeQC repository path (if omitted, clones GitHub master)",
+        help="Existing local generative-compiler repository path (if omitted, clones GitHub main)",
     )
     p_setup.add_argument(
         "--repo",
-        default="https://github.com/jinzhezenggroup/generativeqc.git",
+        default="https://github.com/jinzhezenggroup/generative-compiler.git",
         help="Git URL to clone when --src is not given",
     )
-    p_setup.add_argument("--branch", default="master", help="Git branch to clone (default: master)")
+    p_setup.add_argument("--branch", default="main", help="Git branch to clone (default: main)")
     p_setup.add_argument("--update", action="store_true", help="Run git pull --ff-only if already cloned")
 
     p_comp = sub.add_parser("compile", help="AOT-compile any potential/checkpoint into a standalone .so bundle")
@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             update=args.update,
         )
-        from generativeqc.mlip import list_mlip_frontends
+        from generative_compiler.mlip import list_mlip_frontends
 
         fes = list_mlip_frontends()
         print(f"Linked GenerativeQC TensorIR compiler via: {pth}")

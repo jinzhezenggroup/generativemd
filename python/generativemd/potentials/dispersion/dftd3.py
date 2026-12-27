@@ -27,8 +27,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generativeqc.mlip.array_api_trace import TracedMlipProgram
-from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
+from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+from generative_compiler.mlip.spec import (
+    EdgeGraphInputs,
+    MlipModelSpec,
+    trace_edge_mlip,
+)
 
 from .._basis import _real_sph_harm_basis, _stack_channels
 from ..ff._spline import build_pair_hermite_spline
@@ -151,7 +155,7 @@ def _try_load_gqc_d3_tables(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Attempt to load exact 86-element Grimme D3 tables from GenerativeQC's `d3_production.bin`."""
     try:
-        import generativeqc_compiler.common.d3_data as d3_mod
+        import generative_compiler.common.d3_data as d3_mod
     except ImportError:
         return None
 

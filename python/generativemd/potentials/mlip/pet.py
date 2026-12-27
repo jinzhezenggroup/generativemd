@@ -42,8 +42,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generativeqc.mlip.array_api_trace import TracedMlipProgram
-from generativeqc.mlip.spec import (
+from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+from generative_compiler.mlip.spec import (
     DenseNlistInputs,
     MlipModelSpec,
     trace_dense_nlist_mlip,

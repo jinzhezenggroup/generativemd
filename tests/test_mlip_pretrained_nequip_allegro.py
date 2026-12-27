@@ -9,7 +9,7 @@ parity between real PyTorch ``nequip`` / ``allegro`` models and the pure Array-A
   - Pre-extracted pure-NumPy ``.npz`` checkpoint archives (verified with PyTorch,
     ``e3nn``, ``nequip``, and ``allegro`` blocked from import!).
 
-Tests gracefully skip when optional ``nequip``, ``allegro``, or ``generativeqc_compiler``
+Tests gracefully skip when optional ``nequip``, ``allegro``, or ``generative_compiler``
 packages are not installed in a minimal CI environment.
 """
 
@@ -39,15 +39,15 @@ _HAS_NEQUIP = (
     and importlib.util.find_spec("nequip") is not None
 )
 _HAS_ALLEGRO = _HAS_NEQUIP and importlib.util.find_spec("allegro") is not None
-_HAS_GQC = importlib.util.find_spec("generativeqc_compiler") is not None
+_HAS_GQC = importlib.util.find_spec("generative_compiler") is not None
 
 _SKIP_NEQUIP = pytest.mark.skipif(
     not (_HAS_NEQUIP and _HAS_GQC),
-    reason="Requires torch, e3nn, nequip, and generativeqc_compiler",
+    reason="Requires torch, e3nn, nequip, and generative_compiler",
 )
 _SKIP_ALLEGRO = pytest.mark.skipif(
     not (_HAS_ALLEGRO and _HAS_GQC),
-    reason="Requires torch, e3nn, nequip, allegro, and generativeqc_compiler",
+    reason="Requires torch, e3nn, nequip, allegro, and generative_compiler",
 )
 
 
@@ -78,7 +78,7 @@ def _eval_traced_ir(
     edge_dtype: str,
     include_src: bool,
 ) -> tuple[float, np.ndarray]:
-    from generativeqc_compiler.tensor import execute
+    from generative_compiler.tensor import execute
 
     dt = np.float64 if edge_dtype == "float64" else np.float32
     ei = data_dict["edge_index"].detach().cpu().numpy()

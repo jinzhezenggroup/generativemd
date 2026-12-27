@@ -97,40 +97,30 @@ cmake -S . -B build \
 cmake --build build -j
 ```
 
-#### 第二步：安装 `generativemd` 与 `GenerativeQC` TensorIR 编译器
-
-:::{important}
-**注意：当前请从 `GenerativeQC` GitHub `master` 安装编译器（勿直接安装 PyPI 旧版 `0.1.1`）**
-PyPI 上现有的 `generativeqc==0.1.1` 发布于统一 `generativeqc.mlip` Array-API 编译器合入之前。在 `GenerativeQC` 下一个 PyPI 版本（`>= 0.2.0`）发布前，请使用下方的 **`gmd-py setup-compiler`**（3 秒免编译挂载）或从 GitHub `master` 源码构建。
-:::
+#### 第二步：安装 `generativemd` 与独立 `generative-compiler` TensorIR 编译器
 
 在需要把模型检查点或 Array-API 势函数 AOT 编译为 `<model>.so` 的机器（工作站或超算登录节点）上，确保 `nvcc` 在 `PATH` 中，并按需选择以下方式之一：
 
-1. **方式 A — 3 秒免 C++ 编译一键挂载（`gmd-py setup-compiler`，最推荐）**：
-   由于 `generativeqc.mlip` 追踪器与 `generativeqc_compiler` TensorIR 代码生成器均为 100% 纯 Python（生成 `.cu` 后直接调用本机 `nvcc`），无需耗费十余分钟编译 `GenerativeQC` 的 C++20 量子化学双电子积分库。运行下面两条命令即可自动拉取 `GenerativeQC` 最新 `master` 并通过 `.pth` 永久注册到当前虚拟环境：
+1. **方式 A — 直接 `pip` 安装独立编译器（推荐）**：
+   [`generative-compiler`](https://github.com/jinzhezenggroup/generative-compiler)（`Apache-2.0 WITH LLVM-exception`）是纯 Python + C++/CUDA 运行时头文件包，无需编译任何量子化学 C++20 代码：
    ```bash
-   # 1. 安装 generativemd 及编译器纯 Python 依赖（array-api-compat, typing-extensions）
    python -m pip install -e ".[compiler]"
-
-   # 2. 自动克隆 GenerativeQC master 并挂载编译器（若本地已有源码可传 --src /path/to/generativeqc）
-   gmd-py setup-compiler
+   # 或直接安装：
+   python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git"
    ```
 
-2. **方式 B — 完整编译安装 `GenerativeQC` 源码包**（若同一环境还需运行 HF/DFT 量子化学计算）：
+2. **方式 B — 挂载本地编译器仓库（`gmd-py setup-compiler`）**：
    ```bash
-   git clone https://github.com/jinzhezenggroup/generativeqc.git
-   # 若只需 CPU 版量子化学 + nvcc 驱动的 MLIP 编译器，可加 GENERATIVEQC_ENABLE_CUDA=OFF 加速构建
-   GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc
-   python -m pip install -e ".[compiler,dev,docs]"
+   gmd-py setup-compiler --src /path/to/generative-compiler
    ```
 
 3. **方式 C — 纯运行节点 / 超算无外网计算节点（无需安装编译器）**：
-   如果计算节点只运行预先编译好的 `<model>.so`（`srun gmd run sim.toml`）或经典 AMBER/GROMACS/DMFF 拓扑，**完全不需要安装 `generativeqc` 或 Python**。
+   如果计算节点只运行预先编译好的 `<model>.so`（`srun gmd run sim.toml`）或经典 AMBER/GROMACS/DMFF 拓扑，**完全不需要安装 `generative-compiler` 或 Python**。
 
-安装完成后，`gmd-py setup-compiler`（或下列命令）会自动列出已就绪的全部势函数前端：
+安装完成后，运行以下命令验证编译器与已注册的全部势函数前端：
 
 ```bash
-python -c "import generativeqc.mlip, generativeqc_compiler; print(generativeqc.mlip.list_mlip_frontends())"
+python -c "import generative_compiler.mlip; print(generative_compiler.mlip.spec.list_mlip_frontends())"
 ```
 
 如需加载基于 PyTorch 的第三方检查点（编译成 `.so` 时一次性读取权重，MD 运行期不再需要 PyTorch），按需安装对应可选依赖：`pip install -e ".[deepmd]"`、`".[mace]"` 或 `".[sevennet,orb]"`。

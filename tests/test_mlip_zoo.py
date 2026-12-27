@@ -5,6 +5,7 @@ in gqc-potentials: ANI-2x, NequIP, PaiNN, GRACE-2L, and eSEN.
 from __future__ import annotations
 
 import numpy as np
+from generative_compiler.tensor import execute
 from generativemd.potentials.mlip.allegro import load_and_trace_allegro
 from generativemd.potentials.mlip.ani import load_and_trace_ani
 from generativemd.potentials.mlip.eqv2 import load_and_trace_eqv2
@@ -15,7 +16,6 @@ from generativemd.potentials.mlip.nequip import load_and_trace_nequip
 from generativemd.potentials.mlip.painn import load_and_trace_painn
 from generativemd.potentials.mlip.pet import load_and_trace_pet
 from generativemd.potentials.mlip.uma import load_and_trace_uma
-from generativeqc_compiler.tensor import execute
 
 
 def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):

@@ -331,18 +331,17 @@ def potential(
         )
 
     try:
-        from generativeqc.mlip.cuda_export import export_mlip_cuda
+        from generative_compiler.mlip.cuda_export import export_mlip_cuda
     except ImportError as exc:
         raise ImportError(
-            "AOT-compiling a potential requires the latest GenerativeQC TensorIR compiler "
-            "(`generativeqc.mlip` + `generativeqc_compiler` from GitHub `master`; note that "
-            "PyPI `generativeqc==0.1.1` predates `generativeqc.mlip`) and `nvcc` on PATH.\n"
-            "  • Fast 3-second GitHub `master` compiler setup (recommended):\n"
+            "AOT-compiling a potential requires the standalone Generative Compiler "
+            "(`generative-compiler`, Apache-2.0 WITH LLVM-exception) and `nvcc` on PATH.\n"
+            "  • Recommended one-command install:\n"
             "      python -m pip install -e \".[compiler]\"\n"
+            "  • Or install directly from GitHub:\n"
+            "      python -m pip install git+https://github.com/jinzhezenggroup/generative-compiler.git\n"
+            "  • Or clone into ~/.cache/generativemd via:\n"
             "      gmd-py setup-compiler\n"
-            "  • Or full GenerativeQC wheel build from GitHub source:\n"
-            "      git clone https://github.com/jinzhezenggroup/generativeqc.git\n"
-            "      GENERATIVEQC_ENABLE_CUDA=OFF python -m pip install ./generativeqc\n"
             "  • Or pass a precompiled `<model>.so` bundle, which requires zero compiler at runtime."
         ) from exc
 
@@ -500,8 +499,8 @@ def custom_potential(
             )
 
         try:
-            from generativeqc.mlip.cuda_export import compile_mlip_cuda_bundle
-            from generativeqc.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+            from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
+            from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
         except ImportError as exc:
             raise ImportError(
                 "Compiling a `@gmd.custom_potential` requires the GenerativeQC TensorIR compiler "
@@ -564,24 +563,23 @@ def custom_potential(
 def setup_gqc_compiler(
     *,
     src_dir: str | Path | None = None,
-    repo_url: str = "https://github.com/jinzhezenggroup/generativeqc.git",
-    branch: str = "master",
+    repo_url: str = "https://github.com/jinzhezenggroup/generative-compiler.git",
+    branch: str = "main",
     update: bool = False,
     pth_dir: str | Path | None = None,
 ) -> Path:
-    """Install/link the latest `GenerativeQC` Python TensorIR MLIP compiler from GitHub `master`.
+    """Install/link the standalone `generative-compiler` TensorIR compiler from GitHub.
 
-    Because `generativeqc.mlip` and `generativeqc_compiler` are 100% pure Python
-    (invoking local `nvcc` directly when compiling `<model>.so`), registering
-    `<generativeqc>/python` via a `.pth` file makes the full AOT compiler available
-    in ~3 seconds without waiting for `GenerativeQC`'s C++20 quantum-chemistry
-    integral build or waiting on a new PyPI release.
+    Because `generative_compiler` is 100% pure Python + header assets (invoking local
+    `nvcc` directly when compiling `<model>.so`), registering `<generative-compiler>/python`
+    via a `.pth` file (or `pip install "generativemd[compiler]"`) makes the full AOT
+    compiler available in seconds without any C++ quantum-chemistry build.
     """
     if src_dir is not None:
         gqc_root = Path(src_dir).expanduser().resolve()
     else:
         data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
-        gqc_root = (data_home / "generativemd" / "generativeqc").resolve()
+        gqc_root = (data_home / "generativemd" / "generative-compiler").resolve()
         if not (gqc_root / ".git").exists():
             gqc_root.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(
@@ -592,9 +590,9 @@ def setup_gqc_compiler(
             subprocess.run(["git", "-C", str(gqc_root), "pull", "--ff-only"], check=True)
 
     py_dir = gqc_root / "python"
-    if not (py_dir / "generativeqc" / "mlip").is_dir() or not (py_dir / "generativeqc_compiler").is_dir():
+    if not (py_dir / "generative_compiler").is_dir():
         raise FileNotFoundError(
-            f"Expected `python/generativeqc/mlip` and `python/generativeqc_compiler` under {gqc_root}"
+            f"Expected `python/generative_compiler` under {gqc_root}"
         )
 
     candidates: list[Path] = []

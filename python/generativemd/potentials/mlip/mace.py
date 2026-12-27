@@ -9,7 +9,7 @@ dynamic ``(N, E)`` TensorIR.
 
 The traced program compiles through the exact same unified TensorIR compiler
 shared with DFT (automatically fusing both message-passing layers via
-:mod:`generativeqc_compiler.tensor.cuda_dynamic_bilinear_scatter` and lowering
+:mod:`generative_compiler.tensor.cuda_dynamic_bilinear_scatter` and lowering
 linear / symmetric-contraction matmuls to cuBLAS / Tensor Cores) into a
 zero-PyTorch, zero-e3nn standalone CUDA shared library exporting the
 ``mlip_cuda.h`` C ABI.
@@ -26,7 +26,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generativeqc.mlip.spec import (
+from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     register_mlip_frontend,
@@ -34,7 +34,7 @@ from generativeqc.mlip.spec import (
 )
 
 if typing.TYPE_CHECKING:
-    from generativeqc.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 # Periodic-table mapping for MACE atomic numbers (Z = 1..118).
 _Z_TO_SYMBOL: dict[int, str] = {

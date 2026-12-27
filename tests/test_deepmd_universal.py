@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from generative_compiler.tensor import execute
 from generativemd.potentials.mlip.deepmd import load_and_trace_deepmd
-from generativeqc_compiler.tensor import execute
 
 deepmd_dp = pytest.importorskip("deepmd.dpmodel")
 

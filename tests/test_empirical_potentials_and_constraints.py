@@ -24,8 +24,8 @@ def _has_core_lib() -> bool:
 
 def _has_gqc() -> bool:
     try:
-        import generativeqc.mlip  # noqa: F401
-        import generativeqc_compiler.tensor  # noqa: F401
+        import generative_compiler.mlip
+        import generative_compiler.tensor  # noqa: F401
 
         return True
     except ImportError:
@@ -68,7 +68,7 @@ def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):
 
 
 def _eval_traced(traced, pos: np.ndarray, types: np.ndarray, rcut: float, *, need_src: bool = False):
-    from generativeqc_compiler.tensor import execute
+    from generative_compiler.tensor import execute
 
     ev, dst, src, dte, ste = _build_edges(pos, types, rcut)
     feeds = dict(traced.weight_feeds)
@@ -186,7 +186,7 @@ def test_canonical_32_potential_registry_and_topology_constraint_builder(tmp_pat
 
     eps = {
         ep.name
-        for ep in importlib.metadata.entry_points(group="generativeqc.mlip.frontends")
+        for ep in importlib.metadata.entry_points(group="generative_compiler.mlip.frontends")
         if ep.value.startswith("generativemd.")
     }
     # Strict 1-to-1 canonical registry: zero duplicate DeePMD or legacy alias entry points

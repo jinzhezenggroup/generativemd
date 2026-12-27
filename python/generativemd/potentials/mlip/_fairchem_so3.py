@@ -1487,7 +1487,7 @@ def trace_escn_ir(
     trace_n_edges: int = 29,
 ) -> tuple[typing.Any, typing.Any]:
     """Trace an extracted eSEN / UMA IR into a dynamic ``(N, E)`` TensorIR program."""
-    from generativeqc.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+    from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
     lmax = ir["lmax"]
