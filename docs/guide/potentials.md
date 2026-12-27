@@ -84,9 +84,9 @@ When compiling a multi-element universal foundation model (e.g., an 89-element N
 `PotentialBundle` supports the `+` operator so multiple compiled `.so` models and/or classical molecular topologies evaluate **additively on the GPU in the same neighbor-list step**:
 
 ```python
-# Example A: Dispersion-corrected foundation MLIP — PBE/r2SCAN-trained MLIP + Grimme DFT-D3(BJ) / DFT-D4!
+# Example A: Dispersion-corrected foundation MLIP — PyTorch MACE or DPA4C + Grimme DFT-D3(BJ) / DFT-D4!
 pot_mlip_d3 = (
-    gmd.potential("MACE-MP-0.model", species=["C", "H", "N", "O"], precision="fp32")
+    gmd.torch_potential(mace_model, species=["C", "H", "N", "O"], precision="fp32")
     + gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
 )
 pot_mlip_d4 = (
@@ -100,9 +100,9 @@ pot_rad = (
     + gmd.potential("zbl", species=["Si", "O"], r_inner=0.9, rcut=1.5, precision="fp32")
 )
 
-# Example C: Hybrid intramolecular GROMACS/AMBER bonded topology + compiled MLIP correction
+# Example C: Hybrid intramolecular GROMACS/AMBER bonded topology + compiled PyTorch/JAX MLIP correction
 sys_mm = gmd.load("ligand.gro", topology="ligand.top")
-pot_qmmm_like = gmd.potential("trained_ani.npz", frontend="ani", precision="fp32") + gmd.potential("topology")
+pot_qmmm_like = gmd.torch_potential(ani_model, rcut=5.2, species=["C", "H", "N", "O"], precision="fp32") + gmd.potential("topology")
 
 with gmd.Simulation(sys_mm, pot_qmmm_like) as sim:
     pe, forces, vir = sim.eval()

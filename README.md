@@ -100,7 +100,9 @@ srun gmd run sim.toml
 <!-- GMD-AUTO-CATALOG:START -->
 | Subsystem (Auto-Generated via `gmd-py sync-docs`) | Registered Modules & Symbols |
 | :--- | :--- |
-| **Machine-Learning Potentials (2)** (`potentials.mlip`) | `deepmd`, `nep` *(unified `deepmd` covers DPA4C, DPA4, DPA-4.5, DPA3 & SeA)* |
+| **Zero-Array-API PyTorch MLIPs** (`gmd.torch_potential`) | `mace`, `nequip`, `allegro`, `sevennet`, `orb`, `mattersim`, `pet`, `fairchem`, `torchani`, `callable` *(compiles unmodified `torch.nn.Module` via Core ATen FX into zero-PyTorch `.so`)* |
+| **Zero-Array-API JAX / Flax MLIPs** (`gmd.jax_potential`) | `flax`, `grace`, `callable` *(compiles unmodified JAX/Flax/GRACE via `ClosedJaxpr` into zero-JAX `.so`)* |
+| **Native Array-API MLIPs (2)** (`potentials.mlip`) | `deepmd`, `nep` *(unified `deepmd` delegates to upstream `deepmd.dpmodel`: DPA4C, DPA4, DPA-4.5, DPA3 & SeA)* |
 | **CSR-Fused Pairwise Potentials (7)** (`potentials.ff`) | `lj`, `mie`, `buckingham`, `morse`, `yukawa`, `zbl`, `born_mayer_tt` |
 | **$O(E)$ Many-Body & Reactive FFs (8)** (`potentials.ff`) | `sw`, `eam`, `eam_fs`, `meam`, `vashishta`, `tersoff`, `rebo`, `reaxff` |
 | **DFT Dispersion Overlays (2)** (`potentials.dispersion`) | `dftd3`, `dftd4` *(composable with any MLIP: `pot_mlip + gmd.potential("dftd3:pbe")`)* |

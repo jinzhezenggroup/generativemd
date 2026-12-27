@@ -23,7 +23,19 @@ All core symbols below are re-exported at the top level (`import generativemd as
 
 ```{eval-rst}
 .. automodule:: generativemd.core.compiler
-   :members: potential, custom_potential, hybrid, PotentialBundle, detect_cuda_arch, setup_gqc_compiler
+   :members: potential, torch_potential, jax_potential, custom_potential, hybrid, PotentialBundle, detect_cuda_arch, setup_gqc_compiler
+   :undoc-members:
+```
+
+```{eval-rst}
+.. automodule:: generativemd.core.torch_adapters
+   :members: TORCH_ADAPTERS, adapt_torch_mlip
+   :undoc-members:
+```
+
+```{eval-rst}
+.. automodule:: generativemd.core.jax_adapters
+   :members: JAX_ADAPTERS, adapt_jax_mlip
    :undoc-members:
 ```
 

@@ -163,7 +163,7 @@ def test_auto_generated_method_catalog_and_per_potential_docs(tmp_path: Path) ->
 
     generated = generate_potential_docs(tmp_path / "potentials")
     names = {p.name for p in generated}
-    assert "index.md" in names
+    assert {"index.md", "torch_mlip.md", "jax_mlip.md"} <= names
     for mod_name in POTENTIAL_MODULES:
         assert f"{mod_name}.md" in names
     deepmd_doc = (tmp_path / "potentials" / "deepmd.md").read_text(encoding="utf-8")
