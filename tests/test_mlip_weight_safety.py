@@ -150,7 +150,10 @@ def test_mlip_module_partition_is_exact() -> None:
     assert set(PRETRAINED_MLIP_MODULES) | set(ARCHITECTURE_ONLY_MLIP_MODULES) == set(
         MLIP_MODULES
     )
-    assert {c[0] for c in _ARCH_CASES} == set(ARCHITECTURE_ONLY_MLIP_MODULES)
+    # All 15 MLIP frontends now ship official pretrained checkpoint loaders.
+    assert PRETRAINED_MLIP_MODULES == MLIP_MODULES
+    assert ARCHITECTURE_ONLY_MLIP_MODULES == ()
+    assert {c[0] for c in _ARCH_CASES} <= set(MLIP_MODULES)
 
 
 @pytest.mark.parametrize(

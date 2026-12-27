@@ -367,7 +367,11 @@ def _resolve_grace_checkpoint_dir(
     ):
         extract_dir = Path(tempfile.mkdtemp(prefix="gmd_grace_ckpt_"))
         with tarfile.open(p, "r:gz") as tf_arc:
-            tf_arc.extractall(extract_dir)
+            # Use tarfile's data filter on Python 3.11.4+/3.12+ to prevent path traversal.
+            extract_kwargs = (
+                {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+            )
+            tf_arc.extractall(extract_dir, **extract_kwargs)
         yamls = list(extract_dir.rglob("model.yaml"))
         if not yamls:
             raise ValueError(
@@ -460,7 +464,9 @@ def _resolve_grace_checkpoint_dir(
             if chunk:
                 fout.write(chunk)
     with tarfile.open(tar_path, "r:gz") as tf_arc:
-        tf_arc.extractall(cache_root)
+        # Use tarfile's data filter on Python 3.11.4+/3.12+ to prevent path traversal.
+        extract_kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        tf_arc.extractall(cache_root, **extract_kwargs)
     yamls = list(cache_root.rglob("model.yaml"))
     if not yamls:
         raise RuntimeError(
