@@ -203,13 +203,6 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
             "reaxff": "cho",
             "dftd3": "pbe",
             "dftd4": "r2scan",
-            "ani": "ani2x",
-            "grace": "grace-1l",
-            "uma": "uma-s-1",
-            "eqv2": "eqv2-m",
-            "mattersim": "mattersim-5m",
-            "pet": "pet-mad",
-            "allegro": "allegro-l2",
         }
         return low, default_presets.get(low, spec)
 
@@ -233,11 +226,10 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
         return "vashishta", spec
     if suf == ".reax" or p.name.lower().startswith("ffield.reax"):
         return "reaxff", spec
-    if suf == ".model":
-        return "mace", spec
     raise ValueError(
         f"Cannot auto-infer potential frontend for {spec!r}; pass explicit `frontend=...` "
-        f"(one of {sorted(_KNOWN_FRONTENDS)}) or a precompiled `.so` bundle."
+        f"(one of {sorted(_KNOWN_FRONTENDS)}), use `gmd.torch_potential(model)` / "
+        "`gmd.jax_potential(fn)` for PyTorch/JAX models, or pass a precompiled `.so` bundle."
     )
 
 
@@ -368,6 +360,65 @@ def potential(
     )
 
 
+def _compile_or_load_cached_bundle(
+    *,
+    kind: str,
+    tag: str,
+    key_dict: dict[str, Any],
+    species: tuple[str, ...],
+    precision: str,
+    archs: tuple[str, ...],
+    cache_dir: str | Path | None,
+    skin: float,
+    include_topology: bool,
+    force_recompile: bool,
+    trace_fn: Callable[[], tuple[Any, Any]],
+    missing_compiler_msg: str,
+) -> PotentialBundle:
+    """Shared SHA-256 disk-cache lookup & TensorIR -> CUDA `.so` compilation pipeline."""
+    digest = hashlib.sha256(json.dumps(key_dict, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    root = Path(
+        cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
+    )
+    out_dir = root / f"{kind}_{tag}_{precision}_{digest}"
+    model_id = f"gmd_{kind}_{tag}_{digest}"
+    cached_so = out_dir / f"{model_id}.so"
+    cached_w = out_dir / f"{model_id}.weights.bin"
+
+    if not force_recompile and cached_so.is_file():
+        return PotentialBundle(
+            so_paths=(cached_so.resolve(),),
+            weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
+            include_topology=include_topology,
+            skin_ang=float(skin),
+        )
+
+    try:
+        from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
+    except ImportError as exc:
+        raise ImportError(missing_compiler_msg) from exc
+
+    traced, spec = trace_fn()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    art = compile_mlip_cuda_bundle(
+        traced,
+        spec,
+        str(out_dir),
+        model_id=model_id,
+        species=species,
+        precision_mode=precision,
+        cuda_archs=archs,
+    )
+    so_out = Path(art.so_path).resolve()
+    w_cand = so_out.with_suffix(".weights.bin")
+    return PotentialBundle(
+        so_paths=(so_out,),
+        weights_paths=(w_cand if w_cand.is_file() else None,),
+        include_topology=include_topology,
+        skin_ang=float(skin),
+    )
+
+
 def _hash_custom_callable(fn: Callable[..., Any]) -> str:
     """Build a deterministic digest from a user Python potential's source/bytecode & closure."""
     h = hashlib.sha256()
@@ -467,10 +518,44 @@ def custom_potential(
         archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
         fn_tag = (name or getattr(user_fn, "__name__", "custom")).replace("<", "").replace(">", "")
         fn_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag) or "custom"
-        fn_hash = _hash_custom_callable(user_fn)
-        key_payload = json.dumps(
-            {
-                "fn_hash": fn_hash,
+        edge_dt = "float64" if precision == "fp64" else "float32"
+
+        def _trace_custom() -> tuple[Any, Any]:
+            from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+
+            def _wrapped_energy(g: EdgeGraphInputs) -> tuple[Any, Any]:
+                xp = g.tracer
+                if mode_l == "graph":
+                    res = user_fn(g)
+                    if isinstance(res, tuple) and len(res) == 2:
+                        return res[0], res[1]
+                    return res, xp.zeros((g.n_atoms,), dtype=edge_dt)
+                r2 = xp.sum(g.edge_vec * g.edge_vec, axis=-1)
+                r = xp.sqrt(xp.maximum(r2, 1e-16))
+                if mode_l == "pair":
+                    v_raw = user_fn(r, xp)
+                else:
+                    v_raw = user_fn(r, g.dst_type_e, g.src_type_e, xp)
+                v_edge = xp.where(r2 < (rc * rc), v_raw, 0.0)
+                atom_e = xp.scatter_add(
+                    xp.zeros((g.n_atoms,), dtype=edge_dt), g.dst_idx, 0.5 * v_edge, axis=0
+                )
+                return xp.sum(atom_e), atom_e
+
+            return trace_edge_mlip(
+                _wrapped_energy,
+                rcut=rc,
+                species=sp_tuple,
+                architecture=f"custom-{fn_tag}",
+                edge_dtype=edge_dt,
+                include_src_idx=(bool(include_src_idx) if mode_l == "graph" else False),
+            )
+
+        return _compile_or_load_cached_bundle(
+            kind="custom",
+            tag=fn_tag,
+            key_dict={
+                "fn_hash": _hash_custom_callable(user_fn),
                 "name": fn_tag,
                 "mode": mode_l,
                 "rcut": rc,
@@ -479,80 +564,18 @@ def custom_potential(
                 "archs": archs,
                 "include_src_idx": bool(include_src_idx),
             },
-            sort_keys=True,
-        )
-        digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
-        root = Path(
-            cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
-        )
-        out_dir = root / f"custom_{fn_tag}_{precision}_{digest}"
-        model_id = f"gmd_custom_{fn_tag}_{digest}"
-        cached_so = out_dir / f"{model_id}.so"
-        cached_w = out_dir / f"{model_id}.weights.bin"
-
-        if not force_recompile and cached_so.is_file():
-            return PotentialBundle(
-                so_paths=(cached_so.resolve(),),
-                weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
-                include_topology=include_topology,
-                skin_ang=float(skin),
-            )
-
-        try:
-            from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
-            from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
-        except ImportError as exc:
-            raise ImportError(
-                "Compiling a `@gmd.custom_potential` requires the GenerativeQC TensorIR compiler "
-                "(`gmd-py setup-compiler`) and `nvcc` on PATH."
-            ) from exc
-
-        edge_dt = "float64" if precision == "fp64" else "float32"
-
-        def _wrapped_energy(g: EdgeGraphInputs) -> tuple[Any, Any]:
-            xp = g.tracer
-            if mode_l == "graph":
-                res = user_fn(g)
-                if isinstance(res, tuple) and len(res) == 2:
-                    return res[0], res[1]
-                return res, xp.zeros((g.n_atoms,), dtype=edge_dt)
-            r2 = xp.sum(g.edge_vec * g.edge_vec, axis=-1)
-            r = xp.sqrt(xp.maximum(r2, 1e-16))
-            if mode_l == "pair":
-                v_raw = user_fn(r, xp)
-            else:
-                v_raw = user_fn(r, g.dst_type_e, g.src_type_e, xp)
-            v_edge = xp.where(r2 < (rc * rc), v_raw, 0.0)
-            atom_e = xp.scatter_add(
-                xp.zeros((g.n_atoms,), dtype=edge_dt), g.dst_idx, 0.5 * v_edge, axis=0
-            )
-            return xp.sum(atom_e), atom_e
-
-        traced, spec = trace_edge_mlip(
-            _wrapped_energy,
-            rcut=rc,
             species=sp_tuple,
-            architecture=f"custom-{fn_tag}",
-            edge_dtype=edge_dt,
-            include_src_idx=(bool(include_src_idx) if mode_l == "graph" else False),
-        )
-        out_dir.mkdir(parents=True, exist_ok=True)
-        art = compile_mlip_cuda_bundle(
-            traced,
-            spec,
-            str(out_dir),
-            model_id=model_id,
-            species=sp_tuple,
-            precision_mode=precision,
-            cuda_archs=archs,
-        )
-        so_out = Path(art.so_path).resolve()
-        w_cand = so_out.with_suffix(".weights.bin")
-        return PotentialBundle(
-            so_paths=(so_out,),
-            weights_paths=(w_cand if w_cand.is_file() else None,),
+            precision=precision,
+            archs=archs,
+            cache_dir=cache_dir,
+            skin=skin,
             include_topology=include_topology,
-            skin_ang=float(skin),
+            force_recompile=force_recompile,
+            trace_fn=_trace_custom,
+            missing_compiler_msg=(
+                "Compiling a `@gmd.custom_potential` requires `generative-compiler` "
+                "and `nvcc` on PATH."
+            ),
         )
 
     if fn is not None:
@@ -623,10 +646,26 @@ def torch_potential(
     archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
     tag_raw = name or inferred_arch
     tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw)) or "torch_mlip"
-    target_hash = _hash_torch_target(model_or_fn, edge_fn)
-    key_payload = json.dumps(
-        {
-            "target_hash": target_hash,
+
+    def _trace_torch() -> tuple[Any, Any]:
+        from generative_compiler.torch_fx import trace_torch_edge_mlip
+
+        return trace_torch_edge_mlip(
+            edge_fn,
+            rcut=rc,
+            species=sp_tuple,
+            architecture=inferred_arch,
+            edge_dtype=edge_dt,
+            include_src_idx=True,
+            auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
+            unscript_e3nn=False,  # adapters already unscript e3nn modules
+        )
+
+    return _compile_or_load_cached_bundle(
+        kind="torch",
+        tag=tag,
+        key_dict={
+            "target_hash": _hash_torch_target(model_or_fn, edge_fn),
             "tag": tag,
             "rcut": rc,
             "species": sp_tuple,
@@ -634,61 +673,133 @@ def torch_potential(
             "archs": archs,
             "auto_tabulate": auto_tabulate_radial_rcut,
         },
-        sort_keys=True,
-    )
-    digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
-    root = Path(
-        cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
-    )
-    out_dir = root / f"torch_{tag}_{precision}_{digest}"
-    model_id = f"gmd_torch_{tag}_{digest}"
-    cached_so = out_dir / f"{model_id}.so"
-    cached_w = out_dir / f"{model_id}.weights.bin"
-
-    if not force_recompile and cached_so.is_file():
-        return PotentialBundle(
-            so_paths=(cached_so.resolve(),),
-            weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
-            include_topology=include_topology,
-            skin_ang=float(skin),
-        )
-
-    try:
-        from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
-        from generative_compiler.torch_fx import trace_torch_edge_mlip
-    except ImportError as exc:
-        raise ImportError(
+        species=sp_tuple,
+        precision=precision,
+        archs=archs,
+        cache_dir=cache_dir,
+        skin=skin,
+        include_topology=include_topology,
+        force_recompile=force_recompile,
+        trace_fn=_trace_torch,
+        missing_compiler_msg=(
             "Compiling a PyTorch MLIP with `gmd.torch_potential` requires "
             "`generative-compiler` (with `torch_fx`), PyTorch, and `nvcc` on PATH."
-        ) from exc
+        ),
+    )
 
-    traced, spec = trace_torch_edge_mlip(
-        edge_fn,
-        rcut=rc,
-        species=sp_tuple,
-        architecture=inferred_arch,
-        edge_dtype=edge_dt,
-        include_src_idx=True,
-        auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
-        unscript_e3nn=False,  # adapters already unscript e3nn modules
+
+def _hash_jax_target(model_or_fn: Any, params: Any, edge_fn: Callable[..., Any]) -> str:
+    """Build a deterministic cache digest from JAX pytree parameters and callable identity."""
+    import numpy as np
+
+    h = hashlib.sha256()
+    h.update(f"{type(model_or_fn).__module__}.{type(model_or_fn).__qualname__}".encode())
+    if inspect.isfunction(model_or_fn):
+        h.update(_hash_custom_callable(model_or_fn).encode("utf-8"))
+    elif callable(model_or_fn):
+        h.update(_hash_custom_callable(type(model_or_fn).__call__).encode("utf-8"))
+    else:
+        h.update(_hash_custom_callable(edge_fn).encode("utf-8"))
+    if params is not None:
+        try:
+            import jax
+
+            leaves = jax.tree_util.tree_leaves(params)
+        except (ImportError, TypeError, ValueError):
+            leaves = [params]
+        for leaf in leaves:
+            if hasattr(leaf, "__array__") or isinstance(leaf, (int, float, bool, np.number)):
+                arr = np.asarray(leaf)
+                h.update(str(arr.shape).encode("utf-8"))
+                h.update(str(arr.dtype).encode("utf-8"))
+                h.update(arr.tobytes())
+            else:
+                h.update(repr(leaf).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def jax_potential(
+    model_or_fn: Any,
+    *,
+    params: Any = None,
+    rcut: float | None = None,
+    species: list[str] | tuple[str, ...] | None = None,
+    adapter: str = "auto",
+    precision: str = "fp16",
+    cuda_archs: tuple[str, ...] | list[str] | None = None,
+    cache_dir: str | Path | None = None,
+    skin: float = 1.0,
+    include_topology: bool = False,
+    name: str | None = None,
+    auto_tabulate_radial_rcut: float | None = None,
+    force_recompile: bool = False,
+) -> PotentialBundle:
+    """Compile an unmodified JAX / Flax / GRACE MLIP directly into a standalone CUDA ``.so``.
+
+    Uses ``generative_compiler.jax_jaxpr.trace_jax_edge_mlip`` to lower JAX's
+    ``ClosedJaxpr`` straight into dynamic ``(N, E)`` TensorIR, derive exact
+    analytical forces ``-dE/dR`` and 6-component virials via reverse-mode AD, and
+    AOT-compile a standalone zero-JAX CUDA ``PotentialBundle``.
+
+    Supported inputs (zero Array-API rewrite required)
+    --------------------------------------------------
+    - Unmodified Flax ``linen.Module`` + ``params=variables``.
+    - Unmodified GRACE (``tensorpotential``) JAX/Flax models.
+    - Any pure JAX callable taking ``(edge_vec, dst_idx, src_idx, dst_type)``
+      (or 6 args with per-edge types, or leading ``params`` when ``params=...``
+      is provided) and returning ``total_energy`` or ``(total_energy, atom_energy)``.
+    """
+    edge_dt = "float64" if precision == "fp64" else "float32"
+    from .jax_adapters import adapt_jax_mlip
+
+    edge_fn, rc, sp_tuple, inferred_arch = adapt_jax_mlip(
+        model_or_fn,
+        params=params,
+        adapter=adapter,
+        rcut=rcut,
+        species=species,
     )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    art = compile_mlip_cuda_bundle(
-        traced,
-        spec,
-        str(out_dir),
-        model_id=model_id,
+    archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    tag_raw = name or inferred_arch
+    tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw)) or "jax_mlip"
+
+    def _trace_jax() -> tuple[Any, Any]:
+        from generative_compiler.jax_jaxpr import trace_jax_edge_mlip
+
+        return trace_jax_edge_mlip(
+            edge_fn,
+            rcut=rc,
+            species=sp_tuple,
+            architecture=inferred_arch,
+            edge_dtype=edge_dt,
+            include_src_idx=True,
+            auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
+        )
+
+    return _compile_or_load_cached_bundle(
+        kind="jax",
+        tag=tag,
+        key_dict={
+            "target_hash": _hash_jax_target(model_or_fn, params, edge_fn),
+            "tag": tag,
+            "rcut": rc,
+            "species": sp_tuple,
+            "precision": precision,
+            "archs": archs,
+            "auto_tabulate": auto_tabulate_radial_rcut,
+        },
         species=sp_tuple,
-        precision_mode=precision,
-        cuda_archs=archs,
-    )
-    so_out = Path(art.so_path).resolve()
-    w_cand = so_out.with_suffix(".weights.bin")
-    return PotentialBundle(
-        so_paths=(so_out,),
-        weights_paths=(w_cand if w_cand.is_file() else None,),
+        precision=precision,
+        archs=archs,
+        cache_dir=cache_dir,
+        skin=skin,
         include_topology=include_topology,
-        skin_ang=float(skin),
+        force_recompile=force_recompile,
+        trace_fn=_trace_jax,
+        missing_compiler_msg=(
+            "Compiling a JAX MLIP with `gmd.jax_potential` requires "
+            "`generative-compiler` (with `jax_jaxpr`), JAX, and `nvcc` on PATH."
+        ),
     )
 
 

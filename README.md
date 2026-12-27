@@ -17,9 +17,9 @@
   <a href="https://md.jinzhezeng.group/en/latest/guide/parallel-and-hpc.html"><img src="https://img.shields.io/badge/Backends-CUDA%2012%2B%20%7C%20OpenMP%20%7C%20MPI%20%7C%20TCP-0D9488.svg" alt="Backends"></a>
 </p>
 
-`GenerativeMD` (`generativemd` / `gmd`) pairs a zero-dependency C++17/CUDA/OpenMP/MPI simulation kernel (`gmd` / `libgmd_core.so`) with [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)'s model-agnostic TensorIR compiler, compiling **32 pure Array-API potential frontends** (Matbench Discovery SOTA MLIPs, pairwise/many-body/reactive force fields, and `DFT-D3`/`DFT-D4` dispersion) into standalone `~1 MB` CUDA `.so` bundles — with zero PyTorch, Kokkos, or LAMMPS runtime dependencies.
+`GenerativeMD` (`generativemd` / `gmd`) pairs a zero-dependency C++17/CUDA/OpenMP/MPI simulation kernel (`gmd` / `libgmd_core.so`) with [`generative-compiler`](https://github.com/jinzhezenggroup/generative-compiler)'s model-agnostic TensorIR compiler, compiling unmodified **PyTorch (`gmd.torch_potential`)** & **JAX/Flax (`gmd.jax_potential`)** MLIPs with zero Array-API rewrites — plus **19 built-in Array-API frontends** (`deepmd`, `nep`, 15 pairwise/many-body/reactive force fields, and `DFT-D3`/`DFT-D4` dispersion) — into standalone `~1 MB` CUDA `.so` bundles with zero PyTorch, JAX, Kokkos, or LAMMPS runtime dependencies.
 
-> **Full Documentation**: **[https://md.jinzhezeng.group/](https://md.jinzhezeng.group/en/latest/)** (alias: **[generativemd.jinzhezeng.group](https://generativemd.jinzhezeng.group/)**) · **[中文完整用户指南](https://md.jinzhezeng.group/en/latest/zh/guide.html)** · **[All 32 Per-Potential Reference Pages](https://md.jinzhezeng.group/en/latest/potentials/index.html)**
+> **Full Documentation**: **[https://md.jinzhezeng.group/](https://md.jinzhezeng.group/en/latest/)** (alias: **[generativemd.jinzhezeng.group](https://generativemd.jinzhezeng.group/)**) · **[中文完整用户指南](https://md.jinzhezeng.group/en/latest/zh/guide.html)** · **[All Per-Potential Reference Pages](https://md.jinzhezeng.group/en/latest/potentials/index.html)**
 
 ---
 
@@ -100,7 +100,7 @@ srun gmd run sim.toml
 <!-- GMD-AUTO-CATALOG:START -->
 | Subsystem (Auto-Generated via `gmd-py sync-docs`) | Registered Modules & Symbols |
 | :--- | :--- |
-| **Machine-Learning Potentials (15)** (`potentials.mlip`) | `deepmd`, `nep`, `mace`, `sevennet`, `orb_v3`, `ani`, `nequip`, `painn`, `grace`, `esen`, `uma`, `eqv2`, `mattersim`, `pet`, `allegro` *(unified `deepmd` covers DPA4C, DPA4, DPA-4.5, DPA3 & SeA)* |
+| **Machine-Learning Potentials (2)** (`potentials.mlip`) | `deepmd`, `nep` *(unified `deepmd` covers DPA4C, DPA4, DPA-4.5, DPA3 & SeA)* |
 | **CSR-Fused Pairwise Potentials (7)** (`potentials.ff`) | `lj`, `mie`, `buckingham`, `morse`, `yukawa`, `zbl`, `born_mayer_tt` |
 | **$O(E)$ Many-Body & Reactive FFs (8)** (`potentials.ff`) | `sw`, `eam`, `eam_fs`, `meam`, `vashishta`, `tersoff`, `rebo`, `reaxff` |
 | **DFT Dispersion Overlays (2)** (`potentials.dispersion`) | `dftd3`, `dftd4` *(composable with any MLIP: `pot_mlip + gmd.potential("dftd3:pbe")`)* |
@@ -116,7 +116,7 @@ srun gmd run sim.toml
 All guides, tutorials, benchmarks, and auto-generated API/potential references are published at **[md.jinzhezeng.group](https://md.jinzhezeng.group/en/latest/)** (alias: **[generativemd.jinzhezeng.group](https://generativemd.jinzhezeng.group/)**):
 
 - **[5-Minute Quickstart](https://md.jinzhezeng.group/en/latest/getting-started/quickstart.html)** & **[LAMMPS / GPUMD / GROMACS / AMBER Migration](https://md.jinzhezeng.group/en/latest/getting-started/ecosystems.html)**
-- **[Auto-Generated Per-Potential Reference (All 32 Potentials)](https://md.jinzhezeng.group/en/latest/potentials/index.html)** & **[Hybrid / Custom Potentials Guide](https://md.jinzhezeng.group/en/latest/guide/potentials.html)**
+- **[Auto-Generated Per-Potential Reference](https://md.jinzhezeng.group/en/latest/potentials/index.html)** & **[PyTorch/JAX, Hybrid & Custom Potentials Guide](https://md.jinzhezeng.group/en/latest/guide/potentials.html)**
 - **[Performance & Footprint Benchmarks](https://md.jinzhezeng.group/en/latest/guide/benchmarks.html)** & **[Coupling with GenerativeQC](https://md.jinzhezeng.group/en/latest/guide/gqc-coupling.html)**
 - **[DMFF, PME, Rigid Constraints & Alchemical FEP](https://md.jinzhezeng.group/en/latest/guide/dmff-and-fep.html)**
 - **[PIMD / RPMD / TRPMD / PA-CMD](https://md.jinzhezeng.group/en/latest/guide/pimd.html)** & **[Enhanced Sampling (WT-MetaD, OPES, ABF, WHAM)](https://md.jinzhezeng.group/en/latest/guide/enhanced-sampling.html)**

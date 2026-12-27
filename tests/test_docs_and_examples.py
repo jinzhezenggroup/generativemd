@@ -140,7 +140,7 @@ def test_auto_generated_method_catalog_and_per_potential_docs(tmp_path: Path) ->
 
     pots = discover_potentials()
     assert {p.name for p in pots} == set(POTENTIAL_MODULES)
-    assert len(pots) == 32
+    assert len(pots) == 19
     by_name = {p.name: p for p in pots}
     # Live AST preset extraction checks
     assert "sio2_bks" in by_name["buckingham"].presets
@@ -148,11 +148,10 @@ def test_auto_generated_method_catalog_and_per_potential_docs(tmp_path: Path) ->
     assert "fe" in by_name["eam_fs"].presets
     assert "pbe" in by_name["dftd3"].presets
     assert "r2scan" in by_name["dftd4"].presets
-    assert "uma-s-1" in by_name["uma"].presets
 
     counts = catalog_counts()
-    assert counts["n_potentials"] == 32
-    assert counts["n_mlips"] == 15
+    assert counts["n_potentials"] == 19
+    assert counts["n_mlips"] == 2
     assert counts["n_forcefields"] == 15
     assert counts["n_dispersion"] == 2
     assert counts["n_analyzers"] == len(discover_analyzers()) >= 13

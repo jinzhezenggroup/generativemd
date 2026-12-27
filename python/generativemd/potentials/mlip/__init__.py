@@ -1,57 +1,26 @@
 """Machine-Learning Interatomic Potentials (`generativemd.potentials.mlip`).
 
-Covers all major Matbench Discovery leaderboard foundation models and molecular MLIPs.
+Built-in native Array-API MLIP frontends:
+  - ``deepmd``: delegates directly to upstream ``deepmd.dpmodel`` (zero
+    duplication; supports DPA4C, DPA4, DPA-4.5, DPA3, and ``se_e2_a``).
+  - ``nep``: compiles GPUMD ``nep.txt`` (NEP3 / NEP4 / NEP89) directly.
+
+All PyTorch MLIP ecosystems (MACE, NequIP, Allegro, SevenNet, Orb, MatterSim,
+PET-MAD, FAIRChem eSEN/eqV2/UMA, TorchANI, custom ``torch.nn.Module``) and all
+JAX / Flax MLIP ecosystems (GRACE, Flax Linen, Equinox, JAX-MD, custom JAX
+functions) are compiled directly with **zero Array-API rewrites** via
+:func:`generativemd.torch_potential` and :func:`generativemd.jax_potential`.
 """
 
 from __future__ import annotations
 
-from ._param_io import load_mlip_params_npz, save_mlip_params_npz
-
 MLIP_MODULES: tuple[str, ...] = (
-    "allegro",
-    "ani",
     "deepmd",
-    "eqv2",
-    "esen",
-    "grace",
-    "mace",
-    "mattersim",
     "nep",
-    "nequip",
-    "orb_v3",
-    "painn",
-    "pet",
-    "sevennet",
-    "uma",
 )
 
-# Production frontends that load published pretrained checkpoint files directly.
-PRETRAINED_MLIP_MODULES: tuple[str, ...] = MLIP_MODULES
-
-# Architecture-only templates without a published pretrained checkpoint loader.
-# All 15 MLIP frontends now ship official pretrained checkpoint loaders; synthetic
-# presets still fail closed unless ``allow_random_weights=True`` is explicitly passed.
-ARCHITECTURE_ONLY_MLIP_MODULES: tuple[str, ...] = ()
-
 __all__ = [
-    "ARCHITECTURE_ONLY_MLIP_MODULES",
     "MLIP_MODULES",
-    "PRETRAINED_MLIP_MODULES",
-    "allegro",
-    "ani",
     "deepmd",
-    "eqv2",
-    "esen",
-    "grace",
-    "load_mlip_params_npz",
-    "mace",
-    "mattersim",
     "nep",
-    "nequip",
-    "orb_v3",
-    "painn",
-    "pet",
-    "save_mlip_params_npz",
-    "sevennet",
-    "uma",
 ]

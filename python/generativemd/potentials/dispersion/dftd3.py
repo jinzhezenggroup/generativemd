@@ -34,25 +34,15 @@ from generative_compiler.mlip.spec import (
     trace_edge_mlip,
 )
 
+from ...core.system import Z_TO_SYMBOL as _Z_TO_SYMBOL
 from .._basis import _real_sph_harm_basis, _stack_channels
 from ..ff._spline import build_pair_hermite_spline
+
+_SYM_TO_Z: dict[str, int] = {sym: z for z, sym in _Z_TO_SYMBOL.items() if z <= 86}
 
 BOHR_TO_ANG = 0.529177210903
 HARTREE_TO_EV = 27.211386245988
 C6_AU_TO_EV_ANG6 = HARTREE_TO_EV * (BOHR_TO_ANG**6)  # ~0.59681048 eV * A^6 / (Eh * a0^6)
-
-_PERIODIC_SYMBOLS: tuple[str, ...] = (
-    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
-    "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
-    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
-    "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
-    "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
-    "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
-    "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
-    "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
-    "Tl", "Pb", "Bi", "Po", "At", "Rn",
-)
-_SYM_TO_Z: dict[str, int] = {sym: idx + 1 for idx, sym in enumerate(_PERIODIC_SYMBOLS)}
 
 # Scaled D3 covalent radii (in Bohr, already multiplied by 4/3 per Grimme 2010) and
 # sqrt(0.5 * sqrt(Z) * <r^4>/<r^2>) `r4r2` factors (exact values matching dftd3/dftd4)
@@ -239,7 +229,7 @@ def _build_d3_species_tables(
     vdw_r0_ang = np.zeros((p, p), dtype=np.float64)
     for i in range(p):
         for j in range(p):
-            vdw_r0_ang[i, j] = 0.85 * (rcov_ang[i] + rcov_ang[j]) + 0.75
+            vdw_r0_ang[i, j] = 0.90 * (rcov_ang[i] + rcov_ang[j])
             for mi in range(len(refs_per_t[i])):
                 for mj in range(len(refs_per_t[j])):
                     ci, cj = homo_c6[i, mi], homo_c6[j, mj]

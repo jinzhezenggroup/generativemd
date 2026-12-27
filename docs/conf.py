@@ -89,7 +89,10 @@ autodoc_preserve_defaults = True
 autodoc_typehints = "description"
 autodoc_mock_imports = [
     "torch",
+    "jax",
+    "flax",
     "generativeqc",
+    "generative_compiler",
     "mace",
     "sevenn",
     "orb_models",

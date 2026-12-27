@@ -25,13 +25,9 @@ from pathlib import Path
 
 import numpy as np
 from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import (
-    EdgeGraphInputs,
-    MlipModelSpec,
-    trace_edge_mlip,
-)
+from generative_compiler.mlip.spec import MlipModelSpec
 
-from ._spline import trace_csr_fused_pair_potential
+from ._spline import trace_pairwise_potential
 
 
 @dataclass(frozen=True)
@@ -171,54 +167,31 @@ def load_and_trace_born_mayer_tt(
     rcut = float(params.rcut)
     r_on = params.r_on
     shift_m = _eval_tt_numpy(rcut, a_m, b_m, c6_m, c8_m, c10_m)
-    shift_np = shift_m.astype(np_dt)
 
-    if csr_spline_fusion:
-        def _pair_edge_e(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
-            rs = np.maximum(r, 1e-6)
-            v_raw = _eval_tt_numpy(
-                rs,
-                float(a_m[ti, tj]),
-                float(b_m[ti, tj]),
-                float(c6_m[ti, tj]),
-                float(c8_m[ti, tj]),
-                float(c10_m[ti, tj]),
-            )
-            if r_on is not None and r_on < rcut:
-                u = np.clip((r - float(r_on)) / float(rcut - r_on), 0.0, 1.0)
-                sw = 1.0 - (u**3) * (10.0 - 15.0 * u + 6.0 * u * u)
-                return 0.5 * np.where(r < rcut, v_raw * sw, 0.0)
-            return 0.5 * np.where(r < rcut, v_raw - float(shift_m[ti, tj]), 0.0)
-
-        return trace_csr_fused_pair_potential(
-            _pair_edge_e,
-            species=sp,
-            rcut=rcut,
-            architecture="dmff-born-mayer-tt",
-            edge_dtype=edge_dtype,
-            trace_n_atoms=trace_n_atoms,
-            trace_n_edges=trace_n_edges,
+    def _v_raw_np(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
+        return _eval_tt_numpy(
+            np.maximum(r, 1e-6),
+            float(a_m[ti, tj]),
+            float(b_m[ti, tj]),
+            float(c6_m[ti, tj]),
+            float(c8_m[ti, tj]),
+            float(c10_m[ti, tj]),
         )
 
-    def energy_fn(g: EdgeGraphInputs):
-        tr = g.tracer
+    def _v_raw_tr(tr, r, r2_s, pidx):
         dt = edge_dtype
-        sel = [(0, g.dst_type_e), (1, g.src_type_e)]
-        a_ij = tr.indexed_select(tr.asarray(a_np, dtype=dt), sel)
-        b_ij = tr.indexed_select(tr.asarray(b_np, dtype=dt), sel)
-        c6_ij = tr.indexed_select(tr.asarray(c6_np, dtype=dt), sel)
+        a_ij = tr.indexed_select(tr.asarray(a_np, dtype=dt), pidx)
+        b_ij = tr.indexed_select(tr.asarray(b_np, dtype=dt), pidx)
+        c6_ij = tr.indexed_select(tr.asarray(c6_np, dtype=dt), pidx)
 
-        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
-        r2_safe = tr.maximum(r2, 1e-8)
-        r = tr.sqrt(r2_safe)
-        x = b_ij * r
+        r2_safe = tr.maximum(r2_s, 1e-8)
+        r_safe = tr.sqrt(r2_safe)
+        x = b_ij * r_safe
         ex = tr.exp(-x)
 
         s = tr.ones_like(x)
         term = tr.ones_like(x)
-        f6 = s
-        f8 = s
-        f10 = s
+        f6 = f8 = f10 = s
         for k in range(1, max_k + 1):
             term = term * (x * (1.0 / float(k)))
             s = s + term
@@ -233,36 +206,23 @@ def load_and_trace_born_mayer_tt(
         inv_r6 = inv_r2 * inv_r2 * inv_r2
         v_raw = a_ij * ex - f6 * c6_ij * inv_r6
         if has_c8:
-            c8_ij = tr.indexed_select(tr.asarray(c8_np, dtype=dt), sel)
-            inv_r8 = inv_r6 * inv_r2
-            v_raw = v_raw - f8 * c8_ij * inv_r8
+            c8_ij = tr.indexed_select(tr.asarray(c8_np, dtype=dt), pidx)
+            v_raw = v_raw - f8 * c8_ij * (inv_r6 * inv_r2)
         if has_c10:
-            c10_ij = tr.indexed_select(tr.asarray(c10_np, dtype=dt), sel)
-            inv_r10 = inv_r6 * inv_r2 * inv_r2
-            v_raw = v_raw - f10 * c10_ij * inv_r10
+            c10_ij = tr.indexed_select(tr.asarray(c10_np, dtype=dt), pidx)
+            v_raw = v_raw - f10 * c10_ij * (inv_r6 * inv_r2 * inv_r2)
+        return v_raw
 
-        if r_on is not None and r_on < rcut:
-            u = tr.clip((r - float(r_on)) / float(rcut - r_on), 0.0, 1.0)
-            u2 = u * u
-            u3 = u2 * u
-            sw = 1.0 - u3 * (10.0 - 15.0 * u + 6.0 * u2)
-            v_edge = tr.where(r2 < (rcut * rcut), v_raw * sw, 0.0)
-        else:
-            sh = tr.indexed_select(tr.asarray(shift_np, dtype=dt), sel)
-            v_edge = tr.where(r2 < (rcut * rcut), v_raw - sh, 0.0)
-
-        atom_e = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, 0.5 * v_edge, axis=0
-        )
-        return tr.sum(atom_e), atom_e
-
-    return trace_edge_mlip(
-        energy_fn,
-        rcut=rcut,
+    return trace_pairwise_potential(
+        v_raw_np=_v_raw_np,
+        v_raw_tr=_v_raw_tr,
+        shift_m=shift_m,
         species=sp,
+        rcut=rcut,
+        r_on=r_on,
         architecture="dmff-born-mayer-tt",
         edge_dtype=edge_dtype,
+        csr_spline_fusion=csr_spline_fusion,
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
-        include_src_idx=False,
     )
