@@ -51,6 +51,47 @@ namespace {
 
 thread_local std::string g_dd_last_global_error;
 
+// Pack shifted coordinates `d_x[d_src_idx[k]] + d_shift3[k]` contiguously on GPU.
+inline __global__ void dd_pack_shifted_pos_kernel(
+    int32_t count,
+    const double* __restrict__ d_x,
+    const int32_t* __restrict__ d_src_idx,
+    const double* __restrict__ d_shift3,
+    double* __restrict__ d_out) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= count) return;
+  const int32_t src = d_src_idx[k];
+  d_out[3 * k + 0] = d_x[3 * src + 0] + d_shift3[3 * k + 0];
+  d_out[3 * k + 1] = d_x[3 * src + 1] + d_shift3[3 * k + 1];
+  d_out[3 * k + 2] = d_x[3 * src + 2] + d_shift3[3 * k + 2];
+}
+
+// Scatter-add incoming reverse ghost forces into owning local slots on GPU.
+inline __global__ void dd_scatter_add_force_kernel(
+    int32_t count,
+    const double* __restrict__ d_in_f,
+    const int32_t* __restrict__ d_dst_idx,
+    double* __restrict__ d_f) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= count) return;
+  const int32_t dst = d_dst_idx[k];
+  atomicAdd(d_f + 3 * dst + 0, d_in_f[3 * k + 0]);
+  atomicAdd(d_f + 3 * dst + 1, d_in_f[3 * k + 1]);
+  atomicAdd(d_f + 3 * dst + 2, d_in_f[3 * k + 2]);
+}
+
+struct PeerSendPlan {
+  int32_t dst_dom = 0;          // destination subdomain receiving these ghosts
+  int32_t src_offset = 0;       // contiguous offset into sender's flat d_out_* pool
+  int32_t dst_slot_offset = 0;  // contiguous slot offset in receiver's [nlocal..nall)
+  int32_t count = 0;
+};
+
+struct PeerRecvRef {
+  int32_t src_dom = 0;
+  int32_t plan_idx = 0;
+};
+
 struct DdLoadedBundle {
   void* dl = nullptr;
   const gqc_mlip_cuda_info_t* info = nullptr;
@@ -102,6 +143,10 @@ struct SubdomainGpu {
   int32_t dom_id = 0;
   int32_t device_id = 0;
   cudaStream_t stream = nullptr;
+  cudaEvent_t ev_pack = nullptr;
+  cudaEvent_t ev_fwd_done = nullptr;
+  cudaEvent_t ev_eval = nullptr;
+  cudaEvent_t ev_rev_done = nullptr;
 
   int32_t nlocal = 0;
   int32_t nghost = 0;
@@ -111,8 +156,25 @@ struct SubdomainGpu {
   int32_t cap_cells = 0;
   int32_t cap_edges = 0;
 
+  // GPU-resident self-periodic ghost table (contiguous slice in [nlocal..nall))
+  int32_t self_slot_offset = 0;
+  int32_t self_count = 0;
+  int32_t cap_self = 0;
+  int32_t* d_self_src_idx = nullptr;
+  double* d_self_shift = nullptr;
+
+  // GPU-resident cross-domain peer halo pool (concatenated across all out_links)
+  int32_t out_total = 0;
+  int32_t cap_out = 0;
+  int32_t* d_out_src_idx = nullptr;
+  double* d_out_shift = nullptr;
+  double* d_out_send_x = nullptr;
+  double* d_out_recv_f = nullptr;
+  std::vector<PeerSendPlan> out_links;
+  std::vector<PeerRecvRef> in_links;
+
   std::vector<int32_t> local_to_global;  // [nlocal] -> 0-based global atom index
-  std::vector<GhostRoute> ghost_routes;  // [nghost]
+  std::vector<GhostRoute> ghost_routes;  // [nghost], sorted by (owner_dom, owner_local_idx)
 
   int32_t nc[3] = {1, 1, 1};
   double cell_origin[3] = {};
@@ -260,6 +322,28 @@ struct SubdomainGpu {
     GMD_DD_CUDA_TRY(cudaMalloc(&d_col_idx, static_cast<size_t>(cap_edges) * sizeof(int32_t)));
   }
 
+  void ensure_self_cap(int32_t req_self) {
+    if (req_self <= cap_self) return;
+    if (d_self_src_idx) cudaFree(d_self_src_idx);
+    if (d_self_shift) cudaFree(d_self_shift);
+    cap_self = req_self + req_self / 4 + 128;
+    GMD_DD_CUDA_TRY(cudaMalloc(&d_self_src_idx, static_cast<size_t>(cap_self) * sizeof(int32_t)));
+    GMD_DD_CUDA_TRY(cudaMalloc(&d_self_shift, static_cast<size_t>(cap_self) * 3 * sizeof(double)));
+  }
+
+  void ensure_out_cap(int32_t req_out) {
+    if (req_out <= cap_out) return;
+    if (d_out_src_idx) cudaFree(d_out_src_idx);
+    if (d_out_shift) cudaFree(d_out_shift);
+    if (d_out_send_x) cudaFree(d_out_send_x);
+    if (d_out_recv_f) cudaFree(d_out_recv_f);
+    cap_out = req_out + req_out / 4 + 128;
+    GMD_DD_CUDA_TRY(cudaMalloc(&d_out_src_idx, static_cast<size_t>(cap_out) * sizeof(int32_t)));
+    GMD_DD_CUDA_TRY(cudaMalloc(&d_out_shift, static_cast<size_t>(cap_out) * 3 * sizeof(double)));
+    GMD_DD_CUDA_TRY(cudaMalloc(&d_out_send_x, static_cast<size_t>(cap_out) * 3 * sizeof(double)));
+    GMD_DD_CUDA_TRY(cudaMalloc(&d_out_recv_f, static_cast<size_t>(cap_out) * 3 * sizeof(double)));
+  }
+
   void destroy() {
     cudaSetDevice(device_id);
     for (auto& m : models) m.close(device_id);
@@ -268,6 +352,12 @@ struct SubdomainGpu {
       if (p) cudaFree(p);
       p = nullptr;
     };
+    fr(d_self_src_idx);
+    fr(d_self_shift);
+    fr(d_out_src_idx);
+    fr(d_out_shift);
+    fr(d_out_send_x);
+    fr(d_out_recv_f);
     fr(d_v);
     fr(d_x_hold);
     fr(d_mass);
@@ -311,6 +401,12 @@ struct SubdomainGpu {
     h_topo_ev7 = nullptr;
     h_fire4 = nullptr;
 
+    if (ev_pack) cudaEventDestroy(ev_pack);
+    if (ev_fwd_done) cudaEventDestroy(ev_fwd_done);
+    if (ev_eval) cudaEventDestroy(ev_eval);
+    if (ev_rev_done) cudaEventDestroy(ev_rev_done);
+    ev_pack = ev_fwd_done = ev_eval = ev_rev_done = nullptr;
+
     if (stream) cudaStreamDestroy(stream);
     stream = nullptr;
   }
@@ -334,6 +430,8 @@ struct gmd_dd_engine_t {
   double ghost_rcut = 0.0;
   bool single_model_direct_types = false;
   bool has_mlip_models = false;
+  bool has_fwd_event = false;
+  bool has_rev_event = false;
 
   std::vector<std::string> species_names;
   std::vector<int32_t> h_atom_species;
@@ -486,6 +584,19 @@ struct gmd_dd_engine_t {
         }
       }
 
+      // Sort ghost routes by `(owner_dom, owner_local_idx)` so every `(src_dom -> dst_dom)`
+      // halo maps to a single contiguous range in `dom.d_x[nlocal..nall)` and `dom.d_f[nlocal..nall)`.
+      std::sort(dom.ghost_routes.begin(), dom.ghost_routes.end(),
+                [](const GhostRoute& a, const GhostRoute& b) {
+                  if (a.owner_dom != b.owner_dom) return a.owner_dom < b.owner_dom;
+                  if (a.owner_local_idx != b.owner_local_idx) {
+                    return a.owner_local_idx < b.owner_local_idx;
+                  }
+                  if (a.shift[0] != b.shift[0]) return a.shift[0] < b.shift[0];
+                  if (a.shift[1] != b.shift[1]) return a.shift[1] < b.shift[1];
+                  return a.shift[2] < b.shift[2];
+                });
+
       dom.nghost = static_cast<int32_t>(dom.ghost_routes.size());
       dom.nall = dom.nlocal + dom.nghost;
 
@@ -634,42 +745,139 @@ struct gmd_dd_engine_t {
       }
       GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
     }
+
+    // Build GPU-resident self-periodic and cross-domain P2P halo routing tables once per rebuild.
+    std::vector<std::vector<int32_t>> out_idx_host(n_domains);
+    std::vector<std::vector<double>> out_shift_host(n_domains);
+    for (int32_t d = 0; d < n_domains; ++d) {
+      doms[d]->self_slot_offset = doms[d]->nlocal;
+      doms[d]->self_count = 0;
+      doms[d]->out_total = 0;
+      doms[d]->out_links.clear();
+      doms[d]->in_links.clear();
+    }
+
+    for (int32_t dst = 0; dst < n_domains; ++dst) {
+      auto& ddom = *doms[dst];
+      const int32_t ng = ddom.nghost;
+      int32_t k = 0;
+      while (k < ng) {
+        const int32_t src = ddom.ghost_routes[k].owner_dom;
+        int32_t end = k + 1;
+        while (end < ng && ddom.ghost_routes[end].owner_dom == src) ++end;
+        const int32_t cnt = end - k;
+        const int32_t dst_slot_off = ddom.nlocal + k;
+        if (src == dst) {
+          ddom.self_slot_offset = dst_slot_off;
+          ddom.self_count = cnt;
+          std::vector<int32_t> s_idx(cnt);
+          std::vector<double> s_sh(static_cast<size_t>(cnt) * 3);
+          for (int32_t j = 0; j < cnt; ++j) {
+            const auto& gr = ddom.ghost_routes[k + j];
+            s_idx[j] = gr.owner_local_idx;
+            s_sh[3 * j + 0] = gr.shift[0];
+            s_sh[3 * j + 1] = gr.shift[1];
+            s_sh[3 * j + 2] = gr.shift[2];
+          }
+          GMD_DD_CUDA_TRY(cudaSetDevice(ddom.device_id));
+          ddom.ensure_self_cap(cnt);
+          GMD_DD_CUDA_TRY(cudaMemcpyAsync(ddom.d_self_src_idx, s_idx.data(),
+                                          static_cast<size_t>(cnt) * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, ddom.stream));
+          GMD_DD_CUDA_TRY(cudaMemcpyAsync(ddom.d_self_shift, s_sh.data(),
+                                          static_cast<size_t>(cnt) * 3 * sizeof(double),
+                                          cudaMemcpyHostToDevice, ddom.stream));
+        } else {
+          auto& sdom = *doms[src];
+          const int32_t src_off = sdom.out_total;
+          const int32_t plan_idx = static_cast<int32_t>(sdom.out_links.size());
+          sdom.out_links.push_back({dst, src_off, dst_slot_off, cnt});
+          ddom.in_links.push_back({src, plan_idx});
+          sdom.out_total += cnt;
+          auto& oi = out_idx_host[src];
+          auto& os = out_shift_host[src];
+          oi.reserve(oi.size() + cnt);
+          os.reserve(os.size() + static_cast<size_t>(cnt) * 3);
+          for (int32_t j = 0; j < cnt; ++j) {
+            const auto& gr = ddom.ghost_routes[k + j];
+            oi.push_back(gr.owner_local_idx);
+            os.push_back(gr.shift[0]);
+            os.push_back(gr.shift[1]);
+            os.push_back(gr.shift[2]);
+          }
+        }
+        k = end;
+      }
+    }
+
+    for (int32_t src = 0; src < n_domains; ++src) {
+      auto& sdom = *doms[src];
+      GMD_DD_CUDA_TRY(cudaSetDevice(sdom.device_id));
+      if (sdom.out_total > 0) {
+        sdom.ensure_out_cap(sdom.out_total);
+        GMD_DD_CUDA_TRY(cudaMemcpyAsync(sdom.d_out_src_idx, out_idx_host[src].data(),
+                                        static_cast<size_t>(sdom.out_total) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, sdom.stream));
+        GMD_DD_CUDA_TRY(cudaMemcpyAsync(sdom.d_out_shift, out_shift_host[src].data(),
+                                        static_cast<size_t>(sdom.out_total) * 3 * sizeof(double),
+                                        cudaMemcpyHostToDevice, sdom.stream));
+      }
+      GMD_DD_CUDA_TRY(cudaStreamSynchronize(sdom.stream));
+    }
+    has_fwd_event = false;
+    has_rev_event = false;
   }
 
-  // Forward halo exchange on non-rebuild steps: gather updated local positions from all domains
-  // and upload shifted ghost coordinates into each GPU's [nlocal .. nall) slice.
+  // GPU-resident forward halo exchange on non-rebuild steps:
+  //   - Same-domain periodic ghosts pack directly on-GPU into `d_x[self_slot_offset..]`.
+  //   - Cross-domain ghosts pack on sender GPU into `d_out_send_x` and transfer directly into
+  //     receiver's contiguous `d_x[dst_slot_offset..]` via `cudaMemcpyPeerAsync` (or D2D copy
+  //     when domains share a GPU), synchronized purely with CUDA events (zero host roundtrip).
   void exchange_forward_ghost_positions() {
     #pragma omp parallel for num_threads(n_domains) schedule(static)
     for (int32_t d = 0; d < n_domains; ++d) {
       auto& dom = *doms[d];
       GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
-      if (dom.nlocal > 0) {
-        dom.h_x_local.resize(static_cast<size_t>(dom.nlocal) * 3);
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_x_local.data(), dom.d_x,
-                                        static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                        cudaMemcpyDeviceToHost, dom.stream));
-        GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+      if (has_fwd_event && !dom.out_links.empty()) {
+        for (const auto& L : dom.out_links) {
+          GMD_DD_CUDA_TRY(cudaStreamWaitEvent(dom.stream, doms[L.dst_dom]->ev_fwd_done, 0));
+        }
+      }
+      if (dom.self_count > 0) {
+        dd_pack_shifted_pos_kernel<<<(dom.self_count + 255) / 256, 256, 0, dom.stream>>>(
+            dom.self_count, dom.d_x, dom.d_self_src_idx, dom.d_self_shift,
+            dom.d_x + static_cast<size_t>(dom.self_slot_offset) * 3);
+      }
+      if (dom.out_total > 0) {
+        dd_pack_shifted_pos_kernel<<<(dom.out_total + 255) / 256, 256, 0, dom.stream>>>(
+            dom.out_total, dom.d_x, dom.d_out_src_idx, dom.d_out_shift, dom.d_out_send_x);
+        GMD_DD_CUDA_TRY(cudaEventRecord(dom.ev_pack, dom.stream));
       }
     }
 
-    #pragma omp parallel for num_threads(n_domains) schedule(static)
-    for (int32_t d = 0; d < n_domains; ++d) {
-      auto& dom = *doms[d];
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
-      if (dom.nghost > 0) {
-        dom.h_x_ghost.resize(static_cast<size_t>(dom.nghost) * 3);
-        for (int32_t k = 0; k < dom.nghost; ++k) {
-          const auto& gr = dom.ghost_routes[k];
-          const auto& src_x = doms[gr.owner_dom]->h_x_local;
-          dom.h_x_ghost[3 * k + 0] = src_x[3 * gr.owner_local_idx + 0] + gr.shift[0];
-          dom.h_x_ghost[3 * k + 1] = src_x[3 * gr.owner_local_idx + 1] + gr.shift[1];
-          dom.h_x_ghost[3 * k + 2] = src_x[3 * gr.owner_local_idx + 2] + gr.shift[2];
+    if (n_domains > 1) {
+      #pragma omp parallel for num_threads(n_domains) schedule(static)
+      for (int32_t dst = 0; dst < n_domains; ++dst) {
+        auto& ddom = *doms[dst];
+        GMD_DD_CUDA_TRY(cudaSetDevice(ddom.device_id));
+        for (const auto& ref : ddom.in_links) {
+          const auto& sdom = *doms[ref.src_dom];
+          const auto& L = sdom.out_links[ref.plan_idx];
+          GMD_DD_CUDA_TRY(cudaStreamWaitEvent(ddom.stream, sdom.ev_pack, 0));
+          double* dst_ptr = ddom.d_x + static_cast<size_t>(L.dst_slot_offset) * 3;
+          const double* src_ptr = sdom.d_out_send_x + static_cast<size_t>(L.src_offset) * 3;
+          const size_t bytes = static_cast<size_t>(L.count) * 3 * sizeof(double);
+          if (ddom.device_id == sdom.device_id) {
+            GMD_DD_CUDA_TRY(
+                cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, ddom.stream));
+          } else {
+            GMD_DD_CUDA_TRY(cudaMemcpyPeerAsync(dst_ptr, ddom.device_id, src_ptr, sdom.device_id,
+                                                bytes, ddom.stream));
+          }
         }
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_x + static_cast<size_t>(dom.nlocal) * 3,
-                                        dom.h_x_ghost.data(),
-                                        static_cast<size_t>(dom.nghost) * 3 * sizeof(double),
-                                        cudaMemcpyHostToDevice, dom.stream));
+        GMD_DD_CUDA_TRY(cudaEventRecord(ddom.ev_fwd_done, ddom.stream));
       }
+      has_fwd_event = true;
     }
   }
 
@@ -688,6 +896,11 @@ struct gmd_dd_engine_t {
         auto& dom = *doms[d];
         if (dom.nlocal == 0) continue;
         GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+        if (has_rev_event && has_mlip_models && n_domains > 1 && !dom.in_links.empty()) {
+          for (const auto& ref : dom.in_links) {
+            GMD_DD_CUDA_TRY(cudaStreamWaitEvent(dom.stream, doms[ref.src_dom]->ev_rev_done, 0));
+          }
+        }
         GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_f, 0,
                                         static_cast<size_t>(dom.nall) * 3 * sizeof(double),
                                         dom.stream));
@@ -769,14 +982,9 @@ struct gmd_dd_engine_t {
           }
         }
 
-        if (has_mlip_models && dom.nghost > 0) {
-          dom.h_f_ghost.resize(static_cast<size_t>(dom.nghost) * 3);
-          GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_f_ghost.data(),
-                                          dom.d_f + static_cast<size_t>(dom.nlocal) * 3,
-                                          static_cast<size_t>(dom.nghost) * 3 * sizeof(double),
-                                          cudaMemcpyDeviceToHost, dom.stream));
+        if (has_mlip_models && n_domains > 1 && !dom.in_links.empty()) {
+          GMD_DD_CUDA_TRY(cudaEventRecord(dom.ev_eval, dom.stream));
         }
-        GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
       } catch (const std::exception& ex) {
         #pragma omp critical
         {
@@ -786,79 +994,94 @@ struct gmd_dd_engine_t {
     }
     if (!thread_err.empty()) throw std::runtime_error(thread_err);
 
-    // 2. Reverse ghost-force folding (remote-domain MLIP edge gradients) + optional host bonded terms.
-    if (has_mlip_models || has_bonded_host) {
+    // 2. GPU-resident reverse ghost-force folding (remote-domain MLIP edge gradients via P2P +
+    //    scatter-add on owning GPU; zero host roundtrip and zero cudaStreamSynchronize).
+    if (has_mlip_models && n_domains > 1) {
+      #pragma omp parallel for num_threads(n_domains) schedule(static)
+      for (int32_t src = 0; src < n_domains; ++src) {
+        auto& sdom = *doms[src];
+        GMD_DD_CUDA_TRY(cudaSetDevice(sdom.device_id));
+        if (sdom.out_total > 0) {
+          for (const auto& L : sdom.out_links) {
+            const auto& ddom = *doms[L.dst_dom];
+            GMD_DD_CUDA_TRY(cudaStreamWaitEvent(sdom.stream, ddom.ev_eval, 0));
+            double* dst_ptr = sdom.d_out_recv_f + static_cast<size_t>(L.src_offset) * 3;
+            const double* src_ptr = ddom.d_f + static_cast<size_t>(L.dst_slot_offset) * 3;
+            const size_t bytes = static_cast<size_t>(L.count) * 3 * sizeof(double);
+            if (sdom.device_id == ddom.device_id) {
+              GMD_DD_CUDA_TRY(cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice,
+                                              sdom.stream));
+            } else {
+              GMD_DD_CUDA_TRY(cudaMemcpyPeerAsync(dst_ptr, sdom.device_id, src_ptr, ddom.device_id,
+                                                  bytes, sdom.stream));
+            }
+          }
+          dd_scatter_add_force_kernel<<<(sdom.out_total + 255) / 256, 256, 0, sdom.stream>>>(
+              sdom.out_total, sdom.d_out_recv_f, sdom.d_out_src_idx, sdom.d_f);
+        }
+        GMD_DD_CUDA_TRY(cudaEventRecord(sdom.ev_rev_done, sdom.stream));
+      }
+      has_rev_event = true;
+    }
+
+    // 3. Optional host-side intramolecular bonded terms (only active for bonded MM topologies).
+    if (has_bonded_host) {
       for (int32_t d = 0; d < n_domains; ++d) {
         doms[d]->h_halo_df.assign(static_cast<size_t>(doms[d]->nlocal) * 3, 0.0);
       }
 
-      if (has_mlip_models) {
-        for (int32_t d = 0; d < n_domains; ++d) {
-          const auto& dom = *doms[d];
-          for (int32_t k = 0; k < dom.nghost; ++k) {
-            const auto& gr = dom.ghost_routes[k];
-            if (gr.owner_dom == d) continue;  // Same-domain periodic ghosts already folded on GPU!
-            auto& dst_df = doms[gr.owner_dom]->h_halo_df;
-            dst_df[3 * gr.owner_local_idx + 0] += dom.h_f_ghost[3 * k + 0];
-            dst_df[3 * gr.owner_local_idx + 1] += dom.h_f_ghost[3 * k + 1];
-            dst_df[3 * gr.owner_local_idx + 2] += dom.h_f_ghost[3 * k + 2];
-          }
+      // Gather fresh coordinates into h_x and evaluate intramolecular bonds/angles/dihedrals/1-4.
+      for (int32_t d = 0; d < n_domains; ++d) {
+        auto& dom = *doms[d];
+        if (dom.nlocal == 0) continue;
+        GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+        dom.h_x_local.resize(static_cast<size_t>(dom.nlocal) * 3);
+        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_x_local.data(), dom.d_x,
+                                        static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
+                                        cudaMemcpyDeviceToHost, dom.stream));
+        GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+        for (int32_t i = 0; i < dom.nlocal; ++i) {
+          const int32_t g = dom.local_to_global[i];
+          h_x[3 * g + 0] = dom.h_x_local[3 * i + 0];
+          h_x[3 * g + 1] = dom.h_x_local[3 * i + 1];
+          h_x[3 * g + 2] = dom.h_x_local[3 * i + 2];
         }
       }
-
-      if (has_bonded_host) {
-        // Gather fresh coordinates into h_x and evaluate intramolecular bonds/angles/dihedrals/1-4.
-        for (int32_t d = 0; d < n_domains; ++d) {
-          auto& dom = *doms[d];
-          if (dom.nlocal == 0) continue;
-          GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
-          dom.h_x_local.resize(static_cast<size_t>(dom.nlocal) * 3);
-          GMD_DD_CUDA_TRY(cudaMemcpy(dom.h_x_local.data(), dom.d_x,
-                                     static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                     cudaMemcpyDeviceToHost));
-          for (int32_t i = 0; i < dom.nlocal; ++i) {
-            const int32_t g = dom.local_to_global[i];
-            h_x[3 * g + 0] = dom.h_x_local[3 * i + 0];
-            h_x[3 * g + 1] = dom.h_x_local[3 * i + 1];
-            h_x[3 * g + 2] = dom.h_x_local[3 * i + 2];
-          }
-        }
-        auto add_g_force = [&](int32_t g, double fx, double fy, double fz) {
-          const int32_t od = atom_owner_dom[g];
-          const int32_t ol = atom_owner_loc[g];
-          doms[od]->h_halo_df[3 * ol + 0] += fx;
-          doms[od]->h_halo_df[3 * ol + 1] += fy;
-          doms[od]->h_halo_df[3 * ol + 2] += fz;
-        };
-        auto mic = [&](int32_t a, int32_t b, double& dx, double& dy, double& dz) {
-          dx = h_x[3 * b + 0] - h_x[3 * a + 0];
-          dy = h_x[3 * b + 1] - h_x[3 * a + 1];
-          dz = h_x[3 * b + 2] - h_x[3 * a + 2];
-          if (pbc[0]) dx -= box[0] * std::nearbyint(dx / box[0]);
-          if (pbc[1]) dy -= box[1] * std::nearbyint(dy / box[1]);
-          if (pbc[2]) dz -= box[2] * std::nearbyint(dz / box[2]);
-        };
-        const int32_t nb = static_cast<int32_t>(bond_atoms.size() / 2);
-        for (int32_t b = 0; b < nb; ++b) {
-          const int32_t i = bond_atoms[2 * b + 0], j = bond_atoms[2 * b + 1];
-          const double k = bond_params[2 * b + 0], r0 = bond_params[2 * b + 1];
-          double dx, dy, dz;
-          mic(i, j, dx, dy, dz);
-          const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
-          const double dr = r - r0;
-          if (need_e) pe_total += 0.5 * k * dr * dr;
-          const double fr = -k * dr / r;
-          const double fjx = fr * dx, fjy = fr * dy, fjz = fr * dz;
-          add_g_force(i, -fjx, -fjy, -fjz);
-          add_g_force(j, fjx, fjy, fjz);
-          if (need_v) {
-            v0 += dx * fjx;
-            v1 += dy * fjy;
-            v2 += dz * fjz;
-            v3 += dx * fjy;
-            v4 += dx * fjz;
-            v5 += dy * fjz;
-          }
+      auto add_g_force = [&](int32_t g, double fx, double fy, double fz) {
+        const int32_t od = atom_owner_dom[g];
+        const int32_t ol = atom_owner_loc[g];
+        doms[od]->h_halo_df[3 * ol + 0] += fx;
+        doms[od]->h_halo_df[3 * ol + 1] += fy;
+        doms[od]->h_halo_df[3 * ol + 2] += fz;
+      };
+      auto mic = [&](int32_t a, int32_t b, double& dx, double& dy, double& dz) {
+        dx = h_x[3 * b + 0] - h_x[3 * a + 0];
+        dy = h_x[3 * b + 1] - h_x[3 * a + 1];
+        dz = h_x[3 * b + 2] - h_x[3 * a + 2];
+        if (pbc[0]) dx -= box[0] * std::nearbyint(dx / box[0]);
+        if (pbc[1]) dy -= box[1] * std::nearbyint(dy / box[1]);
+        if (pbc[2]) dz -= box[2] * std::nearbyint(dz / box[2]);
+      };
+      const int32_t nb = static_cast<int32_t>(bond_atoms.size() / 2);
+      for (int32_t b = 0; b < nb; ++b) {
+        const int32_t i = bond_atoms[2 * b + 0], j = bond_atoms[2 * b + 1];
+        const double k = bond_params[2 * b + 0], r0 = bond_params[2 * b + 1];
+        double dx, dy, dz;
+        mic(i, j, dx, dy, dz);
+        const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
+        const double dr = r - r0;
+        if (need_e) pe_total += 0.5 * k * dr * dr;
+        const double fr = -k * dr / r;
+        const double fjx = fr * dx, fjy = fr * dy, fjz = fr * dz;
+        add_g_force(i, -fjx, -fjy, -fjz);
+        add_g_force(j, fjx, fjy, fjz);
+        if (need_v) {
+          v0 += dx * fjx;
+          v1 += dy * fjy;
+          v2 += dz * fjz;
+          v3 += dx * fjy;
+          v4 += dx * fjz;
+          v5 += dy * fjz;
         }
       }
 
@@ -1104,7 +1327,22 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
     dd->has_mlip_models = (pot->n_models > 0);
     dd->single_model_direct_types = (pot->n_models == 1);
 
-    // Initialize each subdomain GPU context, stream, and compiled GQC model handle.
+    // Enable direct GPU-to-GPU P2P access across distinct physical devices when supported.
+    for (int32_t i = 0; i < n_domains; ++i) {
+      for (int32_t j = 0; j < n_domains; ++j) {
+        const int32_t dev_i = dd->device_ids[i];
+        const int32_t dev_j = dd->device_ids[j];
+        if (dev_i == dev_j) continue;
+        int can_access = 0;
+        if (cudaDeviceCanAccessPeer(&can_access, dev_i, dev_j) == cudaSuccess && can_access) {
+          cudaSetDevice(dev_i);
+          cudaError_t perr = cudaDeviceEnablePeerAccess(dev_j, 0);
+          if (perr == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        }
+      }
+    }
+
+    // Initialize each subdomain GPU context, stream, events, and compiled GQC model handle.
     dd->doms.resize(n_domains);
     for (int32_t d = 0; d < n_domains; ++d) {
       auto dom = std::make_unique<SubdomainGpu>();
@@ -1112,6 +1350,10 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
       dom->device_id = dd->device_ids[d];
       GMD_DD_CUDA_TRY(cudaSetDevice(dom->device_id));
       GMD_DD_CUDA_TRY(cudaStreamCreateWithFlags(&dom->stream, cudaStreamNonBlocking));
+      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_pack, cudaEventDisableTiming));
+      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_fwd_done, cudaEventDisableTiming));
+      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_eval, cudaEventDisableTiming));
+      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_rev_done, cudaEventDisableTiming));
       GMD_DD_CUDA_TRY(
           cudaMalloc(&dom->d_map_array, static_cast<size_t>(dd->n_total + 1) * sizeof(int32_t)));
       GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_need_rebuild, sizeof(int32_t)));
@@ -1464,6 +1706,10 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
     const int64_t total_steps = stage->warmup + stage->steps;
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
+        for (int32_t d = 0; d < handle->n_domains; ++d) {
+          GMD_DD_CUDA_TRY(cudaSetDevice(handle->doms[d]->device_id));
+          GMD_DD_CUDA_TRY(cudaStreamSynchronize(handle->doms[d]->stream));
+        }
         rebuild_count = 0;
         t_prod_start = std::chrono::steady_clock::now();
       }
