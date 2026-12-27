@@ -1130,97 +1130,59 @@ def test_unified_deepmd_single_interface_across_sea_and_multitask(tmp_path: Path
     resolved = _resolve_shared_refs(mt_cfg["Omat24"], shared)
     assert resolved["descriptor"]["type"] == "dpa4"
 
-    # 2. Pure-NumPy serialized dpmodel `se_e2_a` JSON file -> traced & FD-verified via `deepmd`!
-    rng = np.random.default_rng(7)
-    sea_dict = {
-        "@class": "Model",
-        "type": "standard",
-        "@version": 2,
-        "type_map": ["O", "H"],
-        "@variables": {
-            "out_bias": np.array([[[ -1.2 ], [ -0.4 ]]], dtype=np.float64).tolist(),
-            "out_std": np.array([[[ 1.0 ], [ 1.0 ]]], dtype=np.float64).tolist(),
-        },
-        "descriptor": {
-            "@class": "Descriptor",
-            "type": "se_e2_a",
-            "@version": 2,
-            "rcut": 4.5,
-            "rcut_smth": 0.5,
-            "sel": [8, 8],
-            "neuron": [4, 8],
-            "axis_neuron": 4,
-            "type_one_side": True,
-            "activation_function": "tanh",
-            "@variables": {
-                "davg": np.zeros((2, 16, 4), dtype=np.float64).tolist(),
-                "dstd": np.ones((2, 16, 4), dtype=np.float64).tolist(),
-            },
-            "embeddings": {
-                "networks": [
-                    {
-                        "layers": [
-                            {
-                                "@variables": {
-                                    "w": rng.normal(0.0, 0.2, (1, 4)).tolist(),
-                                    "b": rng.normal(0.0, 0.1, (4,)).tolist(),
-                                    "idt": None,
-                                }
-                            },
-                            {
-                                "@variables": {
-                                    "w": rng.normal(0.0, 0.2, (4, 8)).tolist(),
-                                    "b": rng.normal(0.0, 0.1, (8,)).tolist(),
-                                    "idt": np.full(8, 0.1).tolist(),
-                                }
-                            },
-                        ]
-                    }
-                    for _ in range(2)
-                ]
-            },
-        },
-        "fitting": {
-            "activation_function": "tanh",
-            "@variables": {"bias_atom_e": [0.0, 0.0]},
-            "nets": {
-                "networks": [
-                    {
-                        "layers": [
-                            {
-                                "@variables": {
-                                    "w": rng.normal(0.0, 0.15, (32, 6)).tolist(),
-                                    "b": rng.normal(0.0, 0.05, (6,)).tolist(),
-                                    "idt": None,
-                                }
-                            },
-                            {
-                                "@variables": {
-                                    "w": rng.normal(0.0, 0.15, (6, 1)).tolist(),
-                                    "b": [0.0],
-                                    "idt": None,
-                                }
-                            },
-                        ]
-                    }
-                    for _ in range(2)
-                ]
-            },
-        },
-    }
-    sea_json = tmp_path / "water_deepmd.json"
-    sea_json.write_text(json.dumps(sea_dict), encoding="utf-8")
-
-    pos_w = np.array([[0.0, 0.0, 0.0], [0.96, 0.05, 0.0], [-0.25, 0.93, 0.04], [2.8, 0.3, 0.2]], dtype=np.float64)
-    t_w = np.array([0, 1, 1, 0], dtype=np.int64)
-    _trace_and_assert_fd_forces(
-        "UnifiedDeePMD(se_e2_a.json)",
-        load_and_trace_deepmd,
-        str(sea_json),
-        pos_w,
-        t_w,
-        tol=5e-5,
+    # 2. Serialized dpmodel `se_e2_a` JSON file -> traced & FD-verified via `deepmd`!
+    dp_desc = pytest.importorskip("deepmd.dpmodel.descriptor.base_descriptor").BaseDescriptor
+    dp_fit = pytest.importorskip("deepmd.dpmodel.fitting.ener_fitting").EnergyFittingNet
+    dp_ener = pytest.importorskip("deepmd.dpmodel.model.ener_model").EnergyModel
+    desc = dp_desc(
+        type="se_e2_a",
+        sel=[8, 8],
+        rcut_smth=0.5,
+        rcut=4.5,
+        neuron=[4, 8],
+        axis_neuron=4,
+        ntypes=2,
+        precision="float64",
+        seed=7,
     )
+    fit = dp_fit(
+        ntypes=2,
+        dim_descrpt=desc.get_dim_out(),
+        neuron=[6, 6],
+        activation_function="tanh",
+        mixed_types=False,
+        precision="float64",
+        seed=8,
+    )
+    sea_model = dp_ener(desc, fit, type_map=["O", "H"])
+    sea_json = tmp_path / "water_deepmd.json"
+    sea_json.write_text(
+        json.dumps(
+            sea_model.serialize(),
+            default=lambda o: o.tolist() if isinstance(o, np.ndarray) else o,
+        ),
+        encoding="utf-8",
+    )
+
+    pos_w = np.array(
+        [[0.0, 0.0, 0.0], [0.96, 0.05, 0.0], [-0.25, 0.93, 0.04], [2.8, 0.3, 0.2]],
+        dtype=np.float64,
+    )
+    t_w = np.array([0, 1, 1, 0], dtype=np.int64)
+    tr_w, sp_w = load_and_trace_deepmd(
+        str(sea_json),
+        edge_dtype="float64",
+        trace_n_atoms=len(pos_w),
+        trace_n_all=len(pos_w),
+    )
+    assert "energy" in tr_w.program.outputs and "coord_grad" in tr_w.program.outputs
+    from test_deepmd_universal import _eval_traced as _eval_dp_traced
+    from test_deepmd_universal import _fd_forces as _fd_dp_forces
+
+    _e0, _ae0, f_ad = _eval_dp_traced(tr_w, sp_w, pos_w, t_w, edge_dtype="float64")
+    f_fd = _fd_dp_forces(tr_w, sp_w, pos_w, t_w, eps=1e-6, edge_dtype="float64")
+    assert float(np.max(np.abs(np.sum(f_ad, axis=0)))) < 1e-11
+    assert float(np.max(np.abs(f_ad - f_fd))) < 5e-5
 
 
 @pytest.mark.skipif(not _has_gqc(), reason="Requires GenerativeQC Array-API compiler")
