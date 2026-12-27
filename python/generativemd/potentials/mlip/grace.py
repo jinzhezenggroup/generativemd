@@ -21,6 +21,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._param_io import resolve_architecture_mlip_params
 
 
 @dataclass(frozen=True)
@@ -83,21 +84,24 @@ def _silu(tr, x):
 
 
 def load_and_trace_grace(
-    source: str | Path | GRACEParams = "grace-2l",
+    source: str | Path | GRACEParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace a GRACE-1L / GRACE-2L graph ACE potential into dynamic ``(N, E)`` TensorIR."""
-    if isinstance(source, GRACEParams):
-        params = source
-    elif str(source).strip().lower() in ("grace", "grace-1l", "grace-2l"):
-        params = make_grace_preset(str(source), species=species or ("O", "H"))
-    else:
-        raise ValueError(f"Unsupported GRACE source '{source}'; pass 'grace-1l', 'grace-2l', or GRACEParams")
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="grace",
+        params_cls=GRACEParams,
+        valid_presets=("grace", "grace-1l", "grace-2l"),
+        preset_factory=lambda name: make_grace_preset(name, species=species or ("O", "H")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = params.species
     C = params.channels
@@ -190,4 +194,5 @@ def load_and_trace_grace(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=(params.n_layers > 1),
+        training_level="GRACE [UNTRAINED RANDOM WEIGHTS]" if used_random else "GRACE (user params)",
     )

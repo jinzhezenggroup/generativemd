@@ -21,6 +21,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis
+from ._param_io import resolve_architecture_mlip_params
 
 
 @dataclass(frozen=True)
@@ -93,21 +94,25 @@ def _silu(tr, x):
 
 
 def load_and_trace_esen(
-    source: str | Path | eSENParams = "esen",
+    source: str | Path | eSENParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace an eSEN (l=0,1,2 equivariant SwiGLU) potential into dynamic ``(N, E)`` TensorIR."""
-    if isinstance(source, eSENParams):
-        params = source
-    elif str(source).strip().lower() in ("esen", "esen-s"):
-        params = make_esen_preset(species=species or ("O", "H"))
-    else:
-        raise ValueError(f"Unsupported eSEN source '{source}'; pass 'esen' or eSENParams")
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="esen",
+        params_cls=eSENParams,
+        block_cls=eSENBlockParams,
+        valid_presets=("esen", "esen-s"),
+        preset_factory=lambda _name: make_esen_preset(species=species or ("O", "H")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = params.species
     C = params.channels
@@ -235,4 +240,5 @@ def load_and_trace_esen(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+        training_level="eSEN [UNTRAINED RANDOM WEIGHTS]" if used_random else "eSEN (user params)",
     )

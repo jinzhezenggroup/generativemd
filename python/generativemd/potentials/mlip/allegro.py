@@ -25,6 +25,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._param_io import resolve_architecture_mlip_params
 
 ALLEGRO_PRESETS: dict[str, dict[str, int | float]] = {
     "allegro-l1": {"n_layers": 2, "channels": 32, "n_rbf": 24, "rcut": 5.0},
@@ -110,19 +111,25 @@ def _silu(tr: typing.Any, x: typing.Any) -> typing.Any:
 
 
 def load_and_trace_allegro(
-    source: str | Path | AllegroParams = "allegro-l2",
+    source: str | Path | AllegroParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
-    """Trace a strictly-local Allegro equivariant potential into dynamic `(N, E)` TensorIR."""
-    if isinstance(source, AllegroParams):
-        params = source
-    else:
-        params = make_allegro_preset(str(source), species=species or ("Si", "O"))
+    """Trace a strictly-local Allegro equivariant potential into dynamic ``(N, E)`` TensorIR."""
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="allegro",
+        params_cls=AllegroParams,
+        block_cls=AllegroLayerParams,
+        valid_presets=ALLEGRO_PRESETS.keys(),
+        preset_factory=lambda name: make_allegro_preset(name, species=species or ("Si", "O")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = tuple(species) if species is not None else params.species
     rcut = float(params.rcut)
@@ -230,4 +237,5 @@ def load_and_trace_allegro(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=False,
+        training_level="Allegro [UNTRAINED RANDOM WEIGHTS]" if used_random else "Allegro (user params)",
     )

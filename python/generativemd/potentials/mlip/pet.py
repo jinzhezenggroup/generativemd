@@ -22,6 +22,8 @@ import numpy as np
 from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
+from ._param_io import resolve_architecture_mlip_params
+
 PET_PRESETS: dict[str, dict[str, int | float]] = {
     "pet-mad": {"n_layers": 3, "channels": 32, "n_rbf": 24, "rcut": 5.2},
     "upet-omat": {"n_layers": 4, "channels": 48, "n_rbf": 32, "rcut": 5.5},
@@ -109,19 +111,25 @@ def _silu(tr: typing.Any, x: typing.Any) -> typing.Any:
 
 
 def load_and_trace_pet(
-    source: str | Path | PETParams = "pet-mad",
+    source: str | Path | PETParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
-    """Trace a Point-Edge Transformer (`PET-MAD` / `UPET`) into dynamic `(N, E)` TensorIR."""
-    if isinstance(source, PETParams):
-        params = source
-    else:
-        params = make_pet_preset(str(source), species=species or ("Si", "O"))
+    """Trace a Point-Edge Transformer (`PET-MAD` / `UPET`) into dynamic ``(N, E)`` TensorIR."""
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="pet",
+        params_cls=PETParams,
+        block_cls=PETLayerParams,
+        valid_presets=PET_PRESETS.keys(),
+        preset_factory=lambda name: make_pet_preset(name, species=species or ("Si", "O")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = tuple(species) if species is not None else params.species
     rcut = float(params.rcut)
@@ -202,4 +210,5 @@ def load_and_trace_pet(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+        training_level="PET [UNTRAINED RANDOM WEIGHTS]" if used_random else "PET (user params)",
     )

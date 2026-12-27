@@ -24,6 +24,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._param_io import resolve_architecture_mlip_params
 
 
 @dataclass(frozen=True)
@@ -108,22 +109,25 @@ def _ani_angular_legendre(zeta: float, theta_s: float, lmax: int) -> tuple[np.nd
 
 
 def load_and_trace_ani(
-    source: str | Path | ANIParams = "ani2x",
+    source: str | Path | ANIParams,
     *,
     species: typing.Sequence[str] | None = None,
     lmax: int = 4,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace an ANI-1x / ANI-2x potential into dynamic ``(N, E)`` TensorIR."""
-    if isinstance(source, ANIParams):
-        params = source
-    elif str(source).strip().lower() in ("ani1x", "ani2x"):
-        params = make_ani_preset(str(source), species=species)
-    else:
-        raise ValueError(f"Unsupported ANI source '{source}'; pass 'ani1x', 'ani2x', or ANIParams")
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="ani",
+        params_cls=ANIParams,
+        valid_presets=("ani1x", "ani2x"),
+        preset_factory=lambda name: make_ani_preset(name, species=species),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = params.species
     P = len(sp)
@@ -239,4 +243,5 @@ def load_and_trace_ani(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=False,
+        training_level="ANI [UNTRAINED RANDOM WEIGHTS]" if used_random else "ANI (user params)",
     )

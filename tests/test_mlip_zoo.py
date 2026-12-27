@@ -67,11 +67,16 @@ def _eval_traced(traced, pos: np.ndarray, types: np.ndarray, rcut: float, need_s
 
 
 def _check_fd(label: str, loader, source: str, pos: np.ndarray, types: np.ndarray, species: tuple[str, ...], need_src: bool):
-    # Pre-count edges to match trace extents
-    _tr0, sp0 = loader(source, species=species, edge_dtype="float64")
+    # Pre-count edges to match trace extents (explicit opt-in for synthetic FD testing)
+    _tr0, sp0 = loader(source, species=species, edge_dtype="float64", allow_random_weights=True)
     n_e = len(_build_edges(pos, types, sp0.rcut)[1])
     traced, spec = loader(
-        source, species=species, edge_dtype="float64", trace_n_atoms=len(pos), trace_n_edges=n_e
+        source,
+        species=species,
+        edge_dtype="float64",
+        trace_n_atoms=len(pos),
+        trace_n_edges=n_e,
+        allow_random_weights=True,
     )
     e0, f_ad = _eval_traced(traced, pos, types, spec.rcut, need_src)
     eps = 1e-5

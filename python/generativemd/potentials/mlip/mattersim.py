@@ -21,6 +21,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._param_io import resolve_architecture_mlip_params
 
 MATTERSIM_PRESETS: dict[str, dict[str, int | float]] = {
     "mattersim-1m": {"n_blocks": 3, "channels": 32, "n_rbf": 16, "lmax": 3, "rcut": 5.0},
@@ -110,19 +111,25 @@ def _silu(tr: typing.Any, x: typing.Any) -> typing.Any:
 
 
 def load_and_trace_mattersim(
-    source: str | Path | MatterSimParams = "mattersim-5m",
+    source: str | Path | MatterSimParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
-    """Trace a Microsoft MatterSim O(E) 3-body GNN into dynamic `(N, E)` TensorIR."""
-    if isinstance(source, MatterSimParams):
-        params = source
-    else:
-        params = make_mattersim_preset(str(source), species=species or ("Si", "O"))
+    """Trace a Microsoft MatterSim O(E) 3-body GNN into dynamic ``(N, E)`` TensorIR."""
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="mattersim",
+        params_cls=MatterSimParams,
+        block_cls=MatterSimBlockParams,
+        valid_presets=MATTERSIM_PRESETS.keys(),
+        preset_factory=lambda name: make_mattersim_preset(name, species=species or ("Si", "O")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = tuple(species) if species is not None else params.species
     rcut = float(params.rcut)
@@ -219,4 +226,5 @@ def load_and_trace_mattersim(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+        training_level="MatterSim [UNTRAINED RANDOM WEIGHTS]" if used_random else "MatterSim (user params)",
     )

@@ -18,6 +18,8 @@ import numpy as np
 from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
+from ._param_io import resolve_architecture_mlip_params
+
 
 @dataclass(frozen=True)
 class PaiNNLayerParams:
@@ -92,21 +94,25 @@ def _silu(tr, x):
 
 
 def load_and_trace_painn(
-    source: str | Path | PaiNNParams = "painn",
+    source: str | Path | PaiNNParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace a PaiNN equivariant potential into dynamic ``(N, E)`` TensorIR."""
-    if isinstance(source, PaiNNParams):
-        params = source
-    elif str(source).strip().lower() == "painn":
-        params = make_painn_preset(species=species or ("O", "H"))
-    else:
-        raise ValueError(f"Unsupported PaiNN source '{source}'; pass 'painn' or PaiNNParams")
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="painn",
+        params_cls=PaiNNParams,
+        block_cls=PaiNNLayerParams,
+        valid_presets=("painn",),
+        preset_factory=lambda _name: make_painn_preset(species=species or ("O", "H")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = params.species
     F = params.features
@@ -208,4 +214,5 @@ def load_and_trace_painn(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+        training_level="PaiNN [UNTRAINED RANDOM WEIGHTS]" if used_random else "PaiNN (user params)",
     )
