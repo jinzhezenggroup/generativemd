@@ -1,19 +1,20 @@
-# Coupling Architecture with GenerativeQC
+# Coupling Architecture with `generative-compiler` & `GenerativeQC`
 
-`GenerativeMD` and [`GenerativeQC`](https://github.com/jinzhezenggroup/generativeqc) follow a **"tightly coupled at compile time, zero-dependency decoupled at runtime"** design. Both packages share the exact same **Python Array API $\to$ `TensorIR` $\to$ CUDA code-generation stack**, while communicating across a tiny, stable **5-function C ABI (`mlip_cuda.h`)** during molecular dynamics execution.
+`GenerativeMD`, [`GenerativeQC`](https://github.com/jinzhezenggroup/generativeqc), and `DeePMD-kit` all share the standalone **[`generative-compiler`](https://github.com/jinzhezenggroup/generative-compiler)** (`Apache-2.0 WITH LLVM-exception`) at compile time while staying **zero-dependency decoupled at runtime** across a tiny, stable **5-function C ABI (`mlip_cuda.h`)**.
 
 ```text
 ═══════════════════════ 1. COMPILE TIME (Workstation / Login Node) ═══════════════════════
 
   generativemd.potentials (pure Array-API frontends)
         │  registered via Python entry points:
-        ▼  [project.entry-points."generativeqc.mlip.frontends"]
-  generativeqc.mlip.spec (trace_edge_mlip / symbolic (N, E) ArrayApiTracer)
-        │  symbolic forward energy E({r_ij}) + reverse-mode AD edge_grad
+        ▼  [project.entry-points."generative_compiler.mlip.frontends"]
+  generative_compiler.mlip.spec (trace_edge_mlip / symbolic (N, E) ArrayApiTracer)
+        │  symbolic forward energy E({r_ij}) + composable reverse/forward AD
         ▼
-  generativeqc_compiler.tensor (Unified DFT + MLIP TensorIR Compiler)
+  generative_compiler.tensor (Unified TensorIR + Dynamic CUDA/CPU/WASM/WebGPU AOT)
         │  • Shared 4-stream CUDA Graph DAG scheduler
         │  • CSR / InlineEdgeBSS spline edge fusion & NodeLocal SMEM fusion
+        │  • Dynamic-M & Dynamic-K cuBLAS GEMMs + 2D dynamic-axis reductions
         │  • Single-kernel FP32 / FP16 Tensor Core MMA fused residual MLPs
         ▼
   Standalone AOT Bundle:  <model>.so (~1 MB)  [+ optional <model>.weights.bin]
@@ -21,7 +22,7 @@
 ═══════════════════════ 2. RUNTIME (Workstation or Air-Gapped HPC) ═══════════════════════
 
   gmd / libgmd_core.so (C++17 / CUDA / OpenMP / MPI+TCP MD Engine)
-        │  dlopen("<model>.so") — ZERO generativeqc, PyTorch, or Python needed!
+        │  dlopen("<model>.so") — ZERO generative-compiler, PyTorch, or Python needed!
         │  Zero-copy GPU device-pointer handoff (gqc_mlip_cuda_nlist_view_t):
         │    • d_x, d_type, CELL_AUTO 3D cell-list CSR or external CSR
         │    • ago > 0 CUDA Graph replay + newton_pair multi-node ghost forces

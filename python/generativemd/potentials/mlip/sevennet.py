@@ -2,7 +2,7 @@
 
 Extracts all weights from ``sevenn.nn.sequential.AtomGraphSequential`` into
 pure NumPy arrays and traces the complete 5-layer NequIP/SevenNet equivariant
-message-passing graph through ``generativeqc.mlip.spec.trace_edge_mlip(...,
+message-passing graph through ``generative_compiler.mlip.spec.trace_edge_mlip(...,
 include_src_idx=True)`` into dynamic ``(N, E)`` TensorIR, ready for
 ``compile_mlip_cuda_bundle``.
 
@@ -31,8 +31,12 @@ from pathlib import Path
 
 import ase.data
 import numpy as np
-from generativeqc.mlip.array_api_trace import TracedMlipProgram
-from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
+from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+from generative_compiler.mlip.spec import (
+    EdgeGraphInputs,
+    MlipModelSpec,
+    trace_edge_mlip,
+)
 
 
 def _norm_silu(tr: typing.Any, x: typing.Any, cst: float) -> typing.Any:
@@ -596,7 +600,7 @@ def _forces_from_edge_grad(
 
 def _verify_parity() -> None:
     from ase import Atoms
-    from generativeqc_compiler.tensor import execute
+    from generative_compiler.tensor import execute
     from sevenn.calculator import SevenNetCalculator
 
     calc = SevenNetCalculator(model="7net-0", device="cpu")

@@ -22,8 +22,12 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generativeqc.mlip.array_api_trace import TracedMlipProgram
-from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
+from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+from generative_compiler.mlip.spec import (
+    EdgeGraphInputs,
+    MlipModelSpec,
+    trace_edge_mlip,
+)
 
 from .eam import _natural_cubic_spline_coeffs
 

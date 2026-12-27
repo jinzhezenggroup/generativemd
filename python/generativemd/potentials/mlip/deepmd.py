@@ -37,12 +37,12 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generativeqc.mlip.array_api_trace import (
+from generative_compiler.mlip.array_api_trace import (
     _TRACE_PATCH_LOCK,
     ArrayApiTracer,
     TracedMlipProgram,
 )
-from generativeqc.mlip.spec import (
+from generative_compiler.mlip.spec import (
     DenseNlistInputs,
     EdgeGraphInputs,
     MlipModelSpec,
@@ -51,7 +51,7 @@ from generativeqc.mlip.spec import (
 )
 
 if typing.TYPE_CHECKING:
-    from generativeqc_compiler.array_api.array import SymbolicArray
+    from generative_compiler.array_api.array import SymbolicArray
 
 
 # ============================================================================
@@ -86,6 +86,37 @@ def _find_charge_spin_descriptor(am: typing.Any) -> typing.Any | None:
     return None
 
 
+def _stable_tracer_sigmoid(tracer: ArrayApiTracer, x: SymbolicArray) -> SymbolicArray:
+    """Overflow-free FP32 sigmoid via compact [-80, 80] clamp so AD stays NaN-free and minimal."""
+    x_safe = tracer.clip(x, -80.0, 80.0)
+    return tracer.divide(1.0, tracer.add(1.0, tracer.exp(tracer.negative(x_safe))))
+
+
+def _make_stable_silut(
+    tracer: ArrayApiTracer, activation_function: str
+) -> typing.Callable[[object], object]:
+    """Build a numerically stable ``silut:<threshold>`` activation matching DeePMD-kit."""
+    threshold = (
+        float(activation_function.split(":")[-1]) if ":" in activation_function else 3.0
+    )
+    sig_t = float(1.0 / (1.0 + np.exp(-threshold)))
+    slope = float(sig_t + threshold * sig_t * (1.0 - sig_t))
+    const = float(threshold * sig_t)
+
+    def _fn(x: object) -> object:
+        v = tracer._as_vibe(x)
+        return tracer.where(
+            v < threshold,
+            tracer.multiply(v, _stable_tracer_sigmoid(tracer, v)),
+            tracer.add(
+                tracer.tanh(tracer.multiply(slope, tracer.subtract(v, threshold))),
+                const,
+            ),
+        )
+
+    return _fn
+
+
 @contextlib.contextmanager
 def _patch_deepmd_trace_helpers(
     tr: ArrayApiTracer,
@@ -102,10 +133,6 @@ def _patch_deepmd_trace_helpers(
     activation/index-table helpers to ``ArrayApiTracer`` primitives so unmodified
     ``deepmd.dpmodel`` code traces directly into TensorIR.
     """
-    from generativeqc.mlip.frontends.deepmd import (
-        _make_stable_silut,
-        _stable_tracer_sigmoid,
-    )
 
     dp_act = importlib.import_module("deepmd.dpmodel.utils.network")
     dp_bam = importlib.import_module("deepmd.dpmodel.atomic_model.base_atomic_model")

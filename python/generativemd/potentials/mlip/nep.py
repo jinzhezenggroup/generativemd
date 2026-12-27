@@ -10,7 +10,7 @@ and 1-hidden-layer ``tanh`` ANN through :func:`trace_edge_mlip` into dynamic
 
 Because all radial descriptors, optional ZBL pair energy, and 24 angular
 spherical-harmonic moments are accumulated in a single pass through
-:mod:`generativeqc_compiler.tensor.cuda_dynamic_bilinear_scatter`, the compiled
+:mod:`generative_compiler.tensor.cuda_dynamic_bilinear_scatter`, the compiled
 CUDA ``.so`` avoids redundant per-channel neighbor loops and Chebyshev
 evaluations at runtime.
 """
@@ -24,7 +24,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generativeqc.mlip.spec import (
+from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     register_mlip_frontend,
@@ -32,7 +32,7 @@ from generativeqc.mlip.spec import (
 )
 
 if typing.TYPE_CHECKING:
-    from generativeqc.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 _SYM_TO_Z: dict[str, int] = {
     "H": 1,

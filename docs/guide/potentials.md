@@ -160,7 +160,7 @@ For lower-level TensorIR control (`trace_edge_mlip`), you can also trace custom 
 
 ```python
 # my_morse.py
-from generativeqc.mlip.spec import EdgeGraphInputs, trace_edge_mlip
+from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 
 def build_morse(source: str = "pt", **_kw):
     d0, alpha, r0, rcut = 0.7102, 1.6047, 2.8970, 7.5
@@ -182,7 +182,7 @@ def build_morse(source: str = "pt", **_kw):
 Compile and run it directly via the `python:module:function` URI:
 
 ```python
-from generativeqc.mlip.cuda_export import export_mlip_cuda
+from generative_compiler.mlip.cuda_export import export_mlip_cuda
 import generativemd as gmd
 
 art = export_mlip_cuda("python:my_morse:build_morse", "./out_morse", precision_mode="fp32")

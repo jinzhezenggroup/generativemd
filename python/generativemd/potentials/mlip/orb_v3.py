@@ -2,7 +2,7 @@
 
 Extracts all weights from ``ConservativeForcefieldRegressor(MoleculeGNS)`` into
 pure NumPy arrays and traces the complete conservative forward graph through
-``generativeqc.mlip.spec.trace_edge_mlip(..., include_src_idx=True)`` into
+``generative_compiler.mlip.spec.trace_edge_mlip(..., include_src_idx=True)`` into
 dynamic ``(N, E)`` TensorIR, ready for ``compile_mlip_cuda_bundle``.
 
 Edge convention alignment with ``cuda_export.py`` (``fill_generic_edges_kernel``):
@@ -21,8 +21,12 @@ from pathlib import Path
 
 import ase.data
 import numpy as np
-from generativeqc.mlip.array_api_trace import TracedMlipProgram
-from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
+from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+from generative_compiler.mlip.spec import (
+    EdgeGraphInputs,
+    MlipModelSpec,
+    trace_edge_mlip,
+)
 
 # PyTorch nn.RMSNorm(..., eps=None) defaults to torch.finfo(float32).eps.
 _RMSNORM_EPS_F32 = float(np.finfo(np.float32).eps)
@@ -551,7 +555,7 @@ def _forces_from_edge_grad(
 
 def _verify_parity() -> None:
     from ase import Atoms
-    from generativeqc_compiler.tensor import execute
+    from generative_compiler.tensor import execute
     from orb_models.forcefield import pretrained
     from orb_models.forcefield.calculator import ORBCalculator
 

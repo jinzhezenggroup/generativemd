@@ -116,7 +116,7 @@ def test_setup_gqc_compiler_links_pth_file(tmp_path: Path) -> None:
 
     fake_gqc = tmp_path / "fake_gqc"
     (fake_gqc / "python" / "generativeqc" / "mlip").mkdir(parents=True)
-    (fake_gqc / "python" / "generativeqc_compiler").mkdir(parents=True)
+    (fake_gqc / "python" / "generative_compiler").mkdir(parents=True)
     fake_site = tmp_path / "site_packages"
 
     pth = setup_gqc_compiler(src_dir=fake_gqc, pth_dir=fake_site)

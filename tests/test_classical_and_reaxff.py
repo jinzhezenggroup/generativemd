@@ -7,12 +7,12 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from generative_compiler.tensor import execute
 from generativemd.potentials.ff.eam import load_and_trace_eam
 from generativemd.potentials.ff.lj import load_and_trace_lj
 from generativemd.potentials.ff.reaxff import load_and_trace_reaxff
 from generativemd.potentials.ff.sw import SW_PRESETS, load_and_trace_sw
 from generativemd.potentials.ff.tersoff import TERSOFF_PRESETS, load_and_trace_tersoff
-from generativeqc_compiler.tensor import execute
 
 
 def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):

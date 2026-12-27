@@ -193,7 +193,7 @@ def test_architecture_mlip_rejects_silent_random_weights_and_persists_npz(
 
     # Skip TensorIR tracing only when generativeqc is unavailable in a minimal CI env.
     try:
-        from generativeqc_compiler.tensor import execute
+        from generative_compiler.tensor import execute
     except ImportError:
         return
 
@@ -317,7 +317,7 @@ def test_pretrained_mattersim_pet_safety_and_npz_persistence(
     assert reloaded.species == params.species
 
     try:
-        from generativeqc_compiler.tensor import execute
+        from generative_compiler.tensor import execute
     except ImportError:
         return
 
@@ -482,7 +482,7 @@ def test_pretrained_ani_and_painn_weight_safety(
     )
 
     try:
-        from generativeqc_compiler.tensor import execute
+        from generative_compiler.tensor import execute
     except ImportError:
         return
 
