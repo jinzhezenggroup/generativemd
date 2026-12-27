@@ -25,6 +25,7 @@ from .core.compiler import (
     hybrid,
     potential,
     setup_gqc_compiler,
+    torch_potential,
 )
 from .core.distributed import (
     DistributedContext,
@@ -287,5 +288,6 @@ __all__ = [
     "system",
     "thermal",
     "toml_io",
+    "torch_potential",
     "workflows",
 ]

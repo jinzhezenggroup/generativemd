@@ -560,6 +560,138 @@ def custom_potential(
     return _compile_fn
 
 
+def _hash_torch_target(model_or_fn: Any, edge_fn: Callable[..., Any]) -> str:
+    """Build a deterministic cache digest from PyTorch parameter values and callable identity."""
+    h = hashlib.sha256()
+    h.update(f"{type(model_or_fn).__module__}.{type(model_or_fn).__qualname__}".encode())
+    params_seen = False
+    if hasattr(model_or_fn, "state_dict") and callable(model_or_fn.state_dict):
+        for k, v in sorted(model_or_fn.state_dict().items()):
+            params_seen = True
+            h.update(k.encode("utf-8"))
+            if hasattr(v, "detach"):
+                arr = v.detach().cpu().numpy()
+                h.update(str(arr.shape).encode("utf-8"))
+                h.update(str(arr.dtype).encode("utf-8"))
+                h.update(arr.tobytes())
+    if not params_seen:
+        h.update(_hash_custom_callable(edge_fn).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def torch_potential(
+    model_or_fn: Any,
+    *,
+    rcut: float | None = None,
+    species: list[str] | tuple[str, ...] | None = None,
+    adapter: str = "auto",
+    precision: str = "fp16",
+    cuda_archs: tuple[str, ...] | list[str] | None = None,
+    cache_dir: str | Path | None = None,
+    skin: float = 1.0,
+    include_topology: bool = False,
+    name: str | None = None,
+    auto_tabulate_radial_rcut: float | None = None,
+    force_recompile: bool = False,
+) -> PotentialBundle:
+    """Compile an unmodified PyTorch MLIP ``nn.Module`` or function directly into a CUDA ``.so``.
+
+    Uses ``generative_compiler.torch_fx.trace_torch_edge_mlip`` to lower PyTorch's
+    functional Core ATen FX graph straight into dynamic ``(N, E)`` TensorIR, derive
+    exact analytical forces ``-dE/dR`` and 6-component virials via reverse-mode AD,
+    and AOT-compile a standalone zero-PyTorch CUDA ``PotentialBundle``.
+
+    Supported inputs (zero Array-API rewrite required)
+    --------------------------------------------------
+    - Unmodified ``mace.modules.MACE`` / ``ScaleShiftMACE`` modules (``rcut`` and
+      ``species`` are auto-inferred from the module when omitted).
+    - Unmodified ``nequip`` ``SequentialGraphNetwork`` modules.
+    - Any custom PyTorch ``nn.Module`` or function taking
+      ``(edge_vec, dst_idx, src_idx, dst_type)`` (or 6 args with per-edge types)
+      and returning ``total_energy`` or ``(total_energy, atom_energy)``.
+    """
+    edge_dt = "float64" if precision == "fp64" else "float32"
+    from .torch_adapters import adapt_torch_mlip
+
+    edge_fn, rc, sp_tuple, inferred_arch = adapt_torch_mlip(
+        model_or_fn,
+        adapter=adapter,
+        rcut=rcut,
+        species=species,
+        edge_dtype=edge_dt,
+    )
+    archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    tag_raw = name or inferred_arch
+    tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw)) or "torch_mlip"
+    target_hash = _hash_torch_target(model_or_fn, edge_fn)
+    key_payload = json.dumps(
+        {
+            "target_hash": target_hash,
+            "tag": tag,
+            "rcut": rc,
+            "species": sp_tuple,
+            "precision": precision,
+            "archs": archs,
+            "auto_tabulate": auto_tabulate_radial_rcut,
+        },
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
+    root = Path(
+        cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
+    )
+    out_dir = root / f"torch_{tag}_{precision}_{digest}"
+    model_id = f"gmd_torch_{tag}_{digest}"
+    cached_so = out_dir / f"{model_id}.so"
+    cached_w = out_dir / f"{model_id}.weights.bin"
+
+    if not force_recompile and cached_so.is_file():
+        return PotentialBundle(
+            so_paths=(cached_so.resolve(),),
+            weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
+            include_topology=include_topology,
+            skin_ang=float(skin),
+        )
+
+    try:
+        from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
+        from generative_compiler.torch_fx import trace_torch_edge_mlip
+    except ImportError as exc:
+        raise ImportError(
+            "Compiling a PyTorch MLIP with `gmd.torch_potential` requires "
+            "`generative-compiler` (with `torch_fx`), PyTorch, and `nvcc` on PATH."
+        ) from exc
+
+    traced, spec = trace_torch_edge_mlip(
+        edge_fn,
+        rcut=rc,
+        species=sp_tuple,
+        architecture=inferred_arch,
+        edge_dtype=edge_dt,
+        include_src_idx=True,
+        auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
+        unscript_e3nn=False,  # adapters already unscript e3nn modules
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    art = compile_mlip_cuda_bundle(
+        traced,
+        spec,
+        str(out_dir),
+        model_id=model_id,
+        species=sp_tuple,
+        precision_mode=precision,
+        cuda_archs=archs,
+    )
+    so_out = Path(art.so_path).resolve()
+    w_cand = so_out.with_suffix(".weights.bin")
+    return PotentialBundle(
+        so_paths=(so_out,),
+        weights_paths=(w_cand if w_cand.is_file() else None,),
+        include_topology=include_topology,
+        skin_ang=float(skin),
+    )
+
+
 def setup_gqc_compiler(
     *,
     src_dir: str | Path | None = None,
