@@ -27,10 +27,12 @@ MLIP_MODULES: tuple[str, ...] = (
 
 # Production frontends that load published pretrained checkpoint files directly.
 PRETRAINED_MLIP_MODULES: tuple[str, ...] = (
+    "ani",
     "deepmd",
     "mace",
     "nep",
     "orb_v3",
+    "painn",
     "sevennet",
 )
 
@@ -38,13 +40,11 @@ PRETRAINED_MLIP_MODULES: tuple[str, ...] = (
 # (or explicit `allow_random_weights=True` for compiler/architecture benchmarking).
 ARCHITECTURE_ONLY_MLIP_MODULES: tuple[str, ...] = (
     "allegro",
-    "ani",
     "eqv2",
     "esen",
     "grace",
     "mattersim",
     "nequip",
-    "painn",
     "pet",
     "uma",
 )
