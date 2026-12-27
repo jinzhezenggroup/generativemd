@@ -1370,6 +1370,7 @@ def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(tmp_path: P
             "uma:uma-s-1",
             species=("O", "H"),
             precision="fp32",
+            allow_random_weights=True,
             cache_dir=tmp_path / "cache_csr",
         )
         pot_d4 = gmd.potential(

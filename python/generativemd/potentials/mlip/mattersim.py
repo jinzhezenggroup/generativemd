@@ -21,6 +21,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._param_io import resolve_architecture_mlip_params
 
 MATTERSIM_PRESETS: dict[str, dict[str, int | float]] = {
     "mattersim-1m": {"n_blocks": 3, "channels": 32, "n_rbf": 16, "lmax": 3, "rcut": 5.0},
@@ -110,19 +111,25 @@ def _silu(tr: typing.Any, x: typing.Any) -> typing.Any:
 
 
 def load_and_trace_mattersim(
-    source: str | Path | MatterSimParams = "mattersim-5m",
+    source: str | Path | MatterSimParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
-    """Trace a Microsoft MatterSim O(E) 3-body GNN into dynamic `(N, E)` TensorIR."""
-    if isinstance(source, MatterSimParams):
-        params = source
-    else:
-        params = make_mattersim_preset(str(source), species=species or ("Si", "O"))
+    """Trace a Microsoft MatterSim O(E) 3-body GNN into dynamic ``(N, E)`` TensorIR."""
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="mattersim",
+        params_cls=MatterSimParams,
+        block_cls=MatterSimBlockParams,
+        valid_presets=MATTERSIM_PRESETS.keys(),
+        preset_factory=lambda name: make_mattersim_preset(name, species=species or ("Si", "O")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = tuple(species) if species is not None else params.species
     rcut = float(params.rcut)
@@ -154,57 +161,42 @@ def load_and_trace_mattersim(
         sbf = (tr.sin(kr) * (inv_r[:, None] * (rcut / math.pi))) * env[:, None]
 
         sh = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
-        c_sh = (lmax + 1) ** 2
-        z_all = _stack_channels(tr, [ch for row in sh for ch in row])  # (E, c_sh)
-        # Precompute l-index expansion (c_sh,) and per-l contraction matrix (c_sh, lmax+1)
-        l_idx_np = np.concatenate(
-            [np.full(2 * l_deg + 1, l_deg, dtype=np.int64) for l_deg in range(lmax + 1)]
-        )
-        l_sum_np = np.zeros((c_sh, lmax + 1), dtype=np_dt)
-        off_l = 0
-        for l_deg in range(lmax + 1):
-            cnt_l = 2 * l_deg + 1
-            l_sum_np[off_l : off_l + cnt_l, l_deg] = 1.0
-            off_l += cnt_l
-        l_idx_t = tr.asarray(l_idx_np, dtype="int64")
-        l_sum_t = tr.asarray(l_sum_np, dtype=dt)
 
         v_node = tr.take(tr.asarray(params.node_emb.astype(np_dt), dtype=dt), g.dst_type, axis=0)
         e_feat = _silu(tr, tr.matmul(sbf, tr.asarray(params.edge_init.astype(np_dt), dtype=dt))) * env[:, None]
 
         for blk in params.blocks:
-            # Exact O(E) 3-body angular contraction across ALL l=0..lmax in ONE single
-            # (E, c_sh) scatter_add + ONE take (replaces lmax+1 fragmented scatters!).
+            # Exact O(E) 3-body angular contraction per Legendre degree l = 0..lmax
             rad_l = tr.matmul(sbf, tr.asarray(blk.w_3b_rad.astype(np_dt), dtype=dt)) * env[:, None]
-            rad_exp = tr.take(rad_l, l_idx_t, axis=1)  # (E, c_sh)
-            m_all = tr.scatter_add(
-                tr.zeros((g.n_atoms, c_sh), dtype=dt),
-                g.dst_idx,
-                z_all * rad_exp,
-                axis=0,
-            )
-            m_all_i = tr.take(m_all, g.dst_idx, axis=0)
-            # Contract per-l sums via static indicator matrix (E, c_sh) @ (c_sh, L+1)
-            zeta_mat = tr.matmul(z_all * m_all_i, l_sum_t) - rad_l
+            zeta_cols: list[typing.Any] = []
+            for l_deg in range(lmax + 1):
+                z_l = _stack_channels(tr, sh[l_deg])  # (E, 2*l+1)
+                rl = rad_l[:, l_deg : l_deg + 1]
+                m_l = tr.scatter_add(
+                    tr.zeros((g.n_atoms, 2 * l_deg + 1), dtype=dt),
+                    g.dst_idx,
+                    z_l * rl,
+                    axis=0,
+                )
+                m_l_i = tr.take(m_l, g.dst_idx, axis=0)
+                # Subtract self-edge k = j (where P_l(1) == 1)
+                ang_l = tr.sum(z_l * m_l_i, axis=-1) - rad_l[:, l_deg]
+                zeta_cols.append(ang_l)
+
+            zeta_mat = _stack_channels(tr, zeta_cols)  # (E, L+1)
             three_body = tr.matmul(zeta_mat, tr.asarray(blk.w_3b_proj.astype(np_dt), dtype=dt)) * env[:, None]
 
             vi = tr.take(v_node, g.dst_idx, axis=0)
             vj = tr.take(v_node, g.src_idx, axis=0)
             cat_e = tr.concat([vi, vj, e_feat], axis=-1)
 
-            # Fuse edge_gate + edge_val into one (3C, 2C) GEMM
-            w_egv = np.concatenate([blk.edge_gate, blk.edge_val], axis=1).astype(np_dt)
-            egv = tr.matmul(cat_e, tr.asarray(w_egv, dtype=dt))
-            eg = _sigmoid(tr, egv[:, 0:c_dim])
-            ev = _silu(tr, egv[:, c_dim : 2 * c_dim] + three_body)
+            eg = _sigmoid(tr, tr.matmul(cat_e, tr.asarray(blk.edge_gate.astype(np_dt), dtype=dt)))
+            ev = _silu(tr, tr.matmul(cat_e, tr.asarray(blk.edge_val.astype(np_dt), dtype=dt)) + three_body)
             e_feat = e_feat + (eg * ev) * env[:, None]
 
             cat_n = tr.concat([vi, vj, e_feat], axis=-1)
-            # Fuse node_gate + node_val into one (3C, 2C) GEMM
-            w_ngv = np.concatenate([blk.node_gate, blk.node_val], axis=1).astype(np_dt)
-            ngv = tr.matmul(cat_n, tr.asarray(w_ngv, dtype=dt))
-            ng = _sigmoid(tr, ngv[:, 0:c_dim])
-            nv = _silu(tr, ngv[:, c_dim : 2 * c_dim])
+            ng = _sigmoid(tr, tr.matmul(cat_n, tr.asarray(blk.node_gate.astype(np_dt), dtype=dt)))
+            nv = _silu(tr, tr.matmul(cat_n, tr.asarray(blk.node_val.astype(np_dt), dtype=dt)))
             msg_n = tr.scatter_add(
                 tr.zeros((g.n_atoms, c_dim), dtype=dt),
                 g.dst_idx,
@@ -234,4 +226,5 @@ def load_and_trace_mattersim(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+        training_level="MatterSim [UNTRAINED RANDOM WEIGHTS]" if used_random else "MatterSim (user params)",
     )

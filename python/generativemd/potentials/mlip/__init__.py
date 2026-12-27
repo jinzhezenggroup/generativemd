@@ -5,6 +5,8 @@ Covers all major Matbench Discovery leaderboard foundation models and molecular 
 
 from __future__ import annotations
 
+from ._param_io import load_mlip_params_npz, save_mlip_params_npz
+
 MLIP_MODULES: tuple[str, ...] = (
     "allegro",
     "ani",
@@ -23,4 +25,49 @@ MLIP_MODULES: tuple[str, ...] = (
     "uma",
 )
 
-__all__ = list(MLIP_MODULES)
+# Production frontends that load published pretrained checkpoint files directly.
+PRETRAINED_MLIP_MODULES: tuple[str, ...] = (
+    "ani",
+    "deepmd",
+    "mace",
+    "nep",
+    "orb_v3",
+    "painn",
+    "sevennet",
+)
+
+# Architecture-only templates requiring user-supplied `.npz`/`*Params` weights
+# (or explicit `allow_random_weights=True` for compiler/architecture benchmarking).
+ARCHITECTURE_ONLY_MLIP_MODULES: tuple[str, ...] = (
+    "allegro",
+    "eqv2",
+    "esen",
+    "grace",
+    "mattersim",
+    "nequip",
+    "pet",
+    "uma",
+)
+
+__all__ = [
+    "ARCHITECTURE_ONLY_MLIP_MODULES",
+    "MLIP_MODULES",
+    "PRETRAINED_MLIP_MODULES",
+    "allegro",
+    "ani",
+    "deepmd",
+    "eqv2",
+    "esen",
+    "grace",
+    "load_mlip_params_npz",
+    "mace",
+    "mattersim",
+    "nep",
+    "nequip",
+    "orb_v3",
+    "painn",
+    "pet",
+    "save_mlip_params_npz",
+    "sevennet",
+    "uma",
+]
