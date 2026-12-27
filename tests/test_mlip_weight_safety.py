@@ -34,6 +34,7 @@ from generativemd.potentials.mlip.allegro import (
     make_allegro_preset,
 )
 from generativemd.potentials.mlip.ani import (
+    ANILayerBlock,
     ANIParams,
     load_and_trace_ani,
     make_ani_preset,
@@ -97,15 +98,6 @@ _ARCH_CASES = [
         False,
     ),
     (
-        "ani",
-        load_and_trace_ani,
-        "ani2x",
-        lambda: make_ani_preset("ani2x", species=("O", "H"), seed=12),
-        ANIParams,
-        None,
-        False,
-    ),
-    (
         "eqv2",
         load_and_trace_eqv2,
         "eqv2-s",
@@ -139,15 +131,6 @@ _ARCH_CASES = [
         lambda: make_nequip_preset(species=("O", "H"), seed=17),
         NequIPParams,
         NequIPLayerParams,
-        True,
-    ),
-    (
-        "painn",
-        load_and_trace_painn,
-        "painn",
-        lambda: make_painn_preset(species=("O", "H"), seed=18),
-        PaiNNParams,
-        PaiNNLayerParams,
         True,
     ),
     (
@@ -449,3 +432,119 @@ def test_pretrained_mattersim_pet_safety_and_npz_persistence(
     assert abs(e_direct - e_npz) < 1e-12, (
         f"{name}: .npz round-trip energy mismatch {e_direct} vs {e_npz}"
     )
+
+
+def test_pretrained_ani_and_painn_weight_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ANI and PaiNN enforce strict no-silent-random-weights and lossless .npz I/O."""
+    import sys
+
+    # 1. ANI preset must raise ImportError (NOT fall back to random weights) when torchani is missing.
+    monkeypatch.setitem(sys.modules, "torchani", None)
+    with pytest.raises(ImportError, match="pip install torchani"):
+        load_and_trace_ani("ani2x")
+
+    # 2. PaiNN preset has no bundled weights and must fail closed without allow_random_weights=True.
+    with pytest.raises(ValueError, match="allow_random_weights=True"):
+        load_and_trace_painn("painn", species=("O", "H"))
+
+    # 3. Missing file paths must raise FileNotFoundError for both.
+    with pytest.raises(FileNotFoundError):
+        load_and_trace_ani(tmp_path / "missing_ani.pt")
+    with pytest.raises(FileNotFoundError):
+        load_and_trace_painn(tmp_path / "missing_painn.ckpt")
+
+    # 4. Corrupt .npz archives must raise ValueError.
+    bad_npz = tmp_path / "bad.npz"
+    np.savez(bad_npz, species=np.array(["O", "H"]))
+    with pytest.raises(ValueError, match="missing '__gmd_mlip_schema__'"):
+        load_and_trace_ani(bad_npz)
+    with pytest.raises(ValueError, match="missing '__gmd_mlip_schema__'"):
+        load_and_trace_painn(bad_npz)
+
+    # 5. Lossless .npz round-trip & explicit allow_random_weights=True warning/tagging.
+    ani_params = make_ani_preset("ani2x", species=("O", "H"), seed=12)
+    ani_npz = save_mlip_params_npz(ani_params, tmp_path / "ani_saved.npz")
+    assert (
+        load_mlip_params_npz(ani_npz, ANIParams, block_cls=ANILayerBlock).species
+        == ani_params.species
+    )
+
+    painn_params = make_painn_preset(species=("O", "H"), seed=18)
+    painn_npz = save_mlip_params_npz(painn_params, tmp_path / "painn_saved.npz")
+    assert (
+        load_mlip_params_npz(painn_npz, PaiNNParams, block_cls=PaiNNLayerParams).species
+        == painn_params.species
+    )
+
+    try:
+        from generativeqc_compiler.tensor import execute
+    except ImportError:
+        return
+
+    for loader, preset in (
+        (load_and_trace_ani, "ani2x"),
+        (load_and_trace_painn, "painn"),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _tr_rand, sp_rand = loader(
+                preset, species=("O", "H"), allow_random_weights=True
+            )
+        assert any(
+            issubclass(w.category, UserWarning)
+            and "UNTRAINED RANDOM WEIGHTS" in str(w.message)
+            for w in caught
+        )
+        assert "UNTRAINED RANDOM WEIGHTS" in sp_rand.training_level
+
+    pos = np.array(
+        [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], dtype=np.float64
+    )
+    types = np.array([0, 1, 1], dtype=np.int64)
+    for loader, params_obj, npz_path, need_src in (
+        (load_and_trace_ani, ani_params, ani_npz, False),
+        (load_and_trace_painn, painn_params, painn_npz, True),
+    ):
+        rc = params_obj.rcut_r if hasattr(params_obj, "rcut_r") else params_obj.rcut
+        ev, dst, src, dte, ste = [], [], [], [], []
+        for i in range(len(pos)):
+            for j in range(len(pos)):
+                if i != j and float(np.linalg.norm(pos[j] - pos[i])) < rc:
+                    ev.append(pos[j] - pos[i])
+                    dst.append(i)
+                    src.append(j)
+                    dte.append(types[i])
+                    ste.append(types[j])
+        tr_direct, _ = loader(
+            params_obj, edge_dtype="float64", trace_n_atoms=3, trace_n_edges=len(dst)
+        )
+        tr_npz, _ = loader(
+            npz_path, edge_dtype="float64", trace_n_atoms=3, trace_n_edges=len(dst)
+        )
+        feeds = {
+            "edge_vec": np.asarray(ev, dtype=np.float64),
+            "dst_idx": np.asarray(dst, dtype=np.int64),
+            "dst_type": types,
+            "dst_type_e": np.asarray(dte, dtype=np.int64),
+            "src_type_e": np.asarray(ste, dtype=np.int64),
+            "bar_energy": np.array(1.0, dtype=np.float64),
+        }
+        if need_src:
+            feeds["src_idx"] = np.asarray(src, dtype=np.int64)
+        e_d = float(
+            np.asarray(
+                execute(tr_direct.program, {**tr_direct.weight_feeds, **feeds}).outputs[
+                    "energy"
+                ]
+            ).reshape(-1)[0]
+        )
+        e_n = float(
+            np.asarray(
+                execute(tr_npz.program, {**tr_npz.weight_feeds, **feeds}).outputs[
+                    "energy"
+                ]
+            ).reshape(-1)[0]
+        )
+        assert abs(e_d - e_n) < 1e-12
