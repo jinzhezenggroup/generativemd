@@ -20,7 +20,8 @@ def convert_gpumd_run_in(
     ensemble_mode = "nve"
     temp_k = 300.0
     tau_fs = 100.0
-    press_bar = 1.0
+    press_bar: float | list[float] = 1.0
+    barostat_mode = "isotropic"
     tau_p_fs = 1000.0
     thermo_every = 100
     traj_every = 0
@@ -60,15 +61,25 @@ def convert_gpumd_run_in(
                     tau_fs = float(tok[4]) * dt_fs
             elif em.startswith("npt"):
                 ensemble_mode = "npt_crescale"
+                barostat_mode = "isotropic"
                 if len(tok) >= 3:
                     temp_k = float(tok[2])
                 if len(tok) >= 5:
                     tau_fs = float(tok[4]) * dt_fs
-                if len(tok) >= 6:
+                # GPUMD npt_scr / npt_ber: isotropic (8 tok), anisotropic (12 tok), triclinic (18 tok)
+                if len(tok) >= 18:
+                    barostat_mode = "triclinic"
+                    press_bar = [float(tok[5 + k]) * 10000.0 for k in range(6)]
+                    tau_p_fs = float(tok[17]) * dt_fs
+                elif len(tok) >= 12:
+                    barostat_mode = "anisotropic"
+                    press_bar = [float(tok[5 + k]) * 10000.0 for k in range(3)]
+                    tau_p_fs = float(tok[11]) * dt_fs
+                elif len(tok) >= 6:
                     # GPUMD pressure is in GPa -> bar (* 10000.0)
                     press_bar = float(tok[5]) * 10000.0
-                if len(tok) >= 8:
-                    tau_p_fs = float(tok[7]) * dt_fs
+                    if len(tok) >= 8:
+                        tau_p_fs = float(tok[7]) * dt_fs
         elif kw == "minimize" and len(tok) >= 4:
             stages.append(
                 {
@@ -91,6 +102,8 @@ def convert_gpumd_run_in(
                 st["tau_fs"] = tau_fs
             if ensemble_mode == "npt_crescale":
                 st["press_bar"] = press_bar
+                if barostat_mode != "isotropic":
+                    st["barostat_mode"] = barostat_mode
                 st["tau_p_fs"] = tau_p_fs
             if init_vel_temp is not None:
                 st["init_temp"] = init_vel_temp

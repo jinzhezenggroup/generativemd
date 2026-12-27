@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "generativemd/gmd_c_api.h"
+#include "../engine/gmd_cell.hpp"
 
 namespace gmd {
 
@@ -111,6 +112,7 @@ struct SystemData {
   std::vector<int32_t> atom_ids;      // [n_atoms] 1-based
   double lo[3] = {0.0, 0.0, 0.0};
   double box[3] = {100.0, 100.0, 100.0};
+  double tilt[3] = {0.0, 0.0, 0.0};
   int32_t pbc[3] = {1, 1, 1};
 
   // Optional molecular topology & classical nonbonded terms
@@ -267,19 +269,20 @@ inline SystemData read_extxyz(const std::string& path) {
   };
 
   std::string lat_str = extract_attr("lattice");
+  double rot_mat[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  bool need_rot = false;
   if (!lat_str.empty()) {
     std::istringstream ls(lat_str);
     double m[9] = {};
     int cnt = 0;
     while (cnt < 9 && (ls >> m[cnt])) ++cnt;
     if (cnt == 9) {
-      if (std::fabs(m[1]) > 1e-8 || std::fabs(m[2]) > 1e-8 || std::fabs(m[3]) > 1e-8 ||
-          std::fabs(m[5]) > 1e-8 || std::fabs(m[6]) > 1e-8 || std::fabs(m[7]) > 1e-8) {
-        throw std::runtime_error("Non-orthogonal triclinic Lattice in XYZ is not yet supported");
-      }
-      sys.box[0] = m[0];
-      sys.box[1] = m[4];
-      sys.box[2] = m[8];
+      double lat[3][3] = {
+          {m[0], m[1], m[2]},
+          {m[3], m[4], m[5]},
+          {m[6], m[7], m[8]},
+      };
+      need_rot = canonicalize_lattice_rows(lat, sys.box, sys.tilt, rot_mat);
       got_box = true;
     }
   }
@@ -363,6 +366,20 @@ inline SystemData read_extxyz(const std::string& path) {
     }
   }
 
+  if (need_rot) {
+    auto apply_rot3 = [&](double v[3]) {
+      const double x0 = v[0], y0 = v[1], z0 = v[2];
+      v[0] = rot_mat[0][0] * x0 + rot_mat[0][1] * y0 + rot_mat[0][2] * z0;
+      v[1] = rot_mat[1][0] * x0 + rot_mat[1][1] * y0 + rot_mat[1][2] * z0;
+      v[2] = rot_mat[2][0] * x0 + rot_mat[2][1] * y0 + rot_mat[2][2] * z0;
+    };
+    apply_rot3(sys.lo);
+    for (int32_t i = 0; i < sys.n_atoms; ++i) {
+      apply_rot3(&sys.positions[3 * i]);
+      if (!sys.velocities.empty()) apply_rot3(&sys.velocities[3 * i]);
+    }
+  }
+
   if (!got_box) {
     // Plain non-periodic XYZ molecule: place inside generous padded non-periodic box.
     sys.pbc[0] = sys.pbc[1] = sys.pbc[2] = 0;
@@ -394,20 +411,21 @@ inline SystemData read_poscar(const std::string& path) {
     std::istringstream ls(next_line());
     ls >> lat[r][0] >> lat[r][1] >> lat[r][2];
   }
-  if (std::fabs(lat[0][1]) > 1e-8 || std::fabs(lat[0][2]) > 1e-8 ||
-      std::fabs(lat[1][0]) > 1e-8 || std::fabs(lat[1][2]) > 1e-8 ||
-      std::fabs(lat[2][0]) > 1e-8 || std::fabs(lat[2][1]) > 1e-8) {
-    throw std::runtime_error("Non-orthogonal triclinic POSCAR is not yet supported");
-  }
   if (scale < 0.0) {
-    const double vol = std::fabs(lat[0][0] * lat[1][1] * lat[2][2]);
+    const double det =
+        lat[0][0] * (lat[1][1] * lat[2][2] - lat[1][2] * lat[2][1]) -
+        lat[0][1] * (lat[1][0] * lat[2][2] - lat[1][2] * lat[2][0]) +
+        lat[0][2] * (lat[1][0] * lat[2][1] - lat[1][1] * lat[2][0]);
+    const double vol = std::fabs(det);
+    if (vol <= 1e-12) throw std::runtime_error("Singular lattice matrix in POSCAR: " + path);
     scale = std::cbrt(-scale / vol);
   }
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c) lat[r][c] *= scale;
 
   SystemData sys;
-  sys.box[0] = lat[0][0] * scale;
-  sys.box[1] = lat[1][1] * scale;
-  sys.box[2] = lat[2][2] * scale;
+  double rot_mat[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  const bool need_rot = canonicalize_lattice_rows(lat, sys.box, sys.tilt, rot_mat);
 
   std::string line6 = next_line();
   std::istringstream s6(line6);
@@ -458,13 +476,25 @@ inline SystemData read_poscar(const std::string& path) {
       sys.masses[idx] = m;
       sys.atom_ids[idx] = idx + 1;
       if (is_direct) {
-        sys.positions[3 * idx + 0] = c0 * sys.box[0];
-        sys.positions[3 * idx + 1] = c1 * sys.box[1];
+        sys.positions[3 * idx + 0] =
+            c0 * sys.box[0] + c1 * sys.tilt[0] + c2 * sys.tilt[1];
+        sys.positions[3 * idx + 1] =
+            c1 * sys.box[1] + c2 * sys.tilt[2];
         sys.positions[3 * idx + 2] = c2 * sys.box[2];
       } else {
-        sys.positions[3 * idx + 0] = c0 * scale;
-        sys.positions[3 * idx + 1] = c1 * scale;
-        sys.positions[3 * idx + 2] = c2 * scale;
+        double x0 = c0 * scale, y0 = c1 * scale, z0 = c2 * scale;
+        if (need_rot) {
+          sys.positions[3 * idx + 0] =
+              rot_mat[0][0] * x0 + rot_mat[0][1] * y0 + rot_mat[0][2] * z0;
+          sys.positions[3 * idx + 1] =
+              rot_mat[1][0] * x0 + rot_mat[1][1] * y0 + rot_mat[1][2] * z0;
+          sys.positions[3 * idx + 2] =
+              rot_mat[2][0] * x0 + rot_mat[2][1] * y0 + rot_mat[2][2] * z0;
+        } else {
+          sys.positions[3 * idx + 0] = x0;
+          sys.positions[3 * idx + 1] = y0;
+          sys.positions[3 * idx + 2] = z0;
+        }
       }
       ++idx;
     }
@@ -580,10 +610,9 @@ inline SystemData read_lammps_data(
         sys.lo[2] = std::stod(tok[0]);
         hi[2] = std::stod(tok[1]);
       } else if (tok.size() == 6 && tok[3] == "xy" && tok[4] == "xz" && tok[5] == "yz") {
-        double xy = std::stod(tok[0]), xz = std::stod(tok[1]), yz = std::stod(tok[2]);
-        if (xy != 0.0 || xz != 0.0 || yz != 0.0) {
-          throw std::runtime_error("Non-orthogonal triclinic boxes are not yet supported");
-        }
+        sys.tilt[0] = std::stod(tok[0]);
+        sys.tilt[1] = std::stod(tok[1]);
+        sys.tilt[2] = std::stod(tok[2]);
       }
     } else if (section == "Masses") {
       std::istringstream iss(trimmed);
@@ -866,15 +895,42 @@ inline SystemData read_gromacs(const std::string& gro_path, const std::string& t
     while (bs >> v) bv.push_back(v);
     if (bv.size() < 3) throw std::runtime_error("Invalid box line in .gro: " + gro_path);
     if (bv.size() >= 9) {
-      for (size_t k = 3; k < 9; ++k) {
-        if (std::fabs(bv[k]) > 1e-8) {
-          throw std::runtime_error("Triclinic GROMACS box vectors are not yet supported");
+      // GROMACS .gro box order: v1x v2y v3z v1y v1z v2x v2z v3x v3y (nm -> Angstrom)
+      double lat[3][3] = {
+          {bv[0] * 10.0, bv[3] * 10.0, bv[4] * 10.0},
+          {bv[5] * 10.0, bv[1] * 10.0, bv[6] * 10.0},
+          {bv[7] * 10.0, bv[8] * 10.0, bv[2] * 10.0},
+      };
+      double rot_mat[3][3] = {};
+      if (canonicalize_lattice_rows(lat, sys.box, sys.tilt, rot_mat)) {
+        for (int32_t i = 0; i < sys.n_atoms; ++i) {
+          const double x0 = sys.positions[3 * i + 0];
+          const double y0 = sys.positions[3 * i + 1];
+          const double z0 = sys.positions[3 * i + 2];
+          sys.positions[3 * i + 0] =
+              rot_mat[0][0] * x0 + rot_mat[0][1] * y0 + rot_mat[0][2] * z0;
+          sys.positions[3 * i + 1] =
+              rot_mat[1][0] * x0 + rot_mat[1][1] * y0 + rot_mat[1][2] * z0;
+          sys.positions[3 * i + 2] =
+              rot_mat[2][0] * x0 + rot_mat[2][1] * y0 + rot_mat[2][2] * z0;
+          if (!sys.velocities.empty()) {
+            const double vx0 = sys.velocities[3 * i + 0];
+            const double vy0 = sys.velocities[3 * i + 1];
+            const double vz0 = sys.velocities[3 * i + 2];
+            sys.velocities[3 * i + 0] =
+                rot_mat[0][0] * vx0 + rot_mat[0][1] * vy0 + rot_mat[0][2] * vz0;
+            sys.velocities[3 * i + 1] =
+                rot_mat[1][0] * vx0 + rot_mat[1][1] * vy0 + rot_mat[1][2] * vz0;
+            sys.velocities[3 * i + 2] =
+                rot_mat[2][0] * vx0 + rot_mat[2][1] * vy0 + rot_mat[2][2] * vz0;
+          }
         }
       }
+    } else {
+      sys.box[0] = bv[0] * 10.0;
+      sys.box[1] = bv[1] * 10.0;
+      sys.box[2] = bv[2] * 10.0;
     }
-    sys.box[0] = bv[0] * 10.0;
-    sys.box[1] = bv[1] * 10.0;
-    sys.box[2] = bv[2] * 10.0;
   }
 
   if (top_path.empty()) return sys;
@@ -1472,15 +1528,14 @@ inline SystemData read_amber(const std::string& prmtop_path, const std::string& 
   }
   if (rem >= 3) {
     size_t boff = vals.size() - rem;
-    sys.box[0] = vals[boff + 0];
-    sys.box[1] = vals[boff + 1];
-    sys.box[2] = vals[boff + 2];
     if (rem >= 6) {
-      if (std::fabs(vals[boff + 3] - 90.0) > 1e-4 ||
-          std::fabs(vals[boff + 4] - 90.0) > 1e-4 ||
-          std::fabs(vals[boff + 5] - 90.0) > 1e-4) {
-        throw std::runtime_error("Non-orthogonal AMBER box angles != 90 deg are not yet supported");
-      }
+      cell_from_lengths_angles(vals[boff + 0], vals[boff + 1], vals[boff + 2],
+                               vals[boff + 3], vals[boff + 4], vals[boff + 5],
+                               sys.box, sys.tilt);
+    } else {
+      sys.box[0] = vals[boff + 0];
+      sys.box[1] = vals[boff + 1];
+      sys.box[2] = vals[boff + 2];
     }
     sys.pbc[0] = sys.pbc[1] = sys.pbc[2] = 1;
   } else {
@@ -1574,15 +1629,20 @@ class TrajectoryWriter {
                    const std::vector<std::string>& species_names,
                    const std::vector<int32_t>& atom_species,
                    const double* positions,
-                   const double* velocities) {
+                   const double* velocities,
+                   const double tilt[3] = nullptr) {
+    const double xy = tilt ? tilt[0] : 0.0;
+    const double xz = tilt ? tilt[1] : 0.0;
+    const double yz = tilt ? tilt[2] : 0.0;
     if (is_dcd_) {
-      write_dcd_frame(box, positions);
+      const double t3[3] = {xy, xz, yz};
+      write_dcd_frame(GmdBox::make(lo, box, t3, pbc), positions);
     } else {
       fs_ << n_atoms_ << "\n";
-      fs_ << "Lattice=\"" << box[0] << " 0.0 0.0 0.0 " << box[1] << " 0.0 0.0 0.0 " << box[2]
-          << "\" Origin=\"" << lo[0] << " " << lo[1] << " " << lo[2] << "\" pbc=\""
-          << (pbc[0] ? "T" : "F") << " " << (pbc[1] ? "T" : "F") << " " << (pbc[2] ? "T" : "F")
-          << "\" Properties=species:S:1:pos:R:3"
+      fs_ << "Lattice=\"" << box[0] << " 0.0 0.0 " << xy << " " << box[1] << " 0.0 " << xz << " "
+          << yz << " " << box[2] << "\" Origin=\"" << lo[0] << " " << lo[1] << " " << lo[2]
+          << "\" pbc=\"" << (pbc[0] ? "T" : "F") << " " << (pbc[1] ? "T" : "F") << " "
+          << (pbc[2] ? "T" : "F") << "\" Properties=species:S:1:pos:R:3"
           << (velocities ? ":vel:R:3" : "")
           << " energy=" << pe_ev << " step=" << step << " time_fs=" << time_fs << "\n";
       for (int32_t i = 0; i < n_atoms_; ++i) {
@@ -1639,10 +1699,11 @@ class TrajectoryWriter {
     z_buf_.resize(n_atoms_);
   }
 
-  void write_dcd_frame(const double box[3], const double* positions) {
-    // 1. Unit cell record: 6 float64 [A, cos(gamma)=0, B, cos(beta)=0, cos(alpha)=0, C] (48 bytes)
+  void write_dcd_frame(const GmdBox& cell, const double* positions) {
+    // 1. Unit cell record: 6 float64 [A, cos(gamma), B, cos(beta), cos(alpha), C] (48 bytes)
     const int32_t cell_blk = 48;
-    const double cell6[6] = {box[0], 0.0, box[1], 0.0, 0.0, box[2]};
+    double cell6[6] = {};
+    cell.dcd_cell6(cell6);
     write_pod(cell_blk);
     fs_.write(reinterpret_cast<const char*>(cell6), sizeof(cell6));
     write_pod(cell_blk);

@@ -81,6 +81,129 @@ def symbol_from_mass(mass: float) -> str:
     return best_sym if best_diff < 1.5 else "X"
 
 
+def cell_from_box_tilt(
+    box: np.ndarray | tuple[float, float, float],
+    tilt: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> np.ndarray:
+    """Build the canonical ``(3, 3)`` row-vector cell matrix from ``(lx, ly, lz)`` and ``(xy, xz, yz)``.
+
+    Rows are lattice vectors ``a = (lx, 0, 0)``, ``b = (xy, ly, 0)``, ``c = (xz, yz, lz)``
+    (LAMMPS upper-triangular convention transposed to ASE/POSCAR row-vector layout).
+    """
+    b = np.asarray(box, dtype=np.float64).reshape(3)
+    t = np.asarray(tilt, dtype=np.float64).reshape(3)
+    return np.array(
+        [
+            [b[0], 0.0, 0.0],
+            [t[0], b[1], 0.0],
+            [t[1], t[2], b[2]],
+        ],
+        dtype=np.float64,
+    )
+
+
+def cell_from_lengths_angles(
+    a: float,
+    b: float,
+    c: float,
+    alpha_deg: float = 90.0,
+    beta_deg: float = 90.0,
+    gamma_deg: float = 90.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert crystallographic ``(a, b, c, alpha, beta, gamma)`` into canonical ``(box, tilt)``."""
+    ca = 0.0 if abs(alpha_deg - 90.0) <= 1e-9 else math.cos(alpha_deg * DEG_TO_RAD)
+    cb = 0.0 if abs(beta_deg - 90.0) <= 1e-9 else math.cos(beta_deg * DEG_TO_RAD)
+    cg = 0.0 if abs(gamma_deg - 90.0) <= 1e-9 else math.cos(gamma_deg * DEG_TO_RAD)
+    sg = 1.0 if abs(gamma_deg - 90.0) <= 1e-9 else math.sin(gamma_deg * DEG_TO_RAD)
+    if a <= 0.0 or b <= 0.0 or c <= 0.0 or sg <= 1e-12:
+        raise ValueError("Invalid crystallographic cell parameters")
+    lx = float(a)
+    xy = float(b * cg)
+    ly = float(b * sg)
+    xz = float(c * cb)
+    yz = float((b * c * ca - xy * xz) / ly)
+    lz_sq = c * c - xz * xz - yz * yz
+    if lz_sq <= 1e-12:
+        raise ValueError("Invalid crystallographic cell angles (non-positive volume)")
+    box = np.array([lx, ly, math.sqrt(lz_sq)], dtype=np.float64)
+    tilt = np.array(
+        [
+            0.0 if abs(xy) <= 1e-12 else xy,
+            0.0 if abs(xz) <= 1e-12 else xz,
+            0.0 if abs(yz) <= 1e-12 else yz,
+        ],
+        dtype=np.float64,
+    )
+    return box, tilt
+
+
+def canonicalize_cell(
+    cell: np.ndarray,
+    positions: np.ndarray | None = None,
+    velocities: np.ndarray | None = None,
+    lo: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Rotate a general ``(3, 3)`` row-vector cell into the canonical LAMMPS upper-triangular frame.
+
+    When ``cell`` is already in canonical form (``a=(lx,0,0), b=(xy,ly,0), c=(xz,yz,lz)``
+    with positive diagonal), returns the identity rotation with zero perturbation.
+    Otherwise applies a proper ``SO(3)`` rotation ``R`` to ``cell``, ``positions``, ``velocities``,
+    and ``lo`` so all interatomic distances, chirality, and lattice periodicity are preserved.
+    """
+    lat = np.asarray(cell, dtype=np.float64).reshape(3, 3).copy()
+    eye = np.eye(3, dtype=np.float64)
+    if (
+        lat[0, 0] > 0.0
+        and lat[1, 1] > 0.0
+        and lat[2, 2] > 0.0
+        and abs(lat[0, 1]) <= 1e-12
+        and abs(lat[0, 2]) <= 1e-12
+        and abs(lat[1, 2]) <= 1e-12
+    ):
+        box = np.array([lat[0, 0], lat[1, 1], lat[2, 2]], dtype=np.float64)
+        tilt = np.array(
+            [
+                lat[1, 0] if abs(lat[1, 0]) > 1e-12 else 0.0,
+                lat[2, 0] if abs(lat[2, 0]) > 1e-12 else 0.0,
+                lat[2, 1] if abs(lat[2, 1]) > 1e-12 else 0.0,
+            ],
+            dtype=np.float64,
+        )
+        return box, tilt, positions, velocities, lo, eye
+
+    a_vec, b_vec, c_vec = lat[0].copy(), lat[1].copy(), lat[2].copy()
+    det = float(np.dot(np.cross(a_vec, b_vec), c_vec))
+    if abs(det) <= 1e-12:
+        raise ValueError("Singular (zero-volume) 3x3 simulation cell matrix")
+    if det < 0.0:
+        c_vec = -c_vec
+
+    na = float(np.linalg.norm(a_vec))
+    e1 = a_vec / na
+    b_dot_e1 = float(np.dot(b_vec, e1))
+    u2 = b_vec - b_dot_e1 * e1
+    nu2 = float(np.linalg.norm(u2))
+    if nu2 <= 1e-12:
+        raise ValueError("Degenerate collinear a and b lattice vectors")
+    e2 = u2 / nu2
+    e3 = np.cross(e1, e2)
+    rot = np.vstack([e1, e2, e3])
+
+    box = np.array([na, nu2, float(np.dot(c_vec, e3))], dtype=np.float64)
+    tilt = np.array(
+        [
+            b_dot_e1 if abs(b_dot_e1) > 1e-12 else 0.0,
+            float(np.dot(c_vec, e1)) if abs(float(np.dot(c_vec, e1))) > 1e-12 else 0.0,
+            float(np.dot(c_vec, e2)) if abs(float(np.dot(c_vec, e2))) > 1e-12 else 0.0,
+        ],
+        dtype=np.float64,
+    )
+    pos_out = np.ascontiguousarray(positions @ rot.T, dtype=np.float64) if positions is not None else None
+    vel_out = np.ascontiguousarray(velocities @ rot.T, dtype=np.float64) if velocities is not None else None
+    lo_out = np.ascontiguousarray(rot @ lo, dtype=np.float64) if lo is not None else None
+    return box, tilt, pos_out, vel_out, lo_out, rot
+
+
 @dataclass
 class Topology:
     """Classical / hybrid molecular topology and nonbonded force-field parameters.
@@ -316,42 +439,122 @@ class Topology:
         return int(self.constraint_dists.shape[0])
 
 
-@dataclass
 class System:
-    """Atomic / molecular simulation system in orthogonal simulation box."""
+    """Atomic / molecular simulation system in an orthorhombic or general triclinic cell.
 
-    symbols: list[str]
-    positions: np.ndarray
-    box: np.ndarray | tuple[float, float, float]
-    lo: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)
-    pbc: tuple[bool, bool, bool] = (True, True, True)
-    masses: np.ndarray | None = None
-    velocities: np.ndarray | None = None
-    atom_ids: np.ndarray | None = None
-    topology: Topology | None = None
-    info: dict[str, Any] = field(default_factory=dict)
+    Internally stores the canonical LAMMPS upper-triangular cell parameters:
+      - ``box``: ``(lx, ly, lz)`` positive diagonal lengths in Angstrom
+      - ``tilt``: ``(xy, xz, yz)`` tilt factors in Angstrom (all zero for orthorhombic)
+      - ``cell``: ``(3, 3)`` row-vector lattice matrix ``[[lx, 0, 0], [xy, ly, 0], [xz, yz, lz]]``
 
-    def __post_init__(self) -> None:
-        self.symbols = [str(s) for s in self.symbols]
+    Accepts ``box`` as a 3-tuple ``(lx, ly, lz)``, a 6-tuple ``(lx, ly, lz, xy, xz, yz)``,
+    or a general ``(3, 3)`` lattice matrix, or an explicit ``cell=(3, 3)`` argument. Arbitrary
+    3x3 cells are automatically rotated via a proper ``SO(3)`` rotation into the canonical
+    LAMMPS frame (rotating positions, velocities, and origin consistently).
+    """
+
+    def __init__(
+        self,
+        symbols: list[str],
+        positions: np.ndarray,
+        box: np.ndarray | tuple[float, ...] | list[float] | None = None,
+        lo: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0),
+        pbc: tuple[bool, bool, bool] = (True, True, True),
+        masses: np.ndarray | None = None,
+        velocities: np.ndarray | None = None,
+        atom_ids: np.ndarray | None = None,
+        topology: Topology | None = None,
+        info: dict[str, Any] | None = None,
+        *,
+        tilt: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0),
+        cell: np.ndarray | list[list[float]] | None = None,
+    ) -> None:
+        self.symbols = [str(s) for s in symbols]
         n = len(self.symbols)
-        self.positions = np.ascontiguousarray(self.positions, dtype=np.float64).reshape(n, 3)
-        self.box = np.ascontiguousarray(self.box, dtype=np.float64).reshape(3)
-        self.lo = np.ascontiguousarray(self.lo, dtype=np.float64).reshape(3)
-        self.pbc = (bool(self.pbc[0]), bool(self.pbc[1]), bool(self.pbc[2]))
-        if self.masses is None:
-            self.masses = np.array([element_mass(s) for s in self.symbols], dtype=np.float64)
+        self.positions = np.ascontiguousarray(positions, dtype=np.float64).reshape(n, 3)
+        self.lo = np.ascontiguousarray(lo, dtype=np.float64).reshape(3)
+        self.pbc = (bool(pbc[0]), bool(pbc[1]), bool(pbc[2]))
+        if masses is None:
+            self.masses: np.ndarray | None = np.array([element_mass(s) for s in self.symbols], dtype=np.float64)
         else:
-            self.masses = np.ascontiguousarray(self.masses, dtype=np.float64).reshape(n)
-        if self.velocities is not None:
-            self.velocities = np.ascontiguousarray(self.velocities, dtype=np.float64).reshape(n, 3)
-        if self.atom_ids is None:
-            self.atom_ids = np.arange(1, n + 1, dtype=np.int32)
+            self.masses = np.ascontiguousarray(masses, dtype=np.float64).reshape(n)
+        self.velocities: np.ndarray | None = (
+            np.ascontiguousarray(velocities, dtype=np.float64).reshape(n, 3)
+            if velocities is not None
+            else None
+        )
+        if atom_ids is None:
+            self.atom_ids: np.ndarray | None = np.arange(1, n + 1, dtype=np.int32)
         else:
-            self.atom_ids = np.ascontiguousarray(self.atom_ids, dtype=np.int32).reshape(n)
+            self.atom_ids = np.ascontiguousarray(atom_ids, dtype=np.int32).reshape(n)
+        self.topology = topology
+        self.info: dict[str, Any] = dict(info) if info is not None else {}
+
+        if cell is not None:
+            c_box, c_tilt, pos_r, vel_r, lo_r, _ = canonicalize_cell(
+                np.asarray(cell, dtype=np.float64), self.positions, self.velocities, self.lo
+            )
+            self.box = c_box
+            self.tilt = c_tilt
+            if pos_r is not None:
+                self.positions = pos_r
+            if vel_r is not None:
+                self.velocities = vel_r
+            if lo_r is not None:
+                self.lo = lo_r
+        elif box is not None:
+            box_arr = np.asarray(box, dtype=np.float64)
+            if box_arr.shape == (3, 3):
+                c_box, c_tilt, pos_r, vel_r, lo_r, _ = canonicalize_cell(
+                    box_arr, self.positions, self.velocities, self.lo
+                )
+                self.box = c_box
+                self.tilt = c_tilt
+                if pos_r is not None:
+                    self.positions = pos_r
+                if vel_r is not None:
+                    self.velocities = vel_r
+                if lo_r is not None:
+                    self.lo = lo_r
+            elif box_arr.size == 6:
+                flat = box_arr.reshape(6)
+                self.box = np.ascontiguousarray(flat[:3], dtype=np.float64)
+                self.tilt = np.ascontiguousarray(flat[3:6], dtype=np.float64)
+            else:
+                self.box = np.ascontiguousarray(box_arr, dtype=np.float64).reshape(3)
+                self.tilt = np.ascontiguousarray(tilt, dtype=np.float64).reshape(3)
+        else:
+            raise ValueError("System requires either `box` or `cell`")
+
+        if np.any(self.box <= 0.0):
+            raise ValueError(f"System box diagonal lengths must be positive; got {self.box.tolist()}")
 
     @property
     def n_atoms(self) -> int:
         return len(self.symbols)
+
+    @property
+    def is_triclinic(self) -> bool:
+        return bool(np.any(np.abs(self.tilt) > 1e-12))
+
+    @property
+    def cell(self) -> np.ndarray:
+        """Return ``(3, 3)`` row-vector cell matrix ``[[lx, 0, 0], [xy, ly, 0], [xz, yz, lz]]``."""
+        return cell_from_box_tilt(self.box, self.tilt)
+
+    @cell.setter
+    def cell(self, value: np.ndarray | list[list[float]]) -> None:
+        c_box, c_tilt, pos_r, vel_r, lo_r, _ = canonicalize_cell(
+            np.asarray(value, dtype=np.float64), self.positions, self.velocities, self.lo
+        )
+        self.box = c_box
+        self.tilt = c_tilt
+        if pos_r is not None:
+            self.positions = pos_r
+        if vel_r is not None:
+            self.velocities = vel_r
+        if lo_r is not None:
+            self.lo = lo_r
 
     @property
     def volume(self) -> float:
@@ -376,6 +579,7 @@ class System:
             symbols=list(self.symbols),
             positions=self.positions.copy(),
             box=self.box.copy(),
+            tilt=self.tilt.copy(),
             lo=self.lo.copy(),
             pbc=self.pbc,
             masses=self.masses.copy() if self.masses is not None else None,
@@ -525,26 +729,31 @@ class System:
     @classmethod
     def from_ase(cls, atoms: Any) -> System:
         """Construct a System from an ASE ``Atoms``-compatible object (no hard ASE import)."""
-        cell = np.asarray(atoms.get_cell(), dtype=np.float64)
-        off_diag = cell - np.diag(np.diag(cell))
-        if np.max(np.abs(off_diag)) > 1e-8:
-            raise ValueError("Non-orthogonal triclinic ASE cells are not yet supported")
-        box = np.diag(cell).copy()
+        cell_mat = np.asarray(atoms.get_cell(), dtype=np.float64).reshape(3, 3)
         pbc_raw = atoms.get_pbc()
         pbc = (bool(pbc_raw[0]), bool(pbc_raw[1]), bool(pbc_raw[2]))
         pos = np.asarray(atoms.get_positions(), dtype=np.float64)
         lo = np.zeros(3, dtype=np.float64)
-        if not any(pbc) or np.any(box <= 0.0):
-            lo = pos.min(axis=0) - 25.0
-            box = np.maximum(50.0, (pos.max(axis=0) - pos.min(axis=0)) + 50.0)
         vels = atoms.get_velocities()
         # Note: ASE internal velocity unit is sqrt(eV/amu); convert to Angstrom/ps:
         # 1 sqrt(eV/amu) = sqrt(1 / kMvv2e) = 98.22694788464063 A/ps.
         vel_aps = np.asarray(vels, dtype=np.float64) * 98.22694788464063 if vels is not None else None
+        if not any(pbc) or abs(float(np.linalg.det(cell_mat))) <= 1e-12:
+            lo = pos.min(axis=0) - 25.0
+            box = np.maximum(50.0, (pos.max(axis=0) - pos.min(axis=0)) + 50.0)
+            return cls(
+                symbols=list(atoms.get_chemical_symbols()),
+                positions=pos,
+                box=box,
+                lo=lo,
+                pbc=pbc,
+                masses=np.asarray(atoms.get_masses(), dtype=np.float64),
+                velocities=vel_aps,
+            )
         return cls(
             symbols=list(atoms.get_chemical_symbols()),
             positions=pos,
-            box=box,
+            cell=cell_mat,
             lo=lo,
             pbc=pbc,
             masses=np.asarray(atoms.get_masses(), dtype=np.float64),
@@ -552,15 +761,16 @@ class System:
         )
 
     def write_extxyz(self, path: str | Path, *, append: bool = False) -> None:
-        """Write system in GPUMD / ASE Extended XYZ format."""
+        """Write system in GPUMD / ASE Extended XYZ format (orthorhombic or triclinic)."""
         mode = "a" if append else "w"
         pbc_str = " ".join("T" if b else "F" for b in self.pbc)
         has_vel = self.velocities is not None
         props = "species:S:1:pos:R:3" + (":vel:R:3" if has_vel else "")
+        lat_vals = " ".join(f"{v:.10f}" for v in self.cell.ravel())
         with Path(path).open(mode, encoding="utf-8") as fh:
             fh.write(f"{self.n_atoms}\n")
             fh.write(
-                f'Lattice="{self.box[0]:.10f} 0.0 0.0 0.0 {self.box[1]:.10f} 0.0 0.0 0.0 {self.box[2]:.10f}" '
+                f'Lattice="{lat_vals}" '
                 f'Origin="{self.lo[0]:.10f} {self.lo[1]:.10f} {self.lo[2]:.10f}" '
                 f'pbc="{pbc_str}" Properties={props}\n'
             )
@@ -575,8 +785,72 @@ class System:
                 else:
                     fh.write(f"{self.symbols[i]} {x:.10f} {y:.10f} {z:.10f}\n")
 
+    def write_poscar(self, path: str | Path, *, direct: bool = False) -> None:
+        """Write system in VASP5 POSCAR format preserving full 3x3 triclinic cell."""
+        sp_names, sp_idx = self.species_encoding()
+        order: list[int] = []
+        counts: list[int] = []
+        for s_i in range(len(sp_names)):
+            idxs = np.where(sp_idx == s_i)[0].tolist()
+            order.extend(idxs)
+            counts.append(len(idxs))
+        cell_mat = self.cell
+        with Path(path).open("w", encoding="utf-8") as fh:
+            fh.write("Generated by GenerativeMD\n")
+            fh.write("1.0\n")
+            fh.writelines(
+                f"  {cell_mat[r, 0]:.10f}  {cell_mat[r, 1]:.10f}  {cell_mat[r, 2]:.10f}\n"
+                for r in range(3)
+            )
+            fh.write(" ".join(sp_names) + "\n")
+            fh.write(" ".join(str(c) for c in counts) + "\n")
+            if direct:
+                fh.write("Direct\n")
+                inv_cell = np.linalg.inv(cell_mat)
+                frac = (self.positions - self.lo[None, :]) @ inv_cell
+                fh.writelines(
+                    f"  {frac[idx, 0]:.10f}  {frac[idx, 1]:.10f}  {frac[idx, 2]:.10f}\n"
+                    for idx in order
+                )
+            else:
+                fh.write("Cartesian\n")
+                for idx in order:
+                    x, y, z = self.positions[idx] - self.lo
+                    fh.write(f"  {x:.10f}  {y:.10f}  {z:.10f}\n")
+
+    def write_gro(self, path: str | Path) -> None:
+        """Write system in GROMACS ``.gro`` format (9-component box line for triclinic cells)."""
+        with Path(path).open("w", encoding="utf-8") as fh:
+            fh.write("Generated by GenerativeMD\n")
+            fh.write(f"{self.n_atoms:5d}\n")
+            for i in range(self.n_atoms):
+                sym = self.symbols[i]
+                x, y, z = (self.positions[i] - self.lo) * 0.1  # Angstrom -> nm
+                if self.velocities is not None:
+                    vx, vy, vz = self.velocities[i] * 0.1  # A/ps -> nm/ps
+                    fh.write(
+                        f"{1:5d}{'MOL':<5s}{sym:>5s}{(i + 1) % 100000:5d}"
+                        f"{x:8.3f}{y:8.3f}{z:8.3f}{vx:8.4f}{vy:8.4f}{vz:8.4f}\n"
+                    )
+                else:
+                    fh.write(
+                        f"{1:5d}{'MOL':<5s}{sym:>5s}{(i + 1) % 100000:5d}"
+                        f"{x:8.3f}{y:8.3f}{z:8.3f}\n"
+                    )
+            if self.is_triclinic:
+                # GROMACS order: v1x v2y v3z v1y v1z v2x v2z v3x v3y (nm)
+                fh.write(
+                    f"  {self.box[0] * 0.1:.10f} {self.box[1] * 0.1:.10f} {self.box[2] * 0.1:.10f}"
+                    f" 0.0000000000 0.0000000000 {self.tilt[0] * 0.1:.10f}"
+                    f" 0.0000000000 {self.tilt[1] * 0.1:.10f} {self.tilt[2] * 0.1:.10f}\n"
+                )
+            else:
+                fh.write(
+                    f"  {self.box[0] * 0.1:.10f} {self.box[1] * 0.1:.10f} {self.box[2] * 0.1:.10f}\n"
+                )
+
     def write_lammps_data(self, path: str | Path) -> None:
-        """Write system in LAMMPS `atomic` data format."""
+        """Write system in LAMMPS ``atomic`` data format (with ``xy xz yz`` line when triclinic)."""
         sp_names, sp_idx = self.species_encoding()
         masses = self.masses if self.masses is not None else np.ones(self.n_atoms)
         with Path(path).open("w", encoding="utf-8") as fh:
@@ -585,8 +859,12 @@ class System:
             fh.write(f"{len(sp_names)} atom types\n\n")
             fh.write(f"{self.lo[0]:.10f} {self.lo[0] + self.box[0]:.10f} xlo xhi\n")
             fh.write(f"{self.lo[1]:.10f} {self.lo[1] + self.box[1]:.10f} ylo yhi\n")
-            fh.write(f"{self.lo[2]:.10f} {self.lo[2] + self.box[2]:.10f} zlo zhi\n\n")
-            fh.write("Masses\n\n")
+            fh.write(f"{self.lo[2]:.10f} {self.lo[2] + self.box[2]:.10f} zlo zhi\n")
+            if self.is_triclinic:
+                fh.write(
+                    f"{self.tilt[0]:.10f} {self.tilt[1]:.10f} {self.tilt[2]:.10f} xy xz yz\n"
+                )
+            fh.write("\nMasses\n\n")
             for s_id, s_name in enumerate(sp_names, 1):
                 first_match = int(np.where(sp_idx == (s_id - 1))[0][0])
                 fh.write(f"{s_id} {masses[first_match]:.6f} # {s_name}\n")
@@ -663,6 +941,7 @@ def _parse_extxyz_frames(path: Path, max_frames: int | None = None) -> list[Syst
                 for m in attr_re.finditer(comment)
             }
             got_box = False
+            cell_mat: np.ndarray | None = None
             box = np.array([100.0, 100.0, 100.0], dtype=np.float64)
             lo = np.zeros(3, dtype=np.float64)
             pbc = (True, True, True)
@@ -670,11 +949,7 @@ def _parse_extxyz_frames(path: Path, max_frames: int | None = None) -> list[Syst
             if "lattice" in attrs:
                 vals = [float(x) for x in attrs["lattice"].split()]
                 if len(vals) == 9:
-                    mat = np.array(vals, dtype=np.float64).reshape(3, 3)
-                    off = mat - np.diag(np.diag(mat))
-                    if np.max(np.abs(off)) > 1e-8:
-                        raise ValueError("Non-orthogonal triclinic Lattice in XYZ is not yet supported")
-                    box = np.diag(mat).copy()
+                    cell_mat = np.array(vals, dtype=np.float64).reshape(3, 3)
                     got_box = True
             if "origin" in attrs:
                 ov = [float(x) for x in attrs["origin"].split()]
@@ -744,7 +1019,8 @@ def _parse_extxyz_frames(path: Path, max_frames: int | None = None) -> list[Syst
                 System(
                     symbols=symbols,
                     positions=pos,
-                    box=box,
+                    box=None if cell_mat is not None else box,
+                    cell=cell_mat,
                     lo=lo,
                     pbc=pbc,
                     masses=masses,
@@ -767,8 +1043,14 @@ def read_trajectory_extxyz(path: str | Path) -> list[System]:
     return _parse_extxyz_frames(Path(path), max_frames=None)
 
 
-def read_dcd(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
-    """Read a binary CHARMM/NAMD `.dcd` trajectory into `(coords_F_N_3, boxes_F_3)`."""
+def read_dcd(
+    path: str | Path, *, return_cell: bool = False
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read a binary CHARMM/NAMD ``.dcd`` trajectory.
+
+    Returns ``(coords_F_N_3, boxes_F_3)`` by default, or ``(coords_F_N_3, cells_F_3_3)``
+    when ``return_cell=True`` (reconstructing triclinic cell matrices from DCD crystal records).
+    """
     data = Path(path).read_bytes()
     off = 0
 
@@ -799,9 +1081,18 @@ def read_dcd(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
         if has_cell:
             crec = read_rec()
             c6 = struct.unpack_from("<6d", crec, 0)
-            frames_box.append(np.array([c6[0], c6[2], c6[5]], dtype=np.float64))
+            # DCD stores [A, cos(gamma), B, cos(beta), cos(alpha), C]
+            a_len, cos_g, b_len, cos_b, cos_a, c_len = c6
+            if return_cell:
+                alpha = math.degrees(math.acos(max(-1.0, min(1.0, cos_a)))) if abs(cos_a) <= 1.0 else cos_a
+                beta = math.degrees(math.acos(max(-1.0, min(1.0, cos_b)))) if abs(cos_b) <= 1.0 else cos_b
+                gamma = math.degrees(math.acos(max(-1.0, min(1.0, cos_g)))) if abs(cos_g) <= 1.0 else cos_g
+                bx, tl = cell_from_lengths_angles(a_len, b_len, c_len, alpha, beta, gamma)
+                frames_box.append(cell_from_box_tilt(bx, tl))
+            else:
+                frames_box.append(np.array([a_len, b_len, c_len], dtype=np.float64))
         else:
-            frames_box.append(np.zeros(3, dtype=np.float64))
+            frames_box.append(np.zeros((3, 3) if return_cell else 3, dtype=np.float64))
         x = np.frombuffer(read_rec(), dtype="<f4").astype(np.float64)
         y = np.frombuffer(read_rec(), dtype="<f4").astype(np.float64)
         z = np.frombuffer(read_rec(), dtype="<f4").astype(np.float64)
@@ -818,12 +1109,12 @@ def read_poscar(path: str | Path) -> System:
         raise ValueError(f"Invalid POSCAR: {path}")
     scale = float(lines[1])
     lat = np.array([[float(x) for x in lines[2 + r].split()[:3]] for r in range(3)], dtype=np.float64)
-    if np.max(np.abs(lat - np.diag(np.diag(lat)))) > 1e-8:
-        raise ValueError("Non-orthogonal triclinic POSCAR is not yet supported")
     if scale < 0.0:
-        vol = abs(float(lat[0, 0] * lat[1, 1] * lat[2, 2]))
+        vol = abs(float(np.linalg.det(lat)))
+        if vol <= 1e-12:
+            raise ValueError(f"Singular lattice matrix in POSCAR: {path}")
         scale = (-scale / vol) ** (1.0 / 3.0)
-    box = np.diag(lat) * scale
+    cell_mat = lat * scale
 
     syms = lines[5].split()
     if not syms[0][0].isalpha():
@@ -840,14 +1131,15 @@ def read_poscar(path: str | Path) -> System:
         symbols.extend([sym] * cnt)
     n = len(symbols)
     raw = np.array([[float(x) for x in lines[cursor + i].split()[:3]] for i in range(n)], dtype=np.float64)
-    pos = raw * box[None, :] if is_direct else raw * scale
-    return System(symbols=symbols, positions=pos, box=box)
+    pos = raw @ cell_mat if is_direct else raw * scale
+    return System(symbols=symbols, positions=pos, cell=cell_mat)
 
 
 def read_pdb(path: str | Path) -> System:
     symbols: list[str] = []
     coords: list[tuple[float, float, float]] = []
     box = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+    tilt = np.zeros(3, dtype=np.float64)
     got_box = False
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         if line.startswith("CRYST1") and len(line) >= 33:
@@ -855,10 +1147,13 @@ def read_pdb(path: str | Path) -> System:
             b = float(line[15:24])
             c = float(line[24:33])
             if len(line) >= 54:
-                ang = [float(line[33:40]), float(line[40:47]), float(line[47:54])]
-                if any(abs(x - 90.0) > 1e-3 for x in ang):
-                    raise ValueError("Non-orthogonal CRYST1 box in PDB is not yet supported")
-            box = np.array([a, b, c], dtype=np.float64)
+                alpha = float(line[33:40])
+                beta = float(line[40:47])
+                gamma = float(line[47:54])
+                box, tilt = cell_from_lengths_angles(a, b, c, alpha, beta, gamma)
+            else:
+                box = np.array([a, b, c], dtype=np.float64)
+                tilt = np.zeros(3, dtype=np.float64)
             got_box = True
         elif line.startswith(("ATOM  ", "HETATM")) and len(line) >= 54:
             x = float(line[30:38])
@@ -881,7 +1176,7 @@ def read_pdb(path: str | Path) -> System:
     if not got_box:
         lo = pos.min(axis=0) - 25.0
         box = np.maximum(50.0, (pos.max(axis=0) - pos.min(axis=0)) + 50.0)
-    return System(symbols=symbols, positions=pos, box=box, lo=lo, pbc=pbc)
+    return System(symbols=symbols, positions=pos, box=box, tilt=tilt, lo=lo, pbc=pbc)
 
 
 def read_lammps_data(
@@ -901,6 +1196,7 @@ def read_lammps_data(
     n_types = 0
     lo = np.zeros(3, dtype=np.float64)
     hi = np.zeros(3, dtype=np.float64)
+    tilt = np.zeros(3, dtype=np.float64)
     type_mass: dict[int, float] = {}
     type_label: dict[int, str] = {}
     pair_coeffs: dict[int, tuple[float, float]] = {}
@@ -945,12 +1241,8 @@ def read_lammps_data(
                 lo[1], hi[1] = float(tok[0]), float(tok[1])
             elif len(tok) == 4 and tok[2] == "zlo" and tok[3] == "zhi":
                 lo[2], hi[2] = float(tok[0]), float(tok[1])
-            elif (
-                len(tok) == 6
-                and tok[3:] == ["xy", "xz", "yz"]
-                and any(abs(float(x)) > 1e-12 for x in tok[:3])
-            ):
-                raise ValueError("Non-orthogonal triclinic LAMMPS boxes are not yet supported")
+            elif len(tok) == 6 and tok[3:] == ["xy", "xz", "yz"]:
+                tilt = np.array([float(tok[0]), float(tok[1]), float(tok[2])], dtype=np.float64)
         elif section == "Masses":
             t = int(tok[0])
             type_mass[t] = float(tok[1])
@@ -1056,6 +1348,7 @@ def read_lammps_data(
         symbols=symbols,
         positions=pos,
         box=hi - lo,
+        tilt=tilt,
         lo=lo,
         masses=masses,
         velocities=vel,
@@ -1092,13 +1385,29 @@ def read_gromacs(gro_path: str | Path, top_path: str | Path | None = None) -> Sy
                 has_vel = True
 
     bv = [float(x) for x in lines[2 + n_atoms].split()]
-    if len(bv) >= 9 and any(abs(x) > 1e-8 for x in bv[3:9]):
-        raise ValueError("Triclinic GROMACS boxes are not yet supported")
+    cell_gro: np.ndarray | None = None
+    if len(bv) >= 9:
+        # GROMACS .gro box order: v1x v2y v3z v1y v1z v2x v2z v3x v3y (nm -> Angstrom)
+        cell_gro = np.array(
+            [
+                [bv[0], bv[3], bv[4]],
+                [bv[5], bv[1], bv[6]],
+                [bv[7], bv[8], bv[2]],
+            ],
+            dtype=np.float64,
+        ) * 10.0
     box = np.array([bv[0] * 10.0, bv[1] * 10.0, bv[2] * 10.0], dtype=np.float64)
     masses = np.array([element_mass(s) for s in symbols], dtype=np.float64)
 
     if top_path is None:
-        return System(symbols=symbols, positions=pos, box=box, masses=masses, velocities=vel if has_vel else None)
+        return System(
+            symbols=symbols,
+            positions=pos,
+            box=None if cell_gro is not None else box,
+            cell=cell_gro,
+            masses=masses,
+            velocities=vel if has_vel else None,
+        )
 
     comb_rule_gmx = 2
     gen_pairs = True
@@ -1299,7 +1608,8 @@ def read_gromacs(gro_path: str | Path, top_path: str | Path | None = None) -> Sy
     return System(
         symbols=symbols,
         positions=pos,
-        box=box,
+        box=None if cell_gro is not None else box,
+        cell=cell_gro,
         masses=masses,
         velocities=vel if has_vel else None,
         topology=topo,
@@ -1449,11 +1759,20 @@ def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
     if rem >= 3 * natom:
         vel = np.array(vals[3 * natom : 6 * natom], dtype=np.float64).reshape(natom, 3) * 20.455
         rem -= 3 * natom
+    tilt = np.zeros(3, dtype=np.float64)
     if rem >= 3:
         boff = len(vals) - rem
-        box = np.array(vals[boff : boff + 3], dtype=np.float64)
-        if rem >= 6 and any(abs(vals[boff + 3 + a] - 90.0) > 1e-3 for a in range(3)):
-            raise ValueError("Non-orthogonal AMBER box angles != 90 deg are not yet supported")
+        if rem >= 6:
+            box, tilt = cell_from_lengths_angles(
+                vals[boff],
+                vals[boff + 1],
+                vals[boff + 2],
+                vals[boff + 3],
+                vals[boff + 4],
+                vals[boff + 5],
+            )
+        else:
+            box = np.array(vals[boff : boff + 3], dtype=np.float64)
         lo = np.zeros(3, dtype=np.float64)
         pbc = (True, True, True)
     else:
@@ -1482,6 +1801,7 @@ def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
         symbols=symbols,
         positions=pos,
         box=box,
+        tilt=tilt,
         lo=lo,
         pbc=pbc,
         masses=masses,

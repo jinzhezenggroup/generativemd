@@ -137,8 +137,24 @@ struct gmd_engine_t {
 
   double lo[3] = {0.0, 0.0, 0.0};
   double box[3] = {100.0, 100.0, 100.0};
+  double tilt[3] = {0.0, 0.0, 0.0};
   int32_t pbc[3] = {1, 1, 1};
+  gmd::GmdBox cell = gmd::GmdBox::ortho(lo, box, pbc);
   double skin = 1.0;
+
+  void sync_cell() {
+    cell = gmd::GmdBox::make(lo, box, tilt, pbc);
+  }
+
+  void sync_arrays_from_cell() {
+    for (int a = 0; a < 3; ++a) lo[a] = cell.lo[a];
+    box[0] = cell.lx;
+    box[1] = cell.ly;
+    box[2] = cell.lz;
+    tilt[0] = cell.xy;
+    tilt[1] = cell.xz;
+    tilt[2] = cell.yz;
+  }
   double ghost_rcut = 0.0;       // max cutoff across all models + nonbonded
   double engine_csr_rcut = 0.0;  // max cutoff requiring engine CSR
   bool need_engine_csr = false;
@@ -269,6 +285,8 @@ struct gmd_engine_t {
   int32_t* h_need_rebuild = nullptr;
   double* d_ke = nullptr;
   double* h_ke = nullptr;
+  double* d_ke6 = nullptr;
+  double* h_ke6 = nullptr;
   int32_t* h_scalar_i32 = nullptr;
   double* d_topo_ev7 = nullptr;  // [pe, vir0..5]
   double* h_topo_ev7 = nullptr;
@@ -282,17 +300,19 @@ struct gmd_engine_t {
   ~gmd_engine_t() { destroy(); }
 
   void update_box_grid() {
+    sync_cell();
     const double r_list = ghost_rcut + skin;
+    double aabb_min[3], aabb_max[3];
+    cell.ghost_aabb(r_list, aabb_min, aabb_max);
+    const double cell_rc = std::max(engine_csr_rcut + skin, 1.0);
     for (int a = 0; a < 3; ++a) {
       if (pbc[a] && ghost_rcut > 0.0) {
-        n_img[a] = std::max(1, static_cast<int32_t>(std::ceil((r_list + 1e-6) / box[a])));
+        n_img[a] = std::max(1, static_cast<int32_t>(std::ceil((r_list + 1e-6) / cell.h_perp[a])));
       } else {
         n_img[a] = 0;
       }
-      const double pad = r_list + 1e-3;
-      cell_origin[a] = lo[a] - pad;
-      const double span = box[a] + 2.0 * pad;
-      const double cell_rc = std::max(engine_csr_rcut + skin, 1.0);
+      cell_origin[a] = aabb_min[a];
+      const double span = std::max(aabb_max[a] - aabb_min[a], 1e-3);
       nc[a] = std::max(1, static_cast<int32_t>(std::floor(span / cell_rc)));
       inv_cell_h[a] = static_cast<double>(nc[a]) / span;
     }
@@ -394,16 +414,16 @@ struct gmd_engine_t {
   }
 
   void rebuild_neighbors() {
+    sync_cell();
     const double r_list = ghost_rcut + skin;
     const int blk_n = (nlocal + 255) / 256;
 
     // 1. Wrap periodic coordinates & snapshot x_hold, then place virtual sites.
     gmd::wrap_and_hold_kernel<<<blk_n, 256, 0, stream>>>(
-        nlocal, box[0], box[1], box[2], lo[0], lo[1], lo[2], pbc[0], pbc[1], pbc[2],
-        d_x, d_x_hold, d_tag);
+        nlocal, cell, d_x, d_x_hold, d_tag);
     if (n_vsites > 0) {
       gmd::place_vsites_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, /*update_hold=*/1, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
+          n_vsites, /*update_hold=*/1, cell,
           d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_x_hold);
     }
     GMD_CUDA_TRY(cudaMemsetAsync(d_need_rebuild, 0, sizeof(int32_t), stream));
@@ -413,8 +433,7 @@ struct gmd_engine_t {
     if (ghost_rcut > 0.0 && (n_img[0] > 0 || n_img[1] > 0 || n_img[2] > 0)) {
       GMD_CUDA_TRY(cudaMemsetAsync(d_ghost_counts + nlocal, 0, sizeof(int32_t), stream));
       gmd::count_ghosts_kernel<<<blk_n, 256, 0, stream>>>(
-          nlocal, box[0], box[1], box[2], lo[0], lo[1], lo[2],
-          n_img[0], n_img[1], n_img[2], r_list, d_x, d_ghost_counts);
+          nlocal, cell, n_img[0], n_img[1], n_img[2], r_list, d_x, d_ghost_counts);
 
       size_t tmp_bytes = cub_tmp_bytes;
       GMD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
@@ -430,8 +449,7 @@ struct gmd_engine_t {
 
       if (nghost > 0) {
         gmd::fill_ghosts_kernel<<<blk_n, 256, 0, stream>>>(
-            nlocal, box[0], box[1], box[2], lo[0], lo[1], lo[2],
-            n_img[0], n_img[1], n_img[2], r_list,
+            nlocal, cell, n_img[0], n_img[1], n_img[2], r_list,
             d_x, d_sys_type, d_tag, d_ghost_off, d_ghost_owner, d_ghost_shift);
       }
     } else {
@@ -553,13 +571,12 @@ struct gmd_engine_t {
   void sync_vsites_and_ghosts_before_eval() {
     if (n_vsites > 0) {
       gmd::place_vsites_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, /*update_hold=*/0, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
+          n_vsites, /*update_hold=*/0, cell,
           d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr);
     }
     const int blk_all = (nall + 255) / 256;
     gmd::update_ghosts_and_zero_f_kernel<<<blk_all, 256, 0, stream>>>(
-        nlocal, nall, box[0], box[1], box[2],
-        d_ghost_owner, d_ghost_shift, d_x, d_f);
+        nlocal, nall, cell, d_ghost_owner, d_ghost_shift, d_x, d_f);
   }
 
   double compute_dispersion_lrc(double& vir_diag_add) const {
@@ -602,13 +619,13 @@ struct gmd_engine_t {
     }
     if (n_settle > 0) {
       gmd::settle_positions_kernel<<<(n_settle + 127) / 128, 128, 0, stream>>>(
-          n_settle, update_vel ? 1 : 0, dt_ps, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
+          n_settle, update_vel ? 1 : 0, dt_ps, cell,
           d_settle_atoms, d_settle_params, d_mass, d_x_prev, d_x, d_v, d_cvir);
     }
     if (n_clusters > 0) {
       gmd::rattle_positions_kernel<<<(n_clusters + 127) / 128, 128, 0, stream>>>(
-          n_clusters, update_vel ? 1 : 0, dt_ps, 1e-11, 128, box[0], box[1], box[2],
-          pbc[0], pbc[1], pbc[2], d_cluster_ptr, d_cluster_atoms, d_cluster_dists,
+          n_clusters, update_vel ? 1 : 0, dt_ps, 1e-11, 128, cell,
+          d_cluster_ptr, d_cluster_atoms, d_cluster_dists,
           d_inv_mass, d_x_prev, d_x, d_v, d_cvir);
     }
   }
@@ -617,12 +634,11 @@ struct gmd_engine_t {
     if (!has_constraints()) return;
     if (n_settle > 0) {
       gmd::settle_velocities_kernel<<<(n_settle + 127) / 128, 128, 0, stream>>>(
-          n_settle, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-          d_settle_atoms, d_inv_mass, d_x, d_v);
+          n_settle, cell, d_settle_atoms, d_inv_mass, d_x, d_v);
     }
     if (n_clusters > 0) {
       gmd::rattle_velocities_kernel<<<(n_clusters + 127) / 128, 128, 0, stream>>>(
-          n_clusters, 1e-11, 128, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
+          n_clusters, 1e-11, 128, cell,
           d_cluster_ptr, d_cluster_atoms, d_cluster_dists, d_inv_mass, d_x, d_v);
     }
   }
@@ -634,7 +650,7 @@ struct gmd_engine_t {
     apply_position_constraints(/*update_vel=*/false, 0.0, /*need_v=*/false);
     if (n_vsites > 0) {
       gmd::place_vsites_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, /*update_hold=*/0, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
+          n_vsites, /*update_hold=*/0, cell,
           d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr);
     }
   }
@@ -654,9 +670,10 @@ struct gmd_engine_t {
         auto* se = m.sub_eng;
         bool box_changed = false;
         for (int a = 0; a < 3; ++a) {
-          if (se->lo[a] != lo[a] || se->box[a] != box[a]) {
+          if (se->lo[a] != lo[a] || se->box[a] != box[a] || se->tilt[a] != tilt[a]) {
             se->lo[a] = lo[a];
             se->box[a] = box[a];
+            se->tilt[a] = tilt[a];
             box_changed = true;
           }
         }
@@ -739,56 +756,47 @@ struct gmd_engine_t {
       }
       if (n_bonds > 0) {
         gmd::harmonic_bonds_kernel<<<(n_bonds + 127) / 128, 128, 0, stream>>>(
-            n_bonds, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_bond_atoms, d_bond_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_bonds, cell, d_bond_atoms, d_bond_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
       }
       if (n_angles > 0) {
         gmd::harmonic_angles_kernel<<<(n_angles + 127) / 128, 128, 0, stream>>>(
-            n_angles, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_angle_atoms, d_angle_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_angles, cell, d_angle_atoms, d_angle_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
       }
       if (n_dihedrals > 0) {
         gmd::periodic_dihedrals_kernel<<<(n_dihedrals + 127) / 128, 128, 0, stream>>>(
-            n_dihedrals, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_dih_atoms, d_dih_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_dihedrals, cell, d_dih_atoms, d_dih_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
       }
       if (n_urey_bradley > 0) {
         gmd::harmonic_bonds_kernel<<<(n_urey_bradley + 127) / 128, 128, 0, stream>>>(
-            n_urey_bradley, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_ub_atoms, d_ub_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_urey_bradley, cell, d_ub_atoms, d_ub_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
       }
       if (n_impropers > 0) {
         gmd::harmonic_impropers_kernel<<<(n_impropers + 127) / 128, 128, 0, stream>>>(
-            n_impropers, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_imp_atoms, d_imp_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_impropers, cell, d_imp_atoms, d_imp_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
       }
       if (n_cmaps > 0 && cmap_grid_dim >= 4) {
         gmd::cmap_torsions_kernel<<<(n_cmaps + 127) / 128, 128, 0, stream>>>(
-            n_cmaps, cmap_grid_dim, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_cmap_atoms, d_cmap_tables, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_cmaps, cmap_grid_dim, cell, d_cmap_atoms, d_cmap_tables, d_x, d_f, d_pe_ptr,
+            d_vir_ptr);
       }
       if (n_quartic_bonds > 0) {
         gmd::quartic_bonds_kernel<<<(n_quartic_bonds + 127) / 128, 128, 0, stream>>>(
-            n_quartic_bonds, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_qbond_atoms, d_qbond_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_quartic_bonds, cell, d_qbond_atoms, d_qbond_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
       }
       if (n_bond_angle_cross > 0) {
         gmd::bond_angle_cross_kernel<<<(n_bond_angle_cross + 127) / 128, 128, 0, stream>>>(
-            n_bond_angle_cross, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_ba_atoms, d_ba_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_bond_angle_cross, cell, d_ba_atoms, d_ba_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
       }
       if (n_pairs14 > 0) {
         if (lj_form == GMD_LJ_9_6) {
           gmd::pairs14_kernel<1><<<(n_pairs14 + 127) / 128, 128, 0, stream>>>(
               n_pairs14, comb_rule, n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-              d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
+              cell, d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
               d_x, d_f, d_pe_ptr, d_vir_ptr);
         } else {
           gmd::pairs14_kernel<0><<<(n_pairs14 + 127) / 128, 128, 0, stream>>>(
               n_pairs14, comb_rule, n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-              d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
+              cell, d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
               d_x, d_f, d_pe_ptr, d_vir_ptr);
         }
       }
@@ -799,23 +807,21 @@ struct gmd_engine_t {
           gmd::nonbonded_csr_dsf_kernel<1, 8><<<nb_blocks, 128, 0, stream>>>(
               nlocal, comb_rule, coul_method, disp_lrc,
               n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-              nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
+              cell, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
               d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
               d_x, d_f, d_pe_ptr, d_vir_ptr);
         } else {
           gmd::nonbonded_csr_dsf_kernel<0, 8><<<nb_blocks, 128, 0, stream>>>(
               nlocal, comb_rule, coul_method, disp_lrc,
               n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-              nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
+              cell, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
               d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
               d_x, d_f, d_pe_ptr, d_vir_ptr);
         }
         if (coul_method == GMD_COUL_PME) {
           double pme_const_pe = 0.0;
           double pme_const_vir[6] = {};
-          pme.eval_reciprocal(nlocal, lo, box, pbc, d_x, d_q,
+          pme.eval_reciprocal(nlocal, cell, d_x, d_q,
                               n_excl_pairs_pme, d_excl_pairs_pme,
                               d_f, d_pe_ptr, d_vir_ptr,
                               pme_const_pe, pme_const_vir, stream);
@@ -837,8 +843,7 @@ struct gmd_engine_t {
       }
       if (n_vsites > 0) {
         gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-            n_vsites, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-            d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr);
+            n_vsites, cell, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr);
       }
       if (need_e || need_v) {
         GMD_CUDA_TRY(cudaMemcpyAsync(h_topo_ev7, d_topo_ev7, 7 * sizeof(double),
@@ -851,8 +856,7 @@ struct gmd_engine_t {
       }
     } else if (n_vsites > 0) {
       gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
-          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, nullptr);
+          n_vsites, cell, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, nullptr);
     }
 
     if (out_pe) *out_pe = pe_sum;
@@ -868,6 +872,15 @@ struct gmd_engine_t {
     GMD_CUDA_TRY(cudaMemcpyAsync(h_ke, d_ke, sizeof(double), cudaMemcpyDeviceToHost, stream));
     GMD_CUDA_TRY(cudaStreamSynchronize(stream));
     return *h_ke;
+  }
+
+  void compute_ke_tensor6_sync(double out6[6]) {
+    GMD_CUDA_TRY(cudaMemsetAsync(d_ke6, 0, 6 * sizeof(double), stream));
+    gmd::kinetic_tensor6_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
+        nlocal, d_mass, d_v, d_ke6);
+    GMD_CUDA_TRY(cudaMemcpyAsync(h_ke6, d_ke6, 6 * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+    for (int c = 0; c < 6; ++c) out6[c] = h_ke6[c];
   }
 
   void compute_fire_metrics_sync(double out4[4]) {
@@ -999,17 +1012,20 @@ struct gmd_engine_t {
     free_dev(d_cub_tmp);
     free_dev(d_need_rebuild);
     free_dev(d_ke);
+    free_dev(d_ke6);
     free_dev(d_topo_ev7);
     free_dev(d_fire4);
 
     if (h_need_rebuild) cudaFreeHost(h_need_rebuild);
     if (h_ke) cudaFreeHost(h_ke);
+    if (h_ke6) cudaFreeHost(h_ke6);
     if (h_scalar_i32) cudaFreeHost(h_scalar_i32);
     if (h_topo_ev7) cudaFreeHost(h_topo_ev7);
     if (h_fire4) cudaFreeHost(h_fire4);
     if (h_cons_vir6) cudaFreeHost(h_cons_vir6);
     h_need_rebuild = nullptr;
     h_ke = nullptr;
+    h_ke6 = nullptr;
     h_scalar_i32 = nullptr;
     h_topo_ev7 = nullptr;
     h_fire4 = nullptr;
@@ -1097,11 +1113,13 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     for (int a = 0; a < 3; ++a) {
       eng->lo[a] = sys->lo[a];
       eng->box[a] = sys->box[a];
+      eng->tilt[a] = sys->tilt[a];
       eng->pbc[a] = sys->pbc[a] ? 1 : 0;
       if (eng->box[a] <= 0.0) {
         throw std::runtime_error("System box dimensions must be positive");
       }
     }
+    eng->sync_cell();
 
     eng->species_names.resize(sys->n_species);
     for (int32_t s = 0; s < sys->n_species; ++s) {
@@ -1171,6 +1189,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         for (int a = 0; a < 3; ++a) {
           sub_sys.lo[a] = eng->lo[a];
           sub_sys.box[a] = eng->box[a];
+          sub_sys.tilt[a] = eng->tilt[a];
           sub_sys.pbc[a] = eng->pbc[a];
         }
         gmd_model_bundle_t sub_mb{};
@@ -1481,7 +1500,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         if (eng->coul_method == GMD_COUL_PME) {
           std::vector<double> h_q_vec(eng->nlocal, 0.0);
           if (tp.charges) h_q_vec.assign(tp.charges, tp.charges + eng->nlocal);
-          eng->pme.init(eng->box, eng->nb_rcut, tp.coul_alpha, eng->pme_grid_spacing,
+          eng->pme.init(eng->cell, eng->nb_rcut, tp.coul_alpha, eng->pme_grid_spacing,
                         h_q_vec, eng->stream);
           if (tp.n_exclusions > 0 && tp.excl_pairs) {
             eng->n_excl_pairs_pme = tp.n_exclusions;
@@ -1636,10 +1655,12 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     GMD_CUDA_TRY(cudaMalloc(&eng->d_row_ptr, static_cast<size_t>(n + 1) * sizeof(int32_t)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_need_rebuild, sizeof(int32_t)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_ke, sizeof(double)));
+    GMD_CUDA_TRY(cudaMalloc(&eng->d_ke6, 6 * sizeof(double)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_topo_ev7, 7 * sizeof(double)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_fire4, 4 * sizeof(double)));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_need_rebuild, sizeof(int32_t), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_ke, sizeof(double), cudaHostAllocDefault));
+    GMD_CUDA_TRY(cudaHostAlloc(&eng->h_ke6, 6 * sizeof(double), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_scalar_i32, sizeof(int32_t), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_topo_ev7, 7 * sizeof(double), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_fire4, 4 * sizeof(double), cudaHostAllocDefault));
@@ -1875,6 +1896,7 @@ int32_t gmd_engine_set_box(gmd_engine_handle_t handle, const double lo[3], const
         if (box[a] <= 0.0) throw std::runtime_error("Box lengths must be positive");
         handle->cpu_eng->box[a] = box[a];
       }
+      handle->cpu_eng->sync_cell();
       handle->cpu_eng->rebuild_neighbors();
       return 0;
     }
@@ -1883,6 +1905,60 @@ int32_t gmd_engine_set_box(gmd_engine_handle_t handle, const double lo[3], const
       if (lo) handle->lo[a] = lo[a];
       if (box[a] <= 0.0) throw std::runtime_error("Box lengths must be positive");
       handle->box[a] = box[a];
+    }
+    handle->update_box_grid();
+    handle->neighbors_valid = false;
+    return 0;
+  } catch (const std::exception& ex) {
+    handle->last_error = ex.what();
+    return 1;
+  }
+}
+
+int32_t gmd_engine_get_cell(gmd_engine_handle_t handle,
+                            double out_lo[3],
+                            double out_box[3],
+                            double out_tilt[3]) {
+  if (!handle) return 1;
+  if (handle->cpu_eng) {
+    for (int a = 0; a < 3; ++a) {
+      if (out_lo) out_lo[a] = handle->cpu_eng->lo[a];
+      if (out_box) out_box[a] = handle->cpu_eng->box[a];
+      if (out_tilt) out_tilt[a] = handle->cpu_eng->tilt[a];
+    }
+    return 0;
+  }
+  for (int a = 0; a < 3; ++a) {
+    if (out_lo) out_lo[a] = handle->lo[a];
+    if (out_box) out_box[a] = handle->box[a];
+    if (out_tilt) out_tilt[a] = handle->tilt[a];
+  }
+  return 0;
+}
+
+int32_t gmd_engine_set_cell(gmd_engine_handle_t handle,
+                            const double lo[3],
+                            const double box[3],
+                            const double tilt[3]) {
+  if (!handle || !box) return 1;
+  try {
+    if (handle->cpu_eng) {
+      for (int a = 0; a < 3; ++a) {
+        if (lo) handle->cpu_eng->lo[a] = lo[a];
+        if (box[a] <= 0.0) throw std::runtime_error("Box lengths must be positive");
+        handle->cpu_eng->box[a] = box[a];
+        if (tilt) handle->cpu_eng->tilt[a] = tilt[a];
+      }
+      handle->cpu_eng->sync_cell();
+      handle->cpu_eng->rebuild_neighbors();
+      return 0;
+    }
+    GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
+    for (int a = 0; a < 3; ++a) {
+      if (lo) handle->lo[a] = lo[a];
+      if (box[a] <= 0.0) throw std::runtime_error("Box lengths must be positive");
+      handle->box[a] = box[a];
+      if (tilt) handle->tilt[a] = tilt[a];
     }
     handle->update_box_grid();
     handle->neighbors_valid = false;
@@ -1936,7 +2012,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
       traj->write_frame(st_idx, t_fs, pe_now, handle->lo, handle->box, handle->pbc,
                         handle->species_names, handle->h_atom_species,
-                        h_traj_x.data(), (ens == "minimize") ? nullptr : h_traj_v.data());
+                        h_traj_x.data(), (ens == "minimize") ? nullptr : h_traj_v.data(),
+                        handle->tilt);
     };
 
     // ========================================================================
@@ -2076,9 +2153,13 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       res.ms_per_step = (done_steps > 0) ? (wall_s * 1000.0 / done_steps) : 0.0;
       res.final_pe_ev = pe;
       res.final_fmax_ev_ang = fmax;
-      res.final_volume_ang3 = handle->box[0] * handle->box[1] * handle->box[2];
+      res.final_volume_ang3 = handle->cell.volume();
       res.converged = converged ? 1 : 0;
       for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+      for (int a = 0; a < 3; ++a) {
+        res.final_box_ang[a] = handle->box[a];
+        res.final_tilt_ang[a] = handle->tilt[a];
+      }
       if (out_result) *out_result = res;
       return 0;
     }
@@ -2116,12 +2197,18 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     double vir6[6] = {};
     const bool want_vir0 = (stage->compute_virial != 0) || use_npt;
     handle->evaluate_potential(/*ago=*/0, /*need_e=*/true, want_vir0, &pe0, vir6);
-    const double ke0 = handle->compute_ke_sync();
+    double ke6_0[6] = {};
+    handle->compute_ke_tensor6_sync(ke6_0);
+    const double ke0 = 0.5 * (ke6_0[0] + ke6_0[1] + ke6_0[2]);
     const double temp0 = 2.0 * ke0 / (static_cast<double>(ndof) * gmd::kBoltzEv);
-    const double vol0 = handle->box[0] * handle->box[1] * handle->box[2];
-    double press_bar =
-        want_vir0 ? ((2.0 * ke0 + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol0) * gmd::kEvAng3ToBar)
-                  : 0.0;
+    const double vol0 = handle->cell.volume();
+    double press6_bar[6] = {};
+    double press_bar = 0.0;
+    if (want_vir0) {
+      const double conv0 = gmd::kEvAng3ToBar / vol0;
+      for (int c = 0; c < 6; ++c) press6_bar[c] = (ke6_0[c] + vir6[c]) * conv0;
+      press_bar = (press6_bar[0] + press6_bar[1] + press6_bar[2]) / 3.0;
+    }
 
     if (verbose) {
       if (!handle->models.empty()) {
@@ -2163,7 +2250,14 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       res.final_temp_k = temp0;
       res.final_press_bar = press_bar;
       res.final_volume_ang3 = vol0;
-      for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+      for (int c = 0; c < 6; ++c) {
+        res.virial6_ev[c] = vir6[c];
+        res.final_press6_bar[c] = press6_bar[c];
+      }
+      for (int a = 0; a < 3; ++a) {
+        res.final_box_ang[a] = handle->box[a];
+        res.final_tilt_ang[a] = handle->tilt[a];
+      }
       if (out_result) *out_result = res;
       return 0;
     }
@@ -2284,21 +2378,18 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       }
 
       if (need_baro) {
-        const double ke_now = handle->compute_ke_sync();
-        const double vol = handle->box[0] * handle->box[1] * handle->box[2];
-        press_bar =
-            (2.0 * ke_now + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol) * gmd::kEvAng3ToBar;
+        double ke6_now[6] = {};
+        handle->compute_ke_tensor6_sync(ke6_now);
         const double dt_baro_fs = dt_fs * static_cast<double>(check_every);
-        const double kbt_bar_ang3 = gmd::kBoltzEv * temp_k * gmd::kEvAng3ToBar;
-        const double dv_det =
-            -(beta_t * dt_baro_fs / tau_p_fs) * vol * (stage->press_bar - press_bar);
-        const double dv_stoch =
-            std::sqrt(2.0 * kbt_bar_ang3 * beta_t * vol * dt_baro_fs / tau_p_fs) * std_norm(rng);
-        const double ratio = std::clamp(1.0 + (dv_det + dv_stoch) / vol, 0.85, 1.15);
-        const double mu = std::cbrt(ratio);
-        for (int a = 0; a < 3; ++a) handle->box[a] *= mu;
-        gmd::affine_scale_box_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, handle->lo[0], handle->lo[1], handle->lo[2], mu, 1.0 / mu,
+        const gmd::CRescaleStep bstep = gmd::compute_crescale_step(
+            handle->cell, ke6_now, vir6, *stage, temp_k, dt_baro_fs, tau_p_fs, beta_t, rng);
+        handle->sync_arrays_from_cell();
+        press_bar = bstep.press_iso_bar;
+        for (int c = 0; c < 6; ++c) press6_bar[c] = bstep.press6_bar[c];
+        gmd::affine_scale_cell_kernel<<<blk_n, 256, 0, handle->stream>>>(
+            handle->nlocal, handle->lo[0], handle->lo[1], handle->lo[2],
+            bstep.m00, bstep.m11, bstep.m22, bstep.m01, bstep.m02, bstep.m12,
+            bstep.im00, bstep.im11, bstep.im22, bstep.im10, bstep.im20, bstep.im21,
             handle->d_x, handle->d_v);
         if (has_cons) {
           handle->project_initial_positions();
@@ -2313,16 +2404,19 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       }
 
       if (need_thermo) {
-        const double ke = handle->compute_ke_sync();
+        double ke6_t[6] = {};
+        handle->compute_ke_tensor6_sync(ke6_t);
+        const double ke = 0.5 * (ke6_t[0] + ke6_t[1] + ke6_t[2]);
         const double etot = pe + ke;
         const double temp = 2.0 * ke / (static_cast<double>(ndof) * gmd::kBoltzEv);
         last_pe = pe;
         last_ke = ke;
         last_temp = temp;
         if (need_v) {
-          const double vol = handle->box[0] * handle->box[1] * handle->box[2];
-          press_bar =
-              (2.0 * ke + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol) * gmd::kEvAng3ToBar;
+          const double vol = handle->cell.volume();
+          const double conv = gmd::kEvAng3ToBar / vol;
+          for (int c = 0; c < 6; ++c) press6_bar[c] = (ke6_t[c] + vir6[c]) * conv;
+          press_bar = (press6_bar[0] + press6_bar[1] + press6_bar[2]) / 3.0;
         }
         if (in_prod) {
           prod_etot_min = std::min(prod_etot_min, etot);
@@ -2382,9 +2476,16 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     res.final_ke_ev = last_ke;
     res.final_temp_k = last_temp;
     res.final_press_bar = press_bar;
-    res.final_volume_ang3 = handle->box[0] * handle->box[1] * handle->box[2];
+    res.final_volume_ang3 = handle->cell.volume();
     res.nve_drift_mev_per_atom = drift_mev;
-    for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+    for (int c = 0; c < 6; ++c) {
+      res.virial6_ev[c] = vir6[c];
+      res.final_press6_bar[c] = press6_bar[c];
+    }
+    for (int a = 0; a < 3; ++a) {
+      res.final_box_ang[a] = handle->box[a];
+      res.final_tilt_ang[a] = handle->tilt[a];
+    }
     if (out_result) *out_result = res;
     return 0;
   } catch (const std::exception& ex) {
@@ -2444,9 +2545,48 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
       }
     }
     if (auto it = sys_tbl.find("box");
+        it != sys_tbl.end() && it->second.kind == gmd::TomlValue::kArray) {
+      if (it->second.arr.size() == 3) {
+        for (int a = 0; a < 3; ++a) sdata.box[a] = it->second.arr[a].as_float(sdata.box[a]);
+      } else if (it->second.arr.size() == 6) {
+        for (int a = 0; a < 3; ++a) sdata.box[a] = it->second.arr[a].as_float(sdata.box[a]);
+        for (int a = 0; a < 3; ++a) sdata.tilt[a] = it->second.arr[3 + a].as_float(0.0);
+      }
+    }
+    if (auto it = sys_tbl.find("tilt");
         it != sys_tbl.end() && it->second.kind == gmd::TomlValue::kArray &&
         it->second.arr.size() == 3) {
-      for (int a = 0; a < 3; ++a) sdata.box[a] = it->second.arr[a].as_float(sdata.box[a]);
+      for (int a = 0; a < 3; ++a) sdata.tilt[a] = it->second.arr[a].as_float(0.0);
+    }
+    if (auto it = sys_tbl.find("cell");
+        it != sys_tbl.end() && it->second.kind == gmd::TomlValue::kArray &&
+        it->second.arr.size() == 3) {
+      double lat[3][3] = {};
+      bool ok = true;
+      for (int r = 0; r < 3; ++r) {
+        if (it->second.arr[r].kind != gmd::TomlValue::kArray ||
+            it->second.arr[r].arr.size() != 3) {
+          ok = false;
+          break;
+        }
+        for (int c = 0; c < 3; ++c) lat[r][c] = it->second.arr[r].arr[c].as_float(0.0);
+      }
+      if (ok) {
+        double rot[3][3] = {};
+        if (gmd::canonicalize_lattice_rows(lat, sdata.box, sdata.tilt, rot)) {
+          auto apply_r = [&](double v[3]) {
+            const double x0 = v[0], y0 = v[1], z0 = v[2];
+            v[0] = rot[0][0] * x0 + rot[0][1] * y0 + rot[0][2] * z0;
+            v[1] = rot[1][0] * x0 + rot[1][1] * y0 + rot[1][2] * z0;
+            v[2] = rot[2][0] * x0 + rot[2][1] * y0 + rot[2][2] * z0;
+          };
+          apply_r(sdata.lo);
+          for (int32_t i = 0; i < sdata.n_atoms; ++i) {
+            apply_r(&sdata.positions[3 * i]);
+            if (!sdata.velocities.empty()) apply_r(&sdata.velocities[3 * i]);
+          }
+        }
+      }
     }
 
     // Build potential descriptor.
@@ -2496,6 +2636,7 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
     for (int a = 0; a < 3; ++a) {
       c_sys.lo[a] = sdata.lo[a];
       c_sys.box[a] = sdata.box[a];
+      c_sys.tilt[a] = sdata.tilt[a];
       c_sys.pbc[a] = sdata.pbc[a];
     }
 
@@ -2731,6 +2872,43 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
         sd.init_temp_k = 0.0;
       }
       sd.press_bar = get_num({"press_bar", "pressure"}, 1.0);
+      sd.barostat_mode = GMD_BARO_ISOTROPIC;
+      {
+        const std::string bmode =
+            gmd::fmt_detail::to_lower(get_str(st, {"barostat_mode", "coupling"}, "isotropic"));
+        if (bmode == "semiisotropic" || bmode == "semi-isotropic" || bmode == "semi") {
+          sd.barostat_mode = GMD_BARO_SEMIISOTROPIC;
+        } else if (bmode == "anisotropic" || bmode == "aniso") {
+          sd.barostat_mode = GMD_BARO_ANISOTROPIC;
+        } else if (bmode == "triclinic" || bmode == "tri") {
+          sd.barostat_mode = GMD_BARO_TRICLINIC;
+        }
+      }
+      for (const char* pk : {"pressure", "press_bar"}) {
+        auto it = st.find(pk);
+        if (it != st.end() && it->second.kind == gmd::TomlValue::kArray) {
+          const auto& arr = it->second.arr;
+          sd.has_press_tensor = 1;
+          if (arr.size() == 2) {
+            const double pxy = arr[0].as_float(1.0), pz = arr[1].as_float(1.0);
+            sd.press_target6_bar[0] = pxy;
+            sd.press_target6_bar[1] = pxy;
+            sd.press_target6_bar[2] = pz;
+            sd.press_bar = (2.0 * pxy + pz) / 3.0;
+          } else if (arr.size() == 3) {
+            for (int a = 0; a < 3; ++a) sd.press_target6_bar[a] = arr[a].as_float(1.0);
+            sd.press_bar =
+                (sd.press_target6_bar[0] + sd.press_target6_bar[1] + sd.press_target6_bar[2]) / 3.0;
+          } else if (arr.size() == 6) {
+            for (int a = 0; a < 6; ++a) sd.press_target6_bar[a] = arr[a].as_float(0.0);
+            sd.press_bar =
+                (sd.press_target6_bar[0] + sd.press_target6_bar[1] + sd.press_target6_bar[2]) / 3.0;
+          }
+          break;
+        }
+      }
+      // Surface tension in TOML is specified in mN/m (1 mN/m = 100 bar*Angstrom).
+      sd.surface_tension_bar_ang = get_num({"surface_tension"}, 0.0) * 100.0;
       sd.tau_p_fs = get_num({"tau_p_fs", "tau_p"}, 1000.0);
       sd.compressibility_bar_inv = get_num({"compressibility"}, 4.5e-5);
       sd.fmax_ev_ang = get_num({"fmax", "fmax_ev_ang"}, 0.05);
@@ -3263,9 +3441,7 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
       handle->evaluate_potential(/*ago=*/0, /*need_e=*/false, /*need_v=*/false, nullptr, nullptr);
       gmd::cv_harmonic_bias_kernel<<<1, 1, 0, handle->stream>>>(
           cv_kind, desc->atoms[0], desc->atoms[1], desc->atoms[2], desc->atoms[3],
-          handle->box[0], handle->box[1], handle->box[2],
-          handle->pbc[0], handle->pbc[1], handle->pbc[2],
-          desc->k_spring, desc->target_start, 0.0, -1,
+          handle->cell, desc->k_spring, desc->target_start, 0.0, -1,
           handle->d_x, handle->d_f, d_cum_work, nullptr, nullptr, nullptr);
 
       std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
@@ -3343,9 +3519,7 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
 
         gmd::cv_harmonic_bias_kernel<<<1, 1, 0, handle->stream>>>(
             cv_kind, desc->atoms[0], desc->atoms[1], desc->atoms[2], desc->atoms[3],
-            handle->box[0], handle->box[1], handle->box[2],
-            handle->pbc[0], handle->pbc[1], handle->pbc[2],
-            desc->k_spring, tgt_now, d_tgt, slot,
+            handle->cell, desc->k_spring, tgt_now, d_tgt, slot,
             handle->d_x, handle->d_f, d_cum_work, d_cv_buf, d_tgt_buf, d_wrk_buf);
 
         gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
@@ -3514,8 +3688,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
                                          double& out_pe, double& out_vbias) {
         const bool need_e = want_pe || ws.need_potential_energy_every_step;
         double pe_val = 0.0;
-        const double* box_ptr = is_cpu ? handle->cpu_eng->box : handle->box;
-        const int32_t* pbc_ptr = is_cpu ? handle->cpu_eng->pbc : handle->pbc;
+        const gmd::GmdBox& active_cell = is_cpu ? handle->cpu_eng->cell : handle->cell;
         const double* mass_ptr = is_cpu ? handle->cpu_eng->mass.data() : handle->h_mass.data();
 
         if (is_cpu) {
@@ -3524,7 +3697,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
           ws.evaluate_step(step, in_prod, pstep, desc->production_steps, pe_val,
                            handle->cpu_eng->x.data(),
                            ws.has_abf ? handle->cpu_eng->f.data() : nullptr,
-                           mass_ptr, box_ptr, pbc_ptr, v_bias, f_scale);
+                           mass_ptr, active_cell, v_bias, f_scale);
           if (f_scale != 1.0) {
             for (double& fk : handle->cpu_eng->f) fk *= f_scale;
           }
@@ -3553,7 +3726,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
           double v_bias = 0.0, f_scale = 1.0;
           ws.evaluate_step(step, in_prod, pstep, desc->production_steps, pe_val,
                            hx.data(), (ws.has_abf && in_prod) ? hf_sys.data() : nullptr,
-                           mass_ptr, box_ptr, pbc_ptr, v_bias, f_scale);
+                           mass_ptr, active_cell, v_bias, f_scale);
           if (n_act > 0 || f_scale != 1.0) {
             for (int32_t k = 0; k < n_act; ++k) {
               const int32_t ia = ws.active_atoms[k];
@@ -3722,14 +3895,15 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
             const auto& ce = *handle->cpu_eng;
             traj->write_frame(pstep, static_cast<double>(pstep) * dt_fs, pe_now,
                               ce.lo, ce.box, ce.pbc, ce.species_names, ce.atom_species,
-                              ce.x.data(), ce.v.data());
+                              ce.x.data(), ce.v.data(), ce.tilt);
           } else {
             GMD_CUDA_TRY(cudaMemcpyAsync(hx.data(), handle->d_x, hx.size() * sizeof(double),
                                          cudaMemcpyDeviceToHost, handle->stream));
             GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
             traj->write_frame(pstep, static_cast<double>(pstep) * dt_fs, pe_now,
                               handle->lo, handle->box, handle->pbc,
-                              handle->species_names, handle->h_atom_species, hx.data(), nullptr);
+                              handle->species_names, handle->h_atom_species, hx.data(), nullptr,
+                              handle->tilt);
           }
         }
 

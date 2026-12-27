@@ -1510,7 +1510,7 @@ struct gmd_dist_dd_t {
           gmd::nonbonded_csr_dsf_kernel<<<(nlocal + 127) / 128, 128, 0, stream>>>(
               nlocal, comb_rule, coul_method, disp_lrc,
               n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              box[0], box[1], box[2], pbc[0], pbc[1], pbc[2],
+              gmd::GmdBox::ortho(lo, box, pbc),
               nb_rcut, coul_alpha, d_row_ptr, d_col_idx, d_tag,
               d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
               d_x, d_f, d_pe_ptr, d_vir_ptr);

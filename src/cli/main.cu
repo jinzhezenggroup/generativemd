@@ -241,6 +241,7 @@ int main(int argc, char** argv) {
     for (int a = 0; a < 3; ++a) {
       c_sys.lo[a] = sdata.lo[a];
       c_sys.box[a] = sdata.box[a];
+      c_sys.tilt[a] = sdata.tilt[a];
       c_sys.pbc[a] = sdata.pbc[a];
     }
 
