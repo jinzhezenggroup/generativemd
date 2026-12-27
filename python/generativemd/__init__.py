@@ -2,7 +2,9 @@
 
 Unifies:
   - Zero-dependency pure-CUDA GPU-resident MD & FIRE minimization engine (`gmd` / `libgmd_core.so`)
-  - 32 universal Array-API potential frontends (`generativemd.potentials.{mlip,ff,dispersion}`)
+  - Universal AOT potential compilation: zero-Array-API PyTorch (`gmd.torch_potential`) &
+    JAX/Flax (`gmd.jax_potential`) MLIP compilers + 19 built-in Array-API frontends
+    (`generativemd.potentials.{mlip,ff,dispersion}`)
   - Four-ecosystem native I/O (GPUMD/ASE `.extxyz` & `POSCAR`, LAMMPS `.data`, GROMACS `.gro/.top`,
     AMBER `prmtop/inpcrd`, plus `.extxyz` & binary `.dcd` trajectories)
   - Five Flagship Functional Suites:
@@ -23,6 +25,7 @@ from .core.compiler import (
     custom_potential,
     detect_cuda_arch,
     hybrid,
+    jax_potential,
     potential,
     setup_gqc_compiler,
     torch_potential,
@@ -249,6 +252,7 @@ __all__ = [
     "fep",
     "forcefields",
     "hybrid",
+    "jax_potential",
     "load",
     "load_dmff_xml",
     "mechanics",

@@ -17,13 +17,9 @@ from pathlib import Path
 
 import numpy as np
 from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import (
-    EdgeGraphInputs,
-    MlipModelSpec,
-    trace_edge_mlip,
-)
+from generative_compiler.mlip.spec import MlipModelSpec
 
-from ._spline import trace_csr_fused_pair_potential
+from ._spline import trace_pairwise_potential
 
 
 @dataclass(frozen=True)
@@ -130,65 +126,29 @@ def load_and_trace_morse(
     ex_c = np.exp(-al_m * (rcut - r0_m))
     shift_m = d0_m * (ex_c * ex_c - 2.0 * ex_c)
 
-    if csr_spline_fusion:
-        def _pair_edge_e(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
-            ex = np.exp(-float(al_m[ti, tj]) * (r - float(r0_m[ti, tj])))
-            v_raw = float(d0_m[ti, tj]) * (ex * ex - 2.0 * ex)
-            if r_on is not None and r_on < rcut:
-                u = np.clip((r - float(r_on)) / float(rcut - r_on), 0.0, 1.0)
-                sw = 1.0 - (u**3) * (10.0 - 15.0 * u + 6.0 * u * u)
-                return 0.5 * np.where(r < rcut, v_raw * sw, 0.0)
-            return 0.5 * np.where(r < rcut, v_raw - float(shift_m[ti, tj]), 0.0)
+    d0_t, al_t, r0_t = d0_m.astype(np_dt), al_m.astype(np_dt), r0_m.astype(np_dt)
 
-        return trace_csr_fused_pair_potential(
-            _pair_edge_e,
-            species=sp,
-            rcut=rcut,
-            architecture="classical-morse",
-            edge_dtype=edge_dtype,
-            trace_n_atoms=trace_n_atoms,
-            trace_n_edges=trace_n_edges,
-        )
+    def _v_raw_np(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
+        ex = np.exp(-float(al_m[ti, tj]) * (r - float(r0_m[ti, tj])))
+        return float(d0_m[ti, tj]) * (ex * ex - 2.0 * ex)
 
-    d0_t = d0_m.astype(np_dt)
-    al_t = al_m.astype(np_dt)
-    r0_t = r0_m.astype(np_dt)
-    sh_t = shift_m.astype(np_dt)
-
-    def energy_fn(g: EdgeGraphInputs):
-        tr = g.tracer
-        dt = edge_dtype
-        pidx = [(0, g.dst_type_e), (1, g.src_type_e)]
-        d0_e = tr.indexed_select(tr.asarray(d0_t, dtype=dt), pidx)
-        al_e = tr.indexed_select(tr.asarray(al_t, dtype=dt), pidx)
-        r0_e = tr.indexed_select(tr.asarray(r0_t, dtype=dt), pidx)
-
-        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
-        r = tr.sqrt(tr.maximum(r2, 1e-12))
+    def _v_raw_tr(tr, r, _r2_s, pidx):
+        d0_e = tr.indexed_select(tr.asarray(d0_t, dtype=edge_dtype), pidx)
+        al_e = tr.indexed_select(tr.asarray(al_t, dtype=edge_dtype), pidx)
+        r0_e = tr.indexed_select(tr.asarray(r0_t, dtype=edge_dtype), pidx)
         ex = tr.exp(-al_e * (r - r0_e))
-        v_raw = d0_e * (ex * ex - 2.0 * ex)
+        return d0_e * (ex * ex - 2.0 * ex)
 
-        if r_on is not None and r_on < rcut:
-            u = tr.clip((r - float(r_on)) / float(rcut - r_on), 0.0, 1.0)
-            u2 = u * u
-            sw = 1.0 - (u2 * u) * (10.0 - 15.0 * u + 6.0 * u2)
-            v_edge = tr.where(r2 < (rcut * rcut), v_raw * sw, 0.0)
-        else:
-            sh_e = tr.indexed_select(tr.asarray(sh_t, dtype=dt), pidx)
-            v_edge = tr.where(r2 < (rcut * rcut), v_raw - sh_e, 0.0)
-
-        atom_e = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, 0.5 * v_edge, axis=0
-        )
-        return tr.sum(atom_e), atom_e
-
-    return trace_edge_mlip(
-        energy_fn,
-        rcut=rcut,
+    return trace_pairwise_potential(
+        v_raw_np=_v_raw_np,
+        v_raw_tr=_v_raw_tr,
+        shift_m=shift_m,
         species=sp,
+        rcut=rcut,
+        r_on=r_on,
         architecture="classical-morse",
         edge_dtype=edge_dtype,
+        csr_spline_fusion=csr_spline_fusion,
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
-        include_src_idx=False,
     )

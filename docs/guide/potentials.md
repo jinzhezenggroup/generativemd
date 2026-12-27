@@ -1,12 +1,13 @@
 # Interatomic Potentials & Hybrid Composition
 
-Every potential in `GenerativeMD` — whether a multi-million-parameter Matbench Discovery foundation MLIP, an empirical many-body force field, or an *ab initio* dispersion correction — is expressed as a pure **Python Array-API program** organized into three clean domain subpackages under `generativemd.potentials`:
+Every potential in `GenerativeMD` — whether an unmodified PyTorch/JAX foundation MLIP, a native DeePMD/NEP model, an empirical many-body force field, or an *ab initio* dispersion correction — compiles through [`generative-compiler`](https://github.com/jinzhezenggroup/generative-compiler)'s dynamic `(N, E)` TensorIR compiler into a **zero-dependency native CUDA shared library (`<model>.so`)** (~0.8–2 MB):
 
-- `generativemd.potentials.mlip` (**{{ n_mlips }}** SOTA MLIPs: `uma`, `esen`, `eqv2`, `orb_v3`, `sevennet`, `grace`, `mace`, `mattersim`, `pet`, `allegro`, unified `deepmd`, `nep`, `nequip`, `painn`, `ani`)
-- `generativemd.potentials.ff` (**{{ n_forcefields }}** CSR-spline-fused pairwise & exact $O(E)$ many-body/reactive FFs)
-- `generativemd.potentials.dispersion` (**{{ n_dispersion }}** Grimme `dftd3` & `dftd4` semiclassical dispersion corrections)
-
-Every frontend traces into [GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)'s dynamic `(N, E)` TensorIR compiler and ahead-of-time (AOT) compiles into a **zero-dependency native CUDA shared library (`<model>.so`)** (~0.8–2 MB).
+- **Zero-Array-API PyTorch MLIPs (`gmd.torch_potential`)**: compiles unmodified `torch.nn.Module` models (MACE, NequIP, Allegro, SevenNet, Orb, MatterSim, PET-MAD, FAIRChem `eSEN`/`eqV2`/`UMA`, TorchANI, or custom PyTorch edge models) directly via PyTorch Core ATen FX (`generative_compiler.torch_fx`) — **zero Array-API rewrite required**.
+- **Zero-Array-API JAX / Flax MLIPs (`gmd.jax_potential`)**: compiles unmodified JAX/Flax models (GRACE, Flax Linen MPNNs, Equinox, JAX-MD, or custom JAX edge functions) directly via `ClosedJaxpr` (`generative_compiler.jax_jaxpr`) — **zero Array-API rewrite and zero JAX runtime dependency in the `.so`**.
+- **Built-in Array-API frontends (`generativemd.potentials`, {{ n_potentials }} canonical modules)**:
+  - `generativemd.potentials.mlip` (**{{ n_mlips }}** native frontends: unified `deepmd` delegating to upstream `deepmd.dpmodel`, and GPUMD `nep`)
+  - `generativemd.potentials.ff` (**{{ n_forcefields }}** CSR-spline-fused pairwise & exact $O(E)$ many-body/reactive FFs)
+  - `generativemd.potentials.dispersion` (**{{ n_dispersion }}** Grimme `dftd3` & `dftd4` semiclassical dispersion corrections)
 
 ---
 
@@ -17,14 +18,17 @@ Every frontend traces into [GenerativeQC](https://github.com/jinzhezenggroup/gen
 ```python
 import generativemd as gmd
 
-# 1. Auto-detect frontend from checkpoint extension (.pt/.pth/.dp -> unified deepmd, .txt -> nep, .model -> mace)
+# 1. Auto-detect built-in Array-API frontend from checkpoint extension (.pt/.pth/.dp -> unified deepmd, .txt -> nep)
 pot_dpa   = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp16")
 pot_dpa45 = gmd.potential("DPA-4.5-Mini.pt", head="Omat24", species=["Si", "O"], precision="fp16")
 pot_sea   = gmd.potential("water_se_e2_a.pth", precision="fp16")
 pot_nep   = gmd.potential("nep89.txt", precision="fp32")
-pot_mace  = gmd.potential("MACE-MP-0.model", species=["Li", "P", "S"], precision="fp32")
 
-# 2. Load a precompiled .so bundle directly (zero compiler or Python ML packages needed!)
+# 2. Zero-Array-API PyTorch & JAX/Flax MLIP compilation (MACE, NequIP, Allegro, GRACE, Flax, custom)
+pot_mace  = gmd.torch_potential(mace_model, precision="fp16")   # rcut & species auto-inferred!
+pot_flax  = gmd.jax_potential(flax_mod, params=variables, rcut=5.0, species=["O", "H"], precision="fp32")
+
+# 3. Load a precompiled .so bundle directly (zero compiler or Python ML packages needed!)
 pot_pre = gmd.potential("bundles/dpa4c_air_fp16.so")
 
 # 3. Built-in analytical, metal/ceramic many-body & reactive Array-API presets

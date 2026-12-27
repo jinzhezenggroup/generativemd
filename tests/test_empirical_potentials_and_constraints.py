@@ -139,29 +139,16 @@ def _trace_and_assert_fd_forces(
 # ============================================================================
 # 1. Pure-Python Registry, Topology, Constraint Conversion, & Parser Checks
 # ============================================================================
-def test_canonical_32_potential_registry_and_topology_constraint_builder(tmp_path: Path) -> None:
-    """Verify 1-to-1 canonical 32 potential frontends across mlip/ff/dispersion & constraints."""
-    assert len(gmd.potentials.POTENTIAL_MODULES) == 32
-    assert len(gmd.potentials.MLIP_MODULES) == 15
+def test_canonical_19_potential_registry_and_topology_constraint_builder(tmp_path: Path) -> None:
+    """Verify 1-to-1 canonical 19 built-in potential frontends across mlip/ff/dispersion & constraints."""
+    assert len(gmd.potentials.POTENTIAL_MODULES) == 19
+    assert len(gmd.potentials.MLIP_MODULES) == 2
     assert len(gmd.potentials.FF_MODULES) == 15
     assert len(gmd.potentials.DISPERSION_MODULES) == 2
     expected_canonical = {
-        # 15 MLIPs (potentials.mlip)
-        "allegro",
-        "ani",
+        # 2 native Array-API MLIPs (potentials.mlip); PyTorch & JAX MLIPs use torch_potential / jax_potential
         "deepmd",
-        "eqv2",
-        "esen",
-        "grace",
-        "mace",
-        "mattersim",
         "nep",
-        "nequip",
-        "orb_v3",
-        "painn",
-        "pet",
-        "sevennet",
-        "uma",
         # 15 Empirical / Many-Body / Reactive FFs (potentials.ff)
         "born_mayer_tt",
         "buckingham",

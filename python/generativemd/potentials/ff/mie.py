@@ -18,13 +18,9 @@ from pathlib import Path
 
 import numpy as np
 from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import (
-    EdgeGraphInputs,
-    MlipModelSpec,
-    trace_edge_mlip,
-)
+from generative_compiler.mlip.spec import MlipModelSpec
 
-from ._spline import trace_csr_fused_pair_potential
+from ._spline import trace_pairwise_potential
 
 KB_EV = 8.617333262145179e-5
 
@@ -143,69 +139,33 @@ def load_and_trace_mie(
     sr_c = sig_m / rcut
     shift_m = ceps_m * (sr_c**gr_m - sr_c**ga_m)
 
-    if csr_spline_fusion:
-        def _pair_edge_e(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
-            sr = float(sig_m[ti, tj]) / np.maximum(r, 1e-6)
-            v_raw = float(ceps_m[ti, tj]) * (
-                sr ** float(gr_m[ti, tj]) - sr ** float(ga_m[ti, tj])
-            )
-            if r_on is not None and r_on < rcut:
-                u = np.clip((r - float(r_on)) / float(rcut - r_on), 0.0, 1.0)
-                sw = 1.0 - (u**3) * (10.0 - 15.0 * u + 6.0 * u * u)
-                return 0.5 * np.where(r < rcut, v_raw * sw, 0.0)
-            return 0.5 * np.where(r < rcut, v_raw - float(shift_m[ti, tj]), 0.0)
-
-        return trace_csr_fused_pair_potential(
-            _pair_edge_e,
-            species=sp,
-            rcut=rcut,
-            architecture="classical-mie",
-            edge_dtype=edge_dtype,
-            trace_n_atoms=trace_n_atoms,
-            trace_n_edges=trace_n_edges,
-        )
-
     ceps_t = ceps_m.astype(np_dt)
     sig_t = sig_m.astype(np_dt)
     gr_t = gr_m.astype(np_dt)
     ga_t = ga_m.astype(np_dt)
-    sh_t = shift_m.astype(np_dt)
 
-    def energy_fn(g: EdgeGraphInputs):
-        tr = g.tracer
-        dt = edge_dtype
-        pidx = [(0, g.dst_type_e), (1, g.src_type_e)]
-        ceps_e = tr.indexed_select(tr.asarray(ceps_t, dtype=dt), pidx)
-        sig_e = tr.indexed_select(tr.asarray(sig_t, dtype=dt), pidx)
-        gr_e = tr.indexed_select(tr.asarray(gr_t, dtype=dt), pidx)
-        ga_e = tr.indexed_select(tr.asarray(ga_t, dtype=dt), pidx)
+    def _v_raw_np(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
+        sr = float(sig_m[ti, tj]) / np.maximum(r, 1e-6)
+        return float(ceps_m[ti, tj]) * (sr ** float(gr_m[ti, tj]) - sr ** float(ga_m[ti, tj]))
 
-        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
-        r = tr.sqrt(tr.maximum(r2, 1e-12))
+    def _v_raw_tr(tr, r, _r2_s, pidx):
+        ceps_e = tr.indexed_select(tr.asarray(ceps_t, dtype=edge_dtype), pidx)
+        sig_e = tr.indexed_select(tr.asarray(sig_t, dtype=edge_dtype), pidx)
+        gr_e = tr.indexed_select(tr.asarray(gr_t, dtype=edge_dtype), pidx)
+        ga_e = tr.indexed_select(tr.asarray(ga_t, dtype=edge_dtype), pidx)
         log_sr = tr.log(sig_e / r)
-        v_raw = ceps_e * (tr.exp(gr_e * log_sr) - tr.exp(ga_e * log_sr))
+        return ceps_e * (tr.exp(gr_e * log_sr) - tr.exp(ga_e * log_sr))
 
-        if r_on is not None and r_on < rcut:
-            u = tr.clip((r - float(r_on)) / float(rcut - r_on), 0.0, 1.0)
-            u2 = u * u
-            sw = 1.0 - (u2 * u) * (10.0 - 15.0 * u + 6.0 * u2)
-            v_edge = tr.where(r2 < (rcut * rcut), v_raw * sw, 0.0)
-        else:
-            sh_e = tr.indexed_select(tr.asarray(sh_t, dtype=dt), pidx)
-            v_edge = tr.where(r2 < (rcut * rcut), v_raw - sh_e, 0.0)
-
-        atom_e = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, 0.5 * v_edge, axis=0
-        )
-        return tr.sum(atom_e), atom_e
-
-    return trace_edge_mlip(
-        energy_fn,
-        rcut=rcut,
+    return trace_pairwise_potential(
+        v_raw_np=_v_raw_np,
+        v_raw_tr=_v_raw_tr,
+        shift_m=shift_m,
         species=sp,
+        rcut=rcut,
+        r_on=r_on,
         architecture="classical-mie",
         edge_dtype=edge_dtype,
+        csr_spline_fusion=csr_spline_fusion,
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
-        include_src_idx=False,
     )
