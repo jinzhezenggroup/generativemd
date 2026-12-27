@@ -23,26 +23,64 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._fairchem_so3 import extract_escn_ir, trace_escn_ir
 from ._param_io import resolve_architecture_mlip_params
 
+
+def _is_official_uma_source(source: typing.Any) -> bool:
+    if isinstance(source, UMAParams) or source is None:
+        return False
+    if (
+        hasattr(source, "backbone")
+        or hasattr(source, "predictor")
+        or hasattr(source, "blocks")
+        or (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and hasattr(source[0], "blocks")
+        )
+    ):
+        return True
+    raw = str(source).strip()
+    low = raw.lower()
+    if low in {k.lower() for k in UMA_PRESETS}:
+        return False
+    p = Path(raw)
+    if p.suffix.lower() in (".pt", ".pth", ".ckpt"):
+        return True
+    return low.startswith(("uma-s-1p", "uma-m-1p"))
+
+
 UMA_PRESETS: dict[str, dict[str, int | float]] = {
-    "uma-s-1": {"n_blocks": 3, "channels": 32, "n_experts": 4, "n_rbf": 24, "rcut": 5.5},
-    "uma-m-1": {"n_blocks": 4, "channels": 48, "n_experts": 8, "n_rbf": 32, "rcut": 6.0},
+    "uma-s-1": {
+        "n_blocks": 3,
+        "channels": 32,
+        "n_experts": 4,
+        "n_rbf": 24,
+        "rcut": 5.5,
+    },
+    "uma-m-1": {
+        "n_blocks": 4,
+        "channels": 48,
+        "n_experts": 8,
+        "n_rbf": 32,
+        "rcut": 6.0,
+    },
 }
 
 
 @dataclass(frozen=True)
 class UMABlockParams:
-    rad_w0: np.ndarray        # (n_rbf, C)
-    rad_b0: np.ndarray        # (C,)
-    rad_w1: np.ndarray        # (C, 5 * C)
-    rad_b1: np.ndarray        # (5 * C,)
+    rad_w0: np.ndarray  # (n_rbf, C)
+    rad_b0: np.ndarray  # (C,)
+    rad_w1: np.ndarray  # (C, 5 * C)
+    rad_b1: np.ndarray  # (5 * C,)
     mole_experts: np.ndarray  # (K_exp, C, C) Mixture-of-Linear-Experts bank
-    v1_lin: np.ndarray        # (C, C)
-    v2_lin: np.ndarray        # (C, C)
-    ffn_gate: np.ndarray      # (C, 2 * C)
-    ffn_val: np.ndarray       # (C, 2 * C)
-    ffn_out: np.ndarray       # (2 * C, C)
+    v1_lin: np.ndarray  # (C, C)
+    v2_lin: np.ndarray  # (C, C)
+    ffn_gate: np.ndarray  # (C, 2 * C)
+    ffn_val: np.ndarray  # (C, 2 * C)
+    ffn_out: np.ndarray  # (2 * C, C)
 
 
 @dataclass(frozen=True)
@@ -52,14 +90,14 @@ class UMAParams:
     n_rbf: int
     channels: int
     n_experts: int
-    node_emb: np.ndarray      # (P, C)
-    router_w: np.ndarray      # (C, K_exp)
-    router_b: np.ndarray      # (K_exp,)
+    node_emb: np.ndarray  # (P, C)
+    router_w: np.ndarray  # (C, K_exp)
+    router_b: np.ndarray  # (K_exp,)
     blocks: tuple[UMABlockParams, ...]
-    out_w0: np.ndarray        # (C, C)
-    out_b0: np.ndarray        # (C,)
-    out_w1: np.ndarray        # (C, 1)
-    out_b1: np.ndarray        # (1,)
+    out_w0: np.ndarray  # (C, C)
+    out_b0: np.ndarray  # (C,)
+    out_w1: np.ndarray  # (C, 1)
+    out_b1: np.ndarray  # (1,)
 
 
 def make_uma_preset(
@@ -79,7 +117,9 @@ def make_uma_preset(
     rng = np.random.default_rng(seed)
 
     def _w(d_in: int, d_out: int) -> np.ndarray:
-        return rng.normal(0.0, 0.2 / math.sqrt(d_in), size=(d_in, d_out)).astype(np.float64)
+        return rng.normal(0.0, 0.2 / math.sqrt(d_in), size=(d_in, d_out)).astype(
+            np.float64
+        )
 
     blocks = tuple(
         UMABlockParams(
@@ -87,7 +127,9 @@ def make_uma_preset(
             rad_b0=np.zeros(c_dim),
             rad_w1=_w(c_dim, 5 * c_dim),
             rad_b1=np.zeros(5 * c_dim),
-            mole_experts=rng.normal(0.0, 0.18 / math.sqrt(c_dim), size=(k_exp, c_dim, c_dim)).astype(np.float64),
+            mole_experts=rng.normal(
+                0.0, 0.18 / math.sqrt(c_dim), size=(k_exp, c_dim, c_dim)
+            ).astype(np.float64),
             v1_lin=_w(c_dim, c_dim),
             v2_lin=_w(c_dim, c_dim),
             ffn_gate=_w(c_dim, 2 * c_dim),
@@ -118,23 +160,51 @@ def _silu(tr: typing.Any, x: typing.Any) -> typing.Any:
 
 
 def load_and_trace_uma(
-    source: str | Path | UMAParams,
+    source: str | Path | UMAParams | typing.Any,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
     allow_random_weights: bool = False,
+    charge: int = 0,
+    spin: int | None = None,
+    dataset: str | None = None,
+    head_name: str | None = None,
+    use_ema: bool = True,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
-    """Trace a Meta FAIR UMA (MoLE equivariant) model into dynamic ``(N, E)`` TensorIR."""
+    """Trace an official Meta FAIRChem UMA (MoLE) checkpoint or user ``UMAParams`` into dynamic ``(N, E)`` TensorIR."""
+    if _is_official_uma_source(source):
+        ir = extract_escn_ir(
+            source,
+            frontend="uma",
+            hf_repo="https://huggingface.co/facebook/UMA",
+            species=species,
+            charge=charge,
+            spin=spin,
+            dataset=dataset,
+            head_name=head_name,
+            use_ema=use_ema,
+        )
+        return trace_escn_ir(
+            ir,
+            architecture="uma-mole",
+            training_level_prefix="UMA",
+            edge_dtype=edge_dtype,
+            trace_n_atoms=trace_n_atoms,
+            trace_n_edges=trace_n_edges,
+        )
+
     params, used_random = resolve_architecture_mlip_params(
         source,
         frontend="uma",
         params_cls=UMAParams,
         block_cls=UMABlockParams,
         valid_presets=UMA_PRESETS.keys(),
-        preset_factory=lambda name: make_uma_preset(name, species=species or ("O", "H")),
+        preset_factory=lambda name: make_uma_preset(
+            name, species=species or ("O", "H")
+        ),
         allow_random_weights=allow_random_weights,
     )
 
@@ -171,21 +241,25 @@ def load_and_trace_uma(
         y1 = _stack_channels(tr, sh[1])  # (E, 3)
         y2 = _stack_channels(tr, sh[2])  # (E, 5)
 
-        h0 = tr.take(tr.asarray(params.node_emb.astype(np_dt), dtype=dt), g.dst_type, axis=0)
+        h0 = tr.take(
+            tr.asarray(params.node_emb.astype(np_dt), dtype=dt), g.dst_type, axis=0
+        )
         h1 = tr.zeros((g.n_atoms, 3, c_dim), dtype=dt)
         h2 = tr.zeros((g.n_atoms, 5, c_dim), dtype=dt)
 
         # Composition-conditioned MoLE router weights pi_i in R^{N x K_exp}
-        e_ones = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, env, axis=0)
+        e_ones = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, env, axis=0
+        )
         h_env = tr.scatter_add(
             tr.zeros((g.n_atoms, c_dim), dtype=dt),
             g.dst_idx,
             tr.take(h0, g.src_idx, axis=0) * env[:, None],
             axis=0,
         ) / (e_ones[:, None] + 1.0)
-        logits = tr.matmul(h0 + 0.5 * h_env, tr.asarray(params.router_w.astype(np_dt), dtype=dt)) + tr.asarray(
-            params.router_b.astype(np_dt), dtype=dt
-        )
+        logits = tr.matmul(
+            h0 + 0.5 * h_env, tr.asarray(params.router_w.astype(np_dt), dtype=dt)
+        ) + tr.asarray(params.router_b.astype(np_dt), dtype=dt)
         exp_l = tr.exp(tr.clip(logits, -15.0, 15.0))
         pi_mole = exp_l / (tr.sum(exp_l, axis=-1)[:, None] + 1e-12)  # (N, K_exp)
 
@@ -234,9 +308,15 @@ def load_and_trace_uma(
             # MoLE expert blend: sum_k pi_{i,k} * (m0_i @ W_k)
             exp_flat = blk.mole_experts.reshape(k_exp, c_dim * c_dim).astype(np_dt)
             # Project m0 against all K experts at once: (N, C) @ (C, K*C) -> (N, K, C)
-            w_all = np.transpose(blk.mole_experts, (1, 0, 2)).reshape(c_dim, k_exp * c_dim).astype(np_dt)
+            w_all = (
+                np.transpose(blk.mole_experts, (1, 0, 2))
+                .reshape(c_dim, k_exp * c_dim)
+                .astype(np_dt)
+            )
             del exp_flat
-            proj_k = tr.reshape(tr.matmul(m0, tr.asarray(w_all, dtype=dt)), (g.n_atoms, k_exp, c_dim))
+            proj_k = tr.reshape(
+                tr.matmul(m0, tr.asarray(w_all, dtype=dt)), (g.n_atoms, k_exp, c_dim)
+            )
             m0_mole = tr.sum(proj_k * pi_mole[:, :, None], axis=1)
 
             h0 = h0 + m0_mole
@@ -247,9 +327,13 @@ def load_and_trace_uma(
             v_norm = tr.sum(h1 * h1, axis=1) + tr.sum(h2 * h2, axis=1)
             rms = 1.0 / tr.sqrt(tr.mean(h0 * h0 + v_norm, axis=-1)[:, None] + 1e-6)
             x_n = h0 * rms
-            gate = _silu(tr, tr.matmul(x_n, tr.asarray(blk.ffn_gate.astype(np_dt), dtype=dt)))
+            gate = _silu(
+                tr, tr.matmul(x_n, tr.asarray(blk.ffn_gate.astype(np_dt), dtype=dt))
+            )
             val = tr.matmul(x_n, tr.asarray(blk.ffn_val.astype(np_dt), dtype=dt))
-            h0 = h0 + tr.matmul(gate * val, tr.asarray(blk.ffn_out.astype(np_dt), dtype=dt))
+            h0 = h0 + tr.matmul(
+                gate * val, tr.asarray(blk.ffn_out.astype(np_dt), dtype=dt)
+            )
 
         out_h = _silu(
             tr,
@@ -272,5 +356,7 @@ def load_and_trace_uma(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
-        training_level="UMA [UNTRAINED RANDOM WEIGHTS]" if used_random else "UMA (user params)",
+        training_level="UMA [UNTRAINED RANDOM WEIGHTS]"
+        if used_random
+        else "UMA (user params)",
     )
