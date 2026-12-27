@@ -24,7 +24,9 @@ pot_dpa45 = gmd.potential("DPA-4.5-Mini.pt", head="Omat24", species=["Si", "O"],
 pot_sea   = gmd.potential("water_se_e2_a.pth", precision="fp32")
 pot_nep   = gmd.potential("nep89.txt", precision="fp32")
 
-# 2. Zero-Array-API PyTorch & JAX/Flax MLIP compilation (MACE, NequIP, Allegro, GRACE, Flax, custom)
+# 2. Zero-Array-API PyTorch & JAX/Flax MLIP compilation (see ../potentials/torch_mlip.md & jax_mlip.md for full requirements and concrete MACE / NequIP / Flax / GRACE examples)
+from mace.calculators import mace_off
+mace_model = mace_off(model="small", device="cpu", default_dtype="float32", enable_cueq=False).models[0]
 pot_mace  = gmd.torch_potential(mace_model, precision="fp32")   # rcut & species auto-inferred!
 pot_flax  = gmd.jax_potential(flax_mod, params=variables, rcut=5.0, species=["O", "H"], precision="fp32")
 
@@ -63,6 +65,10 @@ Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordi
 | `"tf32"` | TensorFloat-32 TensorCore GEMMs with FP32 exponent range & accumulation | High-speed large equivariant / descriptor MLIPs on Ampere+ GPUs without FP16 overflow risk |
 | `"fp16"` | Mixed-precision TensorCore FP16 GEMMs with FP32 accumulation *(opt-in)* | Optional large-scale (`> 10,000` atom) equilibrated NVT/NPT throughput after verifying energy/force accuracy |
 | `"fp16_fast"` | Full fused TensorCore FP16 datapath *(opt-in)* | Exploratory screening only after explicit stability & accuracy validation |
+
+:::{note}
+**PyTorch / JAX module requirements**: `gmd.torch_potential` (`make_fx` / Core ATen) and `gmd.jax_potential` (`make_jaxpr`) compile **pure-energy edge-graph** callables with dynamic axes `(N, E)`, no internal `autograd.grad` / neighbor-list search, no data-dependent Python control flow, and no opaque third-party CUDA/C++ extensions (disable e.g. `enable_cueq=False` on `mace-torch`; `e3nn` TorchScript modules are unscripted automatically). See [PyTorch MLIP Compiler](../potentials/torch_mlip.md) and [JAX / Flax MLIP Compiler](../potentials/jax_mlip.md) for the exact `(edge_vec, dst_idx, src_idx, dst_type)` contract and concrete `mace-torch`, `nequip`, `flax.linen`, and `grace` examples.
+:::
 
 ---
 

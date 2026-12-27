@@ -259,6 +259,33 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 - `precision="fp64"`：有限差分梯度校验、极严苛长时 NVE 基准测试与高阶力常数计算。
 - **混合势（$\Delta$-ML / 物理基线叠加）**：任意两个已编译的 `PotentialBundle` 可直接相加 `pot_hybrid = pot_mlip + pot_zbl_or_dispersion`（在 `gmd.toml` 中通过 `extra_bundles = ["disp.so"]` 配置），在同一邻居表上融合求值。
 
+### 直接编译 PyTorch / JAX 机器学习势的模块要求与具体软件示例
+
+`gmd.torch_potential`（基于 `torch.fx` / `make_fx` Core ATen）与 `gmd.jax_potential`（基于 `jax.make_jaxpr`）对输入模块有明确的**边图纯能量前向**约束（详参 [PyTorch MLIP 编译器](../potentials/torch_mlip.md) 与 [JAX / Flax MLIP 编译器](../potentials/jax_mlip.md)）：
+
+- **输入输出约定**：自定义模型需接受 4 参数 `(edge_vec, dst_idx, src_idx, dst_type)` 或 6 参数 `(edge_vec, dst_idx, src_idx, dst_type, dst_type_e, src_type_e)`，返回标量总能或 `(total_energy, atom_energy)`；`mace-torch` 已内置直接模块级适配层（自动推断 `rcut`/`species` 并自动反编译 `e3nn` TorchScript），`nequip`/`allegro` 等内置图字典适配层；若上游库外壳使用自定义图对象或在 `forward` 内自带求力，套一层约 10 行的纯能量包装函数配 `adapter="callable"` 即可。
+- **计算图限制**：`forward` 只能计算能量（不能调用 `torch.autograd.grad` / `jax.grad` 或自建邻居表，力与维里由编译器符号反向 AD 生成）；不能含数据依赖的 Python 控制流（如 `if x.item() > 0:`）、不能依赖不透明的第三方 C++/CUDA/Triton 扩展（如 `mace-torch` 需设 `enable_cueq=False` 回退至纯 PyTorch 算子）；动态维度须为 `(N, E)` 且处于确定性 `eval()` 态。
+
+```python
+# 示例 1：直接编译 mace-torch（MACE-OFF23 / MACE-MP-0）
+from mace.calculators import mace_off
+import generativemd as gmd
+
+mace_model = mace_off(model="small", device="cpu", default_dtype="float32", enable_cueq=False).models[0]
+pot_mace = gmd.potential(mace_model)  # 自动识别为 PyTorch MACE，默认 fp32，自动推断 rcut 与元素
+
+# 示例 2：将任意第三方 PyTorch 纯能量网络包一层薄函数接入（adapter="callable"）
+import torch
+z_table = torch.tensor([8, 1], dtype=torch.long)
+
+def my_energy_wrapper(edge_vec, dst_idx, src_idx, dst_type):
+    edge_index = torch.stack([src_idx, dst_idx], dim=0)
+    atom_e = upstream_energy_net(z=z_table[dst_type], edge_vec=edge_vec, edge_index=edge_index)
+    return atom_e.sum(), atom_e
+
+pot_custom = gmd.torch_potential(my_energy_wrapper, adapter="callable", rcut=5.0, species=["O", "H"])
+```
+
 ---
 
 ## 6. 生物/高分子力场（`SETTLE`/`RATTLE`、CHARMM、Class-II）、DMFF、光滑 PME 与炼金术自由能（`FEP`）
