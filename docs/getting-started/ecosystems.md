@@ -147,7 +147,7 @@ with gmd.Simulation(sys_gmx, "topology") as sim:
 | Ecosystem | File Convention | Automatic Conversion into GenerativeMD (`eV`, `Å`) |
 | :--- | :--- | :--- |
 | **GROMACS** | Distances in `nm`, energies in `kJ/mol`, `comb-rule` 2 (Lorentz-Berthelot) or 3 (Geometric), Ryckaert-Bellemans / periodic dihedrals, `[ pairs ]` with `fudgeLJ` / `fudgeQQ` | `1 nm = 10 Å`, `1 kJ/mol = 0.010364269656 eV`, exact RB-to-Fourier expansion, sorted exclusion CSR |
-| **AMBER** | Distances in `Å`, energies in `kcal/mol`, `%FLAG CHARGE` scaled by `18.2223`, `%FLAG LENNARD_JONES_ACOEF / BCOEF`, per-dihedral `SCEE_SCALE_FACTOR` & `SCNB_SCALE_FACTOR`, negative torsion indices marking end-group exclusion suppression | `1 kcal/mol = 0.04336410424 eV`, $q = q_{\text{amber}} / 18.2223$, exact $\sigma_{ii}, \epsilon_{ii}$ inversion from $A_{ii}, B_{ii}$ |
+| **AMBER** | Distances in `Å`, energies in `kcal/mol`, `%FLAG CHARGE` scaled by `18.2223`, full `%FLAG LENNARD_JONES_ACOEF / BCOEF` pair matrix (incl. `NBFIX` overrides), per-dihedral `SCEE_SCALE_FACTOR` & `SCNB_SCALE_FACTOR`, negative torsion indices, `CMAP_*` (`ff19SB`) & `CHARMM_CMAP_*` / `CHARMM_UREY_BRADLEY` / `CHARMM_IMPROPERS` (Chamber) | `1 kcal/mol = 0.04336410424 eV`, $q = q_{\text{amber}} / 18.2223$, automatic `NBFix` pair table when off-diagonal $(A_{ij}, B_{ij})$ differs from Lorentz-Berthelot, native 2D periodic bicubic `CMAP` |
 
 ---
 

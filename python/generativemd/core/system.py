@@ -1663,21 +1663,46 @@ def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
 
     type_sig = [0.0] * (ntypes + 1)
     type_eps = [0.0] * (ntypes + 1)
-    for t in range(1, ntypes + 1):
-        flat = (t - 1) * ntypes + (t - 1)
-        if flat < len(nbidx):
-            pidx = nbidx[flat]
-            if 0 < pidx <= min(len(lj_a), len(lj_b)):
-                a_val, b_val = lj_a[pidx - 1], lj_b[pidx - 1]
-                if a_val > 0.0 and b_val > 0.0:
-                    type_sig[t] = (a_val / b_val) ** (1.0 / 6.0)
-                    type_eps[t] = (b_val * b_val / (4.0 * a_val)) * KCAL_MOL_TO_EV
+    lj_sig_tab = np.zeros((ntypes, ntypes), dtype=np.float64)
+    lj_eps_tab = np.zeros((ntypes, ntypes), dtype=np.float64)
+    for t1 in range(1, ntypes + 1):
+        for t2 in range(1, ntypes + 1):
+            flat = (t1 - 1) * ntypes + (t2 - 1)
+            if flat < len(nbidx):
+                pidx = nbidx[flat]
+                if 0 < pidx <= min(len(lj_a), len(lj_b)):
+                    a_val, b_val = lj_a[pidx - 1], lj_b[pidx - 1]
+                    if a_val > 0.0 and b_val > 0.0:
+                        sig_ij = (a_val / b_val) ** (1.0 / 6.0)
+                        eps_ij = (b_val * b_val / (4.0 * a_val)) * KCAL_MOL_TO_EV
+                        lj_sig_tab[t1 - 1, t2 - 1] = sig_ij
+                        lj_eps_tab[t1 - 1, t2 - 1] = eps_ij
+                        if t1 == t2:
+                            type_sig[t1] = sig_ij
+                            type_eps[t1] = eps_ij
+
+    # Enable full pair-specific NBFix table whenever any (t1, t2) entry deviates from
+    # Lorentz-Berthelot combining of the diagonal (t, t) parameters.
+    has_nbfix = False
+    for t1 in range(ntypes):
+        for t2 in range(t1 + 1, ntypes):
+            s_lb = 0.5 * (type_sig[t1 + 1] + type_sig[t2 + 1])
+            e_lb = math.sqrt(max(type_eps[t1 + 1], 0.0) * max(type_eps[t2 + 1], 0.0))
+            if (
+                abs(lj_sig_tab[t1, t2] - s_lb) > 1e-8 * max(1.0, s_lb)
+                or abs(lj_eps_tab[t1, t2] - e_lb) > 1e-8 * max(1.0, e_lb)
+            ):
+                has_nbfix = True
+                break
+        if has_nbfix:
+            break
 
     masses = np.array(masses_raw[:natom] if len(masses_raw) >= natom else [12.011] * natom, dtype=np.float64)
     charges = np.array([q / AMBER_CHARGE_SCALE for q in charges_raw[:natom]], dtype=np.float64) if charges_raw else np.zeros(natom)
     symbols: list[str] = []
     sigma = np.zeros(natom, dtype=np.float64)
     epsilon = np.zeros(natom, dtype=np.float64)
+    atom_lj_types = np.zeros(natom, dtype=np.int32)
     for i in range(natom):
         sym = Z_TO_SYMBOL.get(atnums[i], "") if (i < len(atnums) and atnums[i] > 0) else ""
         if not sym:
@@ -1686,6 +1711,7 @@ def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
         if i < len(atidx) and 1 <= atidx[i] <= ntypes:
             sigma[i] = type_sig[atidx[i]]
             epsilon[i] = type_eps[atidx[i]]
+            atom_lj_types[i] = atidx[i] - 1
 
     b_k = get_dbls("BOND_FORCE_CONSTANT")
     b_r0 = get_dbls("BOND_EQUIL_VALUE")
@@ -1744,6 +1770,73 @@ def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
                 if j1 > 0 and (j1 - 1) != i:
                     excl_set.add((min(i, j1 - 1), max(i, j1 - 1)))
 
+    # Optional Chamber / CHARMM36m-in-AMBER Urey-Bradley & harmonic impropers (1-based indices)
+    ub_at, ub_pr = [], []
+    ub_rec = get_ints("CHARMM_UREY_BRADLEY")
+    ub_k = get_dbls("CHARMM_UREY_BRADLEY_FORCE_CONSTANT")
+    ub_r0 = get_dbls("CHARMM_UREY_BRADLEY_EQUIL_VALUE")
+    for m in range(0, len(ub_rec) - 2, 3):
+        i_u, k_u, ic_u = ub_rec[m] - 1, ub_rec[m + 1] - 1, ub_rec[m + 2] - 1
+        if 0 <= ic_u < min(len(ub_k), len(ub_r0)):
+            ub_at.append([i_u, k_u])
+            ub_pr.append([2.0 * ub_k[ic_u] * KCAL_MOL_TO_EV, ub_r0[ic_u]])
+
+    imp_at, imp_pr = [], []
+    imp_rec = get_ints("CHARMM_IMPROPERS")
+    imp_k = get_dbls("CHARMM_IMPROPER_FORCE_CONSTANT")
+    imp_ph = get_dbls("CHARMM_IMPROPER_PHASE")
+    for m in range(0, len(imp_rec) - 4, 5):
+        i_m, j_m, k_m, l_m, ic_m = (
+            imp_rec[m] - 1,
+            imp_rec[m + 1] - 1,
+            imp_rec[m + 2] - 1,
+            imp_rec[m + 3] - 1,
+            imp_rec[m + 4] - 1,
+        )
+        if 0 <= ic_m < min(len(imp_k), len(imp_ph)):
+            imp_at.append([i_m, j_m, k_m, l_m])
+            imp_pr.append([2.0 * imp_k[ic_m] * KCAL_MOL_TO_EV, imp_ph[ic_m]])
+
+    # Optional AMBER ff19SB (`CMAP_*`) or Chamber (`CHARMM_CMAP_*`) 2D backbone CMAP grids
+    cmap_at: list[list[int]] = []
+    cmap_tab_list: list[np.ndarray] = []
+    cmap_prefix = "CHARMM_CMAP_" if "CHARMM_CMAP_COUNT" in sections else (
+        "CMAP_" if "CMAP_COUNT" in sections else ""
+    )
+    if cmap_prefix:
+        cmap_cnt = get_ints(f"{cmap_prefix}COUNT")
+        cmap_res = get_ints(f"{cmap_prefix}RESOLUTION")
+        cmap_idx = get_ints(f"{cmap_prefix}INDEX")
+        n_cmap_tables = cmap_cnt[1] if len(cmap_cnt) >= 2 else len(cmap_res)
+        if n_cmap_tables > 0 and len(cmap_res) >= n_cmap_tables:
+            grid_dim = cmap_res[0]
+            if any(r != grid_dim for r in cmap_res[:n_cmap_tables]):
+                raise ValueError(
+                    f"AMBER prmtop CMAP tables must share uniform grid resolution; got {cmap_res[:n_cmap_tables]}"
+                )
+            for t_i in range(1, n_cmap_tables + 1):
+                key_pad = f"{cmap_prefix}PARAMETER_{t_i:02d}"
+                key_raw = f"{cmap_prefix}PARAMETER_{t_i}"
+                vals_t = get_dbls(key_pad if key_pad in sections else key_raw)
+                if len(vals_t) != grid_dim * grid_dim:
+                    raise ValueError(
+                        f"AMBER prmtop {key_pad} has {len(vals_t)} entries, expected {grid_dim * grid_dim}"
+                    )
+                cmap_tab_list.append(
+                    np.array(vals_t, dtype=np.float64).reshape(grid_dim, grid_dim) * KCAL_MOL_TO_EV
+                )
+            for m in range(0, len(cmap_idx) - 5, 6):
+                a1, a2, a3, a4, a5, mid = (
+                    cmap_idx[m] - 1,
+                    cmap_idx[m + 1] - 1,
+                    cmap_idx[m + 2] - 1,
+                    cmap_idx[m + 3] - 1,
+                    cmap_idx[m + 4] - 1,
+                    cmap_idx[m + 5] - 1,
+                )
+                if 0 <= mid < n_cmap_tables:
+                    cmap_at.append([a1, a2, a3, a4, a2, a3, a4, a5, mid])
+
     crd_lines = Path(inpcrd_path).read_text(encoding="utf-8").splitlines()
     if len(crd_lines) < 3:
         raise ValueError(f"Invalid AMBER inpcrd file: {inpcrd_path}")
@@ -1788,6 +1881,12 @@ def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
         angle_params=np.array(a_pr, dtype=np.float64) if a_pr else np.zeros((0, 2), dtype=np.float64),
         dihedral_atoms=np.array(d_at, dtype=np.int32) if d_at else np.zeros((0, 4), dtype=np.int32),
         dihedral_params=np.array(d_pr, dtype=np.float64) if d_pr else np.zeros((0, 3), dtype=np.float64),
+        ub_atoms=np.array(ub_at, dtype=np.int32) if ub_at else np.zeros((0, 2), dtype=np.int32),
+        ub_params=np.array(ub_pr, dtype=np.float64) if ub_pr else np.zeros((0, 2), dtype=np.float64),
+        improper_atoms=np.array(imp_at, dtype=np.int32) if imp_at else np.zeros((0, 4), dtype=np.int32),
+        improper_params=np.array(imp_pr, dtype=np.float64) if imp_pr else np.zeros((0, 2), dtype=np.float64),
+        cmap_atoms=np.array(cmap_at, dtype=np.int32) if cmap_at else np.zeros((0, 9), dtype=np.int32),
+        cmap_tables=np.stack(cmap_tab_list, axis=0) if cmap_tab_list else np.zeros((0, 0, 0), dtype=np.float64),
         enable_nonbonded=True,
         comb_rule=COMB_RULE_LORENTZ_BERTHELOT,
         charges=charges,
@@ -1796,6 +1895,9 @@ def read_amber(prmtop_path: str | Path, inpcrd_path: str | Path) -> System:
         excl_pairs=np.array(sorted(excl_set), dtype=np.int32) if excl_set else np.zeros((0, 2), dtype=np.int32),
         pairs14_atoms=np.array(p14_keys, dtype=np.int32) if p14_keys else np.zeros((0, 2), dtype=np.int32),
         pairs14_scales=np.array([p14_map[k] for k in p14_keys], dtype=np.float64) if p14_keys else np.zeros((0, 2), dtype=np.float64),
+        atom_lj_types=atom_lj_types if has_nbfix else np.zeros(0, dtype=np.int32),
+        lj_sigma_table=lj_sig_tab if has_nbfix else np.zeros((0, 0), dtype=np.float64),
+        lj_epsilon_table=lj_eps_tab if has_nbfix else np.zeros((0, 0), dtype=np.float64),
     )
     return System(
         symbols=symbols,

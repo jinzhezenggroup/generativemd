@@ -136,11 +136,19 @@ struct SystemData {
   std::vector<int32_t> pairs14_atoms;    // [2 * n_pairs14]
   std::vector<double> pairs14_scales;    // [2 * n_pairs14]
 
-  // CHARMM Urey-Bradley, Harmonic Impropers, and Holonomic Rigid Constraints
+  // CHARMM Urey-Bradley, Harmonic Impropers, CMAP, NBFix, and Holonomic Rigid Constraints
   std::vector<int32_t> ub_atoms;         // [2 * n_ub]
   std::vector<double> ub_params;         // [2 * n_ub]: k (eV/A^2), r0 (A)
   std::vector<int32_t> improper_atoms;   // [4 * n_impropers]
   std::vector<double> improper_params;   // [2 * n_impropers]: k (eV/rad^2), psi0 (rad)
+  int32_t n_cmap_tables = 0;
+  int32_t cmap_grid_dim = 0;
+  std::vector<int32_t> cmap_atoms;       // [9 * n_cmaps]
+  std::vector<double> cmap_tables;       // [n_cmap_tables * cmap_grid_dim * cmap_grid_dim] eV
+  int32_t n_lj_types = 0;
+  std::vector<int32_t> atom_lj_types;    // [n_atoms] 0-based LJ type indices (when NBFix active)
+  std::vector<double> lj_sigma_table;    // [n_lj_types * n_lj_types] A
+  std::vector<double> lj_epsilon_table;  // [n_lj_types * n_lj_types] eV
   std::vector<int32_t> settle_atoms;     // [3 * n_settle]: (O, H1, H2)
   std::vector<double> settle_params;     // [2 * n_settle]: (r_OH, r_HH)
   std::vector<int32_t> constraint_atoms; // [2 * n_constraints]: (i, j)
@@ -1357,23 +1365,49 @@ inline SystemData read_amber(const std::string& prmtop_path, const std::string& 
   sys.sigma.assign(natom, 0.0);
   sys.epsilon.assign(natom, 0.0);
 
-  // Extract per-type (sigma, epsilon) from diagonal (t, t) entries of LENNARD_JONES_ACOEF/BCOEF.
+  // Extract full (ntypes x ntypes) (sigma, epsilon) matrix from LENNARD_JONES_ACOEF/BCOEF,
+  // enabling pair-specific NBFix overrides whenever any off-diagonal pair deviates from LB.
   std::vector<double> type_sig(ntypes + 1, 0.0), type_eps(ntypes + 1, 0.0);
-  for (int32_t t = 1; t <= ntypes; ++t) {
-    const int32_t flat = (t - 1) * ntypes + (t - 1);
-    if (flat < static_cast<int32_t>(nbidx.size())) {
-      const int32_t pidx = nbidx[flat];
-      if (pidx > 0 && pidx <= static_cast<int32_t>(lj_a.size()) &&
-          pidx <= static_cast<int32_t>(lj_b.size())) {
-        const double A = lj_a[pidx - 1];
-        const double B = lj_b[pidx - 1];
-        if (A > 0.0 && B > 0.0) {
-          type_sig[t] = std::pow(A / B, 1.0 / 6.0);
-          type_eps[t] = (B * B / (4.0 * A)) * kKcalMolToEv;
+  std::vector<double> lj_sig_mat(static_cast<size_t>(ntypes) * ntypes, 0.0);
+  std::vector<double> lj_eps_mat(static_cast<size_t>(ntypes) * ntypes, 0.0);
+  for (int32_t t1 = 1; t1 <= ntypes; ++t1) {
+    for (int32_t t2 = 1; t2 <= ntypes; ++t2) {
+      const int32_t flat = (t1 - 1) * ntypes + (t2 - 1);
+      if (flat < static_cast<int32_t>(nbidx.size())) {
+        const int32_t pidx = nbidx[flat];
+        if (pidx > 0 && pidx <= static_cast<int32_t>(lj_a.size()) &&
+            pidx <= static_cast<int32_t>(lj_b.size())) {
+          const double A = lj_a[pidx - 1];
+          const double B = lj_b[pidx - 1];
+          if (A > 0.0 && B > 0.0) {
+            const double sig_ij = std::pow(A / B, 1.0 / 6.0);
+            const double eps_ij = (B * B / (4.0 * A)) * kKcalMolToEv;
+            lj_sig_mat[static_cast<size_t>(t1 - 1) * ntypes + (t2 - 1)] = sig_ij;
+            lj_eps_mat[static_cast<size_t>(t1 - 1) * ntypes + (t2 - 1)] = eps_ij;
+            if (t1 == t2) {
+              type_sig[t1] = sig_ij;
+              type_eps[t1] = eps_ij;
+            }
+          }
         }
       }
     }
   }
+  bool has_nbfix = false;
+  for (int32_t t1 = 0; t1 < ntypes && !has_nbfix; ++t1) {
+    for (int32_t t2 = t1 + 1; t2 < ntypes; ++t2) {
+      const double s_lb = 0.5 * (type_sig[t1 + 1] + type_sig[t2 + 1]);
+      const double e_lb =
+          std::sqrt(std::max(type_eps[t1 + 1], 0.0) * std::max(type_eps[t2 + 1], 0.0));
+      const size_t idx = static_cast<size_t>(t1) * ntypes + t2;
+      if (std::fabs(lj_sig_mat[idx] - s_lb) > 1e-8 * std::max(1.0, s_lb) ||
+          std::fabs(lj_eps_mat[idx] - e_lb) > 1e-8 * std::max(1.0, e_lb)) {
+        has_nbfix = true;
+        break;
+      }
+    }
+  }
+  std::vector<int32_t> atom_lj_types(natom, 0);
 
   for (int32_t i = 0; i < natom; ++i) {
     sys.atom_ids[i] = i + 1;
@@ -1387,7 +1421,14 @@ inline SystemData read_amber(const std::string& prmtop_path, const std::string& 
     if (i < static_cast<int32_t>(atidx.size()) && atidx[i] >= 1 && atidx[i] <= ntypes) {
       sys.sigma[i] = type_sig[atidx[i]];
       sys.epsilon[i] = type_eps[atidx[i]];
+      atom_lj_types[i] = atidx[i] - 1;
     }
+  }
+  if (has_nbfix && ntypes > 0) {
+    sys.n_lj_types = ntypes;
+    sys.atom_lj_types = std::move(atom_lj_types);
+    sys.lj_sigma_table = std::move(lj_sig_mat);
+    sys.lj_epsilon_table = std::move(lj_eps_mat);
   }
 
   // Bonds (AMBER E = K * (r - r0)^2 -> k_gmd = 2 * K * kcal2eV; atom pointers are 3 * idx)
@@ -1491,6 +1532,84 @@ inline SystemData read_amber(const std::string& prmtop_path, const std::string& 
     sys.pairs14_atoms.push_back(kv.first.second);
     sys.pairs14_scales.push_back(kv.second.first);
     sys.pairs14_scales.push_back(kv.second.second);
+  }
+
+  // Optional Chamber Urey-Bradley & harmonic impropers (1-based indices)
+  {
+    auto ub_rec = get_ints("CHARMM_UREY_BRADLEY");
+    auto ub_k = get_dbls("CHARMM_UREY_BRADLEY_FORCE_CONSTANT");
+    auto ub_r0 = get_dbls("CHARMM_UREY_BRADLEY_EQUIL_VALUE");
+    for (size_t m = 0; m + 2 < ub_rec.size(); m += 3) {
+      int32_t iu = ub_rec[m] - 1, ku = ub_rec[m + 1] - 1, icu = ub_rec[m + 2] - 1;
+      if (icu >= 0 && icu < static_cast<int32_t>(ub_k.size()) &&
+          icu < static_cast<int32_t>(ub_r0.size())) {
+        sys.ub_atoms.push_back(iu);
+        sys.ub_atoms.push_back(ku);
+        sys.ub_params.push_back(2.0 * ub_k[icu] * kKcalMolToEv);
+        sys.ub_params.push_back(ub_r0[icu]);
+      }
+    }
+    auto imp_rec = get_ints("CHARMM_IMPROPERS");
+    auto imp_k = get_dbls("CHARMM_IMPROPER_FORCE_CONSTANT");
+    auto imp_ph = get_dbls("CHARMM_IMPROPER_PHASE");
+    for (size_t m = 0; m + 4 < imp_rec.size(); m += 5) {
+      int32_t i0 = imp_rec[m] - 1, j0 = imp_rec[m + 1] - 1, k0 = imp_rec[m + 2] - 1,
+              l0 = imp_rec[m + 3] - 1, icm = imp_rec[m + 4] - 1;
+      if (icm >= 0 && icm < static_cast<int32_t>(imp_k.size()) &&
+          icm < static_cast<int32_t>(imp_ph.size())) {
+        sys.improper_atoms.push_back(i0);
+        sys.improper_atoms.push_back(j0);
+        sys.improper_atoms.push_back(k0);
+        sys.improper_atoms.push_back(l0);
+        sys.improper_params.push_back(2.0 * imp_k[icm] * kKcalMolToEv);
+        sys.improper_params.push_back(imp_ph[icm]);
+      }
+    }
+  }
+
+  // Optional AMBER ff19SB (`CMAP_*`) or Chamber (`CHARMM_CMAP_*`) 2D backbone CMAP grids
+  {
+    std::string cmap_prefix;
+    if (sections.count("CHARMM_CMAP_COUNT")) {
+      cmap_prefix = "CHARMM_CMAP_";
+    } else if (sections.count("CMAP_COUNT")) {
+      cmap_prefix = "CMAP_";
+    }
+    if (!cmap_prefix.empty()) {
+      auto cmap_cnt = get_ints(cmap_prefix + "COUNT");
+      auto cmap_res = get_ints(cmap_prefix + "RESOLUTION");
+      auto cmap_idx = get_ints(cmap_prefix + "INDEX");
+      int32_t n_tabs = (cmap_cnt.size() >= 2) ? cmap_cnt[1] : static_cast<int32_t>(cmap_res.size());
+      if (n_tabs > 0 && static_cast<int32_t>(cmap_res.size()) >= n_tabs) {
+        const int32_t gdim = cmap_res[0];
+        for (int32_t t = 1; t < n_tabs; ++t) {
+          if (cmap_res[t] != gdim) {
+            throw std::runtime_error("AMBER prmtop CMAP tables must share uniform grid resolution");
+          }
+        }
+        sys.n_cmap_tables = n_tabs;
+        sys.cmap_grid_dim = gdim;
+        sys.cmap_tables.reserve(static_cast<size_t>(n_tabs) * gdim * gdim);
+        for (int32_t t = 1; t <= n_tabs; ++t) {
+          char buf[16];
+          std::snprintf(buf, sizeof(buf), "%02d", t);
+          std::string key_pad = cmap_prefix + "PARAMETER_" + buf;
+          std::string key_raw = cmap_prefix + "PARAMETER_" + std::to_string(t);
+          auto vals_t = get_dbls(sections.count(key_pad) ? key_pad : key_raw);
+          if (static_cast<int32_t>(vals_t.size()) != gdim * gdim) {
+            throw std::runtime_error("AMBER prmtop " + key_pad + " size mismatch");
+          }
+          for (double v : vals_t) sys.cmap_tables.push_back(v * kKcalMolToEv);
+        }
+        for (size_t m = 0; m + 5 < cmap_idx.size(); m += 6) {
+          int32_t a1 = cmap_idx[m] - 1, a2 = cmap_idx[m + 1] - 1, a3 = cmap_idx[m + 2] - 1,
+                  a4 = cmap_idx[m + 3] - 1, a5 = cmap_idx[m + 4] - 1, mid = cmap_idx[m + 5] - 1;
+          if (mid >= 0 && mid < n_tabs) {
+            sys.cmap_atoms.insert(sys.cmap_atoms.end(), {a1, a2, a3, a4, a2, a3, a4, a5, mid});
+          }
+        }
+      }
+    }
   }
 
   // Read AMBER ASCII inpcrd / rst7 coordinates (+ optional velocities + optional periodic box)
