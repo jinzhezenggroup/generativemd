@@ -234,7 +234,7 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
 
 
 def potential(
-    spec: str | Path | PotentialBundle | None = None,
+    spec: Any = None,
     *,
     frontend: str | None = None,
     species: list[str] | tuple[str, ...] | None = None,
@@ -247,17 +247,50 @@ def potential(
     force_recompile: bool = False,
     **frontend_kwargs: object,
 ) -> PotentialBundle:
-    """Load a precompiled ``.so`` potential or AOT-compile & disk-cache any potential via GenerativeQC.
+    """Load a precompiled ``.so`` potential or AOT-compile & disk-cache any potential.
 
-    Examples
-    --------
+    Dispatches automatically across all four potential input forms:
+
     - Precompiled bundle: ``gmd.potential("dpa4c_air_fp16.so")``
-    - Auto-compiled checkpoint: ``gmd.potential("DPA4C-Air.pt", precision="fp16")``
-    - Built-in Array-API force field: ``gmd.potential("si", frontend="sw", precision="fp32")``
+    - Unmodified PyTorch ``nn.Module`` (auto-dispatches to :func:`torch_potential`):
+      ``gmd.potential(mace_model, precision="fp16")``
+    - Unmodified Flax / JAX module (auto-dispatches to :func:`jax_potential`):
+      ``gmd.potential(flax_mod, params=variables, rcut=5.0, species=["O", "H"])``
+    - Native Array-API checkpoint or preset:
+      ``gmd.potential("DPA4C-Air.pt", precision="fp16")`` / ``gmd.potential("si", frontend="sw")``
     - Pure AMBER / GROMACS molecular topology: ``gmd.potential("topology")`` (or ``None``)
     """
     if isinstance(spec, PotentialBundle):
         return spec
+
+    # Auto-dispatch unmodified in-memory PyTorch nn.Module -> torch_potential(...)
+    if spec is not None and not isinstance(spec, (str, Path)):
+        if hasattr(spec, "state_dict") and callable(spec.state_dict) and hasattr(spec, "forward"):
+            return torch_potential(
+                spec,
+                species=species,
+                precision=precision,
+                cuda_archs=cuda_archs,
+                cache_dir=cache_dir,
+                skin=skin,
+                include_topology=include_topology,
+                force_recompile=force_recompile,
+                **frontend_kwargs,  # type: ignore[arg-type]
+            )
+        if hasattr(spec, "apply") and callable(spec.apply) and (
+            "params" in frontend_kwargs or hasattr(spec, "params")
+        ):
+            return jax_potential(
+                spec,
+                species=species,
+                precision=precision,
+                cuda_archs=cuda_archs,
+                cache_dir=cache_dir,
+                skin=skin,
+                include_topology=include_topology,
+                force_recompile=force_recompile,
+                **frontend_kwargs,  # type: ignore[arg-type]
+            )
 
     if spec is None or str(spec).lower() in ("topology", "mm", "classical"):
         return PotentialBundle(
