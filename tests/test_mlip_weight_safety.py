@@ -133,15 +133,6 @@ _ARCH_CASES = [
         True,
     ),
     (
-        "mattersim",
-        load_and_trace_mattersim,
-        "mattersim-1m",
-        lambda: make_mattersim_preset("mattersim-1m", species=("O", "H"), seed=16),
-        MatterSimParams,
-        MatterSimBlockParams,
-        True,
-    ),
-    (
         "nequip",
         load_and_trace_nequip,
         "nequip-l1",
@@ -157,15 +148,6 @@ _ARCH_CASES = [
         lambda: make_painn_preset(species=("O", "H"), seed=18),
         PaiNNParams,
         PaiNNLayerParams,
-        True,
-    ),
-    (
-        "pet",
-        load_and_trace_pet,
-        "pet-mad",
-        lambda: make_pet_preset("pet-mad", species=("O", "H"), seed=19),
-        PETParams,
-        PETLayerParams,
         True,
     ),
     (
@@ -284,6 +266,174 @@ def test_architecture_mlip_rejects_silent_random_weights_and_persists_npz(
 
     out_direct = execute(tr_direct.program, {**tr_direct.weight_feeds, **base_feeds})
     out_npz = execute(tr_npz.program, {**tr_npz.weight_feeds, **base_feeds})
+    e_direct = float(
+        np.asarray(
+            (out_direct.outputs if hasattr(out_direct, "outputs") else out_direct)[
+                "energy"
+            ]
+        ).reshape(-1)[0]
+    )
+    e_npz = float(
+        np.asarray(
+            (out_npz.outputs if hasattr(out_npz, "outputs") else out_npz)["energy"]
+        ).reshape(-1)[0]
+    )
+    assert abs(e_direct - e_npz) < 1e-12, (
+        f"{name}: .npz round-trip energy mismatch {e_direct} vs {e_npz}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "loader", "preset", "factory", "params_cls", "block_cls"),
+    [
+        (
+            "mattersim",
+            load_and_trace_mattersim,
+            "mattersim-1m",
+            lambda: make_mattersim_preset("mattersim-1m", species=("O", "H"), seed=16),
+            MatterSimParams,
+            MatterSimBlockParams,
+        ),
+        (
+            "pet",
+            load_and_trace_pet,
+            "pet-mad",
+            lambda: make_pet_preset("pet-mad", species=("O", "H"), seed=19),
+            PETParams,
+            PETLayerParams,
+        ),
+    ],
+)
+def test_pretrained_mattersim_pet_safety_and_npz_persistence(
+    tmp_path: Path,
+    name: str,
+    loader,
+    preset: str,
+    factory,
+    params_cls,
+    block_cls,
+) -> None:
+    # 1. Missing file path must raise FileNotFoundError (never silent random fallback).
+    missing = tmp_path / f"missing_{name}.npz"
+    with pytest.raises(FileNotFoundError):
+        loader(missing, species=("O", "H"))
+
+    # 2. Incomplete / unvalidated .npz must raise ValueError.
+    bad_npz = tmp_path / f"bad_{name}.npz"
+    np.savez(bad_npz, species=np.array(["O", "H"]))
+    with pytest.raises(ValueError, match="missing '__gmd_mlip_schema__'"):
+        loader(bad_npz, species=("O", "H"))
+
+    # 3. Save/load round-trip preserves every weight bit-for-bit without allow_random_weights.
+    params = factory()
+    good_npz = save_mlip_params_npz(params, tmp_path / f"trained_{name}.npz")
+    reloaded = load_mlip_params_npz(good_npz, params_cls, block_cls=block_cls)
+    assert reloaded.species == params.species
+
+    try:
+        from generativeqc_compiler.tensor import execute
+    except ImportError:
+        return
+
+    # 4. Explicit allow_random_weights=True emits UserWarning and tags training_level.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _tr_rand, sp_rand = loader(
+            preset, species=("O", "H"), allow_random_weights=True
+        )
+    assert any(
+        issubclass(w.category, UserWarning)
+        and "UNTRAINED RANDOM WEIGHTS" in str(w.message)
+        for w in caught
+    )
+    assert "UNTRAINED RANDOM WEIGHTS" in sp_rand.training_level
+
+    # 5. Direct *Params vs reloaded .npz produces bit-identical energies.
+    pos = np.array(
+        [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+        dtype=np.float64,
+    )
+    types = np.array([0, 1, 1], dtype=np.int64)
+    if name == "pet":
+        nsel = 4
+        nlist = np.zeros((3, nsel), dtype=np.int64)
+        nmask = np.zeros((3, nsel), dtype=np.bool_)
+        for i in range(3):
+            cnt = 0
+            for j in range(3):
+                if i != j and np.linalg.norm(pos[j] - pos[i]) < sp_rand.rcut:
+                    nlist[i, cnt] = j
+                    nmask[i, cnt] = True
+                    cnt += 1
+        tr_direct, sp_direct = loader(
+            params,
+            edge_dtype="float64",
+            max_neighbors=nsel,
+            trace_n_atoms=3,
+            trace_n_all=3,
+        )
+        tr_npz, sp_npz = loader(
+            good_npz,
+            edge_dtype="float64",
+            max_neighbors=nsel,
+            trace_n_atoms=3,
+            trace_n_all=3,
+        )
+        base_feeds = {
+            "extended_coord": pos,
+            "extended_atype": types,
+            "local_atype": types,
+            "nlist": nlist.reshape(-1),
+            "nlist_mask": nmask.reshape(-1),
+            "mapping": np.arange(3, dtype=np.int64),
+            "bar_energy": np.array(1.0, dtype=np.float64),
+        }
+    else:
+        ev, dst, src, dte, ste = [], [], [], [], []
+        for i in range(len(pos)):
+            for j in range(len(pos)):
+                if i == j:
+                    continue
+                d = pos[j] - pos[i]
+                if np.linalg.norm(d) < sp_rand.rcut:
+                    ev.append(d)
+                    dst.append(i)
+                    src.append(j)
+                    dte.append(types[i])
+                    ste.append(types[j])
+        n_e = len(dst)
+        tr_direct, sp_direct = loader(
+            params, edge_dtype="float64", trace_n_atoms=3, trace_n_edges=n_e
+        )
+        tr_npz, sp_npz = loader(
+            good_npz, edge_dtype="float64", trace_n_atoms=3, trace_n_edges=n_e
+        )
+        base_feeds = {
+            "edge_vec": np.asarray(ev, dtype=np.float64),
+            "dst_idx": np.asarray(dst, dtype=np.int64),
+            "src_idx": np.asarray(src, dtype=np.int64),
+            "dst_type": types,
+            "dst_type_e": np.asarray(dte, dtype=np.int64),
+            "src_type_e": np.asarray(ste, dtype=np.int64),
+            "bar_energy": np.array(1.0, dtype=np.float64),
+        }
+
+    assert "UNTRAINED RANDOM WEIGHTS" not in sp_direct.training_level
+    assert "UNTRAINED RANDOM WEIGHTS" not in sp_npz.training_level
+    in_direct = {nd.attrs["name"] for nd in tr_direct.program.nodes if nd.op == "input"}
+    in_npz = {nd.attrs["name"] for nd in tr_npz.program.nodes if nd.op == "input"}
+    out_direct = execute(
+        tr_direct.program,
+        {
+            k: v
+            for k, v in {**tr_direct.weight_feeds, **base_feeds}.items()
+            if k in in_direct
+        },
+    )
+    out_npz = execute(
+        tr_npz.program,
+        {k: v for k, v in {**tr_npz.weight_feeds, **base_feeds}.items() if k in in_npz},
+    )
     e_direct = float(
         np.asarray(
             (out_direct.outputs if hasattr(out_direct, "outputs") else out_direct)[

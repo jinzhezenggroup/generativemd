@@ -29,8 +29,10 @@ MLIP_MODULES: tuple[str, ...] = (
 PRETRAINED_MLIP_MODULES: tuple[str, ...] = (
     "deepmd",
     "mace",
+    "mattersim",
     "nep",
     "orb_v3",
+    "pet",
     "sevennet",
 )
 
@@ -42,10 +44,8 @@ ARCHITECTURE_ONLY_MLIP_MODULES: tuple[str, ...] = (
     "eqv2",
     "esen",
     "grace",
-    "mattersim",
     "nequip",
     "painn",
-    "pet",
     "uma",
 )
 
