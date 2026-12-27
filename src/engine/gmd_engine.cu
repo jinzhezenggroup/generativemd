@@ -2686,6 +2686,16 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
       c_topo.improper_atoms = sdata.improper_atoms.empty() ? nullptr : sdata.improper_atoms.data();
       c_topo.improper_params =
           sdata.improper_params.empty() ? nullptr : sdata.improper_params.data();
+      c_topo.n_cmaps = static_cast<int32_t>(sdata.cmap_atoms.size() / 9);
+      c_topo.n_cmap_tables = sdata.n_cmap_tables;
+      c_topo.cmap_grid_dim = sdata.cmap_grid_dim;
+      c_topo.cmap_atoms = sdata.cmap_atoms.empty() ? nullptr : sdata.cmap_atoms.data();
+      c_topo.cmap_tables = sdata.cmap_tables.empty() ? nullptr : sdata.cmap_tables.data();
+      c_topo.n_lj_types = sdata.n_lj_types;
+      c_topo.atom_lj_types = sdata.atom_lj_types.empty() ? nullptr : sdata.atom_lj_types.data();
+      c_topo.lj_sigma_table = sdata.lj_sigma_table.empty() ? nullptr : sdata.lj_sigma_table.data();
+      c_topo.lj_epsilon_table =
+          sdata.lj_epsilon_table.empty() ? nullptr : sdata.lj_epsilon_table.data();
       c_topo.n_settle = static_cast<int32_t>(sdata.settle_atoms.size() / 3);
       c_topo.settle_atoms = sdata.settle_atoms.empty() ? nullptr : sdata.settle_atoms.data();
       c_topo.settle_params = sdata.settle_params.empty() ? nullptr : sdata.settle_params.data();

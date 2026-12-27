@@ -235,7 +235,7 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 | **VASP** | `POSCAR` / `CONTCAR` | `gmd.load("POSCAR")` | `file = "POSCAR"` |
 | **LAMMPS** | `system.data`（`atomic` / `charge` / `full`） | `gmd.load("system.data", elements=["O", "H"])` | `file = "system.data"` + `elements = ["O", "H"]` |
 | **GROMACS** | `conf.gro` + `topol.top` | `gmd.load("conf.gro", topology="topol.top")` | `file = "conf.gro"` + `topology = "topol.top"` |
-| **AMBER** | `system.prmtop` + `system.inpcrd` | `gmd.load("system.inpcrd", topology="system.prmtop")` | `file = "system.inpcrd"` + `topology = "system.prmtop"` |
+| **AMBER** | `system.prmtop` + `system.inpcrd`（含 `ff14SB` / `ff19SB` / `GAFF`、`NBFIX`、`CMAP` 与 Chamber 区块） | `gmd.load("system.inpcrd", topology="system.prmtop")` | `file = "system.inpcrd"` + `topology = "system.prmtop"` |
 | **生物大分子 / 轨迹** | `protein.pdb` / `traj.dcd` | `gmd.read_pdb("protein.pdb")`；`gmd.read_dcd("traj.dcd", sys)` | `dump = { file = "traj.dcd", every = 100 }` |
 
 - **GPUMD `run.in` 一键迁移**：运行 `gmd-py from-gpumd run.in --structure model.xyz --bundle nep.so -o sim.toml` 即可自动将 GPUMD 的时间步、控温控压参数（包括 GPa $\to$ bar 单位换算与各向异性/三斜控压）转换为多阶段 `gmd.toml`。
