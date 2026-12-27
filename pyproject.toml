@@ -20,7 +20,7 @@ Issues = "https://github.com/jinzhezenggroup/generativemd/issues"
 
 [project.optional-dependencies]
 compiler = [
-    "generative-compiler @ git+https://github.com/jinzhezenggroup/generative-compiler.git",
+    "generative-compiler",
 ]
 mace = ["torch>=2.1", "mace-torch"]
 sevennet = ["torch>=2.1", "sevenn"]

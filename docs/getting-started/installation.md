@@ -86,7 +86,7 @@ Whenever you AOT-compile an Array-API potential or MLIP checkpoint (`gmd.potenti
    ```bash
    python -m pip install -e ".[compiler]"
    # Or install directly:
-   python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git"
+   python -m pip install generative-compiler
    ```
 
 2. **Option 2 — Link a Local Checkout (`gmd-py setup-compiler`)**:

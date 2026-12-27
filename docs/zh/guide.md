@@ -106,7 +106,7 @@ cmake --build build -j
    ```bash
    python -m pip install -e ".[compiler]"
    # 或直接安装：
-   python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git"
+   python -m pip install generative-compiler
    ```
 
 2. **方式 B — 挂载本地编译器仓库（`gmd-py setup-compiler`）**：
