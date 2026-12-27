@@ -1732,6 +1732,44 @@ inline __global__ void pairs14_kernel(
 //   - Hoists cutoff constants (sc6/sc12/sc9, A_rc, B_rc) out of the inner pair loop
 //   - Uses binary search on sorted per-atom intramolecular exclusions and rsqrt(r2)
 //   - Reduces intra-subwarp via __shfl_down_sync so only sublane 0 writes d_f[3*i] (zero atomics!)
+// Exact FP64 Taylor-5 lookup for erfc(ar) and (2/sqrt(pi)) * exp(-ar^2) on
+// ar in [0, 8.0] with grid step h = 1/256 (2049 double2 entries = 32 KB, L1-resident).
+// Max truncation error at |delta| <= 1/512 is < 1.5e-15 (IEEE-754 FP64 machine precision),
+// eliminating both libdevice erfc(double) and exp(double) from the nonbonded hot loop.
+inline constexpr int32_t kNbErfcTabN = 2048;
+inline constexpr double kNbErfcTabMax = 8.0;
+inline constexpr double kNbErfcTabInvH = 256.0;
+inline constexpr double kNbErfcTabH = 1.0 / 256.0;
+
+__device__ __forceinline__ void eval_erfc_gauss_fp64(
+    double ar,
+    const double2* __restrict__ d_erfc_tab,
+    double& erfc_ar,
+    double& two_over_sqrtpi_exp) {
+  if (d_erfc_tab != nullptr && ar < kNbErfcTabMax) {
+    const int32_t idx = static_cast<int32_t>(ar * kNbErfcTabInvH + 0.5);
+    const double xk = static_cast<double>(idx) * kNbErfcTabH;
+    const double d = ar - xk;
+    const double2 fg = __ldg(d_erfc_tab + idx);
+    const double f0 = fg.x;
+    const double g0 = fg.y;
+    const double x2 = xk * xk;
+    const double c1 = -2.0 * xk;
+    const double c2 = 2.0 * x2 - 1.0;
+    const double c3 = (2.0 / 3.0) * xk * (3.0 - 2.0 * x2);
+    const double c4 = (1.0 / 6.0) * (4.0 * x2 * x2 - 12.0 * x2 + 3.0);
+    two_over_sqrtpi_exp =
+        g0 * fma(d, fma(d, fma(d, fma(d, c4, c3), c2), c1), 1.0);
+    erfc_ar = fma(-g0 * d,
+                  fma(d, fma(d, fma(d, fma(d, 0.2 * c4, 0.25 * c3), (1.0 / 3.0) * c2), 0.5 * c1),
+                      1.0),
+                  f0);
+  } else {
+    erfc_ar = erfc(ar);
+    two_over_sqrtpi_exp = kTwoOverSqrtPi * exp(-ar * ar);
+  }
+}
+
 template <int kLjForm = 0, int kSubWarp = 8>
 inline __global__ void nonbonded_csr_dsf_kernel(
     int32_t nlocal,
@@ -1756,7 +1794,8 @@ inline __global__ void nonbonded_csr_dsf_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const double2* __restrict__ d_erfc_tab = nullptr) {
   static_assert(kSubWarp == 1 || kSubWarp == 4 || kSubWarp == 8 || kSubWarp == 16,
                 "kSubWarp must divide 32");
   const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1772,6 +1811,11 @@ inline __global__ void nonbonded_csr_dsf_kernel(
     const double zi = __ldg(d_x + 3 * i + 2);
     const int32_t owner_i = d_tag ? (__ldg(d_tag + i) - 1) : i;
     const double qi = __ldg(d_q + owner_i);
+    const double q_pref_i = kCoulombEvAng * qi;
+    const bool use_lj_tab = (n_lj_types > 0 && d_atom_lj_type != nullptr);
+    const int32_t ti_base = use_lj_tab ? (__ldg(d_atom_lj_type + owner_i) * n_lj_types) : 0;
+    const double sig_i = use_lj_tab ? 0.0 : __ldg(d_sigma + owner_i);
+    const double eps_i = use_lj_tab ? 0.0 : __ldg(d_epsilon + owner_i);
 
     const double rcut2 = rcut * rcut;
     const double inv_rc = 1.0 / rcut;
@@ -1781,13 +1825,14 @@ inline __global__ void nonbonded_csr_dsf_kernel(
     const double inv_rc9 = inv_rc6 * inv_rc3;
     const double inv_rc12 = inv_rc6 * inv_rc6;
 
-    const double erfc_arc = (coul_method == 1) ? 0.0 : erfc(alpha * rcut);
-    const double A_rc = (coul_method == 1) ? 0.0 : (erfc_arc * inv_rc);
-    const double B_rc =
-        (coul_method == 1)
-            ? 0.0
-            : (erfc_arc * inv_rc2 +
-               kTwoOverSqrtPi * alpha * exp(-alpha * alpha * rcut2) * inv_rc);
+    double A_rc = 0.0;
+    double B_rc = 0.0;
+    if (coul_method != 1) {
+      double erfc_arc, g_arc;
+      eval_erfc_gauss_fp64(alpha * rcut, d_erfc_tab, erfc_arc, g_arc);
+      A_rc = erfc_arc * inv_rc;
+      B_rc = erfc_arc * inv_rc2 + g_arc * alpha * inv_rc;
+    }
 
     const int32_t ex_beg = d_excl_row_ptr ? __ldg(d_excl_row_ptr + owner_i) : 0;
     const int32_t ex_end = d_excl_row_ptr ? __ldg(d_excl_row_ptr + owner_i + 1) : 0;
@@ -1801,10 +1846,27 @@ inline __global__ void nonbonded_csr_dsf_kernel(
       const double dx = __ldg(d_x + 3 * j + 0) - xi;
       const double dy = __ldg(d_x + 3 * j + 1) - yi;
       const double dz = __ldg(d_x + 3 * j + 2) - zi;
-      const double r2 = dx * dx + dy * dy + dz * dz;
+      const double r2 = fma(dx, dx, fma(dy, dy, dz * dz));
       if (r2 >= rcut2 || r2 <= 1e-24) continue;
 
       const int32_t owner_j = __ldg(d_tag + j) - 1;
+
+      // Early-skip zero-interaction pairs (e.g. TIP4P O-H, O-M, H-O, M-O)
+      // before exclusion binary search and FP64 rsqrt/erfc evaluation.
+      const double qq = (q_pref_i != 0.0) ? (q_pref_i * __ldg(d_q + owner_j)) : 0.0;
+      double sig = 0.0, eps = 0.0;
+      if (use_lj_tab) {
+        const int32_t tab_idx = ti_base + __ldg(d_atom_lj_type + owner_j);
+        eps = __ldg(d_lj_eps_tab + tab_idx);
+        if (eps > 0.0) sig = __ldg(d_lj_sig_tab + tab_idx);
+      } else if (eps_i > 0.0) {
+        const double eps_j = __ldg(d_epsilon + owner_j);
+        if (eps_j > 0.0) {
+          combine_lj(comb_rule, sig_i, __ldg(d_sigma + owner_j), eps_i, eps_j, sig, eps);
+        }
+      }
+      if (qq == 0.0 && (eps <= 0.0 || sig <= 0.0)) continue;
+
       if (ex_end > ex_beg) {
         int32_t lo_k = ex_beg, hi_k = ex_end - 1;
         bool in_excl = false;
@@ -1824,10 +1886,6 @@ inline __global__ void nonbonded_csr_dsf_kernel(
       const double inv_r = rsqrt(r2);
       const double r = r2 * inv_r;
       const double inv_r2 = inv_r * inv_r;
-
-      double sig, eps;
-      lookup_lj_dev(comb_rule, n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-                    d_sigma, d_epsilon, owner_i, owner_j, sig, eps);
 
       double u_pair = 0.0;
       double f_mag_over_r = 0.0;
@@ -1879,15 +1937,18 @@ inline __global__ void nonbonded_csr_dsf_kernel(
         }
       }
 
-      const double qq = kCoulombEvAng * qi * __ldg(d_q + owner_j);
       if (qq != 0.0) {
-        const double ar = alpha * r;
-        const double erfc_ar = erfc(ar);
+        double erfc_ar, g_ar;
+        eval_erfc_gauss_fp64(alpha * r, d_erfc_tab, erfc_ar, g_ar);
         const double A_r = erfc_ar * inv_r;
-        const double B_r =
-            erfc_ar * inv_r2 + kTwoOverSqrtPi * alpha * exp(-ar * ar) * inv_r;
-        u_pair += qq * (A_r - A_rc + (r - rcut) * B_rc);
-        f_mag_over_r += qq * (B_r - B_rc) * inv_r;
+        const double B_r = fma(g_ar * alpha, inv_r, erfc_ar * inv_r2);
+        if (coul_method == 1) {
+          u_pair += qq * A_r;
+          f_mag_over_r += qq * B_r * inv_r;
+        } else {
+          u_pair += qq * (A_r - A_rc + (r - rcut) * B_rc);
+          f_mag_over_r += qq * (B_r - B_rc) * inv_r;
+        }
       }
 
       const double dfx = -f_mag_over_r * dx;
@@ -2751,6 +2812,541 @@ inline __global__ void dprc_init_identity_tags_kernel(
   if (i < n) {
     d_tag[i] = i + 1;
     d_map[i + 1] = i;
+  }
+}
+
+// ============================================================================
+// GPU APCE QM/MM Electrostatic-Embedding Kernels
+// ============================================================================
+// Units match gmd_qmmm.hpp exactly: Angstrom, eV, e; QM engines use Bohr/Ha.
+inline constexpr double kQmmmPi = 3.1415926535897932384626433832795;
+inline constexpr double kQmmmSqrtPi = 1.7724538509055160272981674833411;
+inline constexpr double kQmmmBohrToAng = 0.529177210903;
+inline constexpr double kQmmmHartreeToEv = 27.211386245988;
+inline constexpr double kQmmmCoulombEvAng = kQmmmHartreeToEv * kQmmmBohrToAng;
+inline constexpr double kQmmmHartreeBohrToEvAng = kQmmmHartreeToEv / kQmmmBohrToAng;
+
+// Unwrap QM atoms continuously around qm_atoms[0], place Link-H virtual sites,
+// and compute the maximum QM cluster radius around qm_atoms[0] for fast
+// orthogonal bounding-sphere rejection in the MM halo selector.
+inline __global__ void qmmm_unwrap_qm_and_links_kernel(
+    int32_t n_qm,
+    int32_t n_links,
+    int32_t link_use_scale,
+    double link_distance,
+    double link_scale,
+    GmdBox cell,
+    const double* __restrict__ d_x,
+    const int32_t* __restrict__ d_qm_atoms,
+    const int32_t* __restrict__ d_link_qm_local,
+    const int32_t* __restrict__ d_link_qm_sys,
+    const int32_t* __restrict__ d_link_mm_sys,
+    double* __restrict__ d_qm_all_x,
+    double* __restrict__ d_link_u,
+    double* __restrict__ d_link_r,
+    double* __restrict__ d_link_alpha,
+    double* __restrict__ d_qm_max_rad) {
+  const int32_t a0 = d_qm_atoms[0];
+  const double x0 = d_x[3 * a0 + 0];
+  const double y0 = d_x[3 * a0 + 1];
+  const double z0 = d_x[3 * a0 + 2];
+
+  for (int32_t i = threadIdx.x; i < n_qm; i += blockDim.x) {
+    if (i == 0) {
+      d_qm_all_x[0] = x0;
+      d_qm_all_x[1] = y0;
+      d_qm_all_x[2] = z0;
+    } else {
+      const int32_t idx = d_qm_atoms[i];
+      double dx, dy, dz;
+      mic_delta(x0, y0, z0, d_x[3 * idx + 0], d_x[3 * idx + 1], d_x[3 * idx + 2],
+                cell, dx, dy, dz);
+      d_qm_all_x[3 * i + 0] = x0 + dx;
+      d_qm_all_x[3 * i + 1] = y0 + dy;
+      d_qm_all_x[3 * i + 2] = z0 + dz;
+    }
+  }
+  __syncthreads();
+
+  for (int32_t l = threadIdx.x; l < n_links; l += blockDim.x) {
+    const int32_t qi = d_link_qm_local[l];
+    const int32_t qs = d_link_qm_sys[l];
+    const int32_t ms = d_link_mm_sys[l];
+    double dx, dy, dz;
+    mic_delta(d_x[3 * qs + 0], d_x[3 * qs + 1], d_x[3 * qs + 2],
+              d_x[3 * ms + 0], d_x[3 * ms + 1], d_x[3 * ms + 2], cell, dx, dy, dz);
+    const double r = sqrt(dx * dx + dy * dy + dz * dz);
+    const double alpha =
+        (link_use_scale != 0) ? link_scale : ((r > 1e-12) ? (link_distance / r) : 0.0);
+    d_link_u[3 * l + 0] = dx;
+    d_link_u[3 * l + 1] = dy;
+    d_link_u[3 * l + 2] = dz;
+    d_link_r[l] = r;
+    d_link_alpha[l] = alpha;
+    const int32_t dst = n_qm + l;
+    d_qm_all_x[3 * dst + 0] = d_qm_all_x[3 * qi + 0] + alpha * dx;
+    d_qm_all_x[3 * dst + 1] = d_qm_all_x[3 * qi + 1] + alpha * dy;
+    d_qm_all_x[3 * dst + 2] = d_qm_all_x[3 * qi + 2] + alpha * dz;
+  }
+  __syncthreads();
+
+  const int32_t nqt = n_qm + n_links;
+  double local_max = 0.0;
+  for (int32_t i = threadIdx.x; i < nqt; i += blockDim.x) {
+    const double dx = d_qm_all_x[3 * i + 0] - x0;
+    const double dy = d_qm_all_x[3 * i + 1] - y0;
+    const double dz = d_qm_all_x[3 * i + 2] - z0;
+    const double r = sqrt(dx * dx + dy * dy + dz * dz);
+    if (r > local_max) local_max = r;
+  }
+  __shared__ double sm_max[128];
+  sm_max[threadIdx.x] = local_max;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride && sm_max[threadIdx.x + stride] > sm_max[threadIdx.x]) {
+      sm_max[threadIdx.x] = sm_max[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) *d_qm_max_rad = sm_max[0];
+}
+
+// Select every charged MM atom (not QM or Link-MM host) within `cutoff_ang`
+// (exact MIC distance to any QM/Link atom), writing unwrapped coordinates
+// continuously around `d_qm_all_x[0..2]` into compact GPU buffers.
+inline __global__ void qmmm_select_mm_halo_kernel(
+    int32_t nlocal,
+    int32_t n_qm_total,
+    int32_t use_cut,
+    double cutoff_ang,
+    double cut2,
+    int32_t is_ortho,
+    GmdBox cell,
+    const double* __restrict__ d_x,
+    const double* __restrict__ d_q,
+    const double* __restrict__ d_qm_all_x,
+    const double* __restrict__ d_qm_max_rad,
+    const uint8_t* __restrict__ d_is_qm_or_link,
+    int32_t* __restrict__ d_mm_count,
+    int32_t* __restrict__ d_mm_idx,
+    double* __restrict__ d_mm_x,
+    double* __restrict__ d_mm_q) {
+  extern __shared__ double sm_qm_x[];
+  const bool use_smem = (n_qm_total <= 512);
+  if (use_smem) {
+    for (int32_t k = threadIdx.x; k < 3 * n_qm_total; k += blockDim.x) {
+      sm_qm_x[k] = d_qm_all_x[k];
+    }
+    __syncthreads();
+  }
+  const double* qm_ptr = use_smem ? sm_qm_x : d_qm_all_x;
+
+  const int32_t j = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (j >= nlocal) return;
+  if (d_is_qm_or_link[j] != 0u) return;
+  const double qj = d_q[j];
+  if (qj == 0.0) return;
+
+  const double xj = d_x[3 * j + 0];
+  const double yj = d_x[3 * j + 1];
+  const double zj = d_x[3 * j + 2];
+  const double x0 = qm_ptr[0];
+  const double y0 = qm_ptr[1];
+  const double z0 = qm_ptr[2];
+
+  double dx0, dy0, dz0;
+  mic_delta(x0, y0, z0, xj, yj, zj, cell, dx0, dy0, dz0);
+  const double px = x0 + dx0;
+  const double py = y0 + dy0;
+  const double pz = z0 + dz0;
+
+  bool selected = (use_cut == 0);
+  if (use_cut != 0) {
+    // Exact torus-metric bounding-sphere rejection for orthogonal cells.
+    if (is_ortho != 0) {
+      const double bound = cutoff_ang + (*d_qm_max_rad) + 1e-4;
+      if (dx0 * dx0 + dy0 * dy0 + dz0 * dz0 >= bound * bound) {
+        return;
+      }
+    }
+    for (int32_t i = 0; i < n_qm_total; ++i) {
+      double rx, ry, rz;
+      mic_delta(qm_ptr[3 * i + 0], qm_ptr[3 * i + 1], qm_ptr[3 * i + 2],
+                xj, yj, zj, cell, rx, ry, rz);
+      if (rx * rx + ry * ry + rz * rz < cut2) {
+        selected = true;
+        break;
+      }
+    }
+  }
+  if (!selected) return;
+
+  const int32_t slot = atomicAdd(d_mm_count, 1);
+  d_mm_idx[slot] = j;
+  d_mm_x[3 * slot + 0] = px;
+  d_mm_x[3 * slot + 1] = py;
+  d_mm_x[3 * slot + 2] = pz;
+  d_mm_q[slot] = qj;
+}
+
+// Compute APCE periodic MM shift b_I [Ha/e] for each QM(+Link) site i:
+//   b_I = (Phi_PME(r_I) + bg_ev - sum_{j in MM_near} k_e q_j erf(beta r_Ij)/r_Ij) / kHartreeToEv.
+inline __global__ void qmmm_apce_shift_kernel(
+    int32_t n_qm_total,
+    const int32_t* __restrict__ d_mm_count,
+    double pme_beta,
+    double bg_ev,
+    const double* __restrict__ d_qm_all_x,
+    const double* __restrict__ d_pme_phi,
+    const double* __restrict__ d_mm_x,
+    const double* __restrict__ d_mm_q,
+    double* __restrict__ d_shift_ha) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  if (i >= n_qm_total) return;
+  const int32_t nmm = *d_mm_count;
+  const double xi = d_qm_all_x[3 * i + 0];
+  const double yi = d_qm_all_x[3 * i + 1];
+  const double zi = d_qm_all_x[3 * i + 2];
+
+  double sum = 0.0;
+  for (int32_t j = threadIdx.x; j < nmm; j += blockDim.x) {
+    const double dx = xi - d_mm_x[3 * j + 0];
+    const double dy = yi - d_mm_x[3 * j + 1];
+    const double dz = zi - d_mm_x[3 * j + 2];
+    const double r = sqrt(dx * dx + dy * dy + dz * dz);
+    if (r > 1e-12) {
+      sum -= kQmmmCoulombEvAng * d_mm_q[j] * erf(pme_beta * r) / r;
+    }
+  }
+  __shared__ double sm[256];
+  sm[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) sm[threadIdx.x] += sm[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    d_shift_ha[i] = (d_pme_phi[i] + bg_ev + sm[0]) / kQmmmHartreeToEv;
+  }
+}
+
+// Precompute cos(k . r_I) and sin(k . r_I) [n_k * n_qm_total] once per step
+// for reuse by both DirectEwald response A_{IJ} and force evaluation.
+inline __global__ void qmmm_ewald_trig_kernel(
+    int32_t n_k,
+    int32_t n_qm_total,
+    const double* __restrict__ d_kx,
+    const double* __restrict__ d_ky,
+    const double* __restrict__ d_kz,
+    const double* __restrict__ d_qm_all_x,
+    double* __restrict__ d_cos,
+    double* __restrict__ d_sin) {
+  const int32_t t = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t total = n_k * n_qm_total;
+  if (t >= total) return;
+  const int32_t k = t / n_qm_total;
+  const int32_t i = t - k * n_qm_total;
+  const double ph = d_kx[k] * d_qm_all_x[3 * i + 0] +
+                    d_ky[k] * d_qm_all_x[3 * i + 1] +
+                    d_kz[k] * d_qm_all_x[3 * i + 2];
+  double s, c;
+  sincos(ph, &s, &c);
+  d_cos[t] = c;
+  d_sin[t] = s;
+}
+
+// Compute symmetric DirectEwald periodic QM-QM image response A_{IJ} [Ha/e^2].
+// One block per lower-triangular pair (i, j) reduces over all k-vectors.
+inline __global__ void qmmm_ewald_response_kernel(
+    int32_t n_k,
+    int32_t n_qm_total,
+    int32_t n_pairs,
+    double alpha,
+    double bg_term,
+    const double* __restrict__ d_two_coeff,
+    const double* __restrict__ d_cos,
+    const double* __restrict__ d_sin,
+    const double* __restrict__ d_qm_all_x,
+    double* __restrict__ d_resp_ha) {
+  const int32_t p = static_cast<int32_t>(blockIdx.x);
+  if (p >= n_pairs) return;
+  int32_t i = static_cast<int32_t>(floor((sqrt(8.0 * static_cast<double>(p) + 1.0) - 1.0) * 0.5));
+  while ((i + 1) * (i + 2) / 2 <= p) ++i;
+  while (i * (i + 1) / 2 > p) --i;
+  const int32_t j = p - i * (i + 1) / 2;
+
+  double acc = 0.0;
+  for (int32_t k = threadIdx.x; k < n_k; k += blockDim.x) {
+    const int32_t base = k * n_qm_total;
+    acc += d_two_coeff[k] *
+           (d_cos[base + i] * d_cos[base + j] + d_sin[base + i] * d_sin[base + j]);
+  }
+  __shared__ double sm[128];
+  sm[threadIdx.x] = acc;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) sm[threadIdx.x] += sm[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    double val = bg_term + sm[0];
+    if (i == j) {
+      val -= 2.0 * alpha / kQmmmSqrtPi;
+    } else {
+      const double dx = d_qm_all_x[3 * i + 0] - d_qm_all_x[3 * j + 0];
+      const double dy = d_qm_all_x[3 * i + 1] - d_qm_all_x[3 * j + 1];
+      const double dz = d_qm_all_x[3 * i + 2] - d_qm_all_x[3 * j + 2];
+      const double r = sqrt(dx * dx + dy * dy + dz * dz);
+      if (r > 1e-12) val -= erf(alpha * r) / r;
+    }
+    val *= kQmmmBohrToAng;
+    d_resp_ha[i * n_qm_total + j] = val;
+    d_resp_ha[j * n_qm_total + i] = val;
+  }
+}
+
+// Compute structure factors S_c(k) = sum_i q_i cos(k.r_i), S_s(k) = sum_i q_i sin(k.r_i).
+inline __global__ void qmmm_ewald_force_k_reduce_kernel(
+    int32_t n_k,
+    int32_t n_qm_total,
+    const double* __restrict__ d_cos,
+    const double* __restrict__ d_sin,
+    const double* __restrict__ d_qm_q,
+    double* __restrict__ d_sc,
+    double* __restrict__ d_ss) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= n_k) return;
+  const int32_t base = k * n_qm_total;
+  double sc = 0.0;
+  double ss = 0.0;
+  for (int32_t i = 0; i < n_qm_total; ++i) {
+    const double qi = d_qm_q[i];
+    sc += qi * d_cos[base + i];
+    ss += qi * d_sin[base + i];
+  }
+  d_sc[k] = sc;
+  d_ss[k] = ss;
+}
+
+// Assemble complete QM(+Link) forces in eV/A: QM SCF force + PME E-field force +
+// DirectEwald reciprocal & real-space QM-QM image force + QM-MM erf subtraction force.
+inline __global__ void qmmm_finalize_qm_forces_kernel(
+    int32_t n_qm_total,
+    int32_t periodic,
+    int32_t n_k,
+    const int32_t* __restrict__ d_mm_count,
+    double img_alpha,
+    double pme_beta,
+    const double* __restrict__ d_qm_all_x,
+    const double* __restrict__ d_qm_q,
+    const double* __restrict__ d_f_qm_ha,
+    const double* __restrict__ d_pme_efield,
+    const double* __restrict__ d_kx,
+    const double* __restrict__ d_ky,
+    const double* __restrict__ d_kz,
+    const double* __restrict__ d_two_coeff,
+    const double* __restrict__ d_cos,
+    const double* __restrict__ d_sin,
+    const double* __restrict__ d_sc,
+    const double* __restrict__ d_ss,
+    const double* __restrict__ d_mm_x,
+    const double* __restrict__ d_mm_q,
+    double* __restrict__ d_f_qm_ev) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  if (i >= n_qm_total) return;
+
+  if (periodic == 0) {
+    if (threadIdx.x == 0) {
+      d_f_qm_ev[3 * i + 0] = d_f_qm_ha[3 * i + 0] * kQmmmHartreeBohrToEvAng;
+      d_f_qm_ev[3 * i + 1] = d_f_qm_ha[3 * i + 1] * kQmmmHartreeBohrToEvAng;
+      d_f_qm_ev[3 * i + 2] = d_f_qm_ha[3 * i + 2] * kQmmmHartreeBohrToEvAng;
+    }
+    return;
+  }
+
+  const double xi = d_qm_all_x[3 * i + 0];
+  const double yi = d_qm_all_x[3 * i + 1];
+  const double zi = d_qm_all_x[3 * i + 2];
+  const double qi = d_qm_q[i];
+
+  double fx = 0.0, fy = 0.0, fz = 0.0;
+
+  // 1. DirectEwald reciprocal QM-QM force
+  for (int32_t k = threadIdx.x; k < n_k; k += blockDim.x) {
+    const int32_t idx = k * n_qm_total + i;
+    const double s =
+        d_two_coeff[k] * qi * (d_sin[idx] * d_sc[k] - d_cos[idx] * d_ss[k]) * kQmmmCoulombEvAng;
+    fx += s * d_kx[k];
+    fy += s * d_ky[k];
+    fz += s * d_kz[k];
+  }
+
+  // 2. DirectEwald real-space QM-QM erf(img_alpha * r)/r subtraction force
+  const double two_a_inv_spi = 2.0 * img_alpha / kQmmmSqrtPi;
+  for (int32_t j = threadIdx.x; j < n_qm_total; j += blockDim.x) {
+    if (j == i) continue;
+    const double dx = xi - d_qm_all_x[3 * j + 0];
+    const double dy = yi - d_qm_all_x[3 * j + 1];
+    const double dz = zi - d_qm_all_x[3 * j + 2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double r = sqrt(r2);
+    if (r > 1e-12) {
+      const double ar = img_alpha * r;
+      const double pref =
+          kQmmmCoulombEvAng * qi * d_qm_q[j] *
+          (two_a_inv_spi * exp(-ar * ar) / r2 - erf(ar) / (r2 * r));
+      fx += pref * dx;
+      fy += pref * dy;
+      fz += pref * dz;
+    }
+  }
+
+  // 3. Real-space QM-MM erf(pme_beta * r)/r subtraction force on QM site i
+  const int32_t nmm = (d_mm_count != nullptr) ? *d_mm_count : 0;
+  const double two_b_inv_spi = 2.0 * pme_beta / kQmmmSqrtPi;
+  for (int32_t m = threadIdx.x; m < nmm; m += blockDim.x) {
+    const double dx = xi - d_mm_x[3 * m + 0];
+    const double dy = yi - d_mm_x[3 * m + 1];
+    const double dz = zi - d_mm_x[3 * m + 2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double r = sqrt(r2);
+    if (r > 1e-12) {
+      const double br = pme_beta * r;
+      const double pref =
+          kQmmmCoulombEvAng * qi * d_mm_q[m] *
+          (two_b_inv_spi * exp(-br * br) / r2 - erf(br) / (r2 * r));
+      fx += pref * dx;
+      fy += pref * dy;
+      fz += pref * dz;
+    }
+  }
+
+  __shared__ double sm_x[256];
+  __shared__ double sm_y[256];
+  __shared__ double sm_z[256];
+  sm_x[threadIdx.x] = fx;
+  sm_y[threadIdx.x] = fy;
+  sm_z[threadIdx.x] = fz;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      sm_x[threadIdx.x] += sm_x[threadIdx.x + stride];
+      sm_y[threadIdx.x] += sm_y[threadIdx.x + stride];
+      sm_z[threadIdx.x] += sm_z[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    d_f_qm_ev[3 * i + 0] =
+        d_f_qm_ha[3 * i + 0] * kQmmmHartreeBohrToEvAng + qi * d_pme_efield[3 * i + 0] + sm_x[0];
+    d_f_qm_ev[3 * i + 1] =
+        d_f_qm_ha[3 * i + 1] * kQmmmHartreeBohrToEvAng + qi * d_pme_efield[3 * i + 1] + sm_y[0];
+    d_f_qm_ev[3 * i + 2] =
+        d_f_qm_ha[3 * i + 2] * kQmmmHartreeBohrToEvAng + qi * d_pme_efield[3 * i + 2] + sm_z[0];
+  }
+}
+
+// Assemble near-MM forces (QM SCF point-charge force + QM-MM erf subtraction force)
+// and scatter directly into global `d_f` without atomics (every `d_mm_idx[m]` is unique).
+inline __global__ void qmmm_finalize_mm_forces_kernel(
+    int32_t nmm,
+    int32_t n_qm_total,
+    int32_t periodic,
+    double pme_beta,
+    const double* __restrict__ d_qm_all_x,
+    const double* __restrict__ d_qm_q,
+    const int32_t* __restrict__ d_mm_idx,
+    const double* __restrict__ d_mm_x,
+    const double* __restrict__ d_mm_q,
+    const double* __restrict__ d_f_mm_ha,
+    double* __restrict__ d_f) {
+  const int32_t m = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= nmm) return;
+  double fx = d_f_mm_ha[3 * m + 0] * kQmmmHartreeBohrToEvAng;
+  double fy = d_f_mm_ha[3 * m + 1] * kQmmmHartreeBohrToEvAng;
+  double fz = d_f_mm_ha[3 * m + 2] * kQmmmHartreeBohrToEvAng;
+
+  if (periodic != 0) {
+    const double xm = d_mm_x[3 * m + 0];
+    const double ym = d_mm_x[3 * m + 1];
+    const double zm = d_mm_x[3 * m + 2];
+    const double qm_j = d_mm_q[m];
+    const double two_b_inv_spi = 2.0 * pme_beta / kQmmmSqrtPi;
+    for (int32_t i = 0; i < n_qm_total; ++i) {
+      const double dx = d_qm_all_x[3 * i + 0] - xm;
+      const double dy = d_qm_all_x[3 * i + 1] - ym;
+      const double dz = d_qm_all_x[3 * i + 2] - zm;
+      const double r2 = dx * dx + dy * dy + dz * dz;
+      const double r = sqrt(r2);
+      if (r > 1e-12) {
+        const double br = pme_beta * r;
+        const double pref =
+            kQmmmCoulombEvAng * d_qm_q[i] * qm_j *
+            (two_b_inv_spi * exp(-br * br) / r2 - erf(br) / (r2 * r));
+        fx -= pref * dx;
+        fy -= pref * dy;
+        fz -= pref * dz;
+      }
+    }
+  }
+
+  const int32_t sys_idx = d_mm_idx[m];
+  d_f[3 * sys_idx + 0] += fx;
+  d_f[3 * sys_idx + 1] += fy;
+  d_f[3 * sys_idx + 2] += fz;
+}
+
+// Project Link-H forces via exact analytical Jacobian onto (QM frontier, MM host)
+// and scatter final real QM + Link-MM host forces directly into global `d_f`.
+inline __global__ void qmmm_project_links_and_scatter_qm_kernel(
+    int32_t n_qm,
+    int32_t n_links,
+    int32_t link_use_scale,
+    const int32_t* __restrict__ d_qm_atoms,
+    const int32_t* __restrict__ d_link_qm_local,
+    const int32_t* __restrict__ d_link_mm_sys,
+    const double* __restrict__ d_link_u,
+    const double* __restrict__ d_link_r,
+    const double* __restrict__ d_link_alpha,
+    double* __restrict__ d_f_qm_ev,
+    double* __restrict__ d_f) {
+  for (int32_t l = threadIdx.x; l < n_links; l += blockDim.x) {
+    const int32_t qi = d_link_qm_local[l];
+    const int32_t mm_sys = d_link_mm_sys[l];
+    const double flx = d_f_qm_ev[3 * (n_qm + l) + 0];
+    const double fly = d_f_qm_ev[3 * (n_qm + l) + 1];
+    const double flz = d_f_qm_ev[3 * (n_qm + l) + 2];
+    const double alpha = d_link_alpha[l];
+    double fmx, fmy, fmz;
+    if (link_use_scale != 0) {
+      fmx = alpha * flx;
+      fmy = alpha * fly;
+      fmz = alpha * flz;
+    } else {
+      const double r = d_link_r[l];
+      const double inv_r = (r > 1e-12) ? (1.0 / r) : 0.0;
+      const double ux = d_link_u[3 * l + 0] * inv_r;
+      const double uy = d_link_u[3 * l + 1] * inv_r;
+      const double uz = d_link_u[3 * l + 2] * inv_r;
+      const double dot = flx * ux + fly * uy + flz * uz;
+      fmx = alpha * (flx - dot * ux);
+      fmy = alpha * (fly - dot * uy);
+      fmz = alpha * (flz - dot * uz);
+    }
+    atomicAdd(&d_f_qm_ev[3 * qi + 0], flx - fmx);
+    atomicAdd(&d_f_qm_ev[3 * qi + 1], fly - fmy);
+    atomicAdd(&d_f_qm_ev[3 * qi + 2], flz - fmz);
+    d_f[3 * mm_sys + 0] += fmx;
+    d_f[3 * mm_sys + 1] += fmy;
+    d_f[3 * mm_sys + 2] += fmz;
+  }
+  __syncthreads();
+
+  for (int32_t i = threadIdx.x; i < n_qm; i += blockDim.x) {
+    const int32_t sys_idx = d_qm_atoms[i];
+    d_f[3 * sys_idx + 0] += d_f_qm_ev[3 * i + 0];
+    d_f[3 * sys_idx + 1] += d_f_qm_ev[3 * i + 1];
+    d_f[3 * sys_idx + 2] += d_f_qm_ev[3 * i + 2];
   }
 }
 

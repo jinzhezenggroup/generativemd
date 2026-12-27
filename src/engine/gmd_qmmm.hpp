@@ -98,9 +98,18 @@ class DirectEwald {
  public:
   using CellMatrix = std::array<double, 9>;  // row-major direct cell rows (a, b, c) in Angstrom
 
-  void setup(const CellMatrix& cell, double alpha, const std::array<int, 3>& kmax, int ksqmax) {
+  // Populate or reuse cached k-vectors. Returns true when k-vectors were rebuilt
+  // (e.g. first call or NPT box change) so GPU callers know to re-upload them.
+  bool setup(const CellMatrix& cell, double alpha, const std::array<int, 3>& kmax, int ksqmax) {
+    if (has_cache_ && cell == cached_cell_ && alpha == cached_alpha_ &&
+        kmax == cached_kmax_ && ksqmax == cached_ksqmax_) {
+      return false;
+    }
     alpha_ = alpha;
-    kterms_.clear();
+    kx_.clear();
+    ky_.clear();
+    kz_.clear();
+    two_coeff_.clear();
 
     const double det =
         cell[0] * (cell[4] * cell[8] - cell[5] * cell[7]) -
@@ -130,22 +139,36 @@ class DirectEwald {
         for (int iz = izlo; iz <= kmax[2]; ++iz) {
           const int isq = ix * ix + iy * iy + iz * iz;
           if (isq == 0 || isq > ksqmax) continue;
-          KTerm term;
           const double ik[3] = {static_cast<double>(ix), static_cast<double>(iy),
                                 static_cast<double>(iz)};
-          for (int d = 0; d < 3; ++d) {
-            term.k[d] = 2.0 * kPi * (inv[d] * ik[0] + inv[3 + d] * ik[1] + inv[6 + d] * ik[2]);
-          }
-          const double ksq = term.k[0] * term.k[0] + term.k[1] * term.k[1] + term.k[2] * term.k[2];
-          term.coeff = (4.0 * kPi / volume_) * std::exp(-ksq / (4.0 * alpha * alpha)) / ksq;
-          kterms_.push_back(term);
+          const double k0 = 2.0 * kPi * (inv[0] * ik[0] + inv[3] * ik[1] + inv[6] * ik[2]);
+          const double k1 = 2.0 * kPi * (inv[1] * ik[0] + inv[4] * ik[1] + inv[7] * ik[2]);
+          const double k2 = 2.0 * kPi * (inv[2] * ik[0] + inv[5] * ik[1] + inv[8] * ik[2]);
+          const double ksq = k0 * k0 + k1 * k1 + k2 * k2;
+          const double coeff = (4.0 * kPi / volume_) * std::exp(-ksq / (4.0 * alpha * alpha)) / ksq;
+          kx_.push_back(k0);
+          ky_.push_back(k1);
+          kz_.push_back(k2);
+          two_coeff_.push_back(2.0 * coeff);
         }
       }
     }
-    if (kterms_.empty()) {
+    if (kx_.empty()) {
       throw std::invalid_argument("DirectEwald: empty k-vector set");
     }
+    cached_cell_ = cell;
+    cached_alpha_ = alpha;
+    cached_kmax_ = kmax;
+    cached_ksqmax_ = ksqmax;
+    has_cache_ = true;
+    return true;
   }
+
+  int32_t num_k() const noexcept { return static_cast<int32_t>(kx_.size()); }
+  const std::vector<double>& kx() const noexcept { return kx_; }
+  const std::vector<double>& ky() const noexcept { return ky_; }
+  const std::vector<double>& kz() const noexcept { return kz_; }
+  const std::vector<double>& two_coeff() const noexcept { return two_coeff_; }
 
   // Compute symmetric QM-QM periodic image response matrix A_{IJ} [1/Angstrom]
   // excluding primary-cell 1/r (which is already inside the molecular QM Hamiltonian).
@@ -155,10 +178,12 @@ class DirectEwald {
 
     // O(N_k * N_QM) trigonometric factorization of cos(k . (r_I - r_J)).
     std::vector<double> c_vec(n), s_vec(n);
-    for (const auto& term : kterms_) {
-      const double two_c = 2.0 * term.coeff;
+    const std::size_t nk = kx_.size();
+    for (std::size_t k = 0; k < nk; ++k) {
+      const double two_c = two_coeff_[k];
+      const double k0 = kx_[k], k1 = ky_[k], k2 = kz_[k];
       for (int i = 0; i < n; ++i) {
-        const double ph = term.k[0] * x[3 * i] + term.k[1] * x[3 * i + 1] + term.k[2] * x[3 * i + 2];
+        const double ph = k0 * x[3 * i] + k1 * x[3 * i + 1] + k2 * x[3 * i + 2];
         c_vec[i] = std::cos(ph);
         s_vec[i] = std::sin(ph);
       }
@@ -200,19 +225,26 @@ class DirectEwald {
       }
     }
 
-    for (const auto& term : kterms_) {
+    std::vector<double> c_vec(n), s_vec(n);
+    const std::size_t nk = kx_.size();
+    for (std::size_t k = 0; k < nk; ++k) {
+      const double k0 = kx_[k], k1 = ky_[k], k2 = kz_[k];
+      const double two_c = two_coeff_[k];
       double sc = 0.0, ss = 0.0;
       for (int i = 0; i < n; ++i) {
-        const double ph = term.k[0] * x[3 * i] + term.k[1] * x[3 * i + 1] + term.k[2] * x[3 * i + 2];
-        sc += q[i] * std::cos(ph);
-        ss += q[i] * std::sin(ph);
+        const double ph = k0 * x[3 * i] + k1 * x[3 * i + 1] + k2 * x[3 * i + 2];
+        const double ci = std::cos(ph);
+        const double si = std::sin(ph);
+        c_vec[i] = ci;
+        s_vec[i] = si;
+        sc += q[i] * ci;
+        ss += q[i] * si;
       }
       for (int i = 0; i < n; ++i) {
-        const double ph = term.k[0] * x[3 * i] + term.k[1] * x[3 * i + 1] + term.k[2] * x[3 * i + 2];
-        const double s = 2.0 * term.coeff * q[i] * (std::sin(ph) * sc - std::cos(ph) * ss);
-        force[3 * i + 0] += s * term.k[0];
-        force[3 * i + 1] += s * term.k[1];
-        force[3 * i + 2] += s * term.k[2];
+        const double s = two_c * q[i] * (s_vec[i] * sc - c_vec[i] * ss);
+        force[3 * i + 0] += s * k0;
+        force[3 * i + 1] += s * k1;
+        force[3 * i + 2] += s * k2;
       }
     }
   }
@@ -238,13 +270,14 @@ class DirectEwald {
   }
 
  private:
-  struct KTerm {
-    std::array<double, 3> k{};
-    double coeff = 0.0;
-  };
   double alpha_ = 0.0;
   double volume_ = 0.0;
-  std::vector<KTerm> kterms_;
+  std::vector<double> kx_, ky_, kz_, two_coeff_;
+  bool has_cache_ = false;
+  CellMatrix cached_cell_{};
+  double cached_alpha_ = 0.0;
+  std::array<int, 3> cached_kmax_{};
+  int cached_ksqmax_ = 0;
 };
 
 // ============================================================================
@@ -1986,7 +2019,6 @@ class QmmmManager {
     // 2. Build APCE periodic MM shift b_I [Ha/e] and direct-Ewald QM-QM image response A_{IJ} [Ha/e^2].
     std::vector<double> shift_ha;
     std::vector<double> resp_ha;
-    DirectEwald ewald;
 
     if (periodic) {
       if (pme_phi_ev.size() != static_cast<std::size_t>(n_qm_total) ||
@@ -2016,22 +2048,13 @@ class QmmmManager {
       const DirectEwald::CellMatrix cmat = {cell.lx, cell.xy, cell.xz,
                                             0.0,     cell.ly, cell.yz,
                                             0.0,     0.0,     cell.lz};
-      ewald.setup(cmat, img_alpha, image_kmax, image_ksqmax);
-      ewald.response(qm_all_x, resp_ha);
+      ewald_cache.setup(cmat, img_alpha, image_kmax, image_ksqmax);
+      ewald_cache.response(qm_all_x, resp_ha);
       for (double& v : resp_ha) v *= kBohrToAng;
     }
 
     // 3. Convert coordinates to Bohr and evaluate external QM engine.
-    std::vector<double> qm_xyz_bohr(qm_all_x.size());
-    for (std::size_t k = 0; k < qm_all_x.size(); ++k) qm_xyz_bohr[k] = qm_all_x[k] / kBohrToAng;
-    std::vector<double> mm_xyz_bohr(mm_xyz_ang.size());
-    for (std::size_t k = 0; k < mm_xyz_ang.size(); ++k) mm_xyz_bohr[k] = mm_xyz_ang[k] / kBohrToAng;
-
-    const QmEvalOutput qout =
-        use_gqc_ ? gqc_driver_->eval(qm_all_z, qm_xyz_bohr, mm_xyz_bohr, mm_charges, shift_ha,
-                                     resp_ha)
-                 : xtb_driver_->eval(qm_all_z, qm_xyz_bohr, mm_xyz_bohr, mm_charges, shift_ha,
-                                     resp_ha);
+    const QmEvalOutput qout = eval_qm_only(qm_all_x, mm_xyz_ang, mm_charges, shift_ha, resp_ha);
 
     // 4. Assemble forces in eV/A.
     std::vector<double> f_qm_all(static_cast<std::size_t>(3 * n_qm_total), 0.0);
@@ -2054,7 +2077,7 @@ class QmmmManager {
 
       // 4b. Direct-Ewald periodic QM-QM image force.
       std::vector<double> f_img(static_cast<std::size_t>(3 * n_qm_total), 0.0);
-      ewald.add_force(qm_all_x, qout.scf_charges, f_img);
+      ewald_cache.add_force(qm_all_x, qout.scf_charges, f_img);
       for (std::size_t k = 0; k < f_img.size(); ++k) {
         f_qm_all[k] += kCoulombEvAng * f_img[k];
       }
@@ -2134,6 +2157,25 @@ class QmmmManager {
     }
     return res;
   }
+
+  // Evaluate only the external QM engine given pre-assembled Angstrom coordinates
+  // and Hartree periodic APCE arrays (used by the GPU-resident APCE path).
+  QmEvalOutput eval_qm_only(const std::vector<double>& qm_all_x,
+                            const std::vector<double>& mm_xyz_ang,
+                            const std::vector<double>& mm_charges,
+                            const std::vector<double>& shift_ha,
+                            const std::vector<double>& resp_ha) {
+    std::vector<double> qm_xyz_bohr(qm_all_x.size());
+    for (std::size_t k = 0; k < qm_all_x.size(); ++k) qm_xyz_bohr[k] = qm_all_x[k] / kBohrToAng;
+    std::vector<double> mm_xyz_bohr(mm_xyz_ang.size());
+    for (std::size_t k = 0; k < mm_xyz_ang.size(); ++k) mm_xyz_bohr[k] = mm_xyz_ang[k] / kBohrToAng;
+    return use_gqc_ ? gqc_driver_->eval(qm_all_z, qm_xyz_bohr, mm_xyz_bohr, mm_charges, shift_ha,
+                                        resp_ha)
+                    : xtb_driver_->eval(qm_all_z, qm_xyz_bohr, mm_xyz_bohr, mm_charges, shift_ha,
+                                        resp_ha);
+  }
+
+  DirectEwald ewald_cache;
 
  private:
   bool use_gqc_ = false;
