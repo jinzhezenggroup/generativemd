@@ -116,73 +116,73 @@ _POTENTIAL_HINTS: dict[str, tuple[str, str, str, str, str]] = {
     ),
     "ani": (
         "mlip",
-        "preset or `.npz`",
-        "预设名或 `.npz`",
-        "Behler-Parrinello AEV molecular neural network (`ANI-1x`, `ANI-2x`)",
-        "分子对称函数神经网络势（`ANI-1x`、`ANI-2x`）",
+        "trained `.npz` / `ANIParams` *(architecture template)*",
+        "已训练 `.npz` / `ANIParams`（架构模板，无内置预训练权重）",
+        "Behler-Parrinello AEV molecular neural network (`ANI-1x`, `ANI-2x`; architecture template — pass trained `.npz`/`ANIParams` or `allow_random_weights=True` for benchmarking)",
+        "分子对称函数神经网络势（`ANI-1x`、`ANI-2x` 架构模板；无内置预训练权重，需传入已训练 `.npz`/`ANIParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "nequip": (
         "mlip",
-        "`.pth` / `.npz`",
-        "`.pth` / `.npz`",
-        "$E(3)$-equivariant tensor-product NequIP",
-        "$E(3)$ 等变张量积神经网络 NequIP",
+        "trained `.npz` / `NequIPParams` *(architecture template)*",
+        "已训练 `.npz` / `NequIPParams`（架构模板，无内置预训练权重）",
+        "$E(3)$-equivariant tensor-product NequIP (architecture template — pass trained `.npz`/`NequIPParams` or `allow_random_weights=True` for benchmarking)",
+        "$E(3)$ 等变张量积神经网络 NequIP（架构模板；无内置预训练权重，需传入已训练 `.npz`/`NequIPParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "painn": (
         "mlip",
-        "`.pth` / `.npz`",
-        "`.pth` / `.npz`",
-        "Polarizable Atom Interaction Neural Network (Schütt et al.)",
-        "极化原子相互作用等变网络 PaiNN",
+        "trained `.npz` / `PaiNNParams` *(architecture template)*",
+        "已训练 `.npz` / `PaiNNParams`（架构模板，无内置预训练权重）",
+        "Polarizable Atom Interaction Neural Network (architecture template — pass trained `.npz`/`PaiNNParams` or `allow_random_weights=True` for benchmarking)",
+        "极化原子相互作用等变网络 PaiNN（架构模板；无内置预训练权重，需传入已训练 `.npz`/`PaiNNParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "grace": (
         "mlip",
-        "preset or checkpoint",
-        "预设名或检查点",
-        "Graph Atomic Cluster Expansion (`GRACE-1L`, `GRACE-2L`)",
-        "图原子簇展开大模型（`GRACE-1L`、`GRACE-2L`）",
+        "trained `.npz` / `GRACEParams` *(architecture template)*",
+        "已训练 `.npz` / `GRACEParams`（架构模板，无内置预训练权重）",
+        "Graph Atomic Cluster Expansion (`GRACE-1L`, `GRACE-2L`; architecture template — pass trained `.npz`/`GRACEParams` or `allow_random_weights=True` for benchmarking)",
+        "图原子簇展开架构（`GRACE-1L`、`GRACE-2L` 架构模板；无内置预训练权重，需传入已训练 `.npz`/`GRACEParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "esen": (
         "mlip",
-        "checkpoint / `.npz`",
-        "检查点 / `.npz`",
-        "Smooth Equivariant Network (`eSEN` / OMat24)",
-        "光滑等变网络大模型（`eSEN` / OMat24）",
+        "trained `.npz` / `eSENParams` *(architecture template)*",
+        "已训练 `.npz` / `eSENParams`（架构模板，无内置预训练权重）",
+        "Smooth Equivariant Network (`eSEN`; architecture template — pass trained `.npz`/`eSENParams` or `allow_random_weights=True` for benchmarking)",
+        "光滑等变网络架构（`eSEN` 架构模板；无内置预训练权重，需传入已训练 `.npz`/`eSENParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "uma": (
         "mlip",
-        "preset or `.npz`",
-        "预设名或 `.npz`",
-        "Meta FAIR Universal Models for Atoms (`UMA` Mixture-of-Linear-Experts equivariant GNN)",
-        "Meta FAIR `UMA` 混合线性专家（MoLE）等变通用原子大模型",
+        "trained `.npz` / `UMAParams` *(architecture template)*",
+        "已训练 `.npz` / `UMAParams`（架构模板，无内置预训练权重）",
+        "Meta FAIR `UMA` MoLE equivariant GNN (architecture template — pass trained `.npz`/`UMAParams` or `allow_random_weights=True` for benchmarking)",
+        "Meta FAIR `UMA` 混合线性专家（MoLE）架构模板（无内置预训练权重，需传入已训练 `.npz`/`UMAParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "eqv2": (
         "mlip",
-        "preset or `.npz`",
-        "预设名或 `.npz`",
-        "EquiformerV2 (`eqV2` / OMat24) $SO(2)/SO(3)$ multi-head equivariant attention GNN",
-        "EquiformerV2（`eqV2` / OMat24）多头等变注意力图网络",
+        "trained `.npz` / `EqV2Params` *(architecture template)*",
+        "已训练 `.npz` / `EqV2Params`（架构模板，无内置预训练权重）",
+        "EquiformerV2 (`eqV2`) $SO(2)/SO(3)$ multi-head equivariant attention GNN (architecture template — pass trained `.npz`/`EqV2Params` or `allow_random_weights=True` for benchmarking)",
+        "EquiformerV2（`eqV2`）多头等变注意力架构模板（无内置预训练权重，需传入已训练 `.npz`/`EqV2Params` 或显式 `allow_random_weights=True` 测速）",
     ),
     "mattersim": (
         "mlip",
-        "preset or `.npz`",
-        "预设名或 `.npz`",
-        "Microsoft `MatterSim` $O(E)$ 3-body spherical-Bessel / Legendre foundation GNN",
-        "Microsoft `MatterSim` $O(E)$ 三体球贝塞尔/勒让德材料基础大模型",
+        "trained `.npz` / `MatterSimParams` *(architecture template)*",
+        "已训练 `.npz` / `MatterSimParams`（架构模板，无内置预训练权重）",
+        "Microsoft `MatterSim` $O(E)$ 3-body spherical-Bessel / Legendre GNN (architecture template — pass trained `.npz`/`MatterSimParams` or `allow_random_weights=True` for benchmarking)",
+        "Microsoft `MatterSim` $O(E)$ 三体架构模板（无内置预训练权重，需传入已训练 `.npz`/`MatterSimParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "pet": (
         "mlip",
-        "preset or `.npz`",
-        "预设名或 `.npz`",
-        "Point-Edge Transformer (`PET-MAD` / `UPET`) unconstrained edge-token transformer",
-        "点-边 Transformer 大模型（`PET-MAD` / `UPET`）",
+        "trained `.npz` / `PETParams` *(architecture template)*",
+        "已训练 `.npz` / `PETParams`（架构模板，无内置预训练权重）",
+        "Point-Edge Transformer (`PET-MAD` / `UPET`; architecture template — pass trained `.npz`/`PETParams` or `allow_random_weights=True` for benchmarking)",
+        "点-边 Transformer 架构模板（`PET-MAD` / `UPET`；无内置预训练权重，需传入已训练 `.npz`/`PETParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "allegro": (
         "mlip",
-        "preset or `.npz`",
-        "预设名或 `.npz`",
-        "Strictly-local many-body $E(3)$-equivariant `Allegro` tensor-product potential",
-        "严格局域多体 $E(3)$ 等变张量积势 `Allegro`",
+        "trained `.npz` / `AllegroParams` *(architecture template)*",
+        "已训练 `.npz` / `AllegroParams`（架构模板，无内置预训练权重）",
+        "Strictly-local many-body $E(3)$-equivariant `Allegro` (architecture template — pass trained `.npz`/`AllegroParams` or `allow_random_weights=True` for benchmarking)",
+        "严格局域多体 $E(3)$ 等变架构模板 `Allegro`（无内置预训练权重，需传入已训练 `.npz`/`AllegroParams` 或显式 `allow_random_weights=True` 测速）",
     ),
     "lj": (
         "pairwise",
@@ -720,6 +720,22 @@ _CATEGORY_META: dict[str, tuple[str, str]] = {
 }
 
 
+_ARCH_ONLY_MLIPS: frozenset[str] = frozenset(
+    {
+        "allegro",
+        "ani",
+        "eqv2",
+        "esen",
+        "grace",
+        "mattersim",
+        "nequip",
+        "painn",
+        "pet",
+        "uma",
+    }
+)
+
+
 def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
     """Render a standalone MyST Markdown documentation page for one potential frontend."""
     pot_dir = Path(_potentials_pkg.__file__).resolve().parent
@@ -727,6 +743,7 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
     py_path = pot_dir / subpkg / f"{entry.name}.py"
     details = _ast_extract_potential_details(py_path)
 
+    is_arch_only = entry.name in _ARCH_ONLY_MLIPS
     _, cat_badge = _CATEGORY_META.get(entry.category, ("Potentials", entry.category))
     title = f"`{entry.name}` — {cat_badge}"
 
@@ -752,6 +769,20 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
         f"| **Built-in Presets** | {presets_summary} |",
         "",
     ]
+
+    if is_arch_only:
+        lines.extend(
+            [
+                ":::{warning}",
+                "**Architecture-only template (no bundled pretrained weights)**:",
+                f"Calling `{entry.name}` with a preset name raises `ValueError` by default so untrained",
+                "random weights can never be used silently in physical MD. Pass a trained `.npz` archive",
+                "(saved via `generativemd.potentials.mlip.save_mlip_params_npz`) or populated parameter",
+                "dataclass, or pass `allow_random_weights=True` explicitly for compiler/architecture benchmarking.",
+                ":::",
+                "",
+            ]
+        )
 
     mod_doc = str(details["module_doc"]).strip()
     if mod_doc:
@@ -793,6 +824,21 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
             'sys = gmd.load("structure.extxyz")\n'
             "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
             "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=1.0, temp_k=300.0))\n"
+            '    print(f"{res.ns_per_day:.2f} ns/day")\n'
+        )
+    elif is_arch_only:
+        spec_arg = f'"trained_{entry.name}.npz", frontend="{entry.name}", species=["O", "H"], precision="fp16"'
+        toml_model = f"trained_{entry.name}.npz"
+        bench_preset = first_preset or entry.name
+        py_example = (
+            "import generativemd as gmd\n\n"
+            f"# Load user-trained weights saved via save_mlip_params_npz(...):\n"
+            f"pot = gmd.potential({spec_arg})\n"
+            f'# For compiler/architecture benchmarking only (explicit opt-in to untrained random weights):\n'
+            f'# pot = gmd.potential("{entry.name}:{bench_preset}", species=["O", "H"], allow_random_weights=True)\n'
+            'sys = gmd.load("water.extxyz")\n'
+            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=0.5, temp_k=300.0))\n"
             '    print(f"{res.ns_per_day:.2f} ns/day")\n'
         )
     else:

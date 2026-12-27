@@ -23,6 +23,7 @@ from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._param_io import resolve_architecture_mlip_params
 
 UMA_PRESETS: dict[str, dict[str, int | float]] = {
     "uma-s-1": {"n_blocks": 3, "channels": 32, "n_experts": 4, "n_rbf": 24, "rcut": 5.5},
@@ -117,23 +118,25 @@ def _silu(tr: typing.Any, x: typing.Any) -> typing.Any:
 
 
 def load_and_trace_uma(
-    source: str | Path | UMAParams = "uma-s-1",
+    source: str | Path | UMAParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
-    """Trace a Meta FAIR UMA (MoLE equivariant) model into dynamic `(N, E)` TensorIR."""
-    if isinstance(source, UMAParams):
-        params = source
-    elif Path(str(source)).is_file() and str(source).endswith(".npz"):
-        npz = np.load(str(source), allow_pickle=False)
-        sp_in = tuple(str(x) for x in npz["species"].tolist())
-        params = make_uma_preset("uma-s-1", species=species or sp_in)
-    else:
-        params = make_uma_preset(str(source), species=species or ("O", "H"))
+    """Trace a Meta FAIR UMA (MoLE equivariant) model into dynamic ``(N, E)`` TensorIR."""
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="uma",
+        params_cls=UMAParams,
+        block_cls=UMABlockParams,
+        valid_presets=UMA_PRESETS.keys(),
+        preset_factory=lambda name: make_uma_preset(name, species=species or ("O", "H")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = tuple(species) if species is not None else params.species
     rcut = float(params.rcut)
@@ -269,4 +272,5 @@ def load_and_trace_uma(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+        training_level="UMA [UNTRAINED RANDOM WEIGHTS]" if used_random else "UMA (user params)",
     )

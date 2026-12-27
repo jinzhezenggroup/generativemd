@@ -22,6 +22,8 @@ import numpy as np
 from generativeqc.mlip.array_api_trace import TracedMlipProgram
 from generativeqc.mlip.spec import EdgeGraphInputs, MlipModelSpec, trace_edge_mlip
 
+from ._param_io import resolve_architecture_mlip_params
+
 
 @dataclass(frozen=True)
 class NequIPLayerParams:
@@ -117,21 +119,25 @@ def _silu(tr, x):
 
 
 def load_and_trace_nequip(
-    source: str | Path | NequIPParams = "nequip-l1",
+    source: str | Path | NequIPParams,
     *,
     species: typing.Sequence[str] | None = None,
     edge_dtype: str = "float32",
     trace_n_atoms: int = 17,
     trace_n_edges: int = 29,
+    allow_random_weights: bool = False,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace a NequIP E(3)-equivariant potential into dynamic ``(N, E)`` TensorIR."""
-    if isinstance(source, NequIPParams):
-        params = source
-    elif str(source).strip().lower() in ("nequip", "nequip-l1"):
-        params = make_nequip_preset(species=species or ("O", "H"))
-    else:
-        raise ValueError(f"Unsupported NequIP source '{source}'; pass 'nequip-l1' or NequIPParams")
+    params, used_random = resolve_architecture_mlip_params(
+        source,
+        frontend="nequip",
+        params_cls=NequIPParams,
+        block_cls=NequIPLayerParams,
+        valid_presets=("nequip", "nequip-l1"),
+        preset_factory=lambda _name: make_nequip_preset(species=species or ("O", "H")),
+        allow_random_weights=allow_random_weights,
+    )
 
     sp = params.species
     P = len(sp)
@@ -265,4 +271,5 @@ def load_and_trace_nequip(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+        training_level="NequIP [UNTRAINED RANDOM WEIGHTS]" if used_random else "NequIP (user params)",
     )

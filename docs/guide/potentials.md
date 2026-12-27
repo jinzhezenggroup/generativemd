@@ -86,7 +86,7 @@ pot_mlip_d3 = (
     + gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
 )
 pot_mlip_d4 = (
-    gmd.potential("uma:uma-s-1", species=["O", "H"], precision="fp32")
+    gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
     + gmd.potential("dftd4:r2scan", species=["O", "H"], precision="fp32")
 )
 
@@ -98,7 +98,7 @@ pot_rad = (
 
 # Example C: Hybrid intramolecular GROMACS/AMBER bonded topology + compiled MLIP correction
 sys_mm = gmd.load("ligand.gro", topology="ligand.top")
-pot_qmmm_like = gmd.potential("ani2x", frontend="ani", precision="fp32") + gmd.potential("topology")
+pot_qmmm_like = gmd.potential("trained_ani.npz", frontend="ani", precision="fp32") + gmd.potential("topology")
 
 with gmd.Simulation(sys_mm, pot_qmmm_like) as sim:
     pe, forces, vir = sim.eval()
