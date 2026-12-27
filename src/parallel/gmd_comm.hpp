@@ -328,12 +328,15 @@ struct TcpMesh {
             seen[hello.rank] = true;
             directory[hello.rank].p2p_port = hello.p2p_port;
             std::memset(directory[hello.rank].ip, 0, sizeof(directory[hello.rank].ip));
-            std::strncpy(directory[hello.rank].ip, hello.ip, sizeof(directory[hello.rank].ip) - 1);
+            const size_t hlen = ::strnlen(hello.ip, sizeof(hello.ip));
+            std::memcpy(directory[hello.rank].ip, hello.ip,
+                        std::min(hlen, sizeof(directory[hello.rank].ip) - 1));
           }
 
           directory[0].p2p_port = my_p2p_port;
           std::memset(directory[0].ip, 0, sizeof(directory[0].ip));
-          std::strncpy(directory[0].ip, rank0_ip.c_str(), sizeof(directory[0].ip) - 1);
+          std::memcpy(directory[0].ip, rank0_ip.c_str(),
+                      std::min(rank0_ip.size(), sizeof(directory[0].ip) - 1));
 
           for (int cfd : ctrl_fds) {
             write_exact_blocking(cfd, directory.data(),
@@ -355,7 +358,8 @@ struct TcpMesh {
           hello.magic = kTcpMagic;
           hello.rank = rank;
           hello.p2p_port = my_p2p_port;
-          std::strncpy(hello.ip, my_ip.c_str(), sizeof(hello.ip) - 1);
+          std::memcpy(hello.ip, my_ip.c_str(),
+                      std::min(my_ip.size(), sizeof(hello.ip) - 1));
           write_exact_blocking(cfd, &hello, sizeof(hello), mesh->timeout_ms);
           read_exact_blocking(cfd, directory.data(),
                               directory.size() * sizeof(PeerEndpoint), mesh->timeout_ms);

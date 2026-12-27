@@ -42,7 +42,9 @@ KJ_MOL_TO_EV = plumed_mod.KJ_MOL_TO_EV
 
 
 def _has_core_lib() -> bool:
-    return (Path(__file__).resolve().parents[1] / "build" / "libgmd_core.so").is_file()
+    from generativemd.core.simulation import _find_core_lib
+
+    return _find_core_lib() is not None
 
 
 def _make_diatomic(k_bond: float = 4.0, r0: float = 1.50, r_init: float = 1.55) -> gmd.System:

@@ -15,8 +15,9 @@ from test_formats_and_toml import _write_sample_amber, _write_sample_gromacs
 
 
 def _has_cuda_and_core() -> bool:
-    repo_root = Path(__file__).resolve().parents[1]
-    if not (repo_root / "build" / "libgmd_core.so").is_file():
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda():
         return False
     try:
         out = subprocess.check_output(
@@ -140,8 +141,10 @@ def test_gpu_amber_fire_minimization_multistage_md_and_dcd(tmp_path: Path) -> No
 
 def test_standalone_gmd_cli_toml_workflow(tmp_path: Path) -> None:
     """Verify zero-Python `gmd run sim.toml` multi-stage execution on GROMACS .gro/.top."""
-    repo_root = Path(__file__).resolve().parents[1]
-    gmd_bin = repo_root / "build" / "gmd"
+    from generativemd.core.simulation import _find_gmd_cli
+
+    gmd_bin = _find_gmd_cli()
+    assert gmd_bin is not None, "gmd CLI executable not found"
     _write_sample_gromacs(tmp_path)
     toml_p = tmp_path / "sim.toml"
     toml_p.write_text(

@@ -26,7 +26,9 @@ def _load_example_module(filename: str) -> ModuleType:
 
 
 def _has_core_lib() -> bool:
-    return (REPO_ROOT / "build" / "libgmd_core.so").is_file()
+    from generativemd.core.simulation import _find_core_lib
+
+    return _find_core_lib() is not None
 
 
 def test_docs_toctree_targets_exist() -> None:

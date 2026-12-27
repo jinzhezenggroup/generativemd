@@ -30,11 +30,15 @@ MVV2E = 1.0364269656262174e-4
 
 
 def _has_core_lib() -> bool:
-    return (Path(__file__).resolve().parents[1] / "build" / "libgmd_core.so").is_file()
+    from generativemd.core.simulation import _find_core_lib
+
+    return _find_core_lib() is not None
 
 
 def _has_gpu_and_gqc() -> bool:
-    if not _has_core_lib() or shutil.which("nvcc") is None:
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda() or shutil.which("nvcc") is None:
         return False
     try:
         import generativeqc  # noqa: F401

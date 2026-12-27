@@ -262,6 +262,7 @@ typedef struct gmd_engine_t* gmd_engine_handle_t;
 typedef struct gmd_dd_engine_t* gmd_dd_engine_handle_t;
 
 uint32_t gmd_api_version(void);
+int32_t gmd_has_cuda(void);
 
 int32_t gmd_engine_create(const gmd_system_desc_t* sys,
                           const gmd_potential_desc_t* pot,

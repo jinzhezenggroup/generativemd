@@ -88,14 +88,17 @@
 git clone https://github.com/jinzhezenggroup/generativemd.git
 cd generativemd
 
-# 将 CMAKE_CUDA_ARCHITECTURES 设为目标 GPU 架构（例如 A100=80, H100=90, RTX 4090=89, RTX 5090=120）
+# 默认自动探测 CUDA 并构建多架构胖二进制（CUDA>=12.8 默认 "80-real;86-real;89-real;90-real;120-real;120-virtual"，
+# 静态链接 libcudart 并按需 dlopen 加载 libcufft，同一 wheel 可同时在纯 CPU 与多代 NVIDIA GPU 上运行）；
+# 也可通过 -DCMAKE_CUDA_ARCHITECTURES=120 指定单卡架构，或 -DGMD_ENABLE_CUDA=OFF 构建纯 CPU OpenMP 版本
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=120 \
-  -DGMD_ENABLE_MPI=ON \
-  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-  -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+  -DGMD_ENABLE_MPI=ON
 cmake --build build -j
+
+# 或者直接通过 scikit-build-core 一键编译并安装 Python 包、`libgmd_core.so`、`gmd` 与 `generative-compiler`：
+python -m pip install -e .
+# 无 GPU 机器可使用：CMAKE_ARGS="-DGMD_ENABLE_CUDA=OFF" python -m pip install -e .
 ```
 
 #### 第二步：安装 `generativemd` 与独立 `generative-compiler` TensorIR 编译器

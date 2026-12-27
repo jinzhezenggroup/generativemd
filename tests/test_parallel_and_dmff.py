@@ -24,12 +24,15 @@ COULOMB_EV_ANG = 14.39964547842567
 
 
 def _has_core_lib() -> bool:
-    repo_root = Path(__file__).resolve().parents[1]
-    return (repo_root / "build" / "libgmd_core.so").is_file()
+    from generativemd.core.simulation import _find_core_lib
+
+    return _find_core_lib() is not None
 
 
 def _has_gpu() -> bool:
-    if not _has_core_lib() or shutil.which("nvcc") is None:
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda() or shutil.which("nvcc") is None:
         return False
     try:
         out = subprocess.check_output(

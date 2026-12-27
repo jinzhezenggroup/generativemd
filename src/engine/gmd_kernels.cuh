@@ -25,17 +25,6 @@
 
 namespace gmd {
 
-// Exact CODATA 2018 `metal` unit conversion constants:
-//   Length: Angstrom, Energy: eV, Force: eV/Angstrom, Mass: amu (g/mol),
-//   Time: ps, Velocity: Angstrom/ps, Charge: elementary charge e.
-constexpr double kMvv2e = 1.0364269656262174e-4;
-constexpr double kFtm2v = 1.0 / kMvv2e;            // 9648.533212331002
-constexpr double kBoltzEv = 8.617333262145179e-5;  // eV / K
-constexpr double kCoulombEvAng = 14.39964547842567;
-constexpr double kEvAng3ToBar = 1602176.634;       // 1 eV / A^3 in bar
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kTwoOverSqrtPi = 1.12837916709551257390;
-
 // Minimum-image displacement dr = r_b - r_a under general triclinic or orthogonal PBC.
 __device__ __forceinline__ void mic_delta(
     double ax, double ay, double az,
