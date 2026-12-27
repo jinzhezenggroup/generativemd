@@ -54,6 +54,12 @@ jobs:
             PATH="/usr/local/cuda-12.9/bin:$PATH"
             CUDAToolkit_ROOT="/usr/local/cuda-12.9"
             CMAKE_ARGS="-DGMD_ENABLE_CUDA=ON -DGMD_ENABLE_MPI=OFF -DCUDAToolkit_ROOT=/usr/local/cuda-12.9 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc"
+          # Exclude libgomp.so.1 from auditwheel grafting so patchelf never rewrites
+          # ELF program headers of the CUDA fatbin DSO (which causes startup SIGSEGV).
+          # auditwheel still verifies manylinux_2_28 ABI symbol versions and retags the wheel.
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
+            auditwheel show {wheel} &&
+            auditwheel repair --exclude libgomp.so.1 -w {dest_dir} {wheel}
           # Verify on the CPU-only runner that the universal CUDA+CPU wheel has zero DT_NEEDED
           # dependency on libcudart/libcufft and auto-falls back to OpenMP CPU seamlessly.
           CIBW_TEST_COMMAND: >-
