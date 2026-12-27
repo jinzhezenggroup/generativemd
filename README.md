@@ -39,20 +39,26 @@
 
 ---
 
-## 30-Second Build & Install
+## 30-Second Install
 
 ```bash
-# 1. Build pure-CUDA / OpenMP / MPI+TCP core (`build/gmd` & `build/libgmd_core.so`)
-cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=120 \
-  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
-cmake --build build -j
+# Install the universal multi-arch CUDA + CPU wheel (bundles libgmd_core.so, gmd CLI, & generative-compiler)
+python -m pip install generativemd
 
-# 2. Install Python frontend & link latest GenerativeQC TensorIR compiler from GitHub
-python -m pip install -e ".[compiler]"
-gmd-py setup-compiler
+# Optional: add pip-managed cuFFT for GPU Smooth PME without a system CUDA Toolkit
+python -m pip install "generativemd[cuda]"
+
+# Optional: MLIP framework loaders (needed only once at AOT compile time, never at MD runtime)
+python -m pip install "generativemd[deepmd]"   # or [torch], [jax], [mace]
 ```
 
-See the **[Installation Guide](https://md.jinzhezeng.group/en/latest/getting-started/installation.html)** and **[GenerativeQC Coupling Architecture](https://md.jinzhezeng.group/en/latest/guide/gqc-coupling.html)** for HPC, CPU-only, and MPI options.
+Verify the installation:
+
+```bash
+gmd --version
+```
+
+See the **[Installation Guide](https://md.jinzhezeng.group/en/latest/getting-started/installation.html)** and **[GenerativeQC Coupling Architecture](https://md.jinzhezeng.group/en/latest/guide/gqc-coupling.html)** for building from source, CPU-only builds (`CMAKE_ARGS="-DGMD_ENABLE_CUDA=OFF"`), and HPC MPI options.
 
 ---
 

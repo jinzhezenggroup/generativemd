@@ -328,20 +328,47 @@ def _find_core_lib() -> Path | None:
 
 
 def _find_gmd_cli() -> Path | None:
-    """Locate the standalone ``gmd`` CLI executable next to ``libgmd_core`` or on ``PATH``."""
+    """Locate the native ``gmd`` CLI executable next to ``libgmd_core``, in ``build/``, or on ``PATH``."""
     core_lib = _find_core_lib()
     if core_lib is not None:
-        sibling = core_lib.parent / "gmd"
+        sibling = core_lib.parent / ("gmd.exe" if os.name == "nt" else "gmd")
         if sibling.is_file():
             return sibling
+    repo_root = Path(__file__).resolve().parents[3]
+    build_bin = repo_root / "build" / ("gmd.exe" if os.name == "nt" else "gmd")
+    if build_bin.is_file():
+        return build_bin
     on_path = shutil.which("gmd")
     if on_path:
         return Path(on_path)
-    repo_root = Path(__file__).resolve().parents[3]
-    build_bin = repo_root / "build" / "gmd"
-    if build_bin.is_file():
-        return build_bin
     return None
+
+
+def main_gmd_cli() -> None:
+    """Console-script launcher forwarding ``gmd`` on ``PATH`` to the bundled native ``gmd`` binary."""
+    import sys
+
+    core_lib = _find_core_lib()
+    bin_path: Path | None = None
+    if core_lib is not None:
+        sibling = core_lib.parent / ("gmd.exe" if os.name == "nt" else "gmd")
+        if sibling.is_file():
+            bin_path = sibling
+    if bin_path is None:
+        repo_root = Path(__file__).resolve().parents[3]
+        build_bin = repo_root / "build" / ("gmd.exe" if os.name == "nt" else "gmd")
+        if build_bin.is_file():
+            bin_path = build_bin
+    if bin_path is None:
+        raise SystemExit(
+            "Native `gmd` executable not found next to libgmd_core.so. "
+            "Reinstall generativemd or build with CMake."
+        )
+    if os.name == "nt":
+        import subprocess
+
+        raise SystemExit(subprocess.call([str(bin_path), *sys.argv[1:]]))
+    os.execv(str(bin_path), [str(bin_path), *sys.argv[1:]])
 
 
 def _core_has_cuda() -> bool:

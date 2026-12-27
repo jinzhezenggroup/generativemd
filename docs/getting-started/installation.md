@@ -76,28 +76,42 @@ Pass the SM architecture number matching your NVIDIA GPU (or a semicolon-separat
 
 ## 2. Install `generativemd` & `generative-compiler`
 
-### A. Install `generativemd` (Universal Multi-Arch CUDA + CPU Wheel via `scikit-build-core`)
+### A. Quick Install from PyPI (Recommended — Universal Multi-Arch CUDA + CPU Wheel)
 
-`pip install` automatically compiles and bundles `libgmd_core.so` (linking `libcudart` statically and loading `libcufft` lazily so one wheel works on both CPU-only and NVIDIA GPU Linux hosts) and `gmd` into your Python environment, along with `generative-compiler`:
+`generativemd` ships a single universal Linux wheel bundling `libgmd_core.so` (multi-arch `sm_80/86/89/90/120` + PTX with static `libcudart` and lazy `dlopen` `libcufft`, so one wheel runs seamlessly on both CPU-only Linux hosts and NVIDIA GPUs), the standalone `gmd` CLI, and `generative-compiler`:
 
 ```bash
-python -m pip install -e .
-# Optional: bundle pip-managed cuFFT for GPU Smooth PME on systems without a system CUDA Toolkit
+python -m pip install generativemd
+
+# Optional: add pip-managed cuFFT for GPU Smooth PME on hosts without a system CUDA Toolkit
 python -m pip install "generativemd[cuda]"
-# Pass CMake options via CMAKE_ARGS if desired (e.g. CPU-only build):
-CMAKE_ARGS="-DGMD_ENABLE_CUDA=OFF" python -m pip install -e .
+
+# Verify installation
+gmd --version
 ```
 
-### B. Install the Standalone TensorIR Compiler (`generative-compiler`)
+### B. Build & Install from Source (Editable / Custom CMake / MPI)
+
+`pip install` uses `scikit-build-core` to automatically invoke CMake and bundle `libgmd_core.so` and `gmd`:
+
+```bash
+git clone https://github.com/jinzhezenggroup/generativemd.git
+cd generativemd
+python -m pip install .
+# Editable developer install:
+python -m pip install -e ".[dev]"
+# Pass CMake options via CMAKE_ARGS if desired (e.g. CPU-only build):
+CMAKE_ARGS="-DGMD_ENABLE_CUDA=OFF" python -m pip install .
+```
+
+### C. Standalone TensorIR Compiler (`generative-compiler`)
 
 Whenever you AOT-compile an Array-API potential or MLIP checkpoint (`gmd.potential("model.pt")`, `gmd.potential("si", frontend="sw")`, or `gmd-py compile`) into a native CUDA `<model>.so` bundle, `GenerativeMD` uses the standalone **[`generative-compiler`](https://github.com/jinzhezenggroup/generative-compiler)** (`Apache-2.0 WITH LLVM-exception`) plus `nvcc` from your local CUDA Toolkit (`which nvcc`).
 
-1. **Option 1 — Direct Install via `pip` (Recommended)**:
-   `generative-compiler` is pure Python plus C++/CUDA tensor runtime headers (zero CMake quantum-chemistry build required):
+1. **Option 1 — Bundled Automatically via `pip install generativemd` (Default)**:
+   `generative-compiler` is a default pure-Python dependency of `generativemd` (zero CMake quantum-chemistry build required):
    ```bash
-   python -m pip install -e ".[compiler]"
-   # Or install directly:
-   python -m pip install generative-compiler
+   python -m pip install generativemd
    ```
 
 2. **Option 2 — Link a Local Checkout (`gmd-py setup-compiler`)**:
@@ -106,31 +120,32 @@ Whenever you AOT-compile an Array-API potential or MLIP checkpoint (`gmd.potenti
    ```
 
 3. **Option 3 — Air-Gapped Compute Nodes / Precompiled `.so` / Pure Classical MM (No Compiler Needed)**:
-   If a machine only executes precompiled `<model>.so` bundles (`gmd run sim.toml` or `gmd.potential("model.so")`) or classical AMBER / GROMACS / DMFF topologies, **skip installing `generative-compiler` completely**.
+   If a machine only executes precompiled `<model>.so` bundles (`gmd run sim.toml` or `gmd.potential("model.so")`) or classical AMBER / GROMACS / DMFF topologies, the standalone `gmd` binary runs with **zero Python or compiler dependencies**.
 
 Verify that `nvcc`, `generative-compiler`, and all {{ n_potentials }} `GenerativeMD` potential frontends are active:
 
 ```bash
 nvcc --version
 python -c "import generative_compiler.mlip; print(generative_compiler.mlip.spec.list_mlip_frontends())"
-# Outputs all registered frontends: ('allegro', 'ani', 'born_mayer_tt', 'deepmd', ..., 'sw', 'tersoff')
 ```
 
-### C. Optional Third-Party Checkpoint Loader Extras
+### D. Optional Third-Party Checkpoint Loader Extras
 
 Core simulations, force fields (`lj`, `sw`, `eam`, `tersoff`, `reaxff`, `born_mayer_tt`), NEP `.txt` models, DMFF XML, FEP/MBAR, PIMD, enhanced sampling, and all 13 post-processing analyzers require **only `numpy`**.
 
-To trace and AOT-compile PyTorch-based MLIP checkpoints (`.pt` / `.model`), install the matching optional dependency group on the **compilation machine** (once compiled to `<model>.so`, PyTorch is **never** needed at MD runtime!):
+To trace and AOT-compile PyTorch- or JAX-based MLIP checkpoints (`.pt` / `.model` / Flax), install the matching optional dependency group on the **compilation machine** (once compiled to `<model>.so`, PyTorch and JAX are **never** needed at MD runtime!):
 
 ```bash
 # DeePMD-kit checkpoints (DPA4C, DPA4, DPA-4.5, SeA .pt / .pth)
-python -m pip install -e ".[deepmd]"
+python -m pip install "generativemd[deepmd]"
 
-# MACE checkpoints (.model)
-python -m pip install -e ".[mace]"
+# Any PyTorch MLIP (MACE, NequIP, Allegro, SevenNet, Orb, MatterSim, PET, FAIRChem, TorchANI)
+python -m pip install "generativemd[torch]"
+python -m pip install "generativemd[mace]"
+python -m pip install "generativemd[sevennet,orb]"
 
-# SevenNet or Orb-v3 checkpoints
-python -m pip install -e ".[sevennet,orb]"
+# Any JAX / Flax / GRACE MLIP
+python -m pip install "generativemd[jax]"
 
 # Development (pytest, ruff) & Documentation (Sphinx, MyST)
 python -m pip install -e ".[dev,docs]"

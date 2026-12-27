@@ -122,11 +122,11 @@ if(GMD_ENABLE_MPI AND MPI_CXX_FOUND)
   target_link_libraries(gmd_core PUBLIC MPI::MPI_CXX)
 endif()
 
-# Standalone HPC executable (`gmd`), compiling the core directly
-# so a single binary runs across single-node & multi-node supercomputers (MPI + zero-dep TCP).
+# Standalone HPC executable (`gmd`), linked against `gmd_core` so the multi-arch
+# CUDA fatbin is compiled and stored only once (~2x faster build & ~2x smaller wheel).
+set_source_files_properties(src/cli/main.cu PROPERTIES LANGUAGE CXX)
 add_executable(gmd
   src/cli/main.cu
-  ${GMD_CORE_SOURCES}
 )
 
 target_include_directories(gmd PRIVATE ${GMD_INTERNAL_INCLUDE_DIRS})
@@ -134,33 +134,24 @@ target_include_directories(gmd PRIVATE ${GMD_INTERNAL_INCLUDE_DIRS})
 target_compile_options(gmd PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -fopenmp>
 )
-target_link_libraries(gmd PRIVATE
-  OpenMP::OpenMP_CXX
-  ${CMAKE_DL_LIBS}
-)
-if(GMD_HAS_CUDA)
-  target_compile_definitions(gmd PRIVATE GMD_HAS_CUDA=1)
-  target_include_directories(gmd PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-  target_compile_options(gmd PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -Xcompiler=-fopenmp>
+target_link_libraries(gmd PRIVATE gmd_core)
+if(APPLE)
+  set_target_properties(gmd PROPERTIES
+    BUILD_RPATH "@loader_path"
+    INSTALL_RPATH "@loader_path"
   )
-  target_link_libraries(gmd PRIVATE
-    ${GMD_CUDART_LIBS}
+elseif(UNIX)
+  set_target_properties(gmd PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN"
   )
-endif()
-if(GMD_ENABLE_MPI AND MPI_CXX_FOUND)
-  target_compile_definitions(gmd PRIVATE GMD_HAS_MPI=1)
-  target_link_libraries(gmd PRIVATE MPI::MPI_CXX)
 endif()
 
 # Install rules for scikit-build-core wheels (Python package + PATH scripts) and standalone CMake.
 if(DEFINED SKBUILD)
-  install(TARGETS gmd_core
+  install(TARGETS gmd_core gmd
     LIBRARY DESTINATION generativemd/core
     RUNTIME DESTINATION generativemd/core
-  )
-  install(TARGETS gmd
-    RUNTIME DESTINATION ${SKBUILD_SCRIPTS_DIR}
   )
 else()
   include(GNUInstallDirs)

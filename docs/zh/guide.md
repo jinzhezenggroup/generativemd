@@ -78,56 +78,53 @@
 - **OpenMP**（多核 CPU 引擎）与可选 **MPI**（OpenMPI / MPICH / Intel MPI；若未安装 MPI，内置的 `TCP` 后端依然支持多机分布式运行！）
 - **Python $\ge 3.10$** 及 `[GenerativeQC](https://github.com/jinzhezenggroup/generativeqc)`（用于将模型检查点编译为 `.so`，超算纯运行节点无需安装 Python）
 
-### 构建与编译器安装步骤
+### 安装步骤
 
-#### 第一步：编译 C++/CUDA 动力学核心（`libgmd_core.so` 与 `build/gmd`）
+#### 方式一：直接通过 PyPI 一键安装（推荐）
 
-仓库 `include/` 目录已内置 `<generativeqc/c_api/mlip_cuda.h>` C ABI 头文件，因此编译 C++/CUDA 引擎**不依赖** `GenerativeQC` 源码：
+Linux 平台发布单一多架构 CUDA（`sm_80/86/89/90/120` + PTX）与 OpenMP CPU 通用 wheel，自动包含 `libgmd_core.so`、`gmd` 命令行工具以及独立的 [`generative-compiler`](https://pypi.org/project/generative-compiler/)，且无 `libcudart`/`libcufft` 硬依赖（无 GPU 机器自动走 OpenMP CPU，有 NVIDIA 驱动机器直接跑多架构 GPU）：
+
+```bash
+# 一键安装核心包、原生引擎与编译器
+python -m pip install generativemd
+
+# 可选：在未安装系统 CUDA Toolkit 的机器上启用 GPU Smooth PME 长程静电（拉取 pip 托管的 cuFFT）
+python -m pip install "generativemd[cuda]"
+
+# 可选：按需安装第三方 MLIP 框架（仅首次 AOT 编译 .so 时使用，MD 运行期不再需要 PyTorch/JAX）
+python -m pip install "generativemd[deepmd]"   # DeePMD-kit (DPA4C / DPA4 / SeA)
+python -m pip install "generativemd[torch]"    # 任意 PyTorch MLIP (MACE / NequIP / Allegro / SevenNet / Orb / PET)
+python -m pip install "generativemd[jax]"      # 任意 JAX / Flax / GRACE MLIP
+
+# 验证安装
+gmd --version
+```
+
+#### 方式二：从源码编译安装（启用超算原生 MPI 或定制 CMake 参数）
+
+仓库 `include/` 目录已内置 `<generativeqc/c_api/mlip_cuda.h>` C ABI 头文件，编译 C++/CUDA 引擎**不依赖** `GenerativeQC` 源码：
 
 ```bash
 git clone https://github.com/jinzhezenggroup/generativemd.git
 cd generativemd
 
-# 默认自动探测 CUDA 并构建多架构胖二进制（CUDA>=12.8 默认 "80-real;86-real;89-real;90-real;120-real;120-virtual"，
-# 静态链接 libcudart 并按需 dlopen 加载 libcufft，同一 wheel 可同时在纯 CPU 与多代 NVIDIA GPU 上运行）；
-# 也可通过 -DCMAKE_CUDA_ARCHITECTURES=120 指定单卡架构，或 -DGMD_ENABLE_CUDA=OFF 构建纯 CPU OpenMP 版本
-cmake -S . -B build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DGMD_ENABLE_MPI=ON
-cmake --build build -j
+# 使用 scikit-build-core 一键编译并安装（自动探测 CUDA 与 MPI）
+python -m pip install .
+# 无 GPU 机器强制纯 CPU OpenMP 编译：
+CMAKE_ARGS="-DGMD_ENABLE_CUDA=OFF" python -m pip install .
 
-# 或者直接通过 scikit-build-core 一键编译并安装 Python 包、`libgmd_core.so`、`gmd` 与 `generative-compiler`：
-python -m pip install -e .
-# 无 GPU 机器可使用：CMAKE_ARGS="-DGMD_ENABLE_CUDA=OFF" python -m pip install -e .
+# 或直接使用 CMake 构建（编译出 build/libgmd_core.so 与 build/gmd）：
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGMD_ENABLE_MPI=ON
+cmake --build build -j
 ```
 
-#### 第二步：安装 `generativemd` 与独立 `generative-compiler` TensorIR 编译器
-
-在需要把模型检查点或 Array-API 势函数 AOT 编译为 `<model>.so` 的机器（工作站或超算登录节点）上，确保 `nvcc` 在 `PATH` 中，并按需选择以下方式之一：
-
-1. **方式 A — 直接 `pip` 安装独立编译器（推荐）**：
-   [`generative-compiler`](https://github.com/jinzhezenggroup/generative-compiler)（`Apache-2.0 WITH LLVM-exception`）是纯 Python + C++/CUDA 运行时头文件包，无需编译任何量子化学 C++20 代码：
-   ```bash
-   python -m pip install -e ".[compiler]"
-   # 或直接安装：
-   python -m pip install generative-compiler
-   ```
-
-2. **方式 B — 挂载本地编译器仓库（`gmd-py setup-compiler`）**：
-   ```bash
-   gmd-py setup-compiler --src /path/to/generative-compiler
-   ```
-
-3. **方式 C — 纯运行节点 / 超算无外网计算节点（无需安装编译器）**：
-   如果计算节点只运行预先编译好的 `<model>.so`（`srun gmd run sim.toml`）或经典 AMBER/GROMACS/DMFF 拓扑，**完全不需要安装 `generative-compiler` 或 Python**。
+如需挂载本地开发版 `generative-compiler` 仓库，可运行 `gmd-py setup-compiler --src /path/to/generative-compiler`；若计算节点仅运行预编译 `<model>.so`（`srun gmd run sim.toml`）或经典 AMBER/GROMACS/DMFF 拓扑，**完全不需要安装 Python 或编译器**。
 
 安装完成后，运行以下命令验证编译器与已注册的全部势函数前端：
 
 ```bash
 python -c "import generative_compiler.mlip; print(generative_compiler.mlip.spec.list_mlip_frontends())"
 ```
-
-如需加载基于 PyTorch 的第三方检查点（编译成 `.so` 时一次性读取权重，MD 运行期不再需要 PyTorch），按需安装对应可选依赖：`pip install -e ".[deepmd]"`、`".[mace]"` 或 `".[sevennet,orb]"`。
 
 :::{tip}
 如果 `build/libgmd_core.so` 位于非源码目录，可通过环境变量 `export GMD_CORE_LIB=/abs/path/to/libgmd_core.so` 指定动态库路径，并将 `build/` 加入 `PATH`。
