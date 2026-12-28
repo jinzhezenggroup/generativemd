@@ -492,6 +492,38 @@ class Topology:
     def n_settle(self) -> int:
         return int(self.settle_atoms.shape[0])
 
+    def _validate_spatial_dd(self, *, is_slab_dd: bool = False) -> None:
+        """Reject topology terms that spatial DD engines would silently drop."""
+        if self.n_constraints > 0 or self.n_settle > 0:
+            raise ValueError(
+                "Spatial domain decomposition does not support holonomic bond constraints "
+                "(SHAKE/RATTLE) or SETTLE rigid water; use the single-system Simulation engine."
+            )
+        if self.n_vsites > 0:
+            raise ValueError(
+                "Spatial domain decomposition does not support virtual sites; "
+                "use the single-system Simulation engine."
+            )
+        if (
+            self.n_dihedrals > 0
+            or self.n_urey_bradley > 0
+            or self.n_impropers > 0
+            or self.n_cmaps > 0
+            or self.n_quartic_bonds > 0
+            or self.n_bond_angle_cross > 0
+            or self.lj_form_code != 0
+        ):
+            raise ValueError(
+                "Spatial domain decomposition does not support dihedrals, CHARMM "
+                "(Urey-Bradley/improper/CMAP), or Class-II topology terms; "
+                "use the single-system Simulation engine."
+            )
+        if is_slab_dd and (self.n_angles > 0 or self.n_pairs14 > 0):
+            raise ValueError(
+                "Slab domain decomposition does not support angle or 1-4 pair terms; "
+                "use the single-system Simulation or DistributedSimulation engine."
+            )
+
     @property
     def n_constraints(self) -> int:
         return int(self.constraint_dists.shape[0])
