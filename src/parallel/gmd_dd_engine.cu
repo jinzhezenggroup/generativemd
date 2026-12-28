@@ -1632,6 +1632,16 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
   try {
     const std::string ens =
         gmd::fmt_detail::to_lower(stage->ensemble ? stage->ensemble : "nve");
+    const bool use_nve = (ens == "nve");
+    const bool use_csvr = (ens == "csvr" || ens == "nvt_csvr" || ens == "nvt");
+    const bool use_langevin = (ens == "langevin" || ens == "nvt_langevin");
+    // Validate ensemble before mutating state, velocities, or trajectory files.
+    if (!use_nve && !use_csvr && !use_langevin) {
+      throw std::runtime_error(
+          "Slab domain decomposition (gmd_dd_engine) does not support ensemble '" + ens +
+          "'; supported ensembles are nve, nvt_csvr, and nvt_langevin. "
+          "Use gmd.Simulation or gmd.DistributedSimulation for barostats or minimization.");
+    }
     const bool verbose = (stage->verbose != 0);
     const int64_t check_every = std::max<int64_t>(1, stage->check_every > 0 ? stage->check_every : 5);
     const uint64_t seed = (stage->seed != 0) ? stage->seed : 12345ULL;
@@ -1657,8 +1667,6 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
       handle->init_maxwell_boltzmann_global(stage->init_temp_k, seed);
     }
 
-    const bool use_csvr = (ens == "csvr" || ens == "nvt_csvr" || ens == "nvt");
-    const bool use_langevin = (ens == "langevin" || ens == "nvt_langevin");
     const double dt_fs = (stage->dt_fs > 0.0) ? stage->dt_fs : 0.5;
     const double dt_ps = dt_fs * 1e-3;
     const double temp_k = (stage->temp_k >= 0.0) ? stage->temp_k : 300.0;
@@ -1690,6 +1698,10 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
       res.final_press_bar = press_bar;
       res.final_volume_ang3 = vol0;
       for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+      for (int a = 0; a < 3; ++a) {
+        res.final_box_ang[a] = handle->box[a];
+        res.final_tilt_ang[a] = 0.0;
+      }
       if (out_result) *out_result = res;
       return 0;
     }
@@ -1881,6 +1893,10 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
     res.final_volume_ang3 = handle->box[0] * handle->box[1] * handle->box[2];
     res.nve_drift_mev_per_atom = drift_mev;
     for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+    for (int a = 0; a < 3; ++a) {
+      res.final_box_ang[a] = handle->box[a];
+      res.final_tilt_ang[a] = 0.0;
+    }
     if (out_result) *out_result = res;
     return 0;
   } catch (const std::exception& ex) {

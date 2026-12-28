@@ -906,3 +906,170 @@ def test_mpi_4rank_gpu_mlip_3d_brick_dd_and_toml_cli(tmp_path: Path) -> None:
     frames = gmd.read_trajectory_extxyz(traj_out)
     assert len(frames) == 2
     assert frames[0].n_atoms == 216
+
+
+def _worker_tcp_2proc_crescale(
+    rank: int,
+    world_size: int,
+    port: int,
+    target: float | tuple[float, ...],
+    traj_path: str,
+    out_q: mp.Queue,
+) -> None:
+    s = gmd.System(
+        symbols=["Ar", "Ar"],
+        box=(10.0, 10.0, 10.0),
+        positions=np.array([[1.0, 0.5, 1.0], [1.0, 9.5, 1.0]], dtype=np.float64),
+        velocities=np.array([[0.1, 0.2, 0.3], [-0.1, -0.2, -0.3]], dtype=np.float64),
+        topology=gmd.Topology(
+            bond_atoms=np.array([[0, 1]], dtype=np.int32),
+            bond_params=np.array([[2.0, 1.0]], dtype=np.float64),
+        ),
+    )
+    with (
+        gmd.DistributedContext.init(
+            "tcp",
+            rank=rank,
+            world_size=world_size,
+            local_rank=rank,
+            master_addr="127.0.0.1",
+            master_port=port,
+        ) as ctx,
+        gmd.DistributedSimulation(s, comm=ctx, grid=(2, 1, 1), device="cpu", threads=1, seed=42) as dd,
+    ):
+        res = dd.run(
+            10,
+            integrator=gmd.CRescale(pressure=target, dt_fs=0.2),
+            traj=traj_path,
+            traj_every=10,
+            seed=42,
+        )
+        out_q.put((rank, res.final_box_ang.copy(), dd.positions.copy(), float(res.final_volume_ang3)))
+
+
+@pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
+def test_distributed_crescale_anisotropic_final_box_and_rejection(tmp_path: Path) -> None:
+    """Verify DistDD anisotropic/semiisotropic C-rescale, final_box_ang, and state-safe rejections."""
+    from generativemd.core.simulation import _core_has_cuda
+
+    s = gmd.System(
+        symbols=["Ar", "Ar"],
+        box=(10.0, 10.0, 10.0),
+        positions=np.array([[1.0, 0.5, 1.0], [1.0, 9.5, 1.0]], dtype=np.float64),
+        velocities=np.array([[0.1, 0.2, 0.3], [-0.1, -0.2, -0.3]], dtype=np.float64),
+        topology=gmd.Topology(
+            bond_atoms=np.array([[0, 1]], dtype=np.int32),
+            bond_params=np.array([[2.0, 1.0]], dtype=np.float64),
+        ),
+    )
+
+    # 1. One-rank CPU: same-trace isotropic vs anisotropic targets must diverge, and final_box_ang
+    # must match the trajectory frame cell for NVE, isotropic NPT, semiisotropic NPT, and anisotropic NPT.
+    with gmd.DistributedSimulation(s, device="cpu", threads=1, seed=42) as dd_nve:
+        traj_nve = tmp_path / "nve.extxyz"
+        r_nve = dd_nve.run(4, integrator=gmd.NVE(dt_fs=0.2), traj=traj_nve, traj_every=4)
+        np.testing.assert_allclose(r_nve.final_box_ang, [10.0, 10.0, 10.0], atol=1e-12)
+        np.testing.assert_allclose(
+            r_nve.final_box_ang, gmd.read_trajectory_extxyz(traj_nve)[-1].box, atol=1e-12
+        )
+
+    pos_runs: list[np.ndarray] = []
+    box_runs: list[np.ndarray] = []
+    for idx, integ in enumerate(
+        (
+            gmd.CRescale(pressure=1.0, dt_fs=0.2),
+            gmd.CRescale(pressure=(1001.0, -999.0, 1.0), dt_fs=0.2),
+            gmd.CRescale(pressure=(1.0, 1.0), surface_tension=250.0, dt_fs=0.2),
+        )
+    ):
+        traj_p = tmp_path / f"npt_{idx}.extxyz"
+        with gmd.DistributedSimulation(s, device="cpu", threads=1, seed=42) as dd:
+            r = dd.run(10, integrator=integ, traj=traj_p, traj_every=10, seed=42)
+            frame = gmd.read_trajectory_extxyz(traj_p)[-1]
+            np.testing.assert_allclose(r.final_box_ang, frame.box, atol=1e-10)
+            assert np.all(r.final_box_ang > 0.0)
+            np.testing.assert_allclose(
+                r.final_volume_ang3, float(np.prod(r.final_box_ang)), rtol=1e-12
+            )
+            pos_runs.append(dd.positions.copy())
+            box_runs.append(r.final_box_ang.copy())
+
+    # Isotropic (1 bar) vs same-trace anisotropic (1001, -999, 1 bar) must NOT silently average.
+    assert float(np.max(np.abs(pos_runs[0] - pos_runs[1]))) > 1e-3
+    assert abs(float(box_runs[0][0] - box_runs[0][1])) < 1e-12
+    assert abs(float(box_runs[1][0] - box_runs[1][1])) > 1e-3
+    # Semi-isotropic with surface tension keeps Lx == Ly while shifting Lx/Ly relative to Lz.
+    assert abs(float(box_runs[2][0] - box_runs[2][1])) < 1e-12
+    assert float(np.max(np.abs(box_runs[2] - box_runs[0]))) > 1e-3
+
+    # 2. Multi-rank (2 TCP ranks) parity with 1-rank anisotropic & isotropic C-rescale + trajectory box.
+    mp_ctx = mp.get_context("spawn")
+    multi_boxes: list[np.ndarray] = []
+    multi_pos: list[np.ndarray] = []
+    for idx, target in enumerate((1.0, (1001.0, -999.0, 1.0))):
+        port = _find_free_tcp_port()
+        traj_m = tmp_path / f"npt_2rank_{idx}.extxyz"
+        q = mp_ctx.Queue()
+        procs = [
+            mp_ctx.Process(
+                target=_worker_tcp_2proc_crescale, args=(r, 2, port, target, str(traj_m), q)
+            )
+            for r in range(2)
+        ]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=30)
+            assert p.exitcode == 0
+        out = {rk: (bx, pos, vol) for rk, bx, pos, vol in (q.get(timeout=5) for _ in range(2))}
+        np.testing.assert_allclose(out[0][0], out[1][0], atol=1e-12)
+        np.testing.assert_allclose(out[0][0], box_runs[idx], atol=1e-10)
+        np.testing.assert_allclose(out[0][1], pos_runs[idx], atol=1e-10)
+        np.testing.assert_allclose(out[0][0], gmd.read_trajectory_extxyz(traj_m)[-1].box, atol=1e-10)
+        multi_boxes.append(out[0][0])
+        multi_pos.append(out[0][1])
+    assert float(np.max(np.abs(multi_pos[0] - multi_pos[1]))) > 1e-3
+    assert abs(float(multi_boxes[1][0] - multi_boxes[1][1])) > 1e-3
+
+    # 3. Unsupported modes/targets must be rejected before stepping and leave state unchanged.
+    with gmd.DistributedSimulation(s, device="cpu", threads=1, seed=42) as dd:
+        x0 = dd.positions.copy()
+        v0 = dd.velocities.copy()
+        pe0, f0, _ = dd.eval(compute_virial=True)
+        for bad_integ, match_re in (
+            (gmd.CRescale(pressure=(1.0, 1.0, 1.0, 10.0, 0.0, 0.0)), "triclinic"),
+            (gmd.CRescale(pressure=(1001.0, -999.0, 1.0), coupling="isotropic"), "Isotropic"),
+            (gmd.CRescale(pressure=(1001.0, -999.0, 1.0), coupling="semiisotropic"), "P_xx"),
+            (gmd.CRescale(pressure=1.0, coupling="isotropic", surface_tension=20.0), "surface tension"),
+            (gmd.Integrator(ensemble="invalid_ens"), "Unsupported"),
+        ):
+            with pytest.raises(RuntimeError, match=match_re):
+                dd.run(5, integrator=bad_integ, seed=99)
+            np.testing.assert_array_equal(dd.positions, x0)
+            np.testing.assert_array_equal(dd.velocities, v0)
+        pe1, f1, _ = dd.eval(compute_virial=True)
+        assert pe1 == pytest.approx(pe0, abs=1e-15)
+        np.testing.assert_allclose(f1, f0, atol=1e-15)
+
+    # 4. SlabDD (CUDA) must populate final_box_ang for NVE and reject unsupported NPT/minimize before stepping.
+    if _core_has_cuda():
+        try:
+            with gmd.Simulation(s, device="cuda"):
+                has_usable_gpu = True
+        except RuntimeError:
+            has_usable_gpu = False
+        if has_usable_gpu:
+            with gmd.DomainDecomposedSimulation(s, devices=[0]) as slab:
+                r_slab = slab.run(3, integrator=gmd.NVE(dt_fs=0.2))
+                np.testing.assert_allclose(r_slab.final_box_ang, [10.0, 10.0, 10.0], atol=1e-12)
+                sx0 = slab.positions.copy()
+                sv0 = slab.velocities.copy()
+                for bad_integ in (
+                    gmd.CRescale(pressure=1.0, dt_fs=0.2),
+                    gmd.Integrator(ensemble="minimize"),
+                    gmd.Integrator(ensemble="invalid_ens"),
+                ):
+                    with pytest.raises(RuntimeError, match="does not support ensemble"):
+                        slab.run(3, integrator=bad_integ)
+                    np.testing.assert_array_equal(slab.positions, sx0)
+                    np.testing.assert_array_equal(slab.velocities, sv0)

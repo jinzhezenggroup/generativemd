@@ -26,6 +26,7 @@ import numpy as np
 from .compiler import PotentialBundle
 from .compiler import potential as make_potential
 from .simulation import (
+    _BARO_MODE_MAP,
     CSVR,
     NVE,
     Integrator,
@@ -39,6 +40,7 @@ from .simulation import (
     _CSystemDesc,
     _CTopologyDesc,
     _load_core_lib,
+    _normalize_barostat_mode,
     _populate_c_topology,
     _ptr_f64,
     _ptr_i32,
@@ -647,17 +649,13 @@ class DistributedSimulation:
     ) -> StageResult:
         """Run `steps` multi-node 3D brick domain-decomposed MD steps."""
         integ = integrator if integrator is not None else self.integrator
-        self.integrator = integ
 
         if init_temp is not None:
             init_t = float(init_temp)
-            self._has_initialized_vel = True
         elif not self._has_initialized_vel and integ.ensemble not in ("nve", "minimize"):
             init_t = float(integ.temp_k)
-            self._has_initialized_vel = True
         else:
             init_t = -1.0
-            self._has_initialized_vel = True
 
         ens_b = integ.ensemble.encode("utf-8")
         traj_b = str(traj).encode("utf-8") if traj is not None else None
@@ -675,6 +673,18 @@ class DistributedSimulation:
         sd.press_bar = float(getattr(integ, "press_bar", 1.0))
         sd.tau_p_fs = float(getattr(integ, "tau_p_fs", 1000.0))
         sd.compressibility_bar_inv = float(getattr(integ, "compressibility_bar_inv", 4.5e-5))
+        sd.barostat_mode = _BARO_MODE_MAP[
+            _normalize_barostat_mode(getattr(integ, "barostat_mode", "isotropic"))
+        ]
+        press_tensor = getattr(integ, "press_target6_bar", None)
+        if press_tensor is not None:
+            sd.has_press_tensor = 1
+            for c_i in range(6):
+                sd.press_target6_bar[c_i] = float(press_tensor[c_i])
+        else:
+            sd.has_press_tensor = 0
+        # Surface tension in Python API is mN/m (1 mN/m = 100 bar*Angstrom).
+        sd.surface_tension_bar_ang = float(getattr(integ, "surface_tension", 0.0)) * 100.0
         sd.fmax_ev_ang = float(getattr(integ, "fmax_ev_ang", 0.05))
         sd.max_step_ang = float(getattr(integ, "max_step_ang", 0.10))
         sd.seed = int(seed if seed is not None else self.seed)
@@ -691,6 +701,10 @@ class DistributedSimulation:
         self._check_rc(
             self._lib.gmd_dist_dd_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
         )
+        # Only commit Python wrapper state after the native stage succeeds so rejected calls
+        # leave both native engine state and wrapper bookkeeping unchanged.
+        self.integrator = integ
+        self._has_initialized_vel = True
         self.seed = (self.seed + 1) & 0xFFFFFFFFFFFFFFFF
         return StageResult._from_c(cr)
 
