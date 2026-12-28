@@ -26,7 +26,7 @@ from generativemd.catalog import (
 project = "GenerativeMD"
 author = "GenerativeMD Contributors"
 copyright = "2026, GenerativeMD Contributors"
-release = "0.2.0"
+release = "0.2.1"
 language = "en"
 
 extensions = [

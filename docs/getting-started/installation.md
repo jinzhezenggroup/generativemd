@@ -43,7 +43,7 @@ Verify the standalone executable:
 
 ```bash
 ./build/gmd --version
-# GenerativeMD (gmd) 0.2.0 (ABI v1, CUDA=enabled, MPI=enabled)
+# GenerativeMD (gmd) 0.2.1 (ABI v1, CUDA=enabled, MPI=enabled)
 ```
 
 ### Selecting `CMAKE_CUDA_ARCHITECTURES`
