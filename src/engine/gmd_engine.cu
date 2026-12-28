@@ -814,10 +814,15 @@ struct gmd_engine_t {
         GMD_CUDA_TRY(cudaStreamSynchronize(stream));
         const int32_t halo_edges = *h_scalar_i32;
         if (halo_edges > m.cap_halo_edges) {
-          if (m.d_halo_col_idx) cudaFree(m.d_halo_col_idx);
-          m.cap_halo_edges = std::max(halo_edges + halo_edges / 4 + 256, 256);
+          if (m.d_halo_col_idx) {
+            cudaFree(m.d_halo_col_idx);
+            m.d_halo_col_idx = nullptr;
+            m.cap_halo_edges = 0;
+          }
+          const int32_t new_cap = std::max(halo_edges + halo_edges / 4 + 256, 256);
           GMD_CUDA_TRY(cudaMalloc(&m.d_halo_col_idx,
-                                  static_cast<size_t>(m.cap_halo_edges) * sizeof(int32_t)));
+                                  static_cast<size_t>(new_cap) * sizeof(int32_t)));
+          m.cap_halo_edges = new_cap;
         }
         if (halo_edges > 0) {
           gmd::dprc_halo_csr_fill_kernel<<<blk_h, 128, 0, stream>>>(
@@ -1157,7 +1162,7 @@ struct gmd_engine_t {
           re_free(d_qmmm_ewald_sin);
           re_free(d_qmmm_ewald_sc);
           re_free(d_qmmm_ewald_ss);
-          cap_qmmm_ewald_k = nk;
+          cap_qmmm_ewald_k = 0;
           const size_t kb = static_cast<size_t>(nk) * sizeof(double);
           GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_kx, kb));
           GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_ky, kb));
@@ -1167,6 +1172,7 @@ struct gmd_engine_t {
           GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_sin, static_cast<size_t>(nk) * nqt * sizeof(double)));
           GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_sc, kb));
           GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_ss, kb));
+          cap_qmmm_ewald_k = nk;
         }
         const size_t kb = static_cast<size_t>(nk) * sizeof(double);
         GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_ewald_kx, qmmm.ewald_cache.kx().data(), kb,
@@ -1257,10 +1263,15 @@ struct gmd_engine_t {
 
     if (nmm > 0) {
       if (nmm > cap_qmmm_f_mm) {
-        if (d_qmmm_f_mm_ha) cudaFree(d_qmmm_f_mm_ha);
-        cap_qmmm_f_mm = std::max(nmm + nmm / 4 + 64, 64);
+        if (d_qmmm_f_mm_ha) {
+          cudaFree(d_qmmm_f_mm_ha);
+          d_qmmm_f_mm_ha = nullptr;
+          cap_qmmm_f_mm = 0;
+        }
+        const int32_t new_cap = std::max(nmm + nmm / 4 + 64, 64);
         GMD_CUDA_TRY(
-            cudaMalloc(&d_qmmm_f_mm_ha, static_cast<size_t>(cap_qmmm_f_mm) * 3 * sizeof(double)));
+            cudaMalloc(&d_qmmm_f_mm_ha, static_cast<size_t>(new_cap) * 3 * sizeof(double)));
+        cap_qmmm_f_mm = new_cap;
       }
       GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_f_mm_ha, qout.mm_forces_ha_bohr.data(),
                                    static_cast<size_t>(3 * nmm) * sizeof(double),
@@ -1553,7 +1564,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       const cudaError_t ce = cudaGetDeviceCount(&dev_count);
       if (ce != cudaSuccess || dev_count <= 0) {
         cudaGetLastError();
-        if (pot->n_models == 0 && pot->topology != nullptr) {
+        if (pot->n_models == 0 && pot->topology != nullptr && pot->qmmm == nullptr) {
           use_cpu = true;
         }
       }
@@ -1739,8 +1750,14 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       }
 
       if (pot->models[m].dprc_mode != 0) {
+        struct LbGuard {
+          LoadedBundle* b;
+          bool committed = false;
+          ~LbGuard() {
+            if (!committed && b) b->close();
+          }
+        } lb_guard{&lb, false};
         if (pot->models[m].n_active_atoms <= 0 || !pot->models[m].active_atoms) {
-          lb.close();
           throw std::runtime_error("dprc_mode=1 requires n_active_atoms > 0 (center_group)");
         }
         lb.dprc_mode = true;
@@ -1753,7 +1770,6 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         std::vector<uint8_t> h_is_c(eng->nlocal, 0u);
         for (int32_t idx : h_centers) {
           if (idx < 0 || idx >= eng->nlocal) {
-            lb.close();
             throw std::runtime_error("DPRc center_group atom index out of range");
           }
           h_is_c[idx] = 1u;
@@ -1763,7 +1779,6 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
           for (int32_t i = 0; i < eng->nlocal; ++i) {
             const int32_t t = pot->models[m].dprc_atom_types[i];
             if (t >= lb.info->n_types) {
-              lb.close();
               throw std::runtime_error("dprc_atom_types entry out of range for model");
             }
             h_dt[i] = t;
@@ -1810,6 +1825,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         gmd::dprc_init_identity_tags_kernel<<<(nloc + 255) / 256, 256, 0, eng->stream>>>(
             nloc, lb.d_halo_tag, lb.d_halo_map);
         eng->models.push_back(lb);
+        lb_guard.committed = true;
         continue;
       }
 
@@ -4536,6 +4552,8 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
 
         if (is_cpu) {
           auto& ce = *handle->cpu_eng;
+          const bool has_cons = ce.has_constraints();
+          if (has_cons) ce.x_prev = ce.x;
           #pragma omp parallel for num_threads(ce.num_threads) schedule(static)
           for (int32_t i = 0; i < n; ++i) {
             const double im = ce.inv_mass[i];
@@ -4547,6 +4565,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
             ce.x[3 * i + 1] += dt_ps * ce.v[3 * i + 1];
             ce.x[3 * i + 2] += dt_ps * ce.v[3 * i + 2];
           }
+          if (has_cons) ce.apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
           if ((ce.skin <= 0.0) || (step % check_every == 0 && ce.check_need_rebuild())) {
             ce.rebuild_neighbors();
             ++rebuilds;
@@ -4562,6 +4581,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
             ce.v[3 * i + 1] += half_dt_ftm2v * im * ce.f[3 * i + 1];
             ce.v[3 * i + 2] += half_dt_ftm2v * im * ce.f[3 * i + 2];
           }
+          if (has_cons) ce.apply_velocity_constraints();
           if (use_langevin) {
             const uint64_t s_step = seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL);
             #pragma omp parallel for num_threads(ce.num_threads) schedule(static)
@@ -4579,6 +4599,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
               ce.v[3 * i + 1] = lang_c1 * ce.v[3 * i + 1] + sd * r1 * std::sin(2.0 * gmd::kPi * u2);
               ce.v[3 * i + 2] = lang_c1 * ce.v[3 * i + 2] + sd * r2 * std::cos(2.0 * gmd::kPi * u4);
             }
+            if (has_cons) ce.apply_velocity_constraints();
           } else if (use_csvr) {
             const double alpha =
                 bussi_csvr_alpha(ce.compute_ke(), target_ke, ndof, dt_over_tau, rng);
@@ -5130,8 +5151,14 @@ int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
 #ifdef GMD_HAS_CUDA
     const int32_t B = n_handles;
     const int32_t dev_id = handles[0] ? handles[0]->device_id : 0;
+    const auto* ref_drv = handles[0] ? handles[0]->qmmm.gqc_driver() : nullptr;
     for (int32_t b = 0; b < B; ++b) {
       if (!handles[b]) throw std::runtime_error("Null engine handle in batch_eval_qmmm");
+      for (int32_t k = 0; k < b; ++k) {
+        if (handles[k] == handles[b]) {
+          throw std::runtime_error("Duplicate engine handle in batch_eval_qmmm");
+        }
+      }
       if (handles[b]->cpu_eng) {
         throw std::runtime_error("batch_eval_qmmm requires CUDA GPU engines");
       }
@@ -5141,6 +5168,12 @@ int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
       }
       if (handles[b]->device_id != dev_id) {
         throw std::runtime_error("All handles in batch_eval_qmmm must share one CUDA device");
+      }
+      const auto* drv = handles[b]->qmmm.gqc_driver();
+      if (!ref_drv || !drv || drv->carrier() != ref_drv->carrier() ||
+          drv->use_cuda() != ref_drv->use_cuda()) {
+        throw std::runtime_error(
+            "All windows in batch_eval_qmmm must share the same QM method and backend");
       }
     }
     GMD_CUDA_TRY(cudaSetDevice(dev_id));
@@ -5184,6 +5217,8 @@ int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
     }
     return 0;
 #else
+    (void)out_pe_ev;
+    (void)out_forces_ev_ang;
     throw std::runtime_error(kNoCudaBuildMsg);
 #endif
   } catch (const std::exception& ex) {
@@ -5202,15 +5237,17 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
 #ifdef GMD_HAS_CUDA
     const int32_t B = n_handles;
     const int32_t dev_id = handles[0] ? handles[0]->device_id : 0;
+    const auto* ref_drv = handles[0] ? handles[0]->qmmm.gqc_driver() : nullptr;
     const std::string ens =
         gmd::fmt_detail::to_lower(stages[0].ensemble ? stages[0].ensemble : "nve");
-    if (ens == "minimize" || ens == "min" || ens == "fire" ||
-        ens == "npt" || ens == "npt_crescale") {
-      throw std::runtime_error(
-          "batch_run_stage_qmmm supports NVE, NVT-Langevin, and NVT-CSVR ensembles");
-    }
+    const bool use_nve = (ens == "nve");
     const bool use_csvr = (ens == "csvr" || ens == "nvt_csvr" || ens == "nvt");
     const bool use_langevin = (ens == "langevin" || ens == "nvt_langevin");
+    if (!use_nve && !use_csvr && !use_langevin) {
+      throw std::runtime_error(
+          "batch_run_stage_qmmm supports only 'nve', 'nvt_langevin'/'langevin', and "
+          "'nvt_csvr'/'csvr'/'nvt' ensembles (got '" + ens + "')");
+    }
     const int64_t warmup = stages[0].warmup;
     const int64_t steps = stages[0].steps;
     const double dt_fs = (stages[0].dt_fs > 0.0) ? stages[0].dt_fs : 0.5;
@@ -5221,6 +5258,11 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
 
     for (int32_t b = 0; b < B; ++b) {
       if (!handles[b]) throw std::runtime_error("Null engine handle in batch_run_stage_qmmm");
+      for (int32_t k = 0; k < b; ++k) {
+        if (handles[k] == handles[b]) {
+          throw std::runtime_error("Duplicate engine handle in batch_run_stage_qmmm");
+        }
+      }
       if (handles[b]->cpu_eng) {
         throw std::runtime_error("batch_run_stage_qmmm requires CUDA GPU engines");
       }
@@ -5231,9 +5273,22 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
       if (handles[b]->device_id != dev_id) {
         throw std::runtime_error("All handles in batch_run_stage_qmmm must share one CUDA device");
       }
-      if (stages[b].warmup != warmup || stages[b].steps != steps) {
+      const auto* drv = handles[b]->qmmm.gqc_driver();
+      if (!ref_drv || !drv || drv->carrier() != ref_drv->carrier() ||
+          drv->use_cuda() != ref_drv->use_cuda()) {
         throw std::runtime_error(
-            "All windows in batch_run_stage_qmmm must share the same warmup and steps counts");
+            "All windows in batch_run_stage_qmmm must share the same QM method and backend");
+      }
+      const std::string ens_b =
+          gmd::fmt_detail::to_lower(stages[b].ensemble ? stages[b].ensemble : "nve");
+      const double dt_b = (stages[b].dt_fs > 0.0) ? stages[b].dt_fs : 0.5;
+      const int64_t chk_b =
+          std::max<int64_t>(1, stages[b].check_every > 0 ? stages[b].check_every : 5);
+      if (stages[b].warmup != warmup || stages[b].steps != steps || ens_b != ens ||
+          dt_b != dt_fs || chk_b != check_every) {
+        throw std::runtime_error(
+            "All windows in batch_run_stage_qmmm must share identical ensemble, dt_fs, "
+            "check_every, warmup, and steps");
       }
     }
     GMD_CUDA_TRY(cudaSetDevice(dev_id));
@@ -5499,6 +5554,7 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
     }
     return 0;
 #else
+    (void)out_results;
     throw std::runtime_error(kNoCudaBuildMsg);
 #endif
   } catch (const std::exception& ex) {

@@ -223,6 +223,11 @@ class PotentialBundle:
         if not isinstance(factor, (int, float)):
             return NotImplemented
         f = float(factor)
+        if self.qmmm is not None and f != 1.0:
+            raise ValueError(
+                "Scaling or subtracting a PotentialBundle with an attached QM/MM engine is not "
+                "supported (only unit scale 1.0 is allowed)"
+            )
         return PotentialBundle(
             so_paths=self.so_paths,
             weights_paths=self.weights_paths,
@@ -304,10 +309,27 @@ def qmmm(
     skin: float = 1.0,
 ) -> PotentialBundle:
     """Create a composable ``PotentialBundle`` with native QM/MM electrostatic embedding."""
+    qa = tuple(int(i) for i in qm_atoms)
+    qz = tuple(int(z) for z in qm_atomic_numbers)
+    if not qa:
+        raise ValueError("qmmm() requires at least one atom in qm_atoms")
+    if len(qa) != len(qz):
+        raise ValueError(
+            f"qmmm() length mismatch: len(qm_atoms)={len(qa)} != len(qm_atomic_numbers)={len(qz)}"
+        )
+    lq = tuple(int(i) for i in link_qm_atoms)
+    lm = tuple(int(i) for i in link_mm_atoms)
+    if len(lq) != len(lm):
+        raise ValueError(
+            f"qmmm() length mismatch: len(link_qm_atoms)={len(lq)} != len(link_mm_atoms)={len(lm)}"
+        )
+    kmax_t = tuple(int(k) for k in image_kmax)
+    if len(kmax_t) != 3:
+        raise ValueError(f"qmmm() requires 3 entries in image_kmax, got {len(kmax_t)}")
     cfg = QMMMConfig(
         engine=str(engine),
-        qm_atoms=tuple(int(i) for i in qm_atoms),
-        qm_atomic_numbers=tuple(int(z) for z in qm_atomic_numbers),
+        qm_atoms=qa,
+        qm_atomic_numbers=qz,
         method=str(method),
         basis=str(basis),
         aux_basis=str(aux_basis),
@@ -327,10 +349,10 @@ def qmmm(
         cutoff_ang=float(cutoff_ang),
         periodic=bool(periodic),
         image_alpha=float(image_alpha),
-        image_kmax=(int(image_kmax[0]), int(image_kmax[1]), int(image_kmax[2])),
+        image_kmax=(kmax_t[0], kmax_t[1], kmax_t[2]),
         image_ksqmax=int(image_ksqmax),
-        link_qm_atoms=tuple(int(i) for i in link_qm_atoms),
-        link_mm_atoms=tuple(int(i) for i in link_mm_atoms),
+        link_qm_atoms=lq,
+        link_mm_atoms=lm,
         link_atomic_number=int(link_atomic_number),
         link_use_scale=bool(link_use_scale),
         link_distance=float(link_distance),

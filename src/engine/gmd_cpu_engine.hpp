@@ -1357,6 +1357,11 @@ struct CpuEngine {
           "Compiled CUDA MLIP bundle (.so) requires backend='cuda'; CPU OpenMP engine supports "
           "classical and DMFF force-field topologies");
     }
+    if (pot.qmmm != nullptr) {
+      throw std::runtime_error(
+          "QM/MM electrostatic embedding requires backend='cuda' (the external QM engine itself "
+          "can still run on CPU via qmmm(..., backend='cpu'))");
+    }
     if (!pot.topology) {
       throw std::runtime_error("CPU OpenMP engine requires a non-null molecular topology");
     }

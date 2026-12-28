@@ -919,6 +919,10 @@ def run_batched_qmmm(
     n_win = len(sims)
     if n_win == 0:
         return []
+    if seeds is not None and len(seeds) != n_win:
+        raise ValueError(f"Expected {n_win} seeds, got {len(seeds)}")
+    if traj_paths is not None and len(traj_paths) != n_win:
+        raise ValueError(f"Expected {n_win} traj_paths, got {len(traj_paths)}")
     lib = _load_core_lib()
     integ = integrator if integrator is not None else sims[0].integrator
     ens_b = integ.ensemble.encode("utf-8")
@@ -929,18 +933,14 @@ def run_batched_qmmm(
     traj_bytes: list[bytes | None] = []
 
     for i, sim in enumerate(sims):
-        sim.integrator = integ
         if init_temp is not None:
             init_t = float(init_temp)
-            sim._has_initialized_vel = True
         elif not sim._has_initialized_vel and integ.ensemble != "nve":
             init_t = float(integ.temp_k)
-            sim._has_initialized_vel = True
         else:
             init_t = -1.0
-            sim._has_initialized_vel = True
 
-        tp = traj_paths[i] if (traj_paths is not None and i < len(traj_paths)) else None
+        tp = traj_paths[i] if traj_paths is not None else None
         tb = str(tp).encode("utf-8") if tp is not None else None
         traj_bytes.append(tb)
 
@@ -969,5 +969,7 @@ def run_batched_qmmm(
         msg = err.decode("utf-8", errors="replace") if err else "unknown error"
         raise RuntimeError(f"Batched QM/MM MD stage failed: {msg}")
     for sim in sims:
+        sim.integrator = integ
+        sim._has_initialized_vel = True
         sim.seed = (sim.seed + 1) & 0xFFFFFFFFFFFFFFFF
     return [StageResult._from_c(c_results[i]) for i in range(n_win)]

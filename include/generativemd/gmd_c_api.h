@@ -224,7 +224,7 @@ typedef struct gmd_qmmm_desc_t {
   int32_t max_iterations;         // SCF max iterations (<=0 -> engine default)
   double energy_tol;              // SCF energy tolerance in Hartree (<=0 -> engine default)
   double density_tol;             // SCF charge/density tolerance (<=0 -> engine default)
-  double mm_hardness;             // xtbloom point-charge screening gamma in Bohr^-1 (<=0 -> point charge)
+  double mm_hardness;             // xtbloom point-charge screening gamma in Hartree (<=0 -> GFN2/GFN1 H hardness default)
   double cutoff_ang;              // real-space MM embedding cutoff in Angstrom (<=0 -> all MM charges)
   int32_t periodic;               // 0 = non-periodic open boundary; 1 = APCE periodic PBC via PME + direct Ewald
   double image_alpha;             // direct-Ewald alpha in 1/Angstrom (<=0 -> 10 / V^(1/3))

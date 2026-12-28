@@ -982,17 +982,29 @@ class Simulation:
             cqmmm.cutoff_ang = float(qc.cutoff_ang)
             cqmmm.periodic = 1 if qc.periodic else 0
             cqmmm.image_alpha = float(qc.image_alpha)
+            if len(qc.image_kmax) != 3:
+                raise ValueError(f"QMMMConfig.image_kmax must have 3 entries, got {len(qc.image_kmax)}")
             for d in range(3):
                 cqmmm.image_kmax[d] = int(qc.image_kmax[d])
             cqmmm.image_ksqmax = int(qc.image_ksqmax)
-            arr_qa = np.ascontiguousarray(qc.qm_atoms, dtype=np.int32)
-            arr_qz = np.ascontiguousarray(qc.qm_atomic_numbers, dtype=np.int32)
+            arr_qa = np.ascontiguousarray(qc.qm_atoms, dtype=np.int32).ravel()
+            arr_qz = np.ascontiguousarray(qc.qm_atomic_numbers, dtype=np.int32).ravel()
+            if arr_qa.size == 0 or arr_qa.size != arr_qz.size:
+                raise ValueError(
+                    f"QMMMConfig requires non-empty equal-length qm_atoms ({arr_qa.size}) "
+                    f"and qm_atomic_numbers ({arr_qz.size})"
+                )
             act_keepalive.extend([arr_qa, arr_qz])
             cqmmm.n_qm_atoms = int(arr_qa.size)
             cqmmm.qm_atoms = _ptr_i32(arr_qa)
             cqmmm.qm_atomic_numbers = _ptr_i32(arr_qz)
-            arr_lq = np.ascontiguousarray(qc.link_qm_atoms, dtype=np.int32)
-            arr_lm = np.ascontiguousarray(qc.link_mm_atoms, dtype=np.int32)
+            arr_lq = np.ascontiguousarray(qc.link_qm_atoms, dtype=np.int32).ravel()
+            arr_lm = np.ascontiguousarray(qc.link_mm_atoms, dtype=np.int32).ravel()
+            if arr_lq.size != arr_lm.size:
+                raise ValueError(
+                    f"QMMMConfig requires equal-length link_qm_atoms ({arr_lq.size}) "
+                    f"and link_mm_atoms ({arr_lm.size})"
+                )
             act_keepalive.extend([arr_lq, arr_lm])
             cqmmm.n_links = int(arr_lq.size)
             cqmmm.link_qm_atoms = _ptr_i32(arr_lq) if arr_lq.size > 0 else None

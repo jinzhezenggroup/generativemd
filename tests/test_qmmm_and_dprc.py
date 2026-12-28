@@ -307,12 +307,28 @@ def test_spfp_mixed_precision_nonbonded_parity() -> None:
     sys_spfp.topology.mixed_precision = True
 
     sim64 = gmd.Simulation(sys_fp64, None, device="cuda")
-    sim64.run(steps=0, integrator=gmd.NVE(dt_fs=1.0))
     sim32 = gmd.Simulation(sys_spfp, None, device="cuda")
-    sim32.run(steps=0, integrator=gmd.NVE(dt_fs=1.0))
+    try:
+        sim64.run(steps=0, integrator=gmd.NVE(dt_fs=1.0))
+        sim32.run(steps=0, integrator=gmd.NVE(dt_fs=1.0))
+        assert abs(sim64.potential_energy - sim32.potential_energy) < 1e-4
+        assert np.max(np.abs(sim64.forces - sim32.forces)) < 1e-4
+    finally:
+        sim64.close()
+        sim32.close()
 
-    assert abs(sim64.potential_energy - sim32.potential_energy) < 1e-4
-    assert np.max(np.abs(sim64.forces - sim32.forces)) < 1e-4
+
+def test_qmmm_validation_guards() -> None:
+    """Verify input-validation and scaling guards for QM/MM bundles."""
+    with pytest.raises(ValueError, match="length mismatch"):
+        gmd.qmmm(qm_atoms=[0, 1], qm_atomic_numbers=[8])
+    with pytest.raises(ValueError, match="length mismatch"):
+        gmd.qmmm(qm_atoms=[0], qm_atomic_numbers=[8], link_qm_atoms=[0], link_mm_atoms=[])
+    pot = gmd.qmmm(qm_atoms=[0], qm_atomic_numbers=[8])
+    with pytest.raises(ValueError, match="Scaling or subtracting"):
+        _ = -pot
+    with pytest.raises(ValueError, match="Scaling or subtracting"):
+        _ = 2.0 * pot
 
 
 def test_batched_qmmm_gpu_parity() -> None:

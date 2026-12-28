@@ -96,7 +96,7 @@ inline bool ends_with_ci(const std::string& s, const std::string& suffix) {
 // ============================================================================
 class DirectEwald {
  public:
-  using CellMatrix = std::array<double, 9>;  // row-major direct cell rows (a, b, c) in Angstrom
+  using CellMatrix = std::array<double, 9>;  // column-major lattice vectors H = [a, b, c] in Angstrom (row-major 3x3)
 
   // Populate or reuse cached k-vectors. Returns true when k-vectors were rebuilt
   // (e.g. first call or NPT box change) so GPU callers know to re-upload them.
@@ -1713,6 +1713,8 @@ class GenerativeQcDriver {
   }
 
   bool is_xtb() const noexcept { return is_xtb_; }
+  int32_t carrier() const noexcept { return carrier_; }
+  bool use_cuda() const noexcept { return use_cuda_; }
   int32_t charge() const noexcept { return charge_; }
   uint32_t multiplicity() const noexcept { return multiplicity_; }
 
@@ -2453,7 +2455,8 @@ class QmmmManager {
   }
 
   bool supports_gqc_batch() const noexcept {
-    return use_gqc_ && gqc_driver_ != nullptr && gqc_driver_->is_xtb();
+    return use_gqc_ && gqc_driver_ != nullptr &&
+           gqc_driver_->carrier() == gqc_abi::kMethodGfn2Xtb;
   }
   const GenerativeQcDriver* gqc_driver() const noexcept {
     return use_gqc_ ? gqc_driver_.get() : nullptr;
