@@ -70,10 +70,11 @@ class DomainDecomposedSimulation:
         skin: float | None = None,
         seed: int = 12345,
     ) -> None:
+        self.bundle = make_potential(potential)
+        self.bundle._validate_spatial_dd()
         self._lib = _load_core_lib()
         self._handle = c_void_p(None)
         self.system = system.copy()
-        self.bundle = make_potential(potential)
         self.integrator = integrator if integrator is not None else NVE()
         self.seed = int(seed)
         self._has_initialized_vel = system.velocities is not None

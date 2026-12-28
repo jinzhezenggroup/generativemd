@@ -149,6 +149,19 @@ class PotentialBundle:
             else (None,) * len(self.so_paths)
         )
 
+    def _validate_spatial_dd(self) -> None:
+        """Reject terms that the spatial DD model loaders would silently discard."""
+        if self.qmmm is not None:
+            raise ValueError("Spatial domain decomposition does not support QM/MM embedding")
+        if any(scale != 1.0 for scale in self.resolved_scales()):
+            raise ValueError("Spatial domain decomposition requires unit model scale")
+        if any(self.resolved_dprc_modes()):
+            raise ValueError("Spatial domain decomposition does not support DPRc")
+        if any(atoms is not None for atoms in self.resolved_active_atoms()):
+            raise ValueError("Spatial domain decomposition does not support atom subsets")
+        if any(species is not None for species in self.resolved_active_species()):
+            raise ValueError("Spatial domain decomposition does not support species subsets")
+
     def dprc(
         self,
         center_atoms: list[int] | tuple[int, ...],

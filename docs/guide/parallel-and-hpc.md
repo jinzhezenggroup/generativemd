@@ -44,6 +44,11 @@ CLI / `gmd.toml`:
 
 ### Spatial Domain Decomposition on One Multi-GPU Node
 
+Both slab and brick spatial decomposition require full-system compiled models with unit scale.
+For QM/MM embedding, DPRc, weighted models, or atom or species subsets, use `gmd.Simulation`
+with a compatible backend. The spatial engines reject these options to avoid dropping terms
+from the requested energy and forces.
+
 ```python
 import generativemd as gmd
 

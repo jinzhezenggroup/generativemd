@@ -17,6 +17,7 @@
 //     multi-core OpenMP CPU (`backend="cpu"`, hybrid MPI/TCP + OpenMP) execution per rank.
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_dd_potential.hpp"
 
 #include "gmd_cell.hpp"
 #include "gmd_comm.hpp"
@@ -2316,6 +2317,7 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
       eng->comm = gmd::CommBackend::create_loopback();
     }
 
+    gmd::validate_dd_potential(*pot);
     std::string req_be = (desc && desc->backend && desc->backend[0])
                              ? gmd::fmt_detail::to_lower(desc->backend)
                              : "auto";

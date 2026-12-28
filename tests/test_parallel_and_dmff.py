@@ -581,3 +581,30 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
     assert fit.converged
     assert float(np.max(np.abs(fit.optimized_params - true_theta))) < 1e-6
     assert fit.energy_rmse_ev < 1e-9 and fit.force_rmse_ev_ang < 1e-9
+
+
+@pytest.mark.parametrize("engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation])
+def test_spatial_dd_rejects_unsupported_bundle_terms(engine: type, tmp_path: Path) -> None:
+    """Validate before starting a communicator, selecting devices or loading any model."""
+    system = gmd.System(
+        symbols=["Ar", "Ne"],
+        positions=np.array([[1.0, 0.5, 1.0], [5.0, 9.5, 1.0]]),
+        box=(10.0, 10.0, 10.0),
+        topology=gmd.Topology(
+            bond_atoms=np.array([[0, 1]], dtype=np.int32),
+            bond_params=np.array([[2.0, 1.0]]),
+        ),
+    )
+    model = gmd.PotentialBundle(so_paths=(tmp_path / "unused.so",), weights_paths=(None,))
+    qm = gmd.qmmm(qm_atoms=[0], qm_atomic_numbers=[18])
+    for bundle, reason in (
+        (qm, "QM/MM"),
+        (0.0 * model, "scale"),
+        (model - model, "scale"),
+        (model + 0.5 * model, "scale"),
+        (model.on_atoms([0]), "atom"),
+        (model.on_species(["Ar"]), "species"),
+        (model.dprc([0]), "DPRc"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            engine(system, bundle)
