@@ -476,8 +476,9 @@ inline __global__ void build_cluster_excl_masks_kernel(
 
   // Uniform AABB distance check across all 8 threads of the sub-warp: >90% of cluster
   // pairs are farther apart than the longest topology exclusion bond/1-4 distance!
+  // Gate on max_excl_r2_cut >= 0.0f so zero-distance colocated exclusions remain active.
   const bool maybe_excl =
-      (d_excl_row_ptr != nullptr) && (max_excl_r2_cut > 0.0f) &&
+      (d_excl_row_ptr != nullptr) && (max_excl_r2_cut >= 0.0f) &&
       (aabb_dist2(__ldg(d_bbmin + ci), __ldg(d_bbmax + ci),
                   __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <= max_excl_r2_cut);
 
@@ -863,6 +864,7 @@ struct GpuClusterNbState {
                      const double* h_sigma,
                      const double* h_epsilon) {
     destroy();
+    if (nlocal <= 0) return false;
     std::vector<int32_t> atom_type(static_cast<size_t>(nlocal), 0);
     std::vector<double> sig_tab;
     std::vector<double> eps_tab;
@@ -1165,11 +1167,11 @@ struct GpuClusterNbState {
           static_cast<double>(gz) / span[2],
           gx, gy, gz, d_x, d_ghost_cell, d_cell_cnt);
       counts_to_cluster_counts_kernel<<<(n_gcells + 255) / 256, 256, 0, stream>>>(
-          n_gcells, d_cell_cnt, d_cell_cnt);
-      cudaMemsetAsync(d_cell_cnt + n_gcells, 0, sizeof(int32_t), stream);
+          n_gcells, d_cell_cnt, d_bkt_c_cnt);
+      cudaMemsetAsync(d_bkt_c_cnt + n_gcells, 0, sizeof(int32_t), stream);
       size_t tmp_b = sort_tmp_bytes;
       cub::DeviceScan::ExclusiveSum(
-          d_sort_tmp, tmp_b, d_cell_cnt, d_cell_start, n_gcells + 1, stream);
+          d_sort_tmp, tmp_b, d_bkt_c_cnt, d_cell_start, n_gcells + 1, stream);
       cudaMemcpyAsync(h_scalar_i32, d_cell_start + n_gcells, sizeof(int32_t),
                       cudaMemcpyDeviceToHost, stream);
       cudaStreamSynchronize(stream);
@@ -1214,9 +1216,9 @@ struct GpuClusterNbState {
     float max_excl_r2 = 0.0f;
     std::memcpy(&max_span, h_max_span_bits + 0, sizeof(float));
     std::memcpy(&max_excl_r2, h_max_span_bits + 1, sizeof(float));
-    const float max_excl_r2_cut =
-        (max_excl_r2 > 0.0f) ? ((std::sqrt(max_excl_r2) + 0.05f) * (std::sqrt(max_excl_r2) + 0.05f))
-                             : 0.0f;
+    const bool has_excl = (d_excl_row_ptr != nullptr && d_excl_col_idx != nullptr);
+    const float max_excl_r_pad = std::sqrt(max_excl_r2) + 0.05f;
+    const float max_excl_r2_cut = has_excl ? (max_excl_r_pad * max_excl_r_pad) : -1.0f;
     const double cell_h_min = std::max(r_list + static_cast<double>(max_span) + 0.05, 1.0);
     const int32_t ncx = std::max<int32_t>(1, static_cast<int32_t>(std::floor(span[0] / cell_h_min)));
     const int32_t ncy = std::max<int32_t>(1, static_cast<int32_t>(std::floor(span[1] / cell_h_min)));

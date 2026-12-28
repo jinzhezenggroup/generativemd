@@ -653,17 +653,27 @@ inline __global__ void pme_excluded_erf_correction_spfp_kernel(
       const float dz = static_cast<float>(dzd);
       const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
       const float r = sqrtf(fmaxf(r2, 1e-18f));
+      const float br = beta * r;
       float f_over_r = 0.0f;
-      if (r > 1e-6f) {
-        const float br = beta * r;
+      if (br >= 0.15f) {
         const float erf_br = erff(br);
         const float inv_r = 1.0f / r;
         if (d_pe != nullptr) e = -static_cast<double>(qq * erf_br * inv_r);
         f_over_r = qq * (static_cast<float>(kTwoOverSqrtPi) * br * __expf(-br * br) - erf_br) *
                    (inv_r * inv_r * inv_r);
       } else {
-        if (d_pe != nullptr) e = -static_cast<double>(qq * static_cast<float>(kTwoOverSqrtPi) * beta);
-        f_over_r = -qq * (2.0f / 3.0f) * static_cast<float>(kTwoOverSqrtPi) * (beta * beta * beta);
+        // Cancellation-free 4-term Taylor series for small beta*r (e.g. TIP4P O-M or Drude
+        // virtual sites): exact to full FP32 precision (< 2e-9 relative error for br < 0.15)
+        // with zero division by r^3.
+        const float br2 = br * br;
+        if (d_pe != nullptr) {
+          const float poly_e =
+              fmaf(br2, fmaf(br2, fmaf(br2, -1.0f / 42.0f, 0.1f), -1.0f / 3.0f), 1.0f);
+          e = -static_cast<double>(qq * static_cast<float>(kTwoOverSqrtPi) * beta * poly_e);
+        }
+        const float poly_f =
+            fmaf(br2, fmaf(br2, fmaf(br2, -1.0f / 27.0f, 1.0f / 7.0f), -0.4f), 2.0f / 3.0f);
+        f_over_r = -qq * static_cast<float>(kTwoOverSqrtPi) * (beta * beta * beta) * poly_f;
       }
       const double fjx = static_cast<double>(f_over_r * dx);
       const double fjy = static_cast<double>(f_over_r * dy);
