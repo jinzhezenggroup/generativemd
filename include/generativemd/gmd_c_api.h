@@ -100,6 +100,10 @@ typedef struct gmd_model_bundle_t {
   int32_t has_scale;            // 0 = 1.0 (default), 1 = apply `scale` (supports fractional, 0, or negative)
   int32_t n_active_atoms;       // 0 = all atoms; >0 = restrict to active_atoms[0..n_active_atoms-1] (pair_style hybrid / ML-MM)
   const int32_t* active_atoms;  // nullable; 0-based local atom indices active in this sub-potential
+  // Optional dynamic DPRc halo around `active_atoms` (0 = disabled; 1 = dynamic center_group halo)
+  int32_t dprc_mode;
+  double dprc_env_cutoff;          // halo cutoff in Angstrom (<=0 defaults to model rcut)
+  const int32_t* dprc_atom_types;  // nullable; [n_atoms] model type index per system atom (<0 skips atom, e.g. virtual M-site)
 } gmd_model_bundle_t;
 
 // Optional classical molecular topology & nonbonded terms (AMBER / GROMACS / hybrid MM+MLIP).
@@ -194,13 +198,56 @@ typedef struct gmd_topology_desc_t {
   int32_t n_constraints;
   const int32_t* constraint_atoms;   // [2 * n_constraints]: (i, j) 0-based
   const double* constraint_dists;    // [n_constraints]: d_ij [Angstrom]
+
+  // Optional mixed-precision short-range nonbonded evaluation (AMBER SPFP / OpenMM Mixed):
+  // 0 = pure FP64 (default); 1 = FP64 coord diff + FP32 pair LJ/erfc + FP64 force/energy accum.
+  int32_t mixed_precision;
 } gmd_topology_desc_t;
+
+// Optional native QM/MM electrostatic-embedding descriptor (APCE periodic PBC or open boundary).
+// External QM engines (libxtbloom.so, libgenerativeqc.so) are loaded lazily via dlopen so
+// libgmd_core.so preserves zero hard runtime dependencies.
+typedef struct gmd_qmmm_desc_t {
+  const char* engine;             // "xtbloom" or "generativeqc"
+  const char* lib_path;           // nullable; explicit shared library path (else env / LD_LIBRARY_PATH)
+  const char* method;             // e.g. "gfn2-xtb", "gfn1-xtb", or any GenerativeQC method/functional name
+  const char* basis;              // nullable; GenerativeQC built-in basis name or MolSSI BSE .json path
+  const char* aux_basis;          // nullable; GenerativeQC DF auxiliary basis name or .json path
+  const char* df_mode;            // nullable; "none" | "cpu" | "cuda" | "auto"
+  const char* precision;          // nullable; "fp64" | "auto"
+  const char* initial_guess;      // nullable; "core" | "minao" | "huckel"
+  const char* backend;            // nullable; "auto" | "cuda" | "cpu"
+  int32_t device_id;              // CUDA device ordinal (default 0)
+  int32_t charge;                 // net QM region charge in elementary charge e
+  int32_t multiplicity;           // spin multiplicity 2S+1 (default 1)
+  double etemp_k;                 // electronic temperature in K (xtbloom, default 300.0)
+  int32_t max_iterations;         // SCF max iterations (<=0 -> engine default)
+  double energy_tol;              // SCF energy tolerance in Hartree (<=0 -> engine default)
+  double density_tol;             // SCF charge/density tolerance (<=0 -> engine default)
+  double mm_hardness;             // xtbloom point-charge screening gamma in Hartree (<=0 -> GFN2/GFN1 H hardness default)
+  double cutoff_ang;              // real-space MM embedding cutoff in Angstrom (<=0 -> all MM charges)
+  int32_t periodic;               // 0 = non-periodic open boundary; 1 = APCE periodic PBC via PME + direct Ewald
+  double image_alpha;             // direct-Ewald alpha in 1/Angstrom (<=0 -> 10 / V^(1/3))
+  int32_t image_kmax[3];          // direct-Ewald integer kmax (<=0 -> {8, 8, 8})
+  int32_t image_ksqmax;           // direct-Ewald max |k|^2 integer cutoff (<=0 -> 64)
+  int32_t n_qm_atoms;             // number of real QM atoms
+  const int32_t* qm_atoms;        // [n_qm_atoms] 0-based atom indices in system
+  const int32_t* qm_atomic_numbers;  // [n_qm_atoms] atomic numbers Z (1..118)
+  int32_t n_links;                // number of covalent QM-MM link-atom boundaries (0 if none)
+  const int32_t* link_qm_atoms;   // [n_links] 0-based system indices of QM frontier atoms
+  const int32_t* link_mm_atoms;   // [n_links] 0-based system indices of MM host atoms (must have q_MM == 0)
+  int32_t link_atomic_number;     // atomic number of link atom (<=0 defaults to 1 = H)
+  int32_t link_use_scale;         // 0 = fixed distance `link_distance`; 1 = scale factor `link_scale`
+  double link_distance;           // fixed QM-L distance in Angstrom (<=0 defaults to 1.09)
+  double link_scale;              // scale factor g = |r_L - r_Q| / |r_M - r_Q| (default 0.723)
+} gmd_qmmm_desc_t;
 
 typedef struct gmd_potential_desc_t {
   int32_t n_models;
-  const gmd_model_bundle_t* models;     // [n_models] (may be 0 when topology provides forces)
+  const gmd_model_bundle_t* models;     // [n_models] (may be 0 when topology or qmmm provides forces)
   const gmd_topology_desc_t* topology;  // nullable
   double skin_ang;                      // neighbor-list skin in Angstrom (default 1.0)
+  const gmd_qmmm_desc_t* qmmm;          // nullable; optional native QM/MM electrostatic embedding
 } gmd_potential_desc_t;
 
 typedef struct gmd_stage_desc_t {
@@ -708,6 +755,17 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
                                      double* out_abf_pmf_ev,
                                      int32_t abf_bins,
                                      gmd_enhanced_result_t* out_result);
+
+// Multi-window batched GPU QM/MM evaluation & lockstep MD (single batched QM solve per step).
+int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
+                                   int32_t n_handles,
+                                   double* out_pe_ev,
+                                   double** out_forces_ev_ang);
+
+int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
+                                        int32_t n_handles,
+                                        const gmd_stage_desc_t* stages,
+                                        gmd_stage_result_t* out_results);
 
 // Run a complete declarative `gmd.toml` workflow on single-node or multi-node communicator.
 int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose);

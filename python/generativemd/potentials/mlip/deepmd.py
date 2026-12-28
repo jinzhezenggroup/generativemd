@@ -19,7 +19,8 @@ dynamic TensorIR — with **zero** per-architecture math re-implementation:
     TensorIR with exact conservative forces ``F = -dE/dx`` and exact periodic
     virials ``W_ab = sum_k x_{k,a} * F_{k,b}``.
   - **All checkpoint formats**: live ``deepmd.dpmodel`` instances, serialized
-    ``dict``s, ``.dp`` / ``.json`` / ``.yaml`` / ``.jax``, frozen TorchScript
+    ``dict``s, ``.dp`` / ``.json`` / ``.yaml`` / ``.jax``, ``pt_expt`` ``.pt2``
+    archives (via embedded ``model/extra/model.json``), frozen TorchScript
     ``.pth``, and PyTorch single-task / multi-task ``.pt`` checkpoints.
 """
 
@@ -117,6 +118,58 @@ def _make_stable_silut(
     return _fn
 
 
+def _precompute_isolated_atom_energy_baseline(am: typing.Any) -> np.ndarray | None:
+    """Precompute per-type isolated-atom fitting baseline in pure NumPy before tracing.
+
+    Descriptors such as DPA4C retain non-zero center-type / coordination-floor
+    features when a node has zero edges, so ``DPAtomicModel`` exposes
+    ``_apply_exact_isolated_atom_energy_baseline`` using
+    ``descriptor.isolated_atom_descriptors(1)``. Evaluating that tiny static
+    ``[ntypes]`` table in NumPy before installing tracer patches keeps the
+    traced TensorIR graph both namespace-clean and zero-overhead.
+    """
+    fitting_net = getattr(am, "fitting_net", None)
+    descriptor = getattr(am, "descriptor", None)
+    atom_ener = getattr(fitting_net, "atom_ener", None)
+    isolated_builder = getattr(descriptor, "isolated_atom_descriptors", None)
+    if (
+        fitting_net is None
+        or atom_ener is None
+        or not any(value is not None for value in atom_ener)
+        or isolated_builder is None
+    ):
+        return None
+    isolated_batch = np.asarray(isolated_builder(1))
+    isolated_table = isolated_batch[0]
+    nt = len(atom_ener)
+    isolated_atype = np.arange(nt, dtype=np.int64)
+    if hasattr(fitting_net, "call_graph"):
+        isolated_ret = fitting_net.call_graph(
+            isolated_table,
+            isolated_atype,
+            gr=None,
+            g2=None,
+            h2=None,
+            fparam=None,
+            aparam=None,
+        )
+        baseline_by_type = np.asarray(isolated_ret["energy"], dtype=np.float64)
+    else:
+        isolated_ret = fitting_net(
+            isolated_batch,
+            isolated_atype.reshape(1, -1),
+            gr=None,
+            g2=None,
+            h2=None,
+            fparam=None,
+            aparam=None,
+        )
+        baseline_by_type = np.asarray(isolated_ret["energy"][0], dtype=np.float64)
+    active = np.asarray([value is not None for value in atom_ener], dtype=bool)
+    baseline_by_type = np.where(active[:, None], baseline_by_type.reshape(nt, -1), 0.0)
+    return np.ascontiguousarray(baseline_by_type)
+
+
 @contextlib.contextmanager
 def _patch_deepmd_trace_helpers(
     tr: ArrayApiTracer,
@@ -126,6 +179,7 @@ def _patch_deepmd_trace_helpers(
     pair_k: SymbolicArray | None = None,
     charge_idx: SymbolicArray | None = None,
     spin_idx: SymbolicArray | None = None,
+    isolated_baseline: np.ndarray | None = None,
 ) -> typing.Iterator[None]:
     """Temporarily bridge non-Array-API Python/NumPy idioms in ``deepmd.dpmodel``.
 
@@ -338,6 +392,31 @@ def _patch_deepmd_trace_helpers(
         allowed = tr.sum(row_j * ti_oh, axis=-1)
         return tr.where(nlist != -1, allowed, tr.zeros_like(allowed))
 
+    def _build_edge_exclude_mask(
+        self: typing.Any, edge_index: typing.Any, atype: typing.Any
+    ) -> typing.Any:
+        """Pure-floating one-hot pair exclusion for graph-native DPRc models (e.g. DPA4C).
+
+        Avoids int64 index arithmetic (``ti * (nt + 1) + tj``) so TensorIR keeps
+        type controls cleanly separated from floating-point mask arithmetic.
+        """
+        if len(self.exclude_types) == 0:
+            return tr.ones((edge_index.shape[1],), dtype="bool")
+        nt = int(self.ntypes)
+        tm_np = np.asarray(self.type_mask, dtype=np.float32).reshape(nt + 1, nt + 1)[
+            :nt, :nt
+        ]
+        tm_sym = tr.asarray(np.ascontiguousarray(tm_np), dtype="float32")
+        eye_sym = tr.asarray(np.eye(nt, dtype=np.float32), dtype="float32")
+        src = edge_index[0]
+        dst = edge_index[1]
+        t_src = tr.take(atype, src, axis=0)
+        t_dst = tr.take(atype, dst, axis=0)
+        row_src = tr.take(tm_sym, t_src, axis=0)
+        dst_oh = tr.take(eye_sym, t_dst, axis=0)
+        allowed = tr.sum(row_src * dst_oh, axis=-1)
+        return allowed > 0.5
+
     # Avoid data-dependent Python int(xp.sum(atype_loc == ti)) ONLY when SeA has type_one_side=False.
     orig_sea_call = None
     dp_sea = sys.modules.get("deepmd.dpmodel.descriptor.se_e2_a")
@@ -420,6 +499,44 @@ def _patch_deepmd_trace_helpers(
 
             _set_patch(dp_bam.BaseAtomicModel, "apply_out_stat", _apply_out_stat)
 
+            dp_dpam = sys.modules.get("deepmd.dpmodel.atomic_model.dp_atomic_model")
+            if (
+                isolated_baseline is not None
+                and dp_dpam is not None
+                and hasattr(dp_dpam, "DPAtomicModel")
+                and hasattr(
+                    dp_dpam.DPAtomicModel, "_apply_exact_isolated_atom_energy_baseline"
+                )
+            ):
+
+                def _apply_iso_baseline(
+                    self: typing.Any,
+                    ret: dict[str, typing.Any],
+                    atype: typing.Any,
+                    fparam: typing.Any,
+                    aparam: typing.Any,
+                    *,
+                    graph: bool,
+                ) -> dict[str, typing.Any]:
+                    del self, graph
+                    if "energy" not in ret or fparam is not None or aparam is not None:
+                        return ret
+                    val = ret["energy"]
+                    b_sym = tr.asarray(
+                        isolated_baseline.astype(np.dtype(val.dtype), copy=False),
+                        dtype=val.dtype,
+                    )
+                    flat_atype = tr.reshape(atype, (-1,))
+                    sub = tr.reshape(tr.take(b_sym, flat_atype, axis=0), val.shape)
+                    ret["energy"] = val - sub
+                    return ret
+
+                _set_patch(
+                    dp_dpam.DPAtomicModel,
+                    "_apply_exact_isolated_atom_energy_baseline",
+                    _apply_iso_baseline,
+                )
+
             dp_pt = sys.modules.get("deepmd.dpmodel.atomic_model.pairtab_atomic_model")
             if dp_pt is not None and hasattr(dp_pt, "PairTabAtomicModel"):
                 _set_patch(
@@ -435,6 +552,12 @@ def _patch_deepmd_trace_helpers(
                     "build_type_exclude_mask",
                     _build_type_exclude_mask,
                 )
+                if hasattr(dp_em.PairExcludeMask, "build_edge_exclude_mask"):
+                    _set_patch(
+                        dp_em.PairExcludeMask,
+                        "build_edge_exclude_mask",
+                        _build_edge_exclude_mask,
+                    )
 
             if orig_sea_call is not None and dp_sea is not None:
                 _set_patch(dp_sea.DescrptSeA, "call", _sea_block_call)
@@ -537,9 +660,22 @@ def _trace_dpmodel_universal(
     am = dp_model.atomic_model if hasattr(dp_model, "atomic_model") else dp_model
     if hasattr(am, "fold_vacuum_reference"):
         am.fold_vacuum_reference()
+    iso_baseline = (
+        _precompute_isolated_atom_energy_baseline(am)
+        if fparam is None and aparam is None
+        else None
+    )
 
     arch = _infer_architecture_name(dp_model)
     full_type_map = tuple(str(s) for s in am.get_type_map())
+    # Prevent symbolic-shape aliasing between dynamic atom count `N` and static
+    # padded type tables of length `ntypes` or `ntypes + 1` (e.g. 16-type DPRc).
+    nt_full = len(full_type_map)
+    if trace_n_atoms in (nt_full, nt_full + 1):
+        for cand in (19, 23, 31, 41, 43, 47):
+            if cand not in (nt_full, nt_full + 1, trace_n_edges, trace_n_pairs):
+                trace_n_atoms = cand
+                break
     rcut = float(am.get_rcut())
     if species is not None:
         active_species = tuple(str(s) for s in species)
@@ -612,15 +748,7 @@ def _trace_dpmodel_universal(
                 if aparam is not None
                 else None
             )
-            edge_mask = tr.ones((g.n_edges,), dtype="bool")
             edge_index = tr.stack((g.src_idx, g.dst_idx), axis=0)
-            ng = NeighborGraph(
-                n_node=np.array([g.n_atoms], dtype=np.int64),
-                edge_index=edge_index,
-                edge_vec=g.edge_vec,
-                edge_mask=edge_mask,
-                n_local=np.array([g.n_atoms], dtype=np.int64),
-            )
             with _patch_deepmd_trace_helpers(
                 tr,
                 am,
@@ -628,7 +756,23 @@ def _trace_dpmodel_universal(
                 pair_k=g.pair_k,
                 charge_idx=charge_idx_c,
                 spin_idx=spin_idx_c,
+                isolated_baseline=iso_baseline,
             ):
+                # Model-level pair_exclude_types (e.g., DPRc MM-MM pair exclusion)
+                # is applied at graph-build time in DeePMD-kit rather than inside
+                # forward_common_atomic_graph, so fold it into ng.edge_mask here.
+                pair_excl = getattr(am, "pair_excl", None)
+                if pair_excl is not None and len(getattr(pair_excl, "exclude_types", ())) > 0:
+                    edge_mask = pair_excl.build_edge_exclude_mask(edge_index, atype_n)
+                else:
+                    edge_mask = tr.ones((g.n_edges,), dtype="bool")
+                ng = NeighborGraph(
+                    n_node=np.array([g.n_atoms], dtype=np.int64),
+                    edge_index=edge_index,
+                    edge_vec=g.edge_vec,
+                    edge_mask=edge_mask,
+                    n_local=np.array([g.n_atoms], dtype=np.int64),
+                )
                 ret = am.forward_common_atomic_graph(
                     ng,
                     atype_n,
@@ -771,13 +915,22 @@ def _select_multitask_head(model_dict: dict[str, typing.Any], head: str | None) 
 
 
 def _coerce_dpmodel_variables(obj: typing.Any) -> typing.Any:
-    """Convert JSON-decoded list leaves inside ``@variables`` dicts back to NumPy arrays."""
+    """Convert JSON-decoded leaves inside ``@variables`` dicts back to NumPy arrays."""
     if isinstance(obj, dict):
+        if obj.get("@class") == "np.ndarray" and "value" in obj:
+            dtype = obj.get("dtype")
+            return np.asarray(obj["value"], dtype=dtype if dtype else None)
         out: dict[str, typing.Any] = {}
         for k, v in obj.items():
             if k == "@variables" and isinstance(v, dict):
                 out[k] = {
-                    vk: (np.asarray(vv) if isinstance(vv, list) else vv)
+                    vk: (
+                        np.asarray(vv["value"], dtype=vv.get("dtype") or None)
+                        if isinstance(vv, dict)
+                        and vv.get("@class") == "np.ndarray"
+                        and "value" in vv
+                        else (np.asarray(vv) if isinstance(vv, list) else vv)
+                    )
                     for vk, vv in v.items()
                 }
             else:
@@ -835,6 +988,19 @@ def _deserialize_dpmodel_dict(model_dict: dict[str, typing.Any]) -> typing.Any:
         if am_type is not None:
             return dp_base_am.get_class_by_type(am_type).deserialize(data)
         return dp_base_am.deserialize(data)
+
+
+def _load_pt2_embedded_dpmodel(path: Path) -> dict[str, typing.Any] | None:
+    """Return embedded ``model/extra/model.json`` from a DeePMD ``pt_expt`` ``.pt2`` archive."""
+    if not zipfile.is_zipfile(path):
+        return None
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            if "model/extra/model.json" in zf.namelist():
+                return json.loads(zf.read("model/extra/model.json").decode("utf-8"))
+    except (zipfile.BadZipFile, KeyError, json.JSONDecodeError):
+        return None
+    return None
 
 
 def _is_torchscript_archive(path: Path) -> bool:
@@ -928,6 +1094,15 @@ def load_and_trace_deepmd(
                 "deepmd.dpmodel.utils.serialization"
             ).load_dp_model(str(path))
         return _trace(_deserialize_dpmodel_dict(raw), "DeePMD")
+
+    # 2b. DeePMD pt_expt AOTInductor archive (.pt2) with embedded dpmodel JSON.
+    if suf == ".pt2":
+        raw_pt2 = _load_pt2_embedded_dpmodel(path)
+        if raw_pt2 is None:
+            raise ValueError(
+                f"DeePMD .pt2 archive {path} does not contain model/extra/model.json"
+            )
+        return _trace(_deserialize_dpmodel_dict(raw_pt2), "DeePMD pt_expt")
 
     # 3. Frozen TorchScript archive (.pth) via official deepmd.pt serializer.
     if _is_torchscript_archive(path):

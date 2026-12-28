@@ -269,6 +269,9 @@ class Topology:
     constraint_atoms: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.int32))
     constraint_dists: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
 
+    # Optional SPFP mixed-precision short-range nonbonded evaluation (False = pure FP64 default)
+    mixed_precision: bool = False
+
     def __post_init__(self) -> None:
         self.bond_atoms = np.ascontiguousarray(self.bond_atoms, dtype=np.int32).reshape(-1, 2)
         self.bond_params = np.ascontiguousarray(self.bond_params, dtype=np.float64).reshape(-1, 2)
@@ -358,6 +361,7 @@ class Topology:
             settle_params=self.settle_params.copy(),
             constraint_atoms=self.constraint_atoms.copy(),
             constraint_dists=self.constraint_dists.copy(),
+            mixed_precision=bool(self.mixed_precision),
         )
 
     @property

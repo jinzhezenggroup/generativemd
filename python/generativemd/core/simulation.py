@@ -98,6 +98,9 @@ class _CModelBundle(ctypes.Structure):
         ("has_scale", c_int32),
         ("n_active_atoms", c_int32),
         ("active_atoms", POINTER(c_int32)),
+        ("dprc_mode", c_int32),
+        ("dprc_env_cutoff", c_double),
+        ("dprc_atom_types", POINTER(c_int32)),
     ]
 
 
@@ -159,6 +162,7 @@ class _CTopologyDesc(ctypes.Structure):
         ("n_constraints", c_int32),
         ("constraint_atoms", POINTER(c_int32)),
         ("constraint_dists", POINTER(c_double)),
+        ("mixed_precision", c_int32),
     ]
 
 
@@ -170,12 +174,50 @@ class _CExecOptions(ctypes.Structure):
     ]
 
 
+class _CQmmmDesc(ctypes.Structure):
+    _fields_ = [
+        ("engine", c_char_p),
+        ("lib_path", c_char_p),
+        ("method", c_char_p),
+        ("basis", c_char_p),
+        ("aux_basis", c_char_p),
+        ("df_mode", c_char_p),
+        ("precision", c_char_p),
+        ("initial_guess", c_char_p),
+        ("backend", c_char_p),
+        ("device_id", c_int32),
+        ("charge", c_int32),
+        ("multiplicity", c_int32),
+        ("etemp_k", c_double),
+        ("max_iterations", c_int32),
+        ("energy_tol", c_double),
+        ("density_tol", c_double),
+        ("mm_hardness", c_double),
+        ("cutoff_ang", c_double),
+        ("periodic", c_int32),
+        ("image_alpha", c_double),
+        ("image_kmax", c_int32 * 3),
+        ("image_ksqmax", c_int32),
+        ("n_qm_atoms", c_int32),
+        ("qm_atoms", POINTER(c_int32)),
+        ("qm_atomic_numbers", POINTER(c_int32)),
+        ("n_links", c_int32),
+        ("link_qm_atoms", POINTER(c_int32)),
+        ("link_mm_atoms", POINTER(c_int32)),
+        ("link_atomic_number", c_int32),
+        ("link_use_scale", c_int32),
+        ("link_distance", c_double),
+        ("link_scale", c_double),
+    ]
+
+
 class _CPotentialDesc(ctypes.Structure):
     _fields_ = [
         ("n_models", c_int32),
         ("models", POINTER(_CModelBundle)),
         ("topology", POINTER(_CTopologyDesc)),
         ("skin_ang", c_double),
+        ("qmmm", POINTER(_CQmmmDesc)),
     ]
 
 
@@ -492,6 +534,22 @@ def _load_core_lib() -> ctypes.CDLL:
     lib.gmd_engine_eval.argtypes = [c_void_p, POINTER(c_double), POINTER(c_double), POINTER(c_double)]
     lib.gmd_engine_eval.restype = c_int32
 
+    lib.gmd_engine_batch_eval_qmmm.argtypes = [
+        POINTER(c_void_p),
+        c_int32,
+        POINTER(c_double),
+        POINTER(POINTER(c_double)),
+    ]
+    lib.gmd_engine_batch_eval_qmmm.restype = c_int32
+
+    lib.gmd_engine_batch_run_stage_qmmm.argtypes = [
+        POINTER(c_void_p),
+        c_int32,
+        POINTER(_CStageDesc),
+        POINTER(_CStageResult),
+    ]
+    lib.gmd_engine_batch_run_stage_qmmm.restype = c_int32
+
     lib.gmd_engine_run_stage.argtypes = [c_void_p, POINTER(_CStageDesc), POINTER(_CStageResult)]
     lib.gmd_engine_run_stage.restype = c_int32
 
@@ -792,6 +850,7 @@ def _populate_c_topology(tp: Topology, ctopo: _CTopologyDesc) -> None:
     ctopo.n_constraints = tp.n_constraints
     ctopo.constraint_atoms = _ptr_i32(tp.constraint_atoms)
     ctopo.constraint_dists = _ptr_f64(tp.constraint_dists)
+    ctopo.mixed_precision = 1 if tp.mixed_precision else 0
 
 
 class Simulation:
@@ -844,6 +903,9 @@ class Simulation:
         scales = self.bundle.resolved_scales()
         act_sp = self.bundle.resolved_active_species()
         act_at = self.bundle.resolved_active_atoms()
+        dprc_modes = self.bundle.resolved_dprc_modes()
+        dprc_cuts = self.bundle.resolved_dprc_env_cutoffs()
+        dprc_types = self.bundle.resolved_dprc_atom_types()
         act_keepalive: list[np.ndarray] = []
         n_mod = len(so_bytes)
         c_models = (_CModelBundle * max(1, n_mod))()
@@ -852,6 +914,18 @@ class Simulation:
             c_models[m].weights_path = w_bytes[m]
             c_models[m].scale = float(scales[m])
             c_models[m].has_scale = 1 if float(scales[m]) != 1.0 else 0
+            c_models[m].dprc_mode = 1 if dprc_modes[m] else 0
+            c_models[m].dprc_env_cutoff = float(dprc_cuts[m])
+            if dprc_types[m] is not None:
+                arr_dt = np.ascontiguousarray(dprc_types[m], dtype=np.int32)
+                if arr_dt.size != self.system.n_atoms:
+                    raise ValueError(
+                        f"dprc atom_types length ({arr_dt.size}) must equal system.n_atoms ({self.system.n_atoms})"
+                    )
+                act_keepalive.append(arr_dt)
+                c_models[m].dprc_atom_types = _ptr_i32(arr_dt)
+            else:
+                c_models[m].dprc_atom_types = None
             idx_list: list[int] | None = None
             if act_at[m] is not None:
                 idx_list = list(act_at[m])  # type: ignore[arg-type]
@@ -876,11 +950,76 @@ class Simulation:
         if use_topo and self.system.topology is not None:
             _populate_c_topology(self.system.topology, ctopo)
 
+        cqmmm = _CQmmmDesc()
+        qmmm_bytes_keepalive: list[bytes] = []
+        use_qmmm = self.bundle.qmmm is not None
+        if use_qmmm and self.bundle.qmmm is not None:
+            qc = self.bundle.qmmm
+            def _b(s: str) -> bytes | None:
+                if not s:
+                    return None
+                enc = s.encode("utf-8")
+                qmmm_bytes_keepalive.append(enc)
+                return enc
+
+            cqmmm.engine = _b(qc.engine)
+            cqmmm.lib_path = _b(qc.lib_path)
+            cqmmm.method = _b(qc.method)
+            cqmmm.basis = _b(qc.basis)
+            cqmmm.aux_basis = _b(qc.aux_basis)
+            cqmmm.df_mode = _b(qc.df_mode)
+            cqmmm.precision = _b(qc.precision)
+            cqmmm.initial_guess = _b(qc.initial_guess)
+            cqmmm.backend = _b(qc.backend)
+            cqmmm.device_id = int(qc.device_id)
+            cqmmm.charge = int(qc.charge)
+            cqmmm.multiplicity = int(qc.multiplicity)
+            cqmmm.etemp_k = float(qc.etemp_k)
+            cqmmm.max_iterations = int(qc.max_iterations)
+            cqmmm.energy_tol = float(qc.energy_tol)
+            cqmmm.density_tol = float(qc.density_tol)
+            cqmmm.mm_hardness = float(qc.mm_hardness)
+            cqmmm.cutoff_ang = float(qc.cutoff_ang)
+            cqmmm.periodic = 1 if qc.periodic else 0
+            cqmmm.image_alpha = float(qc.image_alpha)
+            if len(qc.image_kmax) != 3:
+                raise ValueError(f"QMMMConfig.image_kmax must have 3 entries, got {len(qc.image_kmax)}")
+            for d in range(3):
+                cqmmm.image_kmax[d] = int(qc.image_kmax[d])
+            cqmmm.image_ksqmax = int(qc.image_ksqmax)
+            arr_qa = np.ascontiguousarray(qc.qm_atoms, dtype=np.int32).ravel()
+            arr_qz = np.ascontiguousarray(qc.qm_atomic_numbers, dtype=np.int32).ravel()
+            if arr_qa.size == 0 or arr_qa.size != arr_qz.size:
+                raise ValueError(
+                    f"QMMMConfig requires non-empty equal-length qm_atoms ({arr_qa.size}) "
+                    f"and qm_atomic_numbers ({arr_qz.size})"
+                )
+            act_keepalive.extend([arr_qa, arr_qz])
+            cqmmm.n_qm_atoms = int(arr_qa.size)
+            cqmmm.qm_atoms = _ptr_i32(arr_qa)
+            cqmmm.qm_atomic_numbers = _ptr_i32(arr_qz)
+            arr_lq = np.ascontiguousarray(qc.link_qm_atoms, dtype=np.int32).ravel()
+            arr_lm = np.ascontiguousarray(qc.link_mm_atoms, dtype=np.int32).ravel()
+            if arr_lq.size != arr_lm.size:
+                raise ValueError(
+                    f"QMMMConfig requires equal-length link_qm_atoms ({arr_lq.size}) "
+                    f"and link_mm_atoms ({arr_lm.size})"
+                )
+            act_keepalive.extend([arr_lq, arr_lm])
+            cqmmm.n_links = int(arr_lq.size)
+            cqmmm.link_qm_atoms = _ptr_i32(arr_lq) if arr_lq.size > 0 else None
+            cqmmm.link_mm_atoms = _ptr_i32(arr_lm) if arr_lm.size > 0 else None
+            cqmmm.link_atomic_number = int(qc.link_atomic_number)
+            cqmmm.link_use_scale = 1 if qc.link_use_scale else 0
+            cqmmm.link_distance = float(qc.link_distance)
+            cqmmm.link_scale = float(qc.link_scale)
+
         cpot = _CPotentialDesc()
         cpot.n_models = n_mod
         cpot.models = c_models if n_mod > 0 else None
         cpot.topology = ctypes.pointer(ctopo) if use_topo else None
         cpot.skin_ang = float(skin if skin is not None else self.bundle.skin_ang)
+        cpot.qmmm = ctypes.pointer(cqmmm) if use_qmmm else None
 
         dev_bytes = str(device).encode("utf-8")
         copts = _CExecOptions()
