@@ -77,4 +77,7 @@ jobs:
           OMP_NUM_THREADS: "2"
           JAX_PLATFORMS: "cpu"
         run: |
-          pytest -rs tests/test_torch_potential.py tests/test_jax_potential.py
+          pytest -rs \
+            tests/test_torch_potential.py \
+            tests/test_jax_potential.py \
+            tests/test_cache_and_serialization_matrix.py
