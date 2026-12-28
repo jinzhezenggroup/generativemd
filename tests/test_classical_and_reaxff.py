@@ -10,7 +10,11 @@ import numpy as np
 from generative_compiler.tensor import execute
 from generativemd.potentials.ff.eam import load_and_trace_eam
 from generativemd.potentials.ff.lj import load_and_trace_lj
-from generativemd.potentials.ff.reaxff import load_and_trace_reaxff
+from generativemd.potentials.ff.reaxff import (
+    load_and_trace_reaxff,
+    load_and_trace_reaxff_bo,
+    load_and_trace_reaxff_vdw,
+)
 from generativemd.potentials.ff.sw import SW_PRESETS, load_and_trace_sw
 from generativemd.potentials.ff.tersoff import TERSOFF_PRESETS, load_and_trace_tersoff
 
@@ -210,7 +214,7 @@ def main() -> None:
     print(f"  [BRUTEFORCE-PARITY] Tersoff C:  E_OE={e_tc:.12f} vs E_ref={e_tc_ref:.12f} | |dE|={abs(e_tc-e_tc_ref):.3e} eV")
     assert abs(e_tc - e_tc_ref) < 1e-5
 
-    # 5. ReaxFF C/H/O (methanol-like cluster: C, O, 4 H)
+    # 5. ReaxFF C/H/O (methanol-like cluster: C, O, 4 H) + dual-cutoff split parity
     pos_cho = np.array(
         [
             [0.00, 0.00, 0.00],   # C
@@ -225,7 +229,32 @@ def main() -> None:
     types_cho = np.array([0, 2, 1, 1, 1, 1], dtype=np.int64)
     n_e_rx = len(_build_edges(pos_cho, types_cho, 10.0)[1])
     tr_rx, sp_rx = load_and_trace_reaxff("cho", edge_dtype="float64", trace_n_atoms=len(pos_cho), trace_n_edges=n_e_rx)
-    _check_fd_forces("ReaxFF (C/H/O)", tr_rx, pos_cho, types_cho, sp_rx.rcut, need_src=True)
+    e_rx, f_rx = _check_fd_forces("ReaxFF (C/H/O)", tr_rx, pos_cho, types_cho, sp_rx.rcut, need_src=True)
+
+    # Verify dual-cutoff split (BO rcut=5.0 A + CSR-spline vdW rcut=10.0 A) matches monolithic ReaxFF
+    # including a distant atom at r = 6.2 A (inside vdW 10 A, outside BO 5 A).
+    pos_cho_ext = np.vstack([pos_cho, np.array([[6.20, 0.30, -0.40]], dtype=np.float64)])
+    types_cho_ext = np.append(types_cho, 2)
+    n_e_ext = len(_build_edges(pos_cho_ext, types_cho_ext, 10.0)[1])
+    n_e_bo = len(_build_edges(pos_cho_ext, types_cho_ext, 5.0)[1])
+    tr_rx_ext, sp_rx_ext = load_and_trace_reaxff(
+        "cho", edge_dtype="float64", trace_n_atoms=len(pos_cho_ext), trace_n_edges=n_e_ext
+    )
+    tr_bo, sp_bo = load_and_trace_reaxff_bo(
+        "cho", edge_dtype="float64", trace_n_atoms=len(pos_cho_ext), trace_n_edges=n_e_bo
+    )
+    tr_vdw, sp_vdw = load_and_trace_reaxff_vdw(
+        "cho", edge_dtype="float64", trace_n_atoms=len(pos_cho_ext), trace_n_edges=n_e_ext
+    )
+    e_mono, f_mono = _eval_traced(tr_rx_ext, pos_cho_ext, types_cho_ext, sp_rx_ext.rcut, need_src=True)
+    e_bo, f_bo = _eval_traced(tr_bo, pos_cho_ext, types_cho_ext, sp_bo.rcut, need_src=True)
+    e_vdw, f_vdw = _eval_traced(tr_vdw, pos_cho_ext, types_cho_ext, sp_vdw.rcut, need_src=False)
+    de_split = abs((e_bo + e_vdw) - e_mono)
+    df_split = float(np.max(np.abs((f_bo + f_vdw) - f_mono)))
+    print(f"  [DUAL-CUTOFF PARITY] |dE|={de_split:.3e} eV | max|dF|={df_split:.3e} eV/A (rcut_bo={sp_bo.rcut}, rcut_vdw={sp_vdw.rcut})")
+    assert sp_bo.rcut == 5.0 and sp_vdw.rcut == 10.0
+    assert de_split < 1e-10 and df_split < 1e-10
+    _ = (e_rx, f_rx)
 
     print("\nALL 6 CLASSICAL & REACTIVE FORCE FIELD TESTS PASSED!")
 
