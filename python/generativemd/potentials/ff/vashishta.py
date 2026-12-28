@@ -545,13 +545,13 @@ def load_and_trace_vashishta_3b(
                 w3 = np.where(r_pts < (rl_c.r0_1 - 1e-4), np.exp(rl_c.gamma1 / denom), 0.0)
             else:
                 w3 = np.zeros_like(r_pts)
-            return w3[:, None]
+            return np.stack([w3 * w3, w3], axis=-1)
 
         w3_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
             _w3_curve,
             species=sp,
             rcut=rcut_3b,
-            n_channels=1,
+            n_channels=2,
             edge_dtype=edge_dtype,
             spline_step=0.002,
             r_core=0.35,
@@ -559,6 +559,7 @@ def load_and_trace_vashishta_3b(
         cw_species_t = cw_species_np.astype(np_dt)
         half_b_t = half_b_np.astype(np_dt)
         half_b_fself_t = half_b_fself_np.astype(np_dt)
+        l_map_np = np.array([0] + [1] * c_sh, dtype=np.int64)
 
         def energy_fn(g: EdgeGraphInputs):
             tr = g.tracer
@@ -571,18 +572,26 @@ def load_and_trace_vashishta_3b(
                 + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
                 + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
             )
-            w_e = tr.cubic_spline_1d(
+            # 2-channel radial spline [w^2, w] + BilinearSplineScatter (M=1+c_sh, C=1)
+            # activates wide-M zero-HBM bss_inline_edge_fused CSR + CUDA Graph lowering!
+            rad_e = tr.cubic_spline_1d(
                 r_pair, tr.asarray(w3_spl_np, dtype=dt), lower=0, inv_step=inv_step_exact
-            )[:, 0]
+            )
             ux = g.edge_vec[:, 0] * inv_r
             uy = g.edge_vec[:, 1] * inv_r
             uz = g.edge_vec[:, 2] * inv_r
+            one = ux * 0.0 + 1.0
             basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
-            z_sh = _stack_channels(tr, [ch for row in basis for ch in row])
-            packed_e = tr.concat([(w_e * w_e)[:, None], z_sh * w_e[:, None]], axis=-1)
-            acc_n = tr.scatter_add(
-                tr.zeros((g.n_atoms, c_sh + 1), dtype=dt), g.dst_idx, packed_e, axis=0
+            basis_e = _stack_channels(tr, [one, *[ch for row in basis for ch in row]])
+            rad_m = tr.take(
+                tr.reshape(rad_e, (g.n_edges, 2, 1)),
+                tr.asarray(l_map_np, dtype="int64"),
+                axis=1,
             )
+            payload_e = rad_m * tr.reshape(basis_e, (g.n_edges, c_sh + 1, 1))
+            acc_n = tr.scatter_add(
+                tr.zeros((g.n_atoms, c_sh + 1, 1), dtype=dt), g.dst_idx, payload_e, axis=0
+            )[:, :, 0]
             self_i = acc_n[:, 0]
             m_i = acc_n[:, 1 : 1 + c_sh]
             cw_i = tr.take(tr.asarray(cw_species_t, dtype=dt), g.dst_type, axis=0)
