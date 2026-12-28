@@ -405,7 +405,9 @@ def test_universal_postprocessing_pipeline_and_all_13_analyzers() -> None:
     visc = gmd.compute_shear_viscosity_green_kubo(
         p_trace, dt_ps=dt_v, volume_ang3=2000.0, temp_k=300.0, max_lag_frames=150
     )
-    eta_exact = (2000.0 / (BOLTZ_EV * 300.0)) * (1e-22 / 1.602176634e-19) * (p0_bar**2) * tau_s
+    # Evaluate the OU integral in SI, independently of the implementation's eV conversion.
+    eta_pa_s = (2000.0e-30 * (p0_bar * 1e5) ** 2 * (tau_s * 1e-12)) / (1.380649e-23 * 300.0)
+    eta_exact = eta_pa_s * 1e3
     assert abs(visc.viscosity_mpas - eta_exact) / eta_exact < 0.20
 
     # Ionic conductivity & Haven ratio on uncorrelated random thermal ion velocities (Haven ratio ~ 1)

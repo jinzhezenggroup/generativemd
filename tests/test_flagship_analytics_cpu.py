@@ -117,3 +117,17 @@ def test_rdf_fcc_coordination_and_pbc_unwrapped_msd_and_vdos() -> None:
     # Integral of VDOS(nu) dnu must equal 3 * N = 12
     area = float(np.trapezoid(vdos.vdos_per_thz, vdos.freq_thz))
     assert abs(area - 12.0) < 1e-6
+
+
+def test_green_kubo_shear_viscosity_si_units() -> None:
+    """A constant synthetic stress gives an exactly linear running integral."""
+    result = gmd.compute_shear_viscosity_green_kubo(
+        np.full((20, 3), 100.0), dt_ps=0.2, volume_ang3=10_000.0, temp_k=300.0
+    )
+
+    # Independent SI reference for 100 bar and 10,000 Angstrom^3.
+    time_s = np.arange(10) * 0.2e-12
+    eta_pa_s = 1e-26 * (1e7**2) * time_s / (1.380649e-23 * 300.0)
+    np.testing.assert_allclose(result.stress_acf_bar2, 100.0**2)
+    np.testing.assert_allclose(result.running_viscosity_mpas, eta_pa_s * 1e3, rtol=1e-12)
+    np.testing.assert_allclose(result.viscosity_mpas, eta_pa_s[4:8].mean() * 1e3, rtol=1e-12)
