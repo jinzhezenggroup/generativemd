@@ -64,6 +64,7 @@ struct LoadedBundle {
   gqc_mlip_cuda_handle_t handle = nullptr;
   gqc_mlip_cuda_destroy_fn destroy_fn = nullptr;
   gqc_mlip_cuda_eval_device_fn eval_dev = nullptr;
+  gqc_mlip_cuda_eval_device_async_fn eval_dev_async = nullptr;
   gqc_mlip_cuda_last_error_fn last_err = nullptr;
   bool use_cell_auto = false;
   double scale = 1.0;
@@ -386,6 +387,26 @@ struct gmd_engine_t {
   double* h_topo_ev7 = nullptr;
   double* d_fire4 = nullptr;     // [P, v2, f2, fmax]
   double* h_fire4 = nullptr;
+
+  // Asynchronous thermo readback state: a single 13-double device accumulator
+  // ([pe, vir0..5, ke0..5]) copied via cudaMemcpyAsync into a pinned ring buffer
+  // and tracked with non-timing CUDA events so thermo steps never stall the GPU stream.
+  static constexpr int kThermoRingSlots = 64;
+  struct AsyncThermoSlot {
+    cudaEvent_t ev = nullptr;
+    double* h_ev13 = nullptr;
+    int64_t step = 0;
+    bool in_prod = false;
+    bool print_line = false;
+    bool has_virial = false;
+    double vol = 0.0;
+    double host_pe_offset = 0.0;
+    double host_vir_offset[6] = {};
+  };
+  double* d_thermo_ev13 = nullptr;
+  double* d_mlip_ev7_tmp = nullptr;
+  double* h_thermo_ring_ev13 = nullptr;
+  AsyncThermoSlot thermo_ring[kThermoRingSlots]{};
 
   bool neighbors_valid = false;
   bool owns_stream = true;
@@ -772,9 +793,31 @@ struct gmd_engine_t {
     }
   }
 
+  // Zero-sync device-side variant for asynchronous thermo steps: GPU-resident MLIPs
+  // (when compiled with gqc_mlip_cuda_eval_device_async) and classical topology kernels
+  // accumulate [pe, vir6] directly into caller-zeroed `d_ev7_accum` on `stream` with
+  // zero host sync, while host-side constants (PME self/bg, LRC, QM/MM, legacy .so)
+  // are returned in `host_pe_out` and `host_vir_out`.
+  void evaluate_potential_async_ev(int32_t ago, bool need_e, bool need_v, double* d_ev7_accum,
+                                   double& host_pe_out, double host_vir_out[6]) {
+    double img_alpha = 0.0;
+    evaluate_potential_pre_qmmm(ago, need_e, need_v, host_pe_out, host_vir_out, img_alpha,
+                                d_ev7_accum);
+    if (qmmm.active) {
+      const auto qout = qmmm.eval_qm_only(
+          h_qmmm_qm_x, h_qmmm_mm_x, h_qmmm_mm_q, h_qmmm_shift_ha, h_qmmm_resp_ha);
+      evaluate_potential_post_qmmm(need_e, need_v, &qout, img_alpha, host_pe_out, host_vir_out,
+                                   d_ev7_accum);
+    } else {
+      evaluate_potential_post_qmmm(need_e, need_v, nullptr, img_alpha, host_pe_out, host_vir_out,
+                                   d_ev7_accum);
+    }
+  }
+
   // First half of potential evaluation: MLIPs/DPRc + classical topology/PME + GPU APCE QM/MM pre-stage.
   void evaluate_potential_pre_qmmm(int32_t ago, bool need_e, bool need_v,
-                                   double& pe_sum, double vir_sum[6], double& out_img_alpha) {
+                                   double& pe_sum, double vir_sum[6], double& out_img_alpha,
+                                   double* d_ev7_accum = nullptr) {
     pe_sum = 0.0;
     for (int c = 0; c < 6; ++c) vir_sum[c] = 0.0;
     out_img_alpha = 0.0;
@@ -923,7 +966,51 @@ struct gmd_engine_t {
         GMD_CUDA_TRY(
             cudaMemsetAsync(m.d_tmp_f, 0, static_cast<size_t>(nall) * 3 * sizeof(double), stream));
         auto nv = make_view(m, ago, need_e, need_v);
-        const int32_t rc = m.eval_dev(m.handle, &nv, m.d_tmp_f, nullptr,
+        if (d_ev7_accum != nullptr && (need_e || need_v) && m.eval_dev_async != nullptr) {
+          const int32_t rc = m.eval_dev_async(m.handle, &nv, m.d_tmp_f, nullptr,
+                                              d_mlip_ev7_tmp, /*ev7_accumulate=*/0, nullptr, stream);
+          if (rc != 0) {
+            const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
+            throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device_async failed: ") +
+                                     (msg ? msg : "unknown"));
+          }
+          gmd::scale_add_forces_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
+              nlocal, m.scale, m.d_tmp_f, d_f);
+          gmd::add_scaled_ev7_kernel<<<1, 32, 0, stream>>>(
+              m.scale, d_mlip_ev7_tmp, d_ev7_accum, need_e ? 1 : 0, need_v ? 1 : 0);
+        } else {
+          const int32_t rc = m.eval_dev(m.handle, &nv, m.d_tmp_f, nullptr,
+                                        need_e ? &pe_m : nullptr,
+                                        need_v ? vir_m : nullptr,
+                                        stream);
+          if (rc != 0) {
+            const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
+            throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device failed: ") +
+                                     (msg ? msg : "unknown"));
+          }
+          gmd::scale_add_forces_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
+              nlocal, m.scale, m.d_tmp_f, d_f);
+          if (need_e) pe_sum += m.scale * pe_m;
+          if (need_v) {
+            for (int c = 0; c < 6; ++c) vir_sum[c] += m.scale * vir_m[c];
+          }
+        }
+        continue;
+      }
+      auto nv = make_view(m, ago, need_e, need_v);
+      nv.energy_from_ev = m.scale;
+      nv.force_from_ev_ang = m.scale;
+      nv.virial_from_ev = m.scale;
+      if (d_ev7_accum != nullptr && (need_e || need_v) && m.eval_dev_async != nullptr) {
+        const int32_t rc = m.eval_dev_async(m.handle, &nv, d_f, nullptr,
+                                            d_ev7_accum, /*ev7_accumulate=*/1, nullptr, stream);
+        if (rc != 0) {
+          const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
+          throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device_async failed: ") +
+                                   (msg ? msg : "unknown"));
+        }
+      } else {
+        const int32_t rc = m.eval_dev(m.handle, &nv, d_f, nullptr,
                                       need_e ? &pe_m : nullptr,
                                       need_v ? vir_m : nullptr,
                                       stream);
@@ -932,30 +1019,10 @@ struct gmd_engine_t {
           throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device failed: ") +
                                    (msg ? msg : "unknown"));
         }
-        gmd::scale_add_forces_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-            nlocal, m.scale, m.d_tmp_f, d_f);
-        if (need_e) pe_sum += m.scale * pe_m;
+        if (need_e) pe_sum += pe_m;
         if (need_v) {
-          for (int c = 0; c < 6; ++c) vir_sum[c] += m.scale * vir_m[c];
+          for (int c = 0; c < 6; ++c) vir_sum[c] += vir_m[c];
         }
-        continue;
-      }
-      auto nv = make_view(m, ago, need_e, need_v);
-      nv.energy_from_ev = m.scale;
-      nv.force_from_ev_ang = m.scale;
-      nv.virial_from_ev = m.scale;
-      const int32_t rc = m.eval_dev(m.handle, &nv, d_f, nullptr,
-                                    need_e ? &pe_m : nullptr,
-                                    need_v ? vir_m : nullptr,
-                                    stream);
-      if (rc != 0) {
-        const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-        throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device failed: ") +
-                                 (msg ? msg : "unknown"));
-      }
-      if (need_e) pe_sum += pe_m;
-      if (need_v) {
-        for (int c = 0; c < 6; ++c) vir_sum[c] += vir_m[c];
       }
     }
 
@@ -963,9 +1030,12 @@ struct gmd_engine_t {
       double* d_pe_ptr = nullptr;
       double* d_vir_ptr = nullptr;
       if (need_e || need_v) {
-        GMD_CUDA_TRY(cudaMemsetAsync(d_topo_ev7, 0, 7 * sizeof(double), stream));
-        if (need_e) d_pe_ptr = d_topo_ev7;
-        if (need_v) d_vir_ptr = d_topo_ev7 + 1;
+        double* ev7_target = (d_ev7_accum != nullptr) ? d_ev7_accum : d_topo_ev7;
+        if (d_ev7_accum == nullptr) {
+          GMD_CUDA_TRY(cudaMemsetAsync(d_topo_ev7, 0, 7 * sizeof(double), stream));
+        }
+        if (need_e) d_pe_ptr = ev7_target;
+        if (need_v) d_vir_ptr = ev7_target + 1;
       }
       if (n_bonds > 0) {
         gmd::harmonic_bonds_kernel<<<(n_bonds + 127) / 128, 128, 0, stream>>>(
@@ -1084,16 +1154,18 @@ struct gmd_engine_t {
   // virtual-site forces (e.g. TIP4P M-sites), and collect GPU topology energy/virial.
   void evaluate_potential_post_qmmm(bool need_e, bool need_v,
                                     const gmd::qmmm::QmEvalOutput* qout, double img_alpha,
-                                    double& pe_sum, double vir_sum[6]) {
+                                    double& pe_sum, double vir_sum[6],
+                                    double* d_ev7_accum = nullptr) {
     if (qmmm.active && qout != nullptr) {
       qmmm_apply_gpu(*qout, img_alpha, pe_sum);
     }
     if (n_vsites > 0) {
-      double* d_vir_ptr = (has_topology && need_v) ? (d_topo_ev7 + 1) : nullptr;
+      double* ev7_target = (d_ev7_accum != nullptr) ? d_ev7_accum : d_topo_ev7;
+      double* d_vir_ptr = (has_topology && need_v) ? (ev7_target + 1) : nullptr;
       gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
           n_vsites, cell, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr);
     }
-    if (has_topology && (need_e || need_v)) {
+    if (has_topology && (need_e || need_v) && d_ev7_accum == nullptr) {
       GMD_CUDA_TRY(cudaMemcpyAsync(h_topo_ev7, d_topo_ev7, 7 * sizeof(double),
                                    cudaMemcpyDeviceToHost, stream));
       GMD_CUDA_TRY(cudaStreamSynchronize(stream));
@@ -1445,6 +1517,8 @@ struct gmd_engine_t {
     free_dev(d_ke6);
     free_dev(d_topo_ev7);
     free_dev(d_fire4);
+    free_dev(d_thermo_ev13);
+    free_dev(d_mlip_ev7_tmp);
     free_dev(d_qmmm_atoms);
     free_dev(d_qmmm_is_qm_or_link);
     free_dev(d_qmmm_link_qm_local);
@@ -1481,6 +1555,14 @@ struct gmd_engine_t {
 
     if (h_qmmm_mm_count) cudaFreeHost(h_qmmm_mm_count);
     h_qmmm_mm_count = nullptr;
+
+    for (int k = 0; k < kThermoRingSlots; ++k) {
+      if (thermo_ring[k].ev) cudaEventDestroy(thermo_ring[k].ev);
+      thermo_ring[k].ev = nullptr;
+      thermo_ring[k].h_ev13 = nullptr;
+    }
+    if (h_thermo_ring_ev13) cudaFreeHost(h_thermo_ring_ev13);
+    h_thermo_ring_ev13 = nullptr;
 
     if (h_need_rebuild) cudaFreeHost(h_need_rebuild);
     if (h_ke) cudaFreeHost(h_ke);
@@ -1726,6 +1808,8 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
           reinterpret_cast<gqc_mlip_cuda_destroy_fn>(dlsym(lb.dl, "gqc_mlip_cuda_destroy"));
       lb.eval_dev =
           reinterpret_cast<gqc_mlip_cuda_eval_device_fn>(dlsym(lb.dl, "gqc_mlip_cuda_eval_device"));
+      lb.eval_dev_async = reinterpret_cast<gqc_mlip_cuda_eval_device_async_fn>(
+          dlsym(lb.dl, "gqc_mlip_cuda_eval_device_async"));
       lb.last_err =
           reinterpret_cast<gqc_mlip_cuda_last_error_fn>(dlsym(lb.dl, "gqc_mlip_cuda_last_error"));
       if (!get_info || !create_fn || !lb.destroy_fn || !lb.eval_dev) {
@@ -2317,12 +2401,22 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     GMD_CUDA_TRY(cudaMalloc(&eng->d_ke6, 6 * sizeof(double)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_topo_ev7, 7 * sizeof(double)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_fire4, 4 * sizeof(double)));
+    GMD_CUDA_TRY(cudaMalloc(&eng->d_thermo_ev13, 13 * sizeof(double)));
+    GMD_CUDA_TRY(cudaMalloc(&eng->d_mlip_ev7_tmp, 7 * sizeof(double)));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_need_rebuild, sizeof(int32_t), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_ke, sizeof(double), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_ke6, 6 * sizeof(double), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_scalar_i32, sizeof(int32_t), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_topo_ev7, 7 * sizeof(double), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_fire4, 4 * sizeof(double), cudaHostAllocDefault));
+    GMD_CUDA_TRY(cudaHostAlloc(
+        &eng->h_thermo_ring_ev13,
+        static_cast<size_t>(gmd_engine_t::kThermoRingSlots) * 13 * sizeof(double),
+        cudaHostAllocDefault));
+    for (int k = 0; k < gmd_engine_t::kThermoRingSlots; ++k) {
+      eng->thermo_ring[k].h_ev13 = eng->h_thermo_ring_ev13 + k * 13;
+      GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->thermo_ring[k].ev, cudaEventDisableTiming));
+    }
 
     std::vector<double> h_inv_m(n);
     for (int32_t i = 0; i < n; ++i) {
@@ -2977,12 +3071,64 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     double prod_etot_max = -1e300;
     int64_t prod_thermo_samples = 0;
     double last_pe = pe0, last_ke = ke0, last_temp = temp0;
+    int64_t thermo_head = 0;
+    int64_t thermo_tail = 0;
+
+    auto consume_thermo_slot = [&](int64_t idx) {
+      const auto& sl = handle->thermo_ring[idx % gmd_engine_t::kThermoRingSlots];
+      const double* ev13 = sl.h_ev13;
+      const double pe_s = sl.host_pe_offset + ev13[0];
+      const double* ke6_s = ev13 + 7;
+      const double ke_s = 0.5 * (ke6_s[0] + ke6_s[1] + ke6_s[2]);
+      const double etot_s = pe_s + ke_s;
+      const double temp_s = 2.0 * ke_s / (static_cast<double>(ndof) * gmd::kBoltzEv);
+      last_pe = pe_s;
+      last_ke = ke_s;
+      last_temp = temp_s;
+      if (sl.has_virial) {
+        const double conv = gmd::kEvAng3ToBar / sl.vol;
+        for (int c = 0; c < 6; ++c) {
+          vir6[c] = sl.host_vir_offset[c] + ev13[1 + c];
+          press6_bar[c] = (ke6_s[c] + vir6[c]) * conv;
+        }
+        press_bar = (press6_bar[0] + press6_bar[1] + press6_bar[2]) / 3.0;
+      }
+      if (sl.in_prod) {
+        prod_etot_min = std::min(prod_etot_min, etot_s);
+        prod_etot_max = std::max(prod_etot_max, etot_s);
+        ++prod_thermo_samples;
+      }
+      if (sl.print_line) {
+        std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
+                    static_cast<long long>(sl.step), temp_s, pe_s, ke_s, etot_s);
+      }
+    };
+    auto drain_thermo_ready = [&]() {
+      while (thermo_tail < thermo_head) {
+        const auto& sl = handle->thermo_ring[thermo_tail % gmd_engine_t::kThermoRingSlots];
+        const cudaError_t q = cudaEventQuery(sl.ev);
+        if (q == cudaErrorNotReady) break;
+        GMD_CUDA_TRY(q);
+        consume_thermo_slot(thermo_tail);
+        ++thermo_tail;
+      }
+    };
+    auto flush_thermo_all = [&]() {
+      while (thermo_tail < thermo_head) {
+        const auto& sl = handle->thermo_ring[thermo_tail % gmd_engine_t::kThermoRingSlots];
+        GMD_CUDA_TRY(cudaEventSynchronize(sl.ev));
+        consume_thermo_slot(thermo_tail);
+        ++thermo_tail;
+      }
+    };
+
     auto t_prod_start = std::chrono::steady_clock::now();
 
     const int64_t total_steps = stage->warmup + stage->steps;
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
         GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        flush_thermo_all();
         rebuild_count = 0;
         t_prod_start = std::chrono::steady_clock::now();
       }
@@ -2999,6 +3145,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const bool need_baro = use_npt && (step % check_every == 0);
       const bool need_e = need_thermo || need_traj;
       const bool need_v = (need_thermo && stage->compute_virial != 0) || need_baro;
+      const bool async_thermo = need_thermo && !need_traj && !need_baro;
 
       // A. Velocity Verlet first half-step (+ optional SETTLE / RATTLE position constraints).
       const bool has_cons = handle->has_constraints();
@@ -3041,15 +3188,32 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         ++ago;
       }
 
-      // C. Potential evaluation (single CUDA Graph launch on ago > 0 when !need_e && !need_v!).
+      // C. Potential evaluation (single CUDA Graph launch on ago > 0; zero host sync on
+      //    both non-thermo steps and async thermo steps!).
       double pe = 0.0;
-      handle->evaluate_potential(ago, need_e, need_v, need_e ? &pe : nullptr,
-                                 need_v ? vir6 : nullptr);
-      if (need_v && has_cons) {
-        GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_cons_vir6, handle->d_cons_vir6,
-                                     6 * sizeof(double), cudaMemcpyDeviceToHost, handle->stream));
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
-        for (int c = 0; c < 6; ++c) vir6[c] += handle->h_cons_vir6[c];
+      double async_host_pe = 0.0;
+      double async_host_vir6[6] = {};
+      if (async_thermo) {
+        GMD_CUDA_TRY(
+            cudaMemsetAsync(handle->d_thermo_ev13, 0, 13 * sizeof(double), handle->stream));
+        handle->evaluate_potential_async_ev(ago, need_e, need_v, handle->d_thermo_ev13,
+                                            async_host_pe, async_host_vir6);
+        if (need_v && has_cons) {
+          gmd::add_vec6_kernel<<<1, 32, 0, handle->stream>>>(handle->d_cons_vir6,
+                                                             handle->d_thermo_ev13 + 1);
+        }
+      } else {
+        if (need_thermo || need_baro) {
+          flush_thermo_all();
+        }
+        handle->evaluate_potential(ago, need_e, need_v, need_e ? &pe : nullptr,
+                                   need_v ? vir6 : nullptr);
+        if (need_v && has_cons) {
+          GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_cons_vir6, handle->d_cons_vir6,
+                                       6 * sizeof(double), cudaMemcpyDeviceToHost, handle->stream));
+          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          for (int c = 0; c < 6; ++c) vir6[c] += handle->h_cons_vir6[c];
+        }
       }
 
       // D. Velocity Verlet second half-step (+ optional SETTLE / RATTLE velocity projection).
@@ -3098,7 +3262,35 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         dump_traj_frame(prod_step, static_cast<double>(prod_step) * dt_fs, pe);
       }
 
-      if (need_thermo) {
+      if (async_thermo) {
+        // Compute kinetic tensor on GPU into d_thermo_ev13[7..12], copy all 13 doubles
+        // asynchronously into the next pinned ring slot, and record a lightweight event.
+        gmd::kinetic_tensor6_kernel<<<blk_n, 256, 0, handle->stream>>>(
+            handle->nlocal, handle->d_mass, handle->d_v, handle->d_thermo_ev13 + 7);
+        drain_thermo_ready();
+        if (thermo_head - thermo_tail >= gmd_engine_t::kThermoRingSlots) {
+          const auto& oldest = handle->thermo_ring[thermo_tail % gmd_engine_t::kThermoRingSlots];
+          GMD_CUDA_TRY(cudaEventSynchronize(oldest.ev));
+          consume_thermo_slot(thermo_tail);
+          ++thermo_tail;
+        }
+        auto& sl = handle->thermo_ring[thermo_head % gmd_engine_t::kThermoRingSlots];
+        sl.step = step;
+        sl.in_prod = in_prod;
+        sl.has_virial = need_v;
+        sl.vol = handle->cell.volume();
+        sl.host_pe_offset = async_host_pe;
+        for (int c = 0; c < 6; ++c) sl.host_vir_offset[c] = async_host_vir6[c];
+        sl.print_line =
+            (verbose && stage->thermo_every > 0 &&
+             ((in_prod && (prod_step % stage->thermo_every == 0 || prod_step == stage->steps)) ||
+              (!in_prod && step == stage->warmup)));
+        GMD_CUDA_TRY(cudaMemcpyAsync(sl.h_ev13, handle->d_thermo_ev13, 13 * sizeof(double),
+                                     cudaMemcpyDeviceToHost, handle->stream));
+        GMD_CUDA_TRY(cudaEventRecord(sl.ev, handle->stream));
+        ++thermo_head;
+      } else if (need_thermo) {
+        flush_thermo_all();
         double ke6_t[6] = {};
         handle->compute_ke_tensor6_sync(ke6_t);
         const double ke = 0.5 * (ke6_t[0] + ke6_t[1] + ke6_t[2]);
@@ -3124,6 +3316,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                       static_cast<long long>(step), temp, pe, ke, etot);
         }
+      } else if (thermo_tail < thermo_head) {
+        drain_thermo_ready();
       }
     }
 
@@ -3141,6 +3335,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     }
 
     GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+    flush_thermo_all();
     const double wall_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prod_start).count();
     const double ms_step =

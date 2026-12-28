@@ -117,6 +117,32 @@ inline __global__ void scale_add_forces_kernel(
   d_dst_f[3 * i + 2] += scale * d_src_f[3 * i + 2];
 }
 
+// Accumulate scaled [etotal, virial6[0..5]] on GPU for subtractive/negative-scale
+// async thermo models without introducing a host synchronization.
+inline __global__ void add_scaled_ev7_kernel(
+    double scale,
+    const double* __restrict__ d_src_ev7,
+    double* __restrict__ d_dst_ev7,
+    int32_t add_e,
+    int32_t add_v) {
+  const int k = threadIdx.x;
+  if (k == 0 && add_e != 0) {
+    d_dst_ev7[0] += scale * d_src_ev7[0];
+  } else if (k >= 1 && k < 7 && add_v != 0) {
+    d_dst_ev7[k] += scale * d_src_ev7[k];
+  }
+}
+
+// Accumulate a 6-component device vector (e.g. constraint virial) into dst6 on GPU.
+inline __global__ void add_vec6_kernel(
+    const double* __restrict__ d_src6,
+    double* __restrict__ d_dst6) {
+  const int k = threadIdx.x;
+  if (k < 6) {
+    d_dst6[k] += d_src6[k];
+  }
+}
+
 inline __global__ void gather_subset_coords_kernel(
     int32_t n_sub,
     const int32_t* __restrict__ d_active_idx,
