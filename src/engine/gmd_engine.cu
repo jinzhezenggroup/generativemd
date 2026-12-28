@@ -16,6 +16,7 @@
 #ifdef GMD_HAS_CUDA
 #include <generativeqc/c_api/mlip_cuda.h>
 #include "gmd_kernels.cuh"
+#include "gmd_nb_cluster.cuh"
 #include "gmd_pme.cuh"
 
 #include <cub/device/device_scan.cuh>
@@ -315,7 +316,15 @@ struct gmd_engine_t {
   double2* d_nb_erfc_tab = nullptr;
   float2* d_nb_erfc_tab_f = nullptr;
   bool nb_mixed_precision = false;
+  gmd::GpuClusterNbState cluster_nb;
   gmd::GpuPmeState pme;
+  cudaStream_t pme_stream = nullptr;
+  cudaEvent_t ev_pme_start = nullptr;
+  cudaEvent_t ev_pme_done = nullptr;
+  cudaGraphExec_t topo_steady_graph_exec = nullptr;
+  bool topo_steady_graph_dirty = true;
+  bool topo_steady_graph_disabled = false;
+  gmd::GmdBox topo_steady_graph_cell{};
   std::vector<double> h_q;  // Host copy of atomic charges for QM/MM embedding
 
   // Optional native QM/MM electrostatic-embedding manager & GPU-resident APCE buffers
@@ -530,7 +539,27 @@ struct gmd_engine_t {
     GMD_CUDA_TRY(cudaMalloc(&d_col_idx, static_cast<size_t>(cap_edges) * sizeof(int32_t)));
   }
 
+  void destroy_topo_graph() {
+    if (topo_steady_graph_exec) {
+      cudaGraphExecDestroy(topo_steady_graph_exec);
+      topo_steady_graph_exec = nullptr;
+    }
+    topo_steady_graph_dirty = true;
+  }
+
+  void invalidate_topo_graph() {
+    topo_steady_graph_dirty = true;
+  }
+
+  static bool boxes_equal(const gmd::GmdBox& a, const gmd::GmdBox& b) {
+    return a.lo[0] == b.lo[0] && a.lo[1] == b.lo[1] && a.lo[2] == b.lo[2] &&
+           a.lx == b.lx && a.ly == b.ly && a.lz == b.lz &&
+           a.xy == b.xy && a.xz == b.xz && a.yz == b.yz &&
+           a.pbc[0] == b.pbc[0] && a.pbc[1] == b.pbc[1] && a.pbc[2] == b.pbc[2];
+  }
+
   void rebuild_neighbors() {
+    invalidate_topo_graph();
     sync_cell();
     const double r_list = ghost_rcut + skin;
     const int blk_n = (nlocal + 255) / 256;
@@ -580,6 +609,11 @@ struct gmd_engine_t {
         gmd::remap_model_types_kernel<<<blk_all, 256, 0, stream>>>(
             nall, d_sys_type, m.d_sys_to_model, m.d_model_type);
       }
+    }
+
+    if (cluster_nb.active) {
+      cluster_nb.rebuild(nlocal, nall, cell, nb_rcut + skin, d_x, d_tag, d_q,
+                         d_excl_row_ptr, d_excl_col_idx, h_scalar_i32, stream);
     }
 
     if (!need_engine_csr) {
@@ -774,8 +808,78 @@ struct gmd_engine_t {
 
   // Evaluate total potential energy, forces into d_f, and optional 6-component virial.
   // When `!need_e && !need_v`, executes 100% asynchronously on `stream` with ZERO host sync!
+  // For pure classical topology MD on steady-state steps (`ago > 0 && !need_e && !need_v`),
+  // captures the entire multi-stream force graph (bonded + 1-4 + NBNxM + overlapped cuFFT PME
+  // + virtual-site redistribution) into a reusable `cudaGraphExec_t` so each step launches
+  // with a single driver call.
   void evaluate_potential(int32_t ago, bool need_e, bool need_v, double* out_pe,
                           double* out_vir6) {
+    if (models.empty() && has_topology && !qmmm.active && ago > 0 && !need_e && !need_v &&
+        !topo_steady_graph_disabled) {
+      if (topo_steady_graph_exec != nullptr && !topo_steady_graph_dirty &&
+          boxes_equal(topo_steady_graph_cell, cell)) {
+        GMD_CUDA_TRY(cudaGraphLaunch(topo_steady_graph_exec, stream));
+        return;
+      }
+      const char* env_tg = std::getenv("GMD_TOPO_GRAPH");
+      if (env_tg && (std::string(env_tg) == "0" || std::string(env_tg) == "false")) {
+        topo_steady_graph_disabled = true;
+      } else {
+        double pe_cap = 0.0;
+        double vir_cap[6] = {};
+        double img_cap = 0.0;
+        cudaError_t cap_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (cap_err == cudaSuccess) {
+          try {
+            evaluate_potential_pre_qmmm(ago, false, false, pe_cap, vir_cap, img_cap);
+            evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap);
+          } catch (...) {
+            cudaGraph_t bad_g = nullptr;
+            cudaStreamEndCapture(stream, &bad_g);
+            if (bad_g) cudaGraphDestroy(bad_g);
+            cudaGetLastError();
+            destroy_topo_graph();
+            topo_steady_graph_disabled = true;
+            goto fallback_direct_eval;
+          }
+          cudaGraph_t g = nullptr;
+          cap_err = cudaStreamEndCapture(stream, &g);
+          if (cap_err == cudaSuccess && g != nullptr) {
+            bool ready = false;
+            if (topo_steady_graph_exec != nullptr) {
+              cudaGraphExecUpdateResultInfo upd_info{};
+              if (cudaGraphExecUpdate(topo_steady_graph_exec, g, &upd_info) == cudaSuccess &&
+                  upd_info.result == cudaGraphExecUpdateSuccess) {
+                ready = true;
+              } else {
+                cudaGetLastError();
+                destroy_topo_graph();
+              }
+            }
+            if (!ready) {
+              if (cudaGraphInstantiate(&topo_steady_graph_exec, g, nullptr, nullptr, 0) ==
+                      cudaSuccess &&
+                  topo_steady_graph_exec != nullptr) {
+                ready = true;
+              }
+            }
+            cudaGraphDestroy(g);
+            if (ready) {
+              topo_steady_graph_cell = cell;
+              topo_steady_graph_dirty = false;
+              GMD_CUDA_TRY(cudaGraphLaunch(topo_steady_graph_exec, stream));
+              return;
+            }
+          } else if (g != nullptr) {
+            cudaGraphDestroy(g);
+          }
+        }
+        cudaGetLastError();
+        destroy_topo_graph();
+        topo_steady_graph_disabled = true;
+      }
+    }
+  fallback_direct_eval:
     double pe_sum = 0.0;
     double vir_sum[6] = {};
     double img_alpha = 0.0;
@@ -1085,8 +1189,18 @@ struct gmd_engine_t {
       }
       if (enable_nonbonded && nlocal > 0) {
         const double alpha_eff = (coul_method == GMD_COUL_PME) ? pme.beta : coul_alpha;
+        const bool overlap_pme =
+            (coul_method == GMD_COUL_PME) && (pme_stream != nullptr) && !qmmm.active;
+        if (overlap_pme) {
+          GMD_CUDA_TRY(cudaEventRecord(ev_pme_start, stream));
+          GMD_CUDA_TRY(cudaStreamWaitEvent(pme_stream, ev_pme_start, 0));
+          pme.eval_reciprocal_grid_phase(nlocal, cell, d_x, d_q, d_pe_ptr, d_vir_ptr, pme_stream);
+        }
         const int nb_blocks = (nlocal * 8 + 127) / 128;
-        if (nb_mixed_precision) {
+        if (nb_mixed_precision && cluster_nb.active) {
+          cluster_nb.evaluate(lj_form, coul_method, disp_lrc, nb_rcut, alpha_eff, cell, d_x, d_f,
+                              d_pe_ptr, d_vir_ptr, ago, stream);
+        } else if (nb_mixed_precision) {
           if (lj_form == GMD_LJ_9_6) {
             gmd::nonbonded_csr_dsf_spfp_kernel<1, 8><<<nb_blocks, 128, 0, stream>>>(
                 nlocal, comb_rule, coul_method, disp_lrc,
@@ -1120,10 +1234,19 @@ struct gmd_engine_t {
         if (coul_method == GMD_COUL_PME) {
           double pme_const_pe = 0.0;
           double pme_const_vir[6] = {};
-          pme.eval_reciprocal(nlocal, cell, d_x, d_q,
-                              n_excl_pairs_pme, d_excl_pairs_pme,
-                              d_f, d_pe_ptr, d_vir_ptr,
-                              pme_const_pe, pme_const_vir, stream);
+          if (overlap_pme) {
+            GMD_CUDA_TRY(cudaEventRecord(ev_pme_done, pme_stream));
+            GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_pme_done, 0));
+            pme.eval_reciprocal_gather_phase(nlocal, cell, d_x, d_q,
+                                             n_excl_pairs_pme, d_excl_pairs_pme,
+                                             d_f, d_pe_ptr, d_vir_ptr,
+                                             pme_const_pe, pme_const_vir, stream);
+          } else {
+            pme.eval_reciprocal(nlocal, cell, d_x, d_q,
+                                n_excl_pairs_pme, d_excl_pairs_pme,
+                                d_f, d_pe_ptr, d_vir_ptr,
+                                pme_const_pe, pme_const_vir, stream);
+          }
           if (need_e) pe_sum += pme_const_pe;
           if (need_v) {
             for (int c = 0; c < 6; ++c) vir_sum[c] += pme_const_vir[c];
@@ -1443,7 +1566,15 @@ struct gmd_engine_t {
   void destroy() {
     cpu_eng.reset();
 #ifdef GMD_HAS_CUDA
+    destroy_topo_graph();
     pme.destroy();
+    cluster_nb.destroy();
+    if (ev_pme_start) cudaEventDestroy(ev_pme_start);
+    if (ev_pme_done) cudaEventDestroy(ev_pme_done);
+    if (pme_stream) cudaStreamDestroy(pme_stream);
+    ev_pme_start = nullptr;
+    ev_pme_done = nullptr;
+    pme_stream = nullptr;
     for (auto& m : models) m.close();
     models.clear();
 
@@ -2176,15 +2307,40 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         eng->disp_lrc = tp.disp_lrc;
         eng->nb_rcut = (tp.nb_rcut_ang > 0.0) ? tp.nb_rcut_ang : 10.0;
         eng->coul_alpha = (tp.coul_alpha >= 0.0) ? tp.coul_alpha : 0.20;
-        eng->need_engine_csr = true;
         max_rcut = std::max(max_rcut, eng->nb_rcut);
-        max_csr_rcut = std::max(max_csr_rcut, eng->nb_rcut);
+
+        // Enable Morton-sorted 8x8 cluster-pair tile nonbonded in SPFP mode unless disabled.
+        bool allow_cluster_nb = eng->nb_mixed_precision;
+        if (const char* cl_env = std::getenv("GMD_NB_CLUSTER"); cl_env && cl_env[0] == '0') {
+          allow_cluster_nb = false;
+        }
+        if (allow_cluster_nb) {
+          eng->cluster_nb.init_lj_table(
+              eng->nlocal, eng->lj_form, eng->comb_rule, eng->nb_rcut,
+              eng->n_lj_types,
+              (eng->n_lj_types > 0) ? tp.atom_lj_types : nullptr,
+              (eng->n_lj_types > 0) ? tp.lj_sigma_table : nullptr,
+              (eng->n_lj_types > 0) ? tp.lj_epsilon_table : nullptr,
+              tp.sigma, tp.epsilon);
+        }
+        if (!eng->cluster_nb.active) {
+          eng->need_engine_csr = true;
+          max_csr_rcut = std::max(max_csr_rcut, eng->nb_rcut);
+        }
 
         if (eng->coul_method == GMD_COUL_PME) {
           std::vector<double> h_q_vec(eng->nlocal, 0.0);
           if (tp.charges) h_q_vec.assign(tp.charges, tp.charges + eng->nlocal);
+          const bool use_spfp_pme = eng->nb_mixed_precision && (pot->qmmm == nullptr);
+          cudaStream_t pme_s = eng->stream;
+          if (use_spfp_pme) {
+            GMD_CUDA_TRY(cudaStreamCreateWithFlags(&eng->pme_stream, cudaStreamNonBlocking));
+            GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_start, cudaEventDisableTiming));
+            GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_done, cudaEventDisableTiming));
+            pme_s = eng->pme_stream;
+          }
           eng->pme.init(eng->cell, eng->nb_rcut, tp.coul_alpha, eng->pme_grid_spacing,
-                        h_q_vec, eng->stream);
+                        h_q_vec, pme_s, use_spfp_pme);
           if (tp.n_exclusions > 0 && tp.excl_pairs) {
             eng->n_excl_pairs_pme = tp.n_exclusions;
             GMD_CUDA_TRY(cudaMalloc(&eng->d_excl_pairs_pme,
