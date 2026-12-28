@@ -5,7 +5,6 @@ from __future__ import annotations
 import enum
 import functools
 import hashlib
-import inspect
 import json
 import os
 import site
@@ -1268,24 +1267,19 @@ def _compile_or_load_cached_bundle(
     )
 
 
-def _hash_custom_callable(fn: Callable[..., Any]) -> str:
-    """Build a deterministic digest from a user Python potential's source/bytecode & closure."""
+def _hash_custom_callable(fn: Callable[..., Any]) -> str | None:
+    """Build a deterministic digest from a user Python potential's bytecode, globals, and closure.
+
+    Uses the recursive fingerprinter so large captured NumPy arrays (whose ``repr`` truncates),
+    nested dicts/tuples, and referenced global constants hash accurately. Returns ``None`` when
+    an opaque non-fingerprintable object is captured, signalling the caller to bypass cache reuse.
+    """
     h = hashlib.sha256()
+    seen: dict[int, int] = {}
     try:
-        h.update(inspect.getsource(fn).encode("utf-8"))
-    except (OSError, TypeError):
-        code = getattr(fn, "__code__", None)
-        if code is not None:
-            h.update(code.co_code)
-            h.update(repr(code.co_consts).encode("utf-8"))
-            h.update(repr(code.co_names).encode("utf-8"))
-        else:
-            h.update(repr(fn).encode("utf-8"))
-    for cell in getattr(fn, "__closure__", None) or ():
-        try:
-            h.update(repr(cell.cell_contents).encode("utf-8"))
-        except ValueError:
-            pass
+        _update_fingerprint(h, ("custom_callable", fn), seen)
+    except _UnfingerprintableTargetError:
+        return None
     return h.hexdigest()[:16]
 
 
@@ -1304,6 +1298,7 @@ def custom_potential(
     include_src_idx: bool = True,
     name: str | None = None,
     force_recompile: bool = False,
+    cache_key: str | None = None,
 ) -> PotentialBundle: ...
 
 
@@ -1322,6 +1317,7 @@ def custom_potential(
     include_src_idx: bool = True,
     name: str | None = None,
     force_recompile: bool = False,
+    cache_key: str | None = None,
 ) -> Callable[[Callable[..., Any]], PotentialBundle]: ...
 
 
@@ -1339,6 +1335,7 @@ def custom_potential(
     include_src_idx: bool = True,
     name: str | None = None,
     force_recompile: bool = False,
+    cache_key: str | None = None,
 ) -> PotentialBundle | Callable[[Callable[..., Any]], PotentialBundle]:
     """JAX-MD-style decorator/compiler turning any Python Array-API energy function into a CUDA ``.so``.
 
@@ -1400,11 +1397,18 @@ def custom_potential(
                 include_src_idx=(bool(include_src_idx) if mode_l == "graph" else False),
             )
 
+        if cache_key is not None:
+            fn_hash: str | None = f"user:{cache_key}"
+            bypass_cache = False
+        else:
+            fn_hash = _hash_custom_callable(user_fn)
+            bypass_cache = fn_hash is None
+
         return _compile_or_load_cached_bundle(
             kind="custom",
             tag=fn_tag,
             key_dict={
-                "fn_hash": _hash_custom_callable(user_fn),
+                "fn_hash": fn_hash,
                 "name": fn_tag,
                 "mode": mode_l,
                 "rcut": rc,
@@ -1425,6 +1429,7 @@ def custom_potential(
                 "Compiling a `@gmd.custom_potential` requires `generative-compiler` "
                 "and `nvcc` on PATH."
             ),
+            bypass_cache=bypass_cache,
         )
 
     if fn is not None:
