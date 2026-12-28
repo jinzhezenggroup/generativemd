@@ -648,11 +648,25 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
         dtype=np.float64,
     )
     t_sio2 = np.array([0, 1, 1, 1, 1, 0], dtype=np.int64)
-    e_vash, _ = _trace_and_assert_fd_forces(
+    e_vash, f_vash = _trace_and_assert_fd_forces(
         "Vashishta(SiO2)", load_and_trace_vashishta, "sio2", pos_sio2, t_sio2, lmax=14
     )
     e_vash_ref = _bruteforce_vashishta(pos_sio2, t_sio2, "sio2")
     assert abs(e_vash - e_vash_ref) < 5e-4, f"Vashishta O(E)={e_vash} vs ref={e_vash_ref}"
+
+    from generativemd.potentials.ff.vashishta import (
+        load_and_trace_vashishta_2b,
+        load_and_trace_vashishta_3b,
+    )
+
+    e_v2, f_v2 = _trace_and_assert_fd_forces(
+        "Vashishta-2B(SiO2)", load_and_trace_vashishta_2b, "sio2", pos_sio2, t_sio2
+    )
+    e_v3, f_v3 = _trace_and_assert_fd_forces(
+        "Vashishta-3B(SiO2)", load_and_trace_vashishta_3b, "sio2", pos_sio2, t_sio2, lmax=14
+    )
+    assert abs((e_v2 + e_v3) - e_vash) < 1e-8
+    assert float(np.max(np.abs((f_v2 + f_v3) - f_vash))) < 1e-7
 
     # 9. Exact O(E) 2nd-Gen REBO & Stuart AIREBO (`airebo` C/H + intermolecular LJ)
     # Two interacting CH2/CH3-like hydrocarbon fragments separated by ~3.5 A (tests both REBO & LJ!)
@@ -668,13 +682,27 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
         dtype=np.float64,
     )
     t_ch = np.array([0, 0, 1, 1, 0, 1], dtype=np.int64)
-    e_airebo, _ = _trace_and_assert_fd_forces(
+    e_airebo, f_airebo = _trace_and_assert_fd_forces(
         "AIREBO(C,H)", load_and_trace_rebo, "airebo", pos_ch, t_ch, need_src=True
     )
     e_airebo_ref = _bruteforce_rebo(pos_ch, t_ch, "airebo")
     assert abs(e_airebo - e_airebo_ref) < 1e-10, (
         f"AIREBO O(E)={e_airebo:.12f} vs O(N*d^2) ref={e_airebo_ref:.12f}"
     )
+
+    from generativemd.potentials.ff.rebo import (
+        load_and_trace_airebo_lj,
+        load_and_trace_rebo_cov,
+    )
+
+    e_rcov, f_rcov = _trace_and_assert_fd_forces(
+        "REBO-cov(C,H)", load_and_trace_rebo_cov, "airebo", pos_ch, t_ch, need_src=True
+    )
+    e_rlj, f_rlj = _trace_and_assert_fd_forces(
+        "AIREBO-LJ(C,H)", load_and_trace_airebo_lj, "airebo", pos_ch, t_ch
+    )
+    assert abs((e_rcov + e_rlj) - e_airebo) < 1e-8
+    assert float(np.max(np.abs((f_rcov + f_rlj) - f_airebo))) < 1e-6
 
 
 # ============================================================================

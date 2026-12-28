@@ -325,6 +325,11 @@ struct gmd_engine_t {
   bool topo_steady_graph_dirty = true;
   bool topo_steady_graph_disabled = false;
   gmd::GmdBox topo_steady_graph_cell{};
+  cudaGraphExec_t topo_whole_step_graph_exec = nullptr;
+  bool topo_whole_step_dirty = true;
+  bool topo_whole_step_disabled = false;
+  double topo_whole_step_dt = 0.0;
+  gmd::GmdBox topo_whole_step_cell{};
   std::vector<double> h_q;  // Host copy of atomic charges for QM/MM embedding
 
   // Optional native QM/MM electrostatic-embedding manager & GPU-resident APCE buffers
@@ -544,11 +549,17 @@ struct gmd_engine_t {
       cudaGraphExecDestroy(topo_steady_graph_exec);
       topo_steady_graph_exec = nullptr;
     }
+    if (topo_whole_step_graph_exec) {
+      cudaGraphExecDestroy(topo_whole_step_graph_exec);
+      topo_whole_step_graph_exec = nullptr;
+    }
     topo_steady_graph_dirty = true;
+    topo_whole_step_dirty = true;
   }
 
   void invalidate_topo_graph() {
     topo_steady_graph_dirty = true;
+    topo_whole_step_dirty = true;
   }
 
   static bool boxes_equal(const gmd::GmdBox& a, const gmd::GmdBox& b) {
@@ -3302,9 +3313,111 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const bool need_e = need_thermo || need_traj;
       const bool need_v = (need_thermo && stage->compute_virial != 0) || need_baro;
       const bool async_thermo = need_thermo && !need_traj && !need_baro;
+      const bool has_cons = handle->has_constraints();
+
+      // Whole-step CUDA Graph fast path for pure classical topology NVE steady-state steps:
+      // collapses all ~22 kernels (Verlet1 + SETTLE + skin check + ghosts + NBNxM + overlapped
+      // cuFFT PME + Verlet2 + SETTLE vel) into ONE single cudaGraphLaunch per step!
+      const bool can_whole_step_graph =
+          handle->models.empty() && handle->has_topology && !handle->qmmm.active &&
+          !use_csvr && !use_langevin && !use_npt && handle->skin > 0.0 &&
+          (step % check_every != 0) && !need_thermo && !need_traj && !need_baro &&
+          !handle->topo_whole_step_disabled;
+      if (can_whole_step_graph) {
+        if (handle->topo_whole_step_graph_exec != nullptr && !handle->topo_whole_step_dirty &&
+            handle->topo_whole_step_dt == dt_ps &&
+            gmd_engine_t::boxes_equal(handle->topo_whole_step_cell, handle->cell)) {
+          GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
+          ++ago;
+          continue;
+        }
+        const char* env_tg = std::getenv("GMD_TOPO_GRAPH");
+        if (env_tg && (std::string(env_tg) == "0" || std::string(env_tg) == "false")) {
+          handle->topo_whole_step_disabled = true;
+        } else {
+          double pe_cap = 0.0;
+          double vir_cap[6] = {};
+          double img_cap = 0.0;
+          cudaError_t cap_err =
+              cudaStreamBeginCapture(handle->stream, cudaStreamCaptureModeThreadLocal);
+          if (cap_err == cudaSuccess) {
+            try {
+              if (has_cons) {
+                GMD_CUDA_TRY(cudaMemcpyAsync(
+                    handle->d_x_prev, handle->d_x,
+                    static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
+                    cudaMemcpyDeviceToDevice, handle->stream));
+              }
+              gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
+                  handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq,
+                  handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
+                  has_cons ? nullptr : handle->d_need_rebuild);
+              if (has_cons) {
+                handle->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
+                gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
+                    handle->nlocal, half_skin_sq, handle->d_inv_mass,
+                    handle->d_x_hold, handle->d_x, handle->d_need_rebuild);
+              }
+              handle->sync_vsites_and_ghosts_before_eval();
+              handle->evaluate_potential_pre_qmmm(/*ago=*/1, false, false, pe_cap, vir_cap,
+                                                  img_cap);
+              handle->evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap);
+              gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
+                  handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+              if (has_cons) {
+                handle->apply_velocity_constraints();
+              }
+            } catch (...) {
+              cudaGraph_t bad_g = nullptr;
+              cudaStreamEndCapture(handle->stream, &bad_g);
+              if (bad_g) cudaGraphDestroy(bad_g);
+              cudaGetLastError();
+              handle->topo_whole_step_disabled = true;
+              goto whole_step_fallback;
+            }
+            cudaGraph_t g = nullptr;
+            cap_err = cudaStreamEndCapture(handle->stream, &g);
+            if (cap_err == cudaSuccess && g != nullptr) {
+              bool ready = false;
+              if (handle->topo_whole_step_graph_exec != nullptr) {
+                cudaGraphExecUpdateResultInfo upd_info{};
+                if (cudaGraphExecUpdate(handle->topo_whole_step_graph_exec, g, &upd_info) ==
+                        cudaSuccess &&
+                    upd_info.result == cudaGraphExecUpdateSuccess) {
+                  ready = true;
+                } else {
+                  cudaGetLastError();
+                  cudaGraphExecDestroy(handle->topo_whole_step_graph_exec);
+                  handle->topo_whole_step_graph_exec = nullptr;
+                }
+              }
+              if (!ready) {
+                if (cudaGraphInstantiate(&handle->topo_whole_step_graph_exec, g, nullptr, nullptr,
+                                         0) == cudaSuccess &&
+                    handle->topo_whole_step_graph_exec != nullptr) {
+                  ready = true;
+                }
+              }
+              cudaGraphDestroy(g);
+              if (ready) {
+                handle->topo_whole_step_dt = dt_ps;
+                handle->topo_whole_step_cell = handle->cell;
+                handle->topo_whole_step_dirty = false;
+                GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
+                ++ago;
+                continue;
+              }
+            } else if (g != nullptr) {
+              cudaGraphDestroy(g);
+            }
+          }
+          cudaGetLastError();
+          handle->topo_whole_step_disabled = true;
+        }
+      }
+    whole_step_fallback:
 
       // A. Velocity Verlet first half-step (+ optional SETTLE / RATTLE position constraints).
-      const bool has_cons = handle->has_constraints();
       if (has_cons) {
         GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x_prev, handle->d_x,
                                      static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),

@@ -599,6 +599,149 @@ def potential(
         )
         return bo_bundle + vdw_bundle
 
+    # Dual-cutoff Vashishta fast path: split long-range 2-body pair terms (rcut=5.5-7.35 A,
+    # zero-HBM BssInlineEdge CSR spline) from short-range 3-body bond-bending (rcut=2.6-2.9 A,
+    # ~18x fewer edges!) whenever active 3-body rules have strictly shorter cutoff.
+    if fe == "vashishta" and bool(frontend_kwargs.get("split_2b_3b", True)):
+        extra_v = {k: v for k, v in frontend_kwargs.items() if k != "split_2b_3b"}
+        from ..potentials.ff.vashishta import (
+            load_and_trace_vashishta_2b,
+            load_and_trace_vashishta_3b,
+            load_vashishta_params,
+        )
+
+        vparams = load_vashishta_params(target)
+        resolved_sp = sp_tuple if sp_tuple is not None else vparams.species
+        active_rules = [
+            rl
+            for rl in vparams.triplets
+            if (rl.center in resolved_sp and rl.nbr1 in resolved_sp and rl.nbr2 in resolved_sp)
+        ]
+        if active_rules:
+            rcut_3b = max(max(float(rl.r0_1), float(rl.r0_2)) for rl in active_rules)
+            if rcut_3b < float(vparams.rcut) - 0.1:
+                edge_dt = "float64" if precision == "fp64" else "float32"
+                file_sig = str(target)
+                tp = Path(file_sig)
+                if tp.is_file():
+                    st = tp.stat()
+                    file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+                missing_msg = (
+                    "AOT-compiling Vashishta requires `generative-compiler` and `nvcc` on PATH."
+                )
+                base_key = {
+                    "frontend": "vashishta_dual_v1",
+                    "target": file_sig,
+                    "species": resolved_sp,
+                    "precision": precision,
+                    "archs": archs,
+                    "extra": {k: str(v) for k, v in sorted(extra_v.items())},
+                }
+                b_2b = _compile_or_load_cached_bundle(
+                    kind="vashishta",
+                    tag="2b",
+                    key_dict={**base_key, "part": "2b"},
+                    species=resolved_sp,
+                    precision=precision,
+                    archs=archs,
+                    cache_dir=cache_dir,
+                    skin=skin,
+                    include_topology=include_topology,
+                    force_recompile=force_recompile,
+                    trace_fn=lambda: load_and_trace_vashishta_2b(
+                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
+                    ),
+                    missing_compiler_msg=missing_msg,
+                )
+                b_3b = _compile_or_load_cached_bundle(
+                    kind="vashishta",
+                    tag="3b",
+                    key_dict={**base_key, "part": "3b"},
+                    species=resolved_sp,
+                    precision=precision,
+                    archs=archs,
+                    cache_dir=cache_dir,
+                    skin=skin,
+                    include_topology=False,
+                    force_recompile=force_recompile,
+                    trace_fn=lambda: load_and_trace_vashishta_3b(
+                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
+                    ),
+                    missing_compiler_msg=missing_msg,
+                )
+                return b_2b + b_3b
+
+    # Dual-cutoff AIREBO fast path: split short-range covalent REBO bond-order (~2.05 A,
+    # ~40x fewer edges!) from long-range switched LJ dispersion (8.5 A, zero-HBM CSR spline).
+    if fe == "rebo" and bool(frontend_kwargs.get("split_lj", True)):
+        extra_r = {k: v for k, v in frontend_kwargs.items() if k != "split_lj"}
+        from ..potentials.ff.rebo import (
+            load_and_trace_airebo_lj,
+            load_and_trace_rebo_cov,
+            load_rebo_params,
+        )
+
+        rparams = load_rebo_params(target)
+        resolved_sp = (
+            sp_tuple
+            if sp_tuple is not None
+            else (("C",) if str(target).strip().lower() == "c_rebo" else rparams.species)
+        )
+        if rparams.include_lj:
+            idx_r = [rparams.species.index(s) for s in resolved_sp]
+            rcut_cov = float(rparams.dmax[idx_r][:, idx_r].max()) + 0.05
+            if rcut_cov < float(rparams.rcut) - 0.1:
+                edge_dt = "float64" if precision == "fp64" else "float32"
+                file_sig = str(target)
+                tp = Path(file_sig)
+                if tp.is_file():
+                    st = tp.stat()
+                    file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+                missing_msg = (
+                    "AOT-compiling AIREBO requires `generative-compiler` and `nvcc` on PATH."
+                )
+                base_key = {
+                    "frontend": "airebo_dual_v1",
+                    "target": file_sig,
+                    "species": resolved_sp,
+                    "precision": precision,
+                    "archs": archs,
+                    "extra": {k: str(v) for k, v in sorted(extra_r.items())},
+                }
+                b_cov = _compile_or_load_cached_bundle(
+                    kind="airebo",
+                    tag="cov",
+                    key_dict={**base_key, "part": "cov"},
+                    species=resolved_sp,
+                    precision=precision,
+                    archs=archs,
+                    cache_dir=cache_dir,
+                    skin=skin,
+                    include_topology=include_topology,
+                    force_recompile=force_recompile,
+                    trace_fn=lambda: load_and_trace_rebo_cov(
+                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
+                    ),
+                    missing_compiler_msg=missing_msg,
+                )
+                b_lj = _compile_or_load_cached_bundle(
+                    kind="airebo",
+                    tag="lj",
+                    key_dict={**base_key, "part": "lj"},
+                    species=resolved_sp,
+                    precision=precision,
+                    archs=archs,
+                    cache_dir=cache_dir,
+                    skin=skin,
+                    include_topology=False,
+                    force_recompile=force_recompile,
+                    trace_fn=lambda: load_and_trace_airebo_lj(
+                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
+                    ),
+                    missing_compiler_msg=missing_msg,
+                )
+                return b_cov + b_lj
+
     # Compute deterministic cache key including file digest (when target is an existing file).
     file_sig = target
     tp = Path(target)

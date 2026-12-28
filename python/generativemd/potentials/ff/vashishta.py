@@ -29,7 +29,7 @@ from generative_compiler.mlip.spec import (
 )
 
 from .._basis import _real_sph_harm_basis, _stack_channels
-from ._spline import build_pair_hermite_spline
+from ._spline import build_pair_hermite_spline, trace_csr_fused_pair_potential
 
 COULOMB_EV_ANG = 14.39964547842567
 
@@ -430,6 +430,235 @@ def load_and_trace_vashishta(
         rcut=rcut,
         species=sp,
         architecture="classical-vashishta",
+        edge_dtype=edge_dtype,
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=trace_n_edges,
+        include_src_idx=False,
+    )
+
+
+def load_and_trace_vashishta_2b(
+    source: str | Path | VashishtaParams = "sio2",
+    *,
+    species: typing.Sequence[str] | None = None,
+    edge_dtype: str = "float64",
+    trace_n_atoms: int = 4,
+    trace_n_edges: int = 12,
+    **_kwargs: typing.Any,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace ONLY the long-range 2-body Vashishta term via zero-HBM CSR spline fusion."""
+    params = load_vashishta_params(source)
+    sp = tuple(species) if species is not None else params.species
+    idx = [params.species.index(s) for s in sp]
+    sub = np.ix_(idx, idx)
+    rcut = float(params.rcut)
+    inv_l1 = 1.0 / float(params.lambda1)
+    inv_l4 = 1.0 / float(params.lambda4)
+    z_sub = params.Z[idx]
+    zz_ke_m = COULOMB_EV_ANG * z_sub[:, None] * z_sub[None, :]
+    h_m = params.H[sub]
+    eta_m = params.eta[sub]
+    d_m = params.D[sub]
+    w_m = params.W[sub]
+
+    p_cnt = len(sp)
+    v_rc_m = np.zeros((p_cnt, p_cnt), dtype=np.float64)
+    dv_rc_m = np.zeros((p_cnt, p_cnt), dtype=np.float64)
+    for i in range(p_cnt):
+        for j in range(p_cnt):
+            v_rc_m[i, j], dv_rc_m[i, j] = _v2_val_and_deriv(
+                rcut, h_m[i, j], eta_m[i, j], zz_ke_m[i, j], d_m[i, j], w_m[i, j], inv_l1, inv_l4
+            )
+
+    def _pair_e_half(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+        r_s = np.maximum(r_pts, 1e-6)
+        v2_raw = (
+            h_m[ti, tj] / (r_s ** eta_m[ti, tj])
+            + (zz_ke_m[ti, tj] / r_s) * np.exp(-r_s * inv_l1)
+            - (d_m[ti, tj] / (r_s**4)) * np.exp(-r_s * inv_l4)
+            - w_m[ti, tj] / (r_s**6)
+        )
+        v2_sf = v2_raw - v_rc_m[ti, tj] - (r_s - rcut) * dv_rc_m[ti, tj]
+        return np.where(r_pts < rcut, 0.5 * v2_sf, 0.0)
+
+    return trace_csr_fused_pair_potential(
+        _pair_e_half,
+        species=sp,
+        rcut=rcut,
+        architecture="classical-vashishta-2b",
+        edge_dtype=edge_dtype,
+        spline_step=0.004,
+        r_core=0.35,
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=trace_n_edges,
+    )
+
+
+def load_and_trace_vashishta_3b(
+    source: str | Path | VashishtaParams = "sio2",
+    *,
+    species: typing.Sequence[str] | None = None,
+    lmax: int = 12,
+    edge_dtype: str = "float64",
+    trace_n_atoms: int = 4,
+    trace_n_edges: int = 12,
+    **_kwargs: typing.Any,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace ONLY the short-range 3-body Vashishta bond-bending term at rcut = max(r0) (~18x fewer edges)."""
+    params = load_vashishta_params(source)
+    sp = tuple(species) if species is not None else params.species
+    p_cnt = len(sp)
+    np_dt = np.float64 if edge_dtype == "float64" else np.float32
+    active_rules = [
+        rl for rl in params.triplets if (rl.center in sp and rl.nbr1 in sp and rl.nbr2 in sp)
+    ]
+    if not active_rules:
+        raise ValueError(f"No active 3-body Vashishta rules for species {sp}")
+
+    rcut_3b = max(max(float(rl.r0_1), float(rl.r0_2)) for rl in active_rules)
+    c_sh = (lmax + 1) ** 2
+
+    can_fuse_rules = len({rl.center for rl in active_rules}) == len(active_rules) and all(
+        rl.nbr1 == rl.nbr2 and rl.r0_1 == rl.r0_2 and rl.gamma1 == rl.gamma2
+        for rl in active_rules
+    )
+
+    if can_fuse_rules:
+        rule_by_center = {sp.index(rl.center): rl for rl in active_rules}
+        cw_species_np = np.zeros((p_cnt, c_sh), dtype=np.float64)
+        half_b_np = np.zeros(p_cnt, dtype=np.float64)
+        half_b_fself_np = np.zeros(p_cnt, dtype=np.float64)
+        for ic, rl in rule_by_center.items():
+            a_l = _legendre_coeffs_vashishta_ang(rl.cos_theta0, rl.C, lmax)
+            cw_species_np[ic] = np.concatenate(
+                [np.full(2 * l + 1, a_l[l], dtype=np.float64) for l in range(lmax + 1)]
+            )
+            dx1_2 = (1.0 - rl.cos_theta0) ** 2
+            f_self = float(dx1_2 / (1.0 + rl.C * dx1_2))
+            half_b_np[ic] = 0.5 * rl.B
+            half_b_fself_np[ic] = 0.5 * rl.B * f_self
+
+        def _w3_curve(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+            rl_c = rule_by_center.get(ti)
+            if rl_c is not None and sp[tj] == rl_c.nbr1:
+                denom = np.minimum(r_pts - rl_c.r0_1, -1e-4)
+                w3 = np.where(r_pts < (rl_c.r0_1 - 1e-4), np.exp(rl_c.gamma1 / denom), 0.0)
+            else:
+                w3 = np.zeros_like(r_pts)
+            return w3[:, None]
+
+        w3_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
+            _w3_curve,
+            species=sp,
+            rcut=rcut_3b,
+            n_channels=1,
+            edge_dtype=edge_dtype,
+            spline_step=0.002,
+            r_core=0.35,
+        )
+        cw_species_t = cw_species_np.astype(np_dt)
+        half_b_t = half_b_np.astype(np_dt)
+        half_b_fself_t = half_b_fself_np.astype(np_dt)
+
+        def energy_fn(g: EdgeGraphInputs):
+            tr = g.tracer
+            dt = edge_dtype
+            r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+            r = tr.sqrt(r2 + 1e-24)
+            inv_r = 1.0 / r
+            r_pair = (
+                r
+                + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
+                + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
+            )
+            w_e = tr.cubic_spline_1d(
+                r_pair, tr.asarray(w3_spl_np, dtype=dt), lower=0, inv_step=inv_step_exact
+            )[:, 0]
+            ux = g.edge_vec[:, 0] * inv_r
+            uy = g.edge_vec[:, 1] * inv_r
+            uz = g.edge_vec[:, 2] * inv_r
+            basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
+            z_sh = _stack_channels(tr, [ch for row in basis for ch in row])
+            packed_e = tr.concat([(w_e * w_e)[:, None], z_sh * w_e[:, None]], axis=-1)
+            acc_n = tr.scatter_add(
+                tr.zeros((g.n_atoms, c_sh + 1), dtype=dt), g.dst_idx, packed_e, axis=0
+            )
+            self_i = acc_n[:, 0]
+            m_i = acc_n[:, 1 : 1 + c_sh]
+            cw_i = tr.take(tr.asarray(cw_species_t, dtype=dt), g.dst_type, axis=0)
+            hb_i = tr.take(tr.asarray(half_b_t, dtype=dt), g.dst_type, axis=0)
+            hbs_i = tr.take(tr.asarray(half_b_fself_t, dtype=dt), g.dst_type, axis=0)
+            atom_e = hb_i * tr.sum((m_i * m_i) * cw_i, axis=-1) - hbs_i * self_i
+            return tr.sum(atom_e), atom_e
+
+        return trace_edge_mlip(
+            energy_fn,
+            rcut=rcut_3b,
+            species=sp,
+            architecture="classical-vashishta-3b",
+            edge_dtype=edge_dtype,
+            trace_n_atoms=trace_n_atoms,
+            trace_n_edges=trace_n_edges,
+            include_src_idx=False,
+        )
+
+    def energy_fn_gen(g: EdgeGraphInputs):
+        tr = g.tracer
+        dt = edge_dtype
+        r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
+        r = tr.sqrt(tr.maximum(r2, 1e-12))
+        inv_r = 1.0 / r
+        ux = g.edge_vec[:, 0] * inv_r
+        uy = g.edge_vec[:, 1] * inv_r
+        uz = g.edge_vec[:, 2] * inv_r
+        basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
+        z_sh = _stack_channels(tr, [ch for row in basis for ch in row])
+        atom_e = tr.zeros((g.n_atoms,), dtype=dt)
+        for rl in active_rules:
+            ic, in1, in2 = sp.index(rl.center), sp.index(rl.nbr1), sp.index(rl.nbr2)
+            a_l = _legendre_coeffs_vashishta_ang(rl.cos_theta0, rl.C, lmax)
+            cw_np = np.concatenate(
+                [np.full(2 * l + 1, a_l[l], dtype=np.float64) for l in range(lmax + 1)]
+            ).astype(np_dt)
+            cw = tr.asarray(cw_np, dtype=dt)
+            dx1_2 = (1.0 - rl.cos_theta0) ** 2
+            f_self = float(dx1_2 / (1.0 + rl.C * dx1_2))
+            mask_c = np.zeros(p_cnt, dtype=np_dt)
+            mask_c[ic] = 1.0
+            mc_e = tr.take(tr.asarray(mask_c, dtype=dt), g.dst_type_e, axis=0)
+            mask_n1 = np.zeros(p_cnt, dtype=np_dt)
+            mask_n1[in1] = 1.0
+            mn1_e = tr.take(tr.asarray(mask_n1, dtype=dt), g.src_type_e, axis=0)
+            denom1 = tr.minimum(r - rl.r0_1, -1e-4)
+            w_e1 = tr.where(r < (rl.r0_1 - 1e-4), mc_e * mn1_e * tr.exp(rl.gamma1 / denom1), 0.0)
+            m1_node = tr.scatter_add(
+                tr.zeros((g.n_atoms, c_sh), dtype=dt), g.dst_idx, z_sh * w_e1[:, None], axis=0
+            )
+            if in1 == in2 and rl.r0_1 == rl.r0_2 and rl.gamma1 == rl.gamma2:
+                quad_i = tr.sum((m1_node * m1_node) * cw[None, :], axis=-1)
+                self_i = tr.scatter_add(
+                    tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, (w_e1 * w_e1) * f_self, axis=0
+                )
+                atom_e = atom_e + (0.5 * rl.B) * (quad_i - self_i)
+            else:
+                mask_n2 = np.zeros(p_cnt, dtype=np_dt)
+                mask_n2[in2] = 1.0
+                mn2_e = tr.take(tr.asarray(mask_n2, dtype=dt), g.src_type_e, axis=0)
+                denom2 = tr.minimum(r - rl.r0_2, -1e-4)
+                w_e2 = tr.where(
+                    r < (rl.r0_2 - 1e-4), mc_e * mn2_e * tr.exp(rl.gamma2 / denom2), 0.0
+                )
+                m2_node = tr.scatter_add(
+                    tr.zeros((g.n_atoms, c_sh), dtype=dt), g.dst_idx, z_sh * w_e2[:, None], axis=0
+                )
+                atom_e = atom_e + rl.B * tr.sum((m1_node * m2_node) * cw[None, :], axis=-1)
+        return tr.sum(atom_e), atom_e
+
+    return trace_edge_mlip(
+        energy_fn_gen,
+        rcut=rcut_3b,
+        species=sp,
+        architecture="classical-vashishta-3b",
         edge_dtype=edge_dtype,
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,

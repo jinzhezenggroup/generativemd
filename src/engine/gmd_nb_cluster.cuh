@@ -79,7 +79,7 @@ inline __global__ void init_cluster_slots_empty_kernel(
   if (slot >= total_slots) return;
   d_c2a[slot] = -1;
   d_c_owner[slot] = -1;
-  d_ctype[slot] = 0;
+  d_ctype[slot] = -1;
   d_c_q[slot] = 0.0f;
 }
 
@@ -476,7 +476,6 @@ inline __global__ void build_cluster_excl_masks_kernel(
 
   // Uniform AABB distance check across all 8 threads of the sub-warp: >90% of cluster
   // pairs are farther apart than the longest topology exclusion bond/1-4 distance!
-  // Gate on max_excl_r2_cut >= 0.0f so zero-distance colocated exclusions remain active.
   const bool maybe_excl =
       (d_excl_row_ptr != nullptr) && (max_excl_r2_cut >= 0.0f) &&
       (aabb_dist2(__ldg(d_bbmin + ci), __ldg(d_bbmax + ci),
@@ -616,7 +615,8 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     const float yi = xi_q.y;
     const float zi = xi_q.z;
     const float qi_pref = static_cast<float>(kCoulombEvAng) * xi_q.w;
-    const int32_t ti_base = __ldg(d_ctype + ci * 8 + ti) * n_lj_types;
+    const int32_t ti_raw = __ldg(d_ctype + ci * 8 + ti);
+    const int32_t ti_base = (ti_raw >= 0) ? (ti_raw * n_lj_types) : -1;
     const float rcut2 = rcut * rcut;
 
     float fx = 0.0f, fy = 0.0f, fz = 0.0f;
@@ -635,8 +635,16 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
       if (r2 >= rcut2 || r2 <= 1e-12f) return false;
 
       const float qq = qi_pref * qj;
-      const float4 lj = __ldg(d_lj_tab_f + (ti_base + tj));
-      if (qq == 0.0f && lj.x == 0.0f && lj.y == 0.0f) return false;
+      // Fast-path for zero-LJ atoms (e.g. water/AMBER/CHARMM hydrogens, ~89% of water pairs):
+      // skip d_lj_tab_f load and all LJ polynomial FLOPs completely!
+      const bool has_lj_pair = (ti_base >= 0) && (tj >= 0);
+      if (qq == 0.0f && !has_lj_pair) return false;
+
+      float4 lj = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (has_lj_pair) {
+        lj = __ldg(d_lj_tab_f + (ti_base + tj));
+        if (qq == 0.0f && lj.x == 0.0f && lj.y == 0.0f) return false;
+      }
 
       const float inv_r = rsqrtf(r2);
       const float inv_r2 = inv_r * inv_r;
@@ -645,7 +653,7 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
       float f_over_r = 0.0f;
       float u_pair = 0.0f;
 
-      if (lj.x != 0.0f || lj.y != 0.0f) {
+      if (has_lj_pair && (lj.x != 0.0f || lj.y != 0.0f)) {
         if constexpr (kLjForm == 1) {
           const float inv_r3 = inv_r2 * inv_r;
           const float inv_r6 = inv_r3 * inv_r3;
@@ -798,7 +806,7 @@ struct GpuClusterNbState {
   bool active = false;
   int32_t n_local_atoms = 0;
   int32_t n_lj_types = 0;
-  int32_t* d_nb_atom_type = nullptr;  // [nlocal]
+  int32_t* d_nb_atom_type = nullptr;  // [nlocal], -1 for zero-LJ atoms
   float4* d_lj_tab_f = nullptr;       // [T * T]: (c6, c12_or_c9, u_rc, f_rc)
   float* d_f_f32 = nullptr;           // [3 * nlocal]: FP32 Newton-3rd-law reaction forces
 
@@ -961,6 +969,25 @@ struct GpuClusterNbState {
           h_tab[k] = make_float4(static_cast<float>(c6), static_cast<float>(c12),
                                  static_cast<float>(u_rc), static_cast<float>(f_rc));
         }
+      }
+    }
+
+    // Mark types with all-zero LJ rows as -1 so nonbonded_cluster8x8_spfp_kernel skips
+    // d_lj_tab_f loads and LJ math completely on hydrogens / virtual charge sites.
+    std::vector<uint8_t> type_has_lj(static_cast<size_t>(T), 0);
+    for (int32_t a = 0; a < T; ++a) {
+      for (int32_t b = 0; b < T; ++b) {
+        const float4 entry = h_tab[static_cast<size_t>(a) * T + b];
+        if (entry.x != 0.0f || entry.y != 0.0f) {
+          type_has_lj[a] = 1;
+          break;
+        }
+      }
+    }
+    for (int32_t i = 0; i < nlocal; ++i) {
+      const int32_t t = atom_type[i];
+      if (t < 0 || t >= T || !type_has_lj[t]) {
+        atom_type[i] = -1;
       }
     }
 
