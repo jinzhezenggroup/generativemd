@@ -26,7 +26,9 @@ enum {
   GQC_MLIP_CUDA_CAP_ATOM_ENERGY = 1u << 3,
   GQC_MLIP_CUDA_CAP_CUDA_GRAPH = 1u << 4,
   GQC_MLIP_CUDA_CAP_CHARGE_SPIN = 1u << 5,
-  GQC_MLIP_CUDA_CAP_CELL_AUTO = 1u << 6
+  GQC_MLIP_CUDA_CAP_CELL_AUTO = 1u << 6,
+  GQC_MLIP_CUDA_CAP_ATOM_VIRIAL = 1u << 7,
+  GQC_MLIP_CUDA_CAP_ASYNC_EV = 1u << 8
 };
 
 enum {
@@ -112,6 +114,10 @@ int32_t gqc_mlip_cuda_eval_device(gqc_mlip_cuda_handle_t handle,
                                   const gqc_mlip_cuda_nlist_view_t* view, double* d_f,
                                   double* d_e_atom, double* h_etotal, double* h_virial6,
                                   void* cuda_stream);
+int32_t gqc_mlip_cuda_eval_device_async(gqc_mlip_cuda_handle_t handle,
+                                        const gqc_mlip_cuda_nlist_view_t* view, double* d_f,
+                                        double* d_e_atom, double* d_ev7, int32_t ev7_accumulate,
+                                        double* d_atom_virial6, void* cuda_stream);
 int32_t gqc_mlip_cuda_eval_host(gqc_mlip_cuda_handle_t handle,
                                 const gqc_mlip_cuda_host_view_t* view, double* h_f,
                                 double* h_e_atom, double* h_etotal, double* h_virial6);
@@ -123,6 +129,9 @@ typedef void (*gqc_mlip_cuda_destroy_fn)(gqc_mlip_cuda_handle_t);
 typedef int32_t (*gqc_mlip_cuda_eval_device_fn)(gqc_mlip_cuda_handle_t,
                                                 const gqc_mlip_cuda_nlist_view_t*, double*, double*,
                                                 double*, double*, void*);
+typedef int32_t (*gqc_mlip_cuda_eval_device_async_fn)(gqc_mlip_cuda_handle_t,
+                                                      const gqc_mlip_cuda_nlist_view_t*, double*,
+                                                      double*, double*, int32_t, double*, void*);
 typedef int32_t (*gqc_mlip_cuda_eval_host_fn)(gqc_mlip_cuda_handle_t,
                                               const gqc_mlip_cuda_host_view_t*, double*, double*,
                                               double*, double*);
