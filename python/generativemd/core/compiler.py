@@ -2,22 +2,396 @@
 
 from __future__ import annotations
 
+import enum
+import functools
 import hashlib
 import inspect
 import json
 import os
 import site
+import struct
 import subprocess
 import sys
 import sysconfig
-from collections.abc import Callable
-from dataclasses import dataclass
+import types
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, overload
 
 from ..potentials import POTENTIAL_MODULES
 
 _KNOWN_FRONTENDS = frozenset(POTENTIAL_MODULES)
+# Bump whenever compiled bundle cache-key semantics or artifact ABI expectations change
+# so pre-existing cached `.so` bundles from older schemas are never silently reused.
+_BUNDLE_CACHE_SCHEMA_VERSION = "v2"
+
+# PyTorch nn.Module internal bookkeeping attributes that do not affect inference math.
+_TORCH_MODULE_IGNORED_ATTRS = frozenset(
+    {
+        "_parameters",
+        "_buffers",
+        "_modules",
+        "_backward_hooks",
+        "_backward_pre_hooks",
+        "_forward_hooks",
+        "_forward_hooks_with_kwargs",
+        "_forward_hooks_always_called",
+        "_forward_pre_hooks",
+        "_forward_pre_hooks_with_kwargs",
+        "_state_dict_hooks",
+        "_state_dict_pre_hooks",
+        "_load_state_dict_pre_hooks",
+        "_load_state_dict_post_hooks",
+        "_non_persistent_buffers_set",
+        "_is_full_backward_hook",
+        "_compiled_call_impl",
+        "_call_impl",
+        "_version",
+        "training",
+        "dump_patches",
+    }
+)
+
+
+class _UnfingerprintableTargetError(TypeError):
+    """Raised when a model or callable contains opaque state that cannot be reliably cached."""
+
+
+def _compiler_compat_version() -> str:
+    """Return a compatibility tag combining GenerativeMD and Generative Compiler versions."""
+    try:
+        from .. import __version__ as gmd_ver
+    except ImportError:
+        gmd_ver = "unknown"
+    try:
+        import generative_compiler
+
+        gc_ver = str(getattr(generative_compiler, "__version__", "unknown"))
+    except ImportError:
+        gc_ver = "none"
+    return f"gmd={gmd_ver}|gc={gc_ver}"
+
+
+def _is_torch_module(obj: Any) -> bool:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    nn_mod = getattr(torch_mod, "nn", None)
+    mod_cls = getattr(nn_mod, "Module", None)
+    return mod_cls is not None and isinstance(obj, mod_cls)
+
+
+def _is_torch_tensor(obj: Any) -> bool:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    tensor_cls = getattr(torch_mod, "Tensor", None)
+    return tensor_cls is not None and isinstance(obj, tensor_cls)
+
+
+def _is_torch_value_token(obj: Any) -> bool:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    token_types = tuple(
+        t
+        for name in ("dtype", "device", "layout", "memory_format")
+        if isinstance((t := getattr(torch_mod, name, None)), type)
+    )
+    return bool(token_types) and isinstance(obj, token_types)
+
+
+def _update_code_fingerprint(
+    h: hashlib._Hash,
+    code: types.CodeType,
+    seen: dict[int, int],
+) -> None:
+    h.update(b"CODE:")
+    h.update(code.co_code)
+    _update_fingerprint(h, code.co_consts, seen)
+    _update_fingerprint(h, code.co_names, seen)
+    _update_fingerprint(h, code.co_varnames, seen)
+    _update_fingerprint(h, code.co_freevars, seen)
+    h.update(
+        struct.pack(
+            "!iiii",
+            code.co_argcount,
+            code.co_posonlyargcount,
+            code.co_kwonlyargcount,
+            code.co_flags,
+        )
+    )
+
+
+def _update_fingerprint(
+    h: hashlib._Hash,
+    obj: Any,
+    seen: dict[int, int],
+) -> None:
+    """Deterministically hash a model, callable, or static configuration object.
+
+    Raises ``_UnfingerprintableTargetError`` if an object contains opaque Python state
+    whose computation cannot be safely determined for disk-cache reuse.
+    """
+    import numpy as np
+
+    if obj is None:
+        h.update(b"NONE;")
+        return
+    if obj is Ellipsis:
+        h.update(b"ELLIPSIS;")
+        return
+    if obj is NotImplemented:
+        h.update(b"NOTIMPL;")
+        return
+    if isinstance(obj, bool):
+        h.update(b"BOOL:1;" if obj else b"BOOL:0;")
+        return
+    if isinstance(obj, int):
+        h.update(f"INT:{obj};".encode())
+        return
+    if isinstance(obj, float):
+        h.update(b"FLT:")
+        h.update(struct.pack("!d", obj))
+        return
+    if isinstance(obj, complex):
+        h.update(b"CPLX:")
+        h.update(struct.pack("!dd", obj.real, obj.imag))
+        return
+    if isinstance(obj, str):
+        b = obj.encode("utf-8")
+        h.update(f"STR:{len(b)}:".encode())
+        h.update(b)
+        return
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        b = bytes(obj)
+        h.update(f"BYTES:{len(b)}:".encode())
+        h.update(b)
+        return
+    if isinstance(obj, Path):
+        b = str(obj).encode("utf-8")
+        h.update(f"PATH:{len(b)}:".encode())
+        h.update(b)
+        return
+    if isinstance(obj, slice):
+        h.update(b"SLICE:")
+        _update_fingerprint(h, (obj.start, obj.stop, obj.step), seen)
+        return
+    if isinstance(obj, range):
+        h.update(f"RANGE:{obj.start}:{obj.stop}:{obj.step};".encode())
+        return
+    if isinstance(obj, enum.Enum):
+        h.update(f"ENUM:{type(obj).__module__}.{type(obj).__qualname__}:{obj.name}:".encode())
+        _update_fingerprint(h, obj.value, seen)
+        return
+    if isinstance(obj, types.ModuleType):
+        h.update(f"MOD:{obj.__name__};".encode())
+        return
+    if isinstance(obj, type):
+        h.update(f"TYPE:{obj.__module__}.{obj.__qualname__};".encode())
+        return
+    if isinstance(obj, types.CodeType):
+        _update_code_fingerprint(h, obj, seen)
+        return
+    if _is_torch_value_token(obj):
+        h.update(f"TORCHTOK:{type(obj).__qualname__}:{obj!r};".encode())
+        return
+    if isinstance(obj, np.generic):
+        arr = np.asarray(obj)
+        h.update(f"NPSC:{arr.dtype.str}:".encode())
+        h.update(arr.tobytes())
+        return
+
+    obj_id = id(obj)
+    if obj_id in seen:
+        h.update(f"CYCLE:{seen[obj_id]};".encode())
+        return
+    # Track only active ancestors on the recursion stack so GC'd temporaries never alias
+    # later objects via Python's memory-address reuse.
+    seen[obj_id] = len(seen)
+    try:
+        if _is_torch_tensor(obj):
+            arr = np.ascontiguousarray(obj.detach().cpu().numpy())
+            h.update(f"TTENSOR:{arr.shape}:{arr.dtype.str}:".encode())
+            h.update(arr.tobytes())
+            return
+        if isinstance(obj, np.ndarray):
+            if obj.dtype == object:
+                h.update(f"NPARR_OBJ:{obj.shape}:".encode())
+                for item in obj.flat:
+                    _update_fingerprint(h, item, seen)
+                return
+            arr = np.ascontiguousarray(obj)
+            h.update(f"NPARR:{arr.shape}:{arr.dtype.str}:".encode())
+            h.update(arr.tobytes())
+            return
+        if (
+            hasattr(obj, "__jax_array__") or type(obj).__module__.startswith(("jax.", "jaxlib."))
+        ) and (hasattr(obj, "__array__") or hasattr(obj, "__jax_array__")):
+            arr = np.ascontiguousarray(np.asarray(obj))
+            h.update(f"JAXARR:{arr.shape}:{arr.dtype.str}:".encode())
+            h.update(arr.tobytes())
+            return
+        if type(obj).__module__ == "torch.fx.graph" and type(obj).__qualname__ == "Graph":
+            h.update(f"FXGRAPH:{obj};".encode())
+            return
+        if isinstance(obj, tuple):
+            # Use tuple.__len__ / tuple.__iter__ so subclasses like e3nn.o3.Irrep (which override
+            # __len__ to raise NotImplementedError) still hash deterministically.
+            h.update(
+                f"TUPLE:{type(obj).__module__}.{type(obj).__qualname__}:{tuple.__len__(obj)}:".encode()
+            )
+            for item in tuple.__iter__(obj):
+                _update_fingerprint(h, item, seen)
+            return
+        if isinstance(obj, list):
+            h.update(f"LIST:{len(obj)}:".encode())
+            for item in obj:
+                _update_fingerprint(h, item, seen)
+            return
+        if isinstance(obj, (set, frozenset)):
+            tag = "FSET" if isinstance(obj, frozenset) else "SET"
+            sub_digests = []
+            for item in obj:
+                sh = hashlib.sha256()
+                _update_fingerprint(sh, item, dict(seen))
+                sub_digests.append(sh.digest())
+            sub_digests.sort()
+            h.update(f"{tag}:{len(sub_digests)}:".encode())
+            for d in sub_digests:
+                h.update(d)
+            return
+        if isinstance(obj, Mapping):
+            entries = []
+            for k, v in obj.items():
+                kh = hashlib.sha256()
+                _update_fingerprint(kh, k, dict(seen))
+                entries.append((kh.digest(), k, v))
+            entries.sort(key=lambda item: item[0])
+            h.update(
+                f"MAP:{type(obj).__module__}.{type(obj).__qualname__}:{len(entries)}:".encode()
+            )
+            for kd, _k, v in entries:
+                h.update(kd)
+                _update_fingerprint(h, v, seen)
+            return
+        if isinstance(obj, functools.partial):
+            h.update(b"PARTIAL:")
+            _update_fingerprint(h, obj.func, seen)
+            _update_fingerprint(h, obj.args, seen)
+            _update_fingerprint(h, obj.keywords or {}, seen)
+            return
+        if isinstance(obj, types.MethodType):
+            h.update(b"METHOD:")
+            _update_fingerprint(h, obj.__func__, seen)
+            _update_fingerprint(h, obj.__self__, seen)
+            return
+        if isinstance(obj, (types.BuiltinFunctionType, types.BuiltinMethodType)):
+            h.update(
+                f"BUILTIN:{getattr(obj, '__module__', '')}.{getattr(obj, '__qualname__', obj.__name__)};".encode()
+            )
+            self_obj = getattr(obj, "__self__", None)
+            if self_obj is not None and not isinstance(self_obj, types.ModuleType):
+                _update_fingerprint(h, self_obj, seen)
+            return
+        if isinstance(obj, types.FunctionType):
+            h.update(f"FN:{obj.__module__}.{obj.__qualname__}:".encode())
+            _update_code_fingerprint(h, obj.__code__, seen)
+            _update_fingerprint(h, obj.__defaults__, seen)
+            _update_fingerprint(h, obj.__kwdefaults__, seen)
+            closure = obj.__closure__ or ()
+            h.update(f"CLOS:{len(closure)}:".encode())
+            for cell in closure:
+                try:
+                    _update_fingerprint(h, cell.cell_contents, seen)
+                except ValueError:
+                    h.update(b"EMPTYCELL;")
+            # Hash referenced global constants/functions visible to this function body.
+            globs = obj.__globals__
+            for name in sorted(set(obj.__code__.co_names)):
+                if name in globs:
+                    gval = globs[name]
+                    if gval is obj:
+                        h.update(f"GSELF:{name};".encode())
+                    elif isinstance(gval, (types.ModuleType, type)):
+                        h.update(f"GNAME:{name}:".encode())
+                        _update_fingerprint(h, gval, seen)
+                    elif isinstance(
+                        gval,
+                        (
+                            bool,
+                            int,
+                            float,
+                            complex,
+                            str,
+                            bytes,
+                            tuple,
+                            frozenset,
+                            np.ndarray,
+                            np.generic,
+                            types.FunctionType,
+                            types.BuiltinFunctionType,
+                        ),
+                    ) or _is_torch_tensor(gval):
+                        h.update(f"GVAL:{name}:".encode())
+                        _update_fingerprint(h, gval, seen)
+            return
+        if _is_torch_module(obj):
+            cls = type(obj)
+            h.update(f"TMOD:{cls.__module__}.{cls.__qualname__}:".encode())
+            # Include the effective forward computation (both class method and any instance override).
+            fwd = getattr(cls, "forward", None)
+            if fwd is not None:
+                _update_fingerprint(h, fwd, seen)
+            if hasattr(obj, "graph"):
+                h.update(f"FXGRAPH:{obj.graph};".encode())
+            # Hash parameters, buffers, and child modules deterministically by key.
+            params_dict = getattr(obj, "_parameters", {})
+            h.update(f"TPARAMS:{len(params_dict)}:".encode())
+            for k in sorted(params_dict):
+                h.update(f"P:{k}:".encode())
+                _update_fingerprint(h, params_dict[k], seen)
+            buffers_dict = getattr(obj, "_buffers", {})
+            h.update(f"TBUFS:{len(buffers_dict)}:".encode())
+            for k in sorted(buffers_dict):
+                h.update(f"B:{k}:".encode())
+                _update_fingerprint(h, buffers_dict[k], seen)
+            mods_dict = getattr(obj, "_modules", {})
+            h.update(f"TMODS:{len(mods_dict)}:".encode())
+            for k in sorted(mods_dict):
+                h.update(f"M:{k}:".encode())
+                _update_fingerprint(h, mods_dict[k], seen)
+            # Hash all remaining Python attributes (e.g. `self.scale`, cutoffs, activation functions,
+            # static hyperparameters, or instance-overridden `forward`).
+            extra_keys = sorted(k for k in obj.__dict__ if k not in _TORCH_MODULE_IGNORED_ATTRS)
+            h.update(f"TATTRS:{len(extra_keys)}:".encode())
+            for k in extra_keys:
+                h.update(f"A:{k}:".encode())
+                _update_fingerprint(h, obj.__dict__[k], seen)
+            return
+        if is_dataclass(obj) and not isinstance(obj, type):
+            cls = type(obj)
+            h.update(f"DCLS:{cls.__module__}.{cls.__qualname__}:".encode())
+            for meth_name in ("__call__", "setup"):
+                meth = getattr(cls, meth_name, None)
+                if isinstance(meth, types.FunctionType):
+                    h.update(f"DMETH:{meth_name}:".encode())
+                    _update_fingerprint(h, meth, seen)
+            for f in fields(obj):
+                # Skip Flax runtime-only internal scope/parent pointers when unset.
+                if f.name in ("parent", "scope") and getattr(obj, f.name, None) is None:
+                    continue
+                h.update(f"DF:{f.name}:".encode())
+                _update_fingerprint(h, getattr(obj, f.name), seen)
+            return
+
+        raise _UnfingerprintableTargetError(
+            f"Cannot reliably fingerprint object of type {type(obj).__module__}.{type(obj).__qualname__}"
+        )
+    finally:
+        seen.pop(obj_id, None)
 
 
 def detect_cuda_arch() -> str:
@@ -841,18 +1215,26 @@ def _compile_or_load_cached_bundle(
     force_recompile: bool,
     trace_fn: Callable[[], tuple[Any, Any]],
     missing_compiler_msg: str,
+    bypass_cache: bool = False,
 ) -> PotentialBundle:
     """Shared SHA-256 disk-cache lookup & TensorIR -> CUDA `.so` compilation pipeline."""
-    digest = hashlib.sha256(json.dumps(key_dict, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    full_key = {
+        "cache_schema": _BUNDLE_CACHE_SCHEMA_VERSION,
+        "compiler_compat": _compiler_compat_version(),
+        **key_dict,
+    }
+    if bypass_cache:
+        full_key["uncached_nonce"] = uuid.uuid4().hex
+    digest = hashlib.sha256(json.dumps(full_key, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     root = Path(
         cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
     )
-    out_dir = root / f"{kind}_{tag}_{precision}_{digest}"
-    model_id = f"gmd_{kind}_{tag}_{digest}"
+    out_dir = root / f"{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}_{precision}_{digest}"
+    model_id = f"gmd_{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
     cached_w = out_dir / f"{model_id}.weights.bin"
 
-    if not force_recompile and cached_so.is_file():
+    if not force_recompile and not bypass_cache and cached_so.is_file():
         return PotentialBundle(
             so_paths=(cached_so.resolve(),),
             weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
@@ -1050,22 +1432,31 @@ def custom_potential(
     return _compile_fn
 
 
-def _hash_torch_target(model_or_fn: Any, edge_fn: Callable[..., Any]) -> str:
-    """Build a deterministic cache digest from PyTorch parameter values and callable identity."""
+def _hash_torch_target(
+    model_or_fn: Any,
+    edge_fn: Callable[..., Any],
+    *,
+    adapter: str = "auto",
+    inferred_arch: str = "",
+) -> str | None:
+    """Build a deterministic cache digest from PyTorch computation, static config, and weights.
+
+    Returns ``None`` when reliable identity cannot be established (e.g. opaque Python objects
+    stored on a module or closure), signalling the caller to bypass disk-cache reuse unless an
+    explicit ``cache_key`` was provided.
+    """
     h = hashlib.sha256()
-    h.update(f"{type(model_or_fn).__module__}.{type(model_or_fn).__qualname__}".encode())
-    params_seen = False
-    if hasattr(model_or_fn, "state_dict") and callable(model_or_fn.state_dict):
-        for k, v in sorted(model_or_fn.state_dict().items()):
-            params_seen = True
-            h.update(k.encode("utf-8"))
-            if hasattr(v, "detach"):
-                arr = v.detach().cpu().numpy()
-                h.update(str(arr.shape).encode("utf-8"))
-                h.update(str(arr.dtype).encode("utf-8"))
-                h.update(arr.tobytes())
-    if not params_seen:
-        h.update(_hash_custom_callable(edge_fn).encode("utf-8"))
+    seen: dict[int, int] = {}
+    try:
+        _update_fingerprint(h, ("torch_target", adapter, inferred_arch), seen)
+        _update_fingerprint(h, model_or_fn, seen)
+        # Also include the adapter wrapper's own code object when distinct from `model_or_fn`
+        # so adapter logic changes invalidate stale bundles without re-traversing cloned state.
+        if edge_fn is not model_or_fn and isinstance(edge_fn, types.FunctionType):
+            _update_code_fingerprint(h, edge_fn.__code__, seen)
+            h.update(f"ADAPTERFN:{edge_fn.__module__}.{edge_fn.__qualname__};".encode())
+    except _UnfingerprintableTargetError:
+        return None
     return h.hexdigest()[:16]
 
 
@@ -1083,6 +1474,7 @@ def torch_potential(
     name: str | None = None,
     auto_tabulate_radial_rcut: float | None = None,
     force_recompile: bool = False,
+    cache_key: str | None = None,
 ) -> PotentialBundle:
     """Compile an unmodified PyTorch MLIP ``nn.Module`` or function directly into a CUDA ``.so``.
 
@@ -1128,11 +1520,22 @@ def torch_potential(
             unscript_e3nn=False,  # adapters already unscript e3nn modules
         )
 
+    if cache_key is not None:
+        target_hash: str | None = f"user:{cache_key}"
+        bypass_cache = False
+    else:
+        target_hash = _hash_torch_target(
+            model_or_fn, edge_fn, adapter=adapter, inferred_arch=inferred_arch
+        )
+        bypass_cache = target_hash is None
+
     return _compile_or_load_cached_bundle(
         kind="torch",
         tag=tag,
         key_dict={
-            "target_hash": _hash_torch_target(model_or_fn, edge_fn),
+            "target_hash": target_hash,
+            "adapter": str(adapter).strip().lower(),
+            "inferred_arch": inferred_arch,
             "tag": tag,
             "rcut": rc,
             "species": sp_tuple,
@@ -1152,36 +1555,47 @@ def torch_potential(
             "Compiling a PyTorch MLIP with `gmd.torch_potential` requires "
             "`generative-compiler` (with `torch_fx`), PyTorch, and `nvcc` on PATH."
         ),
+        bypass_cache=bypass_cache,
     )
 
 
-def _hash_jax_target(model_or_fn: Any, params: Any, edge_fn: Callable[..., Any]) -> str:
-    """Build a deterministic cache digest from JAX pytree parameters and callable identity."""
-    import numpy as np
+def _hash_jax_target(
+    model_or_fn: Any,
+    params: Any,
+    edge_fn: Callable[..., Any],
+    *,
+    adapter: str = "auto",
+    inferred_arch: str = "",
+) -> str | None:
+    """Build a deterministic cache digest from JAX callable, static config, and pytree structure.
 
+    Includes both the JAX pytree structure (dict keys, container nesting, custom pytree treedef)
+    and exact leaf content. Returns ``None`` if reliable identity cannot be determined.
+    """
     h = hashlib.sha256()
-    h.update(f"{type(model_or_fn).__module__}.{type(model_or_fn).__qualname__}".encode())
-    if inspect.isfunction(model_or_fn):
-        h.update(_hash_custom_callable(model_or_fn).encode("utf-8"))
-    elif callable(model_or_fn):
-        h.update(_hash_custom_callable(type(model_or_fn).__call__).encode("utf-8"))
-    else:
-        h.update(_hash_custom_callable(edge_fn).encode("utf-8"))
-    if params is not None:
-        try:
-            import jax
-
-            leaves = jax.tree_util.tree_leaves(params)
-        except (ImportError, TypeError, ValueError):
-            leaves = [params]
-        for leaf in leaves:
-            if hasattr(leaf, "__array__") or isinstance(leaf, (int, float, bool, np.number)):
-                arr = np.asarray(leaf)
-                h.update(str(arr.shape).encode("utf-8"))
-                h.update(str(arr.dtype).encode("utf-8"))
-                h.update(arr.tobytes())
+    seen: dict[int, int] = {}
+    try:
+        _update_fingerprint(h, ("jax_target", adapter, inferred_arch), seen)
+        _update_fingerprint(h, model_or_fn, seen)
+        if edge_fn is not model_or_fn and isinstance(edge_fn, types.FunctionType):
+            _update_code_fingerprint(h, edge_fn.__code__, seen)
+            h.update(f"ADAPTERFN:{edge_fn.__module__}.{edge_fn.__qualname__};".encode())
+        if params is not None:
+            jax_mod = sys.modules.get("jax")
+            if jax_mod is None:
+                try:
+                    import jax as jax_mod
+                except ImportError:
+                    jax_mod = None
+            if jax_mod is not None:
+                leaves, treedef = jax_mod.tree_util.tree_flatten(params)
+                _update_fingerprint(h, ("treedef", repr(treedef)), seen)
+                for leaf in leaves:
+                    _update_fingerprint(h, leaf, seen)
             else:
-                h.update(repr(leaf).encode("utf-8"))
+                _update_fingerprint(h, params, seen)
+    except _UnfingerprintableTargetError:
+        return None
     return h.hexdigest()[:16]
 
 
@@ -1200,6 +1614,7 @@ def jax_potential(
     name: str | None = None,
     auto_tabulate_radial_rcut: float | None = None,
     force_recompile: bool = False,
+    cache_key: str | None = None,
 ) -> PotentialBundle:
     """Compile an unmodified JAX / Flax / GRACE MLIP directly into a standalone CUDA ``.so``.
 
@@ -1243,11 +1658,22 @@ def jax_potential(
             auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
         )
 
+    if cache_key is not None:
+        target_hash: str | None = f"user:{cache_key}"
+        bypass_cache = False
+    else:
+        target_hash = _hash_jax_target(
+            model_or_fn, params, edge_fn, adapter=adapter, inferred_arch=inferred_arch
+        )
+        bypass_cache = target_hash is None
+
     return _compile_or_load_cached_bundle(
         kind="jax",
         tag=tag,
         key_dict={
-            "target_hash": _hash_jax_target(model_or_fn, params, edge_fn),
+            "target_hash": target_hash,
+            "adapter": str(adapter).strip().lower(),
+            "inferred_arch": inferred_arch,
             "tag": tag,
             "rcut": rc,
             "species": sp_tuple,
@@ -1267,6 +1693,7 @@ def jax_potential(
             "Compiling a JAX MLIP with `gmd.jax_potential` requires "
             "`generative-compiler` (with `jax_jaxpr`), JAX, and `nvcc` on PATH."
         ),
+        bypass_cache=bypass_cache,
     )
 
 

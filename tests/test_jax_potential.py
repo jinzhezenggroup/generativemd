@@ -62,50 +62,121 @@ def test_adapt_jax_flax_linen_module() -> None:
 
 
 def test_jax_potential_cache_hit_and_hash_sensitivity(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
     assert "flax" in JAX_ADAPTERS and "grace" in JAX_ADAPTERS
 
     def fn(params, ev, di, si, dt):
-        return params["w"] * ev.sum()
+        return params.get("k", 0.0) * (ev * ev).sum()
 
-    p1 = {"w": np.asarray([1.0, 2.0], dtype=np.float32)}
-    p2 = {"w": np.asarray([1.0, 3.0], dtype=np.float32)}
+    p1 = {"k": np.asarray(1.0, dtype=np.float32)}
+    p2 = {"k": np.asarray(2.0, dtype=np.float32)}
+    p_other_key = {"offset": np.asarray(1.0, dtype=np.float32)}
+
     assert _hash_jax_target(fn, p1, fn) != _hash_jax_target(fn, p2, fn)
+    assert _hash_jax_target(fn, p1, fn) != _hash_jax_target(fn, p_other_key, fn)
 
-    # Verify gmd.jax_potential returns cached .so without invoking compiler when hit.
+    # Verify gmd.jax_potential through the public wrapper: identical params hit the cache (1 trace),
+    # while distinct dict keys with identical leaf values miss and compile a distinct bundle.
+    trace_calls = 0
+
     def fake_trace(*args, **kwargs):
-        raise AssertionError("Should not trace on cache hit")
+        nonlocal trace_calls
+        trace_calls += 1
+        return SimpleNamespace(weight_feeds={}), SimpleNamespace()
 
-    with patch("generativemd.core.compiler.detect_cuda_arch", return_value="120"):
-        edge_fn, rc, sp, arch = adapt_jax_mlip(fn, params=p1, rcut=5.0, species=("H", "O"))
-        tag = arch.replace("-", "_")
-        h = _hash_jax_target(fn, p1, edge_fn)
-        import hashlib
-        import json
+    def fake_compile(traced, spec, out_dir, *, model_id, **kwargs):
+        so_path = Path(out_dir) / f"{model_id}.so"
+        so_path.write_bytes(f"marker-{trace_calls}".encode())
+        return SimpleNamespace(so_path=str(so_path))
 
-        payload = json.dumps(
-            {
-                "target_hash": h,
-                "tag": tag,
-                "rcut": rc,
-                "species": sp,
-                "precision": "fp32",
-                "archs": ("120",),
-                "auto_tabulate": None,
-            },
-            sort_keys=True,
+    with (
+        patch("generativemd.core.compiler.detect_cuda_arch", return_value="120"),
+        patch("generative_compiler.jax_jaxpr.trace_jax_edge_mlip", side_effect=fake_trace),
+        patch("generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle", side_effect=fake_compile),
+    ):
+        b1 = gmd.jax_potential(
+            fn, params=p1, rcut=5.0, species=("H", "O"), precision="fp32", cache_dir=tmp_path
         )
-        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-        out_dir = tmp_path / f"jax_{tag}_fp32_{digest}"
-        out_dir.mkdir(parents=True)
-        so_file = out_dir / f"gmd_jax_{tag}_{digest}.so"
-        so_file.write_bytes(b"fake-so")
-
-        bundle = gmd.jax_potential(
+        b1_dup = gmd.jax_potential(
             fn,
-            params=p1,
+            params={"k": np.asarray(1.0, dtype=np.float32)},
             rcut=5.0,
             species=("H", "O"),
             precision="fp32",
             cache_dir=tmp_path,
         )
-        assert bundle.so_path == so_file.resolve()
+        b_other = gmd.jax_potential(
+            fn,
+            params=p_other_key,
+            rcut=5.0,
+            species=("H", "O"),
+            precision="fp32",
+            cache_dir=tmp_path,
+        )
+        assert b1.so_path == b1_dup.so_path
+        assert b1.so_path != b_other.so_path
+        assert trace_calls == 2
+        # Verify stale v1 namespace is invalidated by the v2 schema prefix.
+        assert "_v2_" in b1.so_path.parent.name
+
+
+def test_jax_potential_distinct_pytree_keys_cuda_parity(tmp_path: Path) -> None:
+    """Compile two JAX potentials with identical leaves but distinct dict keys on CUDA."""
+    import shutil
+    import subprocess
+
+    jnp = pytest.importorskip("jax.numpy")
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda() or shutil.which("nvcc") is None:
+        pytest.skip("Requires CUDA GPU, nvcc, and CUDA-enabled libgmd_core.so")
+    try:
+        out = subprocess.check_output(["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        if "GPU " not in out:
+            pytest.skip("No visible CUDA GPU")
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("nvidia-smi unavailable")
+
+    def pair(p, ev, di, si, dt):
+        r2 = jnp.sum(ev * ev, axis=-1)
+        e_tot = 0.5 * p.get("k", 0.0) * jnp.sum(r2) + 0.5 * p.get("offset", 0.0) * 0.25 * jnp.sum(r2)
+        return e_tot
+
+    s = gmd.System(
+        symbols=["Ar", "Ar"],
+        positions=np.array([[1.0, 1.0, 1.0], [2.5, 1.0, 1.0]], dtype=np.float64),
+        box=(12.0, 12.0, 12.0),
+    )
+    b_k = gmd.jax_potential(
+        pair, params={"k": jnp.array(1.0)}, rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path
+    )
+    b_off = gmd.jax_potential(
+        pair,
+        params={"offset": jnp.array(1.0)},
+        rcut=5.0,
+        species=("Ar",),
+        precision="fp64",
+        cache_dir=tmp_path,
+    )
+    b_off_clean = gmd.jax_potential(
+        pair,
+        params={"offset": jnp.array(1.0)},
+        rcut=5.0,
+        species=("Ar",),
+        precision="fp64",
+        cache_dir=tmp_path / "clean",
+    )
+    assert b_k.so_path != b_off.so_path
+
+    with gmd.Simulation(s, b_k, device="cuda") as sim_k:
+        ek, fk, _ = sim_k.eval(compute_virial=False)
+    with gmd.Simulation(s, b_off, device="cuda") as sim_off:
+        eo, fo, _ = sim_off.eval(compute_virial=False)
+    with gmd.Simulation(s, b_off_clean, device="cuda") as sim_clean:
+        eo_c, fo_c, _ = sim_clean.eval(compute_virial=False)
+
+    np.testing.assert_allclose(eo, 0.25 * ek, rtol=1e-10)
+    np.testing.assert_allclose(fo, 0.25 * fk, rtol=1e-10)
+    np.testing.assert_allclose(eo, eo_c, rtol=1e-12)
+    np.testing.assert_allclose(fo, fo_c, rtol=1e-12)
