@@ -1,0 +1,53 @@
+# Codecov configuration for GenerativeMD.
+# GPU-only CUDA kernels (#ifdef GMD_HAS_CUDA) are not exercised on GitHub-hosted
+# CPU runners, so status checks start as informational while tracking PR patch
+# and flag-segmented coverage across Python core, optional Torch/JAX, and C++ CPU.
+
+codecov:
+  require_ci_to_pass: true
+  notify:
+    wait_for_ci: true
+
+coverage:
+  precision: 2
+  round: down
+  range: "60...95"
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+        informational: true
+    patch:
+      default:
+        target: 80%
+        threshold: 5%
+        informational: true
+
+flags:
+  python-core:
+    paths:
+      - python/generativemd/
+    carryforward: true
+  python-optional:
+    paths:
+      - python/generativemd/
+    carryforward: true
+  cpp-cpu:
+    paths:
+      - src/
+      - include/
+    carryforward: true
+
+ignore:
+  - "tests/**"
+  - "examples/**"
+  - "scripts/**"
+  - "docs/**"
+
+comment:
+  layout: "reach,diff,flags,files"
+  behavior: default
+  require_changes: false
+  require_base: false
+  require_head: true
