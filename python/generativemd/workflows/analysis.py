@@ -42,7 +42,8 @@ ANG2_PS_TO_CM2_S = 1e-4
 BOLTZ_EV = 8.617333262145179e-5
 AMU_ANG_M3_TO_G_CM3 = 1.66053906660  # 1 amu / A^3 = 1.660539 g / cm^3
 EPSILON0_E_V_ANG = 5.526349406e-3    # vacuum permittivity eps_0 in e / (V * Angstrom)
-BAR2_PS_ANG3_EV_TO_MPAS = 1e-22 / 1.602176634e-19  # (1e5 Pa)^2 * 1e-12 s * 1e-30 m^3 / (eV->J) * 1e3 mPa*s
+# Convert bar^2 ps Angstrom^3 / eV to mPa s via Pa^2 s m^3 / J = Pa s.
+BAR2_PS_ANG3_EV_TO_MPAS = (1e5**2 * 1e-12 * 1e-30 * 1e3) / 1.602176634e-19
 
 
 # ============================================================================
