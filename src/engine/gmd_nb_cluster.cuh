@@ -323,9 +323,9 @@ inline __global__ void add_f32_to_f64_kernel(
   }
 }
 
-// 1 warp per local i-cluster: count interacting j-clusters within AABB distance <= r_list
-// using a load-balanced checkerboard symmetric half-list for local-local pairs (cj < n_ci).
-inline __global__ void count_cluster_pairs_kernel(
+// 4 warps (128 threads = 1 block) per local i-cluster: split the 27 neighbor
+// cells across 4 warps to saturate all SMs even on small solute/water cluster counts.
+inline __global__ void __launch_bounds__(128) count_cluster_pairs_kernel(
     int32_t n_ci,
     int32_t ncx, int32_t ncy, int32_t ncz,
     float r_list_sq,
@@ -335,11 +335,11 @@ inline __global__ void count_cluster_pairs_kernel(
     const float4* __restrict__ d_bbmin,
     const float4* __restrict__ d_bbmax,
     int32_t* __restrict__ d_cp_cnt) {
-  const int32_t warp_id = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int32_t ci = static_cast<int32_t>(blockIdx.x);
+  if (ci >= n_ci) return;
+  const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  if (warp_id >= n_ci) return;
 
-  const int32_t ci = warp_id;
   const float4 bi_min = __ldg(d_bbmin + ci);
   const float4 bi_max = __ldg(d_bbmax + ci);
   const int32_t cid = __ldg(d_c_cell + ci);
@@ -349,28 +349,22 @@ inline __global__ void count_cluster_pairs_kernel(
   const int32_t ix = tmp / ncy;
 
   int32_t cnt = 0;
-  for (int dx = -1; dx <= 1; ++dx) {
-    const int nx = ix + dx;
-    if (nx < 0 || nx >= ncx) continue;
-    for (int dy = -1; dy <= 1; ++dy) {
-      const int ny = iy + dy;
-      if (ny < 0 || ny >= ncy) continue;
-      for (int dz = -1; dz <= 1; ++dz) {
-        const int nz = iz + dz;
-        if (nz < 0 || nz >= ncz) continue;
-        const int ncid = (nx * ncy + ny) * ncz + nz;
-        const int beg = __ldg(d_cell_start + ncid);
-        const int end = __ldg(d_cell_start + ncid + 1);
-        for (int p = beg + lane; p < end; p += 32) {
-          const int cj = __ldg(d_cell_clusters + p);
-          if (cj < n_ci && cj != ci) {
-            const bool keep_half = (((ci + cj) & 1) != 0) ? (cj > ci) : (cj < ci);
-            if (!keep_half) continue;
-          }
-          if (aabb_dist2(bi_min, bi_max, __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <= r_list_sq) {
-            ++cnt;
-          }
-        }
+  for (int c_off = wid; c_off < 27; c_off += 4) {
+    const int nx = ix + (c_off / 9) - 1;
+    const int ny = iy + ((c_off / 3) % 3) - 1;
+    const int nz = iz + (c_off % 3) - 1;
+    if (nx < 0 || nx >= ncx || ny < 0 || ny >= ncy || nz < 0 || nz >= ncz) continue;
+    const int ncid = (nx * ncy + ny) * ncz + nz;
+    const int beg = __ldg(d_cell_start + ncid);
+    const int end = __ldg(d_cell_start + ncid + 1);
+    for (int p = beg + lane; p < end; p += 32) {
+      const int cj = __ldg(d_cell_clusters + p);
+      if (cj < n_ci && cj != ci) {
+        const bool keep_half = (((ci + cj) & 1) != 0) ? (cj > ci) : (cj < ci);
+        if (!keep_half) continue;
+      }
+      if (aabb_dist2(bi_min, bi_max, __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <= r_list_sq) {
+        ++cnt;
       }
     }
   }
@@ -378,12 +372,17 @@ inline __global__ void count_cluster_pairs_kernel(
   for (int off = 16; off >= 1; off >>= 1) {
     cnt += __shfl_down_sync(0xffffffffu, cnt, off);
   }
-  if (lane == 0) d_cp_cnt[ci] = cnt;
+  __shared__ int32_t s_wcnt[4];
+  if (lane == 0) s_wcnt[wid] = cnt;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    d_cp_cnt[ci] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
+  }
 }
 
-// 1 warp per local i-cluster: fill interacting j-cluster indices into CSR d_cp_col_idx and
-// parallel d_cp_ci (using the same checkerboard symmetric half-list for local-local pairs).
-inline __global__ void fill_cluster_pairs_kernel(
+// 4 warps (128 threads = 1 block) per local i-cluster: fill interacting j-cluster
+// indices using a single per-block shared atomic cursor (zero global atomics!).
+inline __global__ void __launch_bounds__(128) fill_cluster_pairs_kernel(
     int32_t n_ci,
     int32_t ncx, int32_t ncy, int32_t ncz,
     float r_list_sq,
@@ -395,11 +394,15 @@ inline __global__ void fill_cluster_pairs_kernel(
     const int32_t* __restrict__ d_cp_row_ptr,
     int32_t* __restrict__ d_cp_ci,
     int32_t* __restrict__ d_cp_col_idx) {
-  const int32_t warp_id = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int32_t ci = static_cast<int32_t>(blockIdx.x);
+  if (ci >= n_ci) return;
+  const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  if (warp_id >= n_ci) return;
 
-  const int32_t ci = warp_id;
+  __shared__ int32_t s_out_pos;
+  if (threadIdx.x == 0) s_out_pos = __ldg(d_cp_row_ptr + ci);
+  __syncthreads();
+
   const float4 bi_min = __ldg(d_bbmin + ci);
   const float4 bi_max = __ldg(d_bbmax + ci);
   const int32_t cid = __ldg(d_c_cell + ci);
@@ -408,41 +411,39 @@ inline __global__ void fill_cluster_pairs_kernel(
   const int32_t iy = tmp % ncy;
   const int32_t ix = tmp / ncy;
 
-  int32_t out_pos = __ldg(d_cp_row_ptr + ci);
-  for (int dx = -1; dx <= 1; ++dx) {
-    const int nx = ix + dx;
-    if (nx < 0 || nx >= ncx) continue;
-    for (int dy = -1; dy <= 1; ++dy) {
-      const int ny = iy + dy;
-      if (ny < 0 || ny >= ncy) continue;
-      for (int dz = -1; dz <= 1; ++dz) {
-        const int nz = iz + dz;
-        if (nz < 0 || nz >= ncz) continue;
-        const int ncid = (nx * ncy + ny) * ncz + nz;
-        const int beg = __ldg(d_cell_start + ncid);
-        const int end = __ldg(d_cell_start + ncid + 1);
-        for (int p_base = beg; p_base < end; p_base += 32) {
-          const int p = p_base + lane;
-          int cj = -1;
-          bool keep = false;
-          if (p < end) {
-            cj = __ldg(d_cell_clusters + p);
-            bool allow = true;
-            if (cj < n_ci && cj != ci) {
-              allow = (((ci + cj) & 1) != 0) ? (cj > ci) : (cj < ci);
-            }
-            if (allow) {
-              keep = (aabb_dist2(bi_min, bi_max, __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <=
-                      r_list_sq);
-            }
-          }
-          const unsigned mask = __ballot_sync(0xffffffffu, keep);
-          if (keep) {
-            const int rank = __popc(mask & ((1u << lane) - 1u));
-            d_cp_ci[out_pos + rank] = ci;
-            d_cp_col_idx[out_pos + rank] = cj;
-          }
-          out_pos += __popc(mask);
+  for (int c_off = wid; c_off < 27; c_off += 4) {
+    const int nx = ix + (c_off / 9) - 1;
+    const int ny = iy + ((c_off / 3) % 3) - 1;
+    const int nz = iz + (c_off % 3) - 1;
+    if (nx < 0 || nx >= ncx || ny < 0 || ny >= ncy || nz < 0 || nz >= ncz) continue;
+    const int ncid = (nx * ncy + ny) * ncz + nz;
+    const int beg = __ldg(d_cell_start + ncid);
+    const int end = __ldg(d_cell_start + ncid + 1);
+    for (int p_base = beg; p_base < end; p_base += 32) {
+      const int p = p_base + lane;
+      int cj = -1;
+      bool keep = false;
+      if (p < end) {
+        cj = __ldg(d_cell_clusters + p);
+        bool allow = true;
+        if (cj < n_ci && cj != ci) {
+          allow = (((ci + cj) & 1) != 0) ? (cj > ci) : (cj < ci);
+        }
+        if (allow) {
+          keep = (aabb_dist2(bi_min, bi_max, __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <=
+                  r_list_sq);
+        }
+      }
+      const unsigned mask = __ballot_sync(0xffffffffu, keep);
+      const int pop = __popc(mask);
+      if (pop > 0) {
+        int32_t w_base = 0;
+        if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
+        w_base = __shfl_sync(0xffffffffu, w_base, 0);
+        if (keep) {
+          const int rank = __popc(mask & ((1u << lane) - 1u));
+          d_cp_ci[w_base + rank] = ci;
+          d_cp_col_idx[w_base + rank] = cj;
         }
       }
     }
@@ -556,8 +557,27 @@ inline __global__ void build_cluster_excl_masks_kernel(
   }
 }
 
+// Singularity-cancelled r^2-indexed SMEM C^1 cubic Hermite Ewald force evaluator:
+//   g(alpha * r) / r^3 = 1/r^3 + y(r^2),  where y(r^2) = -alpha^3 * Phi(alpha^2 * r^2)
+//   and Phi(s) = (erf(sqrt(s)) - (2/sqrt(pi))*sqrt(s)*exp(-s)) / s^(3/2) is entire &
+//   smooth in s = alpha^2 * r^2 (no sqrt(r^2), no alpha registers, no __expf, no __frcp_rn).
+// Because y(r^2) depends ONLY on r^2, the SMEM load and cubic Horner execute in parallel
+// with rsqrtf(r2), hiding SFU latency while keeping register count <= 64 (100% occupancy).
+// 256 float4 entries = 4 KB SMEM per block -> < 1e-7 FP32 accuracy across all physical
+// (alpha, rcut) pairs (including rcut up to 14 A, alpha up to 0.5 A^-1).
+static constexpr int32_t kEwaldGTabN = 256;
+
+__device__ __forceinline__ float eval_ewald_phi_r2_smem_fp32(
+    const float4* __restrict__ s_tab, float r2, float inv_dr2) {
+  const float rf = r2 * inv_dr2;
+  const int idx = min(kEwaldGTabN - 1, static_cast<int>(rf));
+  const float dt = rf - static_cast<float>(idx);
+  const float4 c = s_tab[idx];
+  return fmaf(dt, fmaf(dt, fmaf(dt, c.w, c.z), c.y), c.x);
+}
+
 // Fast in-register FP32 erfc(x) and (2/sqrt(pi)) * exp(-x^2) (Abramowitz & Stegun 7.1.26,
-// max error < 1.5e-7 across all x >= 0) with zero memory accesses.
+// max error < 1.5e-7 across all x >= 0) used on energy/virial steps.
 __device__ __forceinline__ void eval_erfc_gauss_reg_fp32(
     float x, float& erfc_val, float& two_over_sqrtpi_exp) {
   const float e = __expf(-x * x);
@@ -579,11 +599,13 @@ __device__ __forceinline__ void eval_erfc_gauss_reg_fp32(
 //     so each pair is evaluated ONCE and emits only 8 L2-cached FP32 atomics per 64 pairs.
 //   - Self-cluster (cj == ci) and ghost-cluster (cj >= n_ci) pairs accumulate directly onto i
 //     with zero atomics and 0.5 energy/virial weighting.
-template <int kLjForm, int kCoulMethod, int kDispLrc, bool kComputeEV>
+template <int kLjForm, int kCoulMethod, int kDispLrc, bool kComputeEV, int kSplit = 1>
 inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     int32_t n_ci,
     int32_t n_lj_types,
     const float4* __restrict__ d_lj_tab_f,
+    const float4* __restrict__ d_ewald_g_tab,
+    float ewald_inv_du,
     float rcut,
     float alpha,
     float A_rc,
@@ -598,7 +620,19 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
     double* __restrict__ d_vir6) {
+  __shared__ float4 s_ewald_phi[kEwaldGTabN];
+  if constexpr (!kComputeEV) {
+    s_ewald_phi[threadIdx.x] = d_ewald_g_tab[threadIdx.x];
+    s_ewald_phi[threadIdx.x + 128] = d_ewald_g_tab[threadIdx.x + 128];
+    __syncthreads();
+  } else {
+    (void)d_ewald_g_tab;
+    (void)ewald_inv_du;
+  }
+
   const int32_t warp_id = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const int32_t ci = warp_id / kSplit;
+  const int sp = warp_id % kSplit;
   const int lane = threadIdx.x & 31;
   const int ti = lane & 7;
   const int s = lane >> 3;
@@ -608,8 +642,7 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
   double ei_acc = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
 
-  if (warp_id < n_ci) {
-    const int32_t ci = warp_id;
+  if (ci < n_ci) {
     const float4 xi_q = __ldg(d_cx4 + ci * 8 + ti);
     const float xi = xi_q.x;
     const float yi = xi_q.y;
@@ -682,15 +715,24 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
       }
 
       if (qq != 0.0f) {
-        float erfc_ar, g_ar;
-        eval_erfc_gauss_reg_fp32(alpha * r, erfc_ar, g_ar);
-        const float f_coul = erfc_ar * inv_r2 + g_ar * alpha * inv_r;
-        if constexpr (kCoulMethod == 1) {
-          f_over_r = fmaf(qq, f_coul * inv_r, f_over_r);
-          if constexpr (kComputeEV) u_pair = fmaf(qq, erfc_ar * inv_r, u_pair);
+        if constexpr (!kComputeEV) {
+          // Singularity-cancelled r^2-indexed SMEM cubic Hermite for -alpha^3 * Phi(alpha^2 * r^2).
+          const float corr = eval_ewald_phi_r2_smem_fp32(s_ewald_phi, r2, ewald_inv_du);
+          const float g_r3 = fmaf(inv_r, inv_r2, corr);
+          if constexpr (kCoulMethod == 1) {
+            f_over_r = fmaf(qq, g_r3, f_over_r);
+          } else {
+            f_over_r = fmaf(qq, fmaf(-B_rc, inv_r, g_r3), f_over_r);
+          }
         } else {
-          f_over_r = fmaf(qq, (f_coul - B_rc) * inv_r, f_over_r);
-          if constexpr (kComputeEV) {
+          float erfc_ar, g_ar;
+          eval_erfc_gauss_reg_fp32(alpha * r, erfc_ar, g_ar);
+          const float f_coul = erfc_ar * inv_r2 + g_ar * alpha * inv_r;
+          if constexpr (kCoulMethod == 1) {
+            f_over_r = fmaf(qq, f_coul * inv_r, f_over_r);
+            u_pair = fmaf(qq, erfc_ar * inv_r, u_pair);
+          } else {
+            f_over_r = fmaf(qq, (f_coul - B_rc) * inv_r, f_over_r);
             u_pair = fmaf(qq, erfc_ar * inv_r - A_rc + B_rc * (r - rcut), u_pair);
           }
         }
@@ -707,7 +749,7 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
       return true;
     };
 
-    for (int32_t e = beg + s; e < end; e += 4) {
+    for (int32_t e = beg + sp * 4 + s; e < end; e += kSplit * 4) {
       const int32_t cj = __ldg(d_cp_col_idx + e);
       const uint64_t emask = __ldg(d_cp_excl + e);
       const uint32_t my_excl = static_cast<uint32_t>((emask >> (ti * 8)) & 0xFFu);
@@ -786,9 +828,15 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     if (s == 0) {
       const int32_t atom_i = __ldg(d_c2a + ci * 8 + ti);
       if (atom_i >= 0) {
-        d_f[3 * atom_i + 0] += static_cast<double>(fx);
-        d_f[3 * atom_i + 1] += static_cast<double>(fy);
-        d_f[3 * atom_i + 2] += static_cast<double>(fz);
+        if constexpr (kSplit == 1) {
+          d_f[3 * atom_i + 0] += static_cast<double>(fx);
+          d_f[3 * atom_i + 1] += static_cast<double>(fy);
+          d_f[3 * atom_i + 2] += static_cast<double>(fz);
+        } else if (fx != 0.0f || fy != 0.0f || fz != 0.0f) {
+          atomicAdd(d_f_f32 + 3 * atom_i + 0, fx);
+          atomicAdd(d_f_f32 + 3 * atom_i + 1, fy);
+          atomicAdd(d_f_f32 + 3 * atom_i + 2, fz);
+        }
       }
     }
   }
@@ -808,6 +856,10 @@ struct GpuClusterNbState {
   int32_t n_lj_types = 0;
   int32_t* d_nb_atom_type = nullptr;  // [nlocal], -1 for zero-LJ atoms
   float4* d_lj_tab_f = nullptr;       // [T * T]: (c6, c12_or_c9, u_rc, f_rc)
+  float4* d_ewald_g_tab = nullptr;    // [kEwaldGTabN]: cubic Hermite coeffs for g(u)
+  float ewald_g_inv_du = 0.0f;
+  double ewald_g_alpha = -1.0;
+  double ewald_g_rcut = -1.0;
   float* d_f_f32 = nullptr;           // [3 * nlocal]: FP32 Newton-3rd-law reaction forces
 
   int32_t n_ci = 0;
@@ -1281,7 +1333,7 @@ struct GpuClusterNbState {
     const float r_list_f = static_cast<float>(r_list) + 1e-3f;
     const float r_list_sq = r_list_f * r_list_f;
     cudaMemsetAsync(d_cp_cnt + n_ci, 0, sizeof(int32_t), stream);
-    const int blk_ci = (n_ci * 32 + 127) / 128;
+    const int blk_ci = n_ci;
     if (n_ci > 0) {
       count_cluster_pairs_kernel<<<blk_ci, 128, 0, stream>>>(
           n_ci, ncx, ncy, ncz, r_list_sq,
@@ -1308,6 +1360,74 @@ struct GpuClusterNbState {
     }
   }
 
+  void ensure_ewald_g_tab(double alpha_d, double rcut_d, cudaStream_t stream) {
+    if (d_ewald_g_tab != nullptr && ewald_g_alpha == alpha_d && ewald_g_rcut == rcut_d) {
+      return;
+    }
+    const double r2_max = std::max(rcut_d * rcut_d + 0.5, 1.0);
+    const double dr2 = r2_max / static_cast<double>(kEwaldGTabN);
+    const double a2 = alpha_d * alpha_d;
+    const double a3 = a2 * alpha_d;
+    const double a5 = a3 * a2;
+    std::vector<float4> h_tab(kEwaldGTabN);
+    // y(r^2) = -alpha^3 * Phi(alpha^2 * r^2), dy/d(r^2) = -alpha^5 * Phi'(alpha^2 * r^2),
+    // where Phi(s) = (erf(sqrt(s)) - (2/sqrt(pi))*sqrt(s)*exp(-s)) / s^(3/2) is entire in s.
+    auto eval_y = [a2, a3, a5](double r2, double& y, double& dy) {
+      if (a2 <= 0.0) {
+        y = 0.0;
+        dy = 0.0;
+        return;
+      }
+      const double s = a2 * r2;
+      double phi = 0.0;
+      double dphi = 0.0;
+      if (s < 1e-2) {
+        // Exact alternating Maclaurin series (converges to < 1e-16 in 10 terms for s < 1e-2):
+        //   Phi(s)  = (4/sqrt(pi)) * sum_{m>=0} (-s)^m / (m! * (2m+3))
+        //   Phi'(s) = -(4/sqrt(pi)) * sum_{k>=0} (-s)^k / (k! * (2k+5))
+        double term = 1.0;
+        for (int m = 0; m < 10; ++m) {
+          phi += term / static_cast<double>(2 * m + 3);
+          dphi -= term / static_cast<double>(2 * m + 5);
+          term *= -s / static_cast<double>(m + 1);
+        }
+        phi *= (2.0 * kTwoOverSqrtPi);
+        dphi *= (2.0 * kTwoOverSqrtPi);
+      } else {
+        const double u = std::sqrt(s);
+        const double e = std::exp(-s);
+        phi = (std::erf(u) - kTwoOverSqrtPi * u * e) / (u * s);
+        dphi = (kTwoOverSqrtPi * e - 1.5 * phi) / s;
+      }
+      y = -a3 * phi;
+      dy = -a5 * dphi;
+    };
+    for (int32_t k = 0; k < kEwaldGTabN; ++k) {
+      double y0, d0, y1, d1;
+      eval_y(static_cast<double>(k) * dr2, y0, d0);
+      eval_y(static_cast<double>(k + 1) * dr2, y1, d1);
+      const double m0 = d0 * dr2;
+      const double m1 = d1 * dr2;
+      const double a0 = y0;
+      const double a1 = m0;
+      const double a2c = 3.0 * (y1 - y0) - 2.0 * m0 - m1;
+      const double a3c = 2.0 * (y0 - y1) + m0 + m1;
+      h_tab[k] = make_float4(static_cast<float>(a0), static_cast<float>(a1),
+                             static_cast<float>(a2c), static_cast<float>(a3c));
+    }
+    if (d_ewald_g_tab == nullptr) {
+      check_cuda(cudaMalloc(&d_ewald_g_tab, static_cast<size_t>(kEwaldGTabN) * sizeof(float4)),
+                 "ewald_g_tab");
+    }
+    check_cuda(cudaMemcpyAsync(d_ewald_g_tab, h_tab.data(),
+                               static_cast<size_t>(kEwaldGTabN) * sizeof(float4),
+                               cudaMemcpyHostToDevice, stream),
+               "ewald_g_tab H2D");
+    ewald_g_inv_du = static_cast<float>(static_cast<double>(kEwaldGTabN) / r2_max);
+    ewald_g_alpha = alpha_d;
+    ewald_g_rcut = rcut_d;
+  }
+
   void evaluate(int32_t lj_form,
                 int32_t coul_method,
                 int32_t disp_lrc,
@@ -1321,6 +1441,7 @@ struct GpuClusterNbState {
                 int32_t ago,
                 cudaStream_t stream) {
     if (n_ci <= 0 || total_pairs <= 0) return;
+    ensure_ewald_g_tab(alpha_d, rcut_d, stream);
     if (ago > 0) {
       pack_coords(cell, d_x, stream);
     }
@@ -1336,8 +1457,11 @@ struct GpuClusterNbState {
       B_rc = static_cast<float>(erfc_arc * inv_rc * inv_rc + g_arc * alpha_d * inv_rc);
     }
 
-    const int blocks = (n_ci * 32 + 127) / 128;
     const bool comp_ev = (d_pe_ptr != nullptr) || (d_vir_ptr != nullptr);
+    // Split i-clusters across multiple warps when n_ci is small so wide GPUs (e.g. 170-SM
+    // RTX 5090) stay saturated with >= 20 warps/SM and zero tail-wave stalls.
+    const int split_k = (n_ci <= 600) ? 8 : ((n_ci <= 1600) ? 4 : ((n_ci <= 4000) ? 2 : 1));
+    const int blocks = (n_ci * split_k * 32 + 127) / 128;
 
     cudaMemsetAsync(d_f_f32, 0, static_cast<size_t>(n_local_atoms) * 3 * sizeof(float), stream);
 
@@ -1346,10 +1470,27 @@ struct GpuClusterNbState {
       constexpr int kCoul = decltype(coul_tag)::value;
       constexpr int kLrc = decltype(lrc_tag)::value;
       constexpr bool kEv = decltype(ev_tag)::value;
-      nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv><<<blocks, 128, 0, stream>>>(
-          n_ci, n_lj_types, d_lj_tab_f, rcut, alpha, A_rc, B_rc,
-          d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
-          d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
+      if (split_k == 8) {
+        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 8><<<blocks, 128, 0, stream>>>(
+            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
+            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
+      } else if (split_k == 4) {
+        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 4><<<blocks, 128, 0, stream>>>(
+            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
+            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
+      } else if (split_k == 2) {
+        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 2><<<blocks, 128, 0, stream>>>(
+            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
+            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
+      } else {
+        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 1><<<blocks, 128, 0, stream>>>(
+            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
+            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
+      }
     };
 
     if (lj_form == 1) {
@@ -1400,6 +1541,10 @@ struct GpuClusterNbState {
     auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     fr(d_nb_atom_type);
     fr(d_lj_tab_f);
+    fr(d_ewald_g_tab);
+    ewald_g_inv_du = 0.0f;
+    ewald_g_alpha = -1.0;
+    ewald_g_rcut = -1.0;
     fr(d_f_f32);
     fr(d_keys_in);
     fr(d_keys_out);

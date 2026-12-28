@@ -730,6 +730,76 @@ class System:
         )
         return self
 
+    def with_hmr(
+        self,
+        *,
+        h_mass_amu: float = 3.024,
+        min_heavy_mass_amu: float = 2.0,
+        skip_water: bool = True,
+    ) -> System:
+        """Return a copy with Hydrogen Mass Repartitioning (HMR) for 4 fs biomolecular MD.
+
+        Shifts ``h_mass_amu - m_H`` from each solute heavy atom onto its covalently
+        bonded hydrogen atoms (from topology bonds and RATTLE constraints), conserving
+        total molecular mass while slowing X-H libration/torsion modes to enable stable
+        ``dt = 4.0 fs`` integration alongside ``constraints="h-bonds"``.
+        """
+        out = self.copy()
+        if out.topology is None or out.masses is None:
+            return out
+        tp = out.topology
+        masses = out.masses.copy()
+
+        water_atoms = np.zeros(out.n_atoms, dtype=bool)
+        if skip_water:
+            if tp.n_settle > 0:
+                water_atoms[tp.settle_atoms.ravel()] = True
+            # Also detect flexible 3-site water O-H2 if SETTLE hasn't been applied yet.
+            deg: list[list[int]] = [[] for _ in range(out.n_atoms)]
+            for b in range(tp.n_bonds):
+                u, v = int(tp.bond_atoms[b, 0]), int(tp.bond_atoms[b, 1])
+                deg[u].append(v)
+                deg[v].append(u)
+            for o in range(out.n_atoms):
+                if (out.symbols[o] == "O" or 14.5 <= masses[o] <= 18.5) and len(deg[o]) == 2:
+                    h1, h2 = deg[o]
+                    if (
+                        (out.symbols[h1] in ("H", "D") or masses[h1] <= 3.5)
+                        and (out.symbols[h2] in ("H", "D") or masses[h2] <= 3.5)
+                        and all(n in (o, h2) for n in deg[h1])
+                        and all(n in (o, h1) for n in deg[h2])
+                    ):
+                        water_atoms[o] = water_atoms[h1] = water_atoms[h2] = True
+
+        def _is_h(idx: int) -> bool:
+            return (out.symbols[idx] in ("H", "D") or 0.5 <= masses[idx] <= 3.5) and not water_atoms[idx]
+
+        pairs: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for arr in (tp.bond_atoms, tp.constraint_atoms):
+            for k in range(len(arr)):
+                u, v = int(arr[k, 0]), int(arr[k, 1])
+                key = (min(u, v), max(u, v))
+                if key in seen:
+                    continue
+                seen.add(key)
+                pairs.append((u, v))
+
+        for u, v in pairs:
+            if _is_h(u) and not _is_h(v) and not water_atoms[v]:
+                heavy, hyd = v, u
+            elif _is_h(v) and not _is_h(u) and not water_atoms[u]:
+                heavy, hyd = u, v
+            else:
+                continue
+            dm = float(h_mass_amu) - float(masses[hyd])
+            if dm > 0.0 and float(masses[heavy]) - dm >= float(min_heavy_mass_amu):
+                masses[hyd] += dm
+                masses[heavy] -= dm
+
+        out.masses = masses
+        return out
+
     @classmethod
     def from_ase(cls, atoms: Any) -> System:
         """Construct a System from an ASE ``Atoms``-compatible object (no hard ASE import)."""

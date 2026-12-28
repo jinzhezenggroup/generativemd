@@ -138,7 +138,9 @@ __host__ __device__ __forceinline__ void bspline4_weights_and_derivs_f32(
   dm[3] = -0.5f * omw * omw;
 }
 
-// SPFP (FP32 mesh + hardware FP32 atomicAdd) B-spline charge spreading.
+// SPFP (FP32 mesh + hardware FP32 atomicAdd) B-spline charge spreading:
+// 16 threads (half-warp) per atom, where `c = lane & 3` maps to 4 contiguous
+// z-grid floats (`nz`) for coalesced cache-line access and 4x fewer serial atomics/thread.
 inline __global__ void pme_spread_bspline4_spfp_kernel(
     int32_t nlocal,
     int32_t k0, int32_t k1, int32_t k2,
@@ -146,10 +148,15 @@ inline __global__ void pme_spread_bspline4_spfp_kernel(
     const double* __restrict__ d_x,
     const double* __restrict__ d_q,
     float* __restrict__ d_q_grid_f) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t i = tid >> 4;
   if (i >= nlocal) return;
   const float qi = static_cast<float>(__ldg(d_q + i));
   if (qi == 0.0f) return;
+
+  const int32_t t = tid & 15;
+  const int32_t b = t >> 2;
+  const int32_t c = t & 3;
 
   double fx_d, fy_d, fz_d;
   cell.cart_to_frac(__ldg(d_x + 3 * i + 0) - cell.lo[0],
@@ -176,22 +183,19 @@ inline __global__ void pme_spread_bspline4_spfp_kernel(
   bspline4_weights_and_derivs_f32(uy - static_cast<float>(g0y), my, dmy);
   bspline4_weights_and_derivs_f32(uz - static_cast<float>(g0z), mz, dmz);
 
+  int32_t ny = g0y - b;
+  if (ny < 0) ny += k1;
+  int32_t nz = g0z - c;
+  if (nz < 0) nz += k2;
+  const float q_my_mz = qi * my[b] * mz[c];
+  const int32_t yz_off = ny * k2 + nz;
+  const int32_t stride_x = k1 * k2;
+
+#pragma unroll
   for (int a = 0; a < 4; ++a) {
     int32_t nx = g0x - a;
     if (nx < 0) nx += k0;
-    const float q_mx = qi * mx[a];
-    for (int b = 0; b < 4; ++b) {
-      int32_t ny = g0y - b;
-      if (ny < 0) ny += k1;
-      const float q_mxy = q_mx * my[b];
-      const int32_t row_base = (nx * k1 + ny) * k2;
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        int32_t nz = g0z - c;
-        if (nz < 0) nz += k2;
-        atomicAdd(d_q_grid_f + (row_base + nz), q_mxy * mz[c]);
-      }
-    }
+    atomicAdd(d_q_grid_f + (nx * stride_x + yz_off), q_my_mz * mx[a]);
   }
 }
 
@@ -273,7 +277,9 @@ inline __global__ void pme_reciprocal_convolution_spfp_kernel(
   if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
 }
 
-// SPFP reciprocal B-spline force interpolation (reads FP32 mesh, accumulates into FP64 d_f).
+// SPFP reciprocal B-spline force interpolation: 4 threads per atom (coalesced along k2),
+// avoiding 16x redundant fractional-coordinate/B-spline recomputation while reducing
+// across 4 lanes in 2 warp shuffles.
 inline __global__ void pme_gather_forces_bspline4_spfp_kernel(
     int32_t nlocal,
     int32_t k0, int32_t k1, int32_t k2,
@@ -282,10 +288,13 @@ inline __global__ void pme_gather_forces_bspline4_spfp_kernel(
     const double* __restrict__ d_q,
     const float* __restrict__ d_phi_grid_f,
     double* __restrict__ d_f) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t i = tid >> 2;
   if (i >= nlocal) return;
   const float qi = static_cast<float>(__ldg(d_q + i));
   if (qi == 0.0f) return;
+
+  const int32_t c = tid & 3;
 
   double fx_d, fy_d, fz_d;
   cell.cart_to_frac(__ldg(d_x + 3 * i + 0) - cell.lo[0],
@@ -312,39 +321,49 @@ inline __global__ void pme_gather_forces_bspline4_spfp_kernel(
   bspline4_weights_and_derivs_f32(uy - static_cast<float>(g0y), my, dmy);
   bspline4_weights_and_derivs_f32(uz - static_cast<float>(g0z), mz, dmz);
 
+  int32_t nz = g0z - c;
+  if (nz < 0) nz += k2;
+  const float mzc = mz[c];
+  const float dmzc = dmz[c];
+
   float dphi_dux = 0.0f, dphi_duy = 0.0f, dphi_duz = 0.0f;
+#pragma unroll
   for (int a = 0; a < 4; ++a) {
     int32_t nx = g0x - a;
     if (nx < 0) nx += k0;
+    const int32_t x_base = nx * k1;
+#pragma unroll
     for (int b = 0; b < 4; ++b) {
       int32_t ny = g0y - b;
       if (ny < 0) ny += k1;
-      const int32_t row_base = (nx * k1 + ny) * k2;
-      const float mx_my = mx[a] * my[b];
-      const float dmx_my = dmx[a] * my[b];
-      const float mx_dmy = mx[a] * dmy[b];
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        int32_t nz = g0z - c;
-        if (nz < 0) nz += k2;
-        const float phi = __ldg(d_phi_grid_f + (row_base + nz));
-        dphi_dux = fmaf(phi, dmx_my * mz[c], dphi_dux);
-        dphi_duy = fmaf(phi, mx_dmy * mz[c], dphi_duy);
-        dphi_duz = fmaf(phi, mx_my * dmz[c], dphi_duz);
-      }
+      const float phi = __ldg(d_phi_grid_f + ((x_base + ny) * k2 + nz));
+      const float phi_mzc = phi * mzc;
+      dphi_dux = fmaf(phi_mzc, dmx[a] * my[b], dphi_dux);
+      dphi_duy = fmaf(phi_mzc, mx[a] * dmy[b], dphi_duy);
+      dphi_duz = fmaf(phi * dmzc, mx[a] * my[b], dphi_duz);
     }
   }
 
-  const float dphi_ds0 = static_cast<float>(k0) * dphi_dux;
-  const float dphi_ds1 = static_cast<float>(k1) * dphi_duy;
-  const float dphi_ds2 = static_cast<float>(k2) * dphi_duz;
-  const double qid = static_cast<double>(qi);
-  d_f[3 * i + 0] -= qid * (cell.inv_lx * static_cast<double>(dphi_ds0));
-  d_f[3 * i + 1] -= qid * (cell.hinv_xy * static_cast<double>(dphi_ds0) +
-                           cell.inv_ly * static_cast<double>(dphi_ds1));
-  d_f[3 * i + 2] -= qid * (cell.hinv_xz * static_cast<double>(dphi_ds0) +
-                           cell.hinv_yz * static_cast<double>(dphi_ds1) +
-                           cell.inv_lz * static_cast<double>(dphi_ds2));
+  const unsigned qmask = 0xFu << (threadIdx.x & 28);
+  dphi_dux += __shfl_xor_sync(qmask, dphi_dux, 2, 4);
+  dphi_dux += __shfl_xor_sync(qmask, dphi_dux, 1, 4);
+  dphi_duy += __shfl_xor_sync(qmask, dphi_duy, 2, 4);
+  dphi_duy += __shfl_xor_sync(qmask, dphi_duy, 1, 4);
+  dphi_duz += __shfl_xor_sync(qmask, dphi_duz, 2, 4);
+  dphi_duz += __shfl_xor_sync(qmask, dphi_duz, 1, 4);
+
+  if (c == 0) {
+    const float dphi_ds0 = static_cast<float>(k0) * dphi_dux;
+    const float dphi_ds1 = static_cast<float>(k1) * dphi_duy;
+    const float dphi_ds2 = static_cast<float>(k2) * dphi_duz;
+    const double qid = static_cast<double>(qi);
+    d_f[3 * i + 0] -= qid * (cell.inv_lx * static_cast<double>(dphi_ds0));
+    d_f[3 * i + 1] -= qid * (cell.hinv_xy * static_cast<double>(dphi_ds0) +
+                             cell.inv_ly * static_cast<double>(dphi_ds1));
+    d_f[3 * i + 2] -= qid * (cell.hinv_xz * static_cast<double>(dphi_ds0) +
+                             cell.hinv_yz * static_cast<double>(dphi_ds1) +
+                             cell.inv_lz * static_cast<double>(dphi_ds2));
+  }
 }
 
 // Spread atomic charges q_i onto 3D real mesh Q(n0, n1, n2) of shape (K0, K1, K2)
@@ -895,7 +914,7 @@ struct GpuPmeState {
 
     if (mixed_precision) {
       cudaMemsetAsync(d_q_grid_f, 0, n_real * sizeof(float), pme_stream);
-      pme_spread_bspline4_spfp_kernel<<<(nlocal + 127) / 128, 128, 0, pme_stream>>>(
+      pme_spread_bspline4_spfp_kernel<<<(nlocal + 7) / 8, 128, 0, pme_stream>>>(
           nlocal, k0, k1, k2, cell, d_x, d_q, d_q_grid_f);
       if (cufft.exec_r2c(plan_fwd, d_q_grid_f, d_q_hat_f) != CUFFT_SUCCESS) {
         throw std::runtime_error("cufftExecR2C failed in PME");
@@ -936,7 +955,7 @@ struct GpuPmeState {
                                     double host_const_vir6[6],
                                     cudaStream_t stream) {
     if (mixed_precision) {
-      pme_gather_forces_bspline4_spfp_kernel<<<(nlocal + 127) / 128, 128, 0, stream>>>(
+      pme_gather_forces_bspline4_spfp_kernel<<<(nlocal + 31) / 32, 128, 0, stream>>>(
           nlocal, k0, k1, k2, cell, d_x, d_q, d_phi_grid_f, d_f);
     } else {
       pme_gather_forces_bspline4_kernel<<<(nlocal + 127) / 128, 128, 0, stream>>>(

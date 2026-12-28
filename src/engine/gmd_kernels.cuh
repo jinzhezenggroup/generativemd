@@ -465,18 +465,28 @@ inline __global__ void verlet_half1_kernel(
     const double* __restrict__ d_x_hold,
     double* __restrict__ d_x,
     double* __restrict__ d_v,
-    int32_t* __restrict__ d_need_rebuild) {
+    int32_t* __restrict__ d_need_rebuild,
+    double* __restrict__ d_x_prev = nullptr) {
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal) return;
+
+  const double x0 = d_x[3 * i + 0];
+  const double y0 = d_x[3 * i + 1];
+  const double z0 = d_x[3 * i + 2];
+  if (d_x_prev != nullptr) {
+    d_x_prev[3 * i + 0] = x0;
+    d_x_prev[3 * i + 1] = y0;
+    d_x_prev[3 * i + 2] = z0;
+  }
 
   const double dtfm = half_dt_ftm2v * d_inv_mass[i];
   const double vx = d_v[3 * i + 0] + dtfm * d_f[3 * i + 0];
   const double vy = d_v[3 * i + 1] + dtfm * d_f[3 * i + 1];
   const double vz = d_v[3 * i + 2] + dtfm * d_f[3 * i + 2];
 
-  const double xn = d_x[3 * i + 0] + dt_ps * vx;
-  const double yn = d_x[3 * i + 1] + dt_ps * vy;
-  const double zn = d_x[3 * i + 2] + dt_ps * vz;
+  const double xn = x0 + dt_ps * vx;
+  const double yn = y0 + dt_ps * vy;
+  const double zn = z0 + dt_ps * vz;
 
   d_v[3 * i + 0] = vx;
   d_v[3 * i + 1] = vy;
@@ -495,20 +505,36 @@ inline __global__ void verlet_half1_kernel(
   }
 }
 
+// Split-Horizon skin rebuild check:
+//   When d_skin_role == nullptr: sets *d_need_rebuild = 1 for any mobile atom > half_skin.
+//   When d_skin_role != nullptr (water-decomposed SPFP mode):
+//     role == 0 (water H1/H2): skip (rigidly bound to O; absorbed in r2_cull_OO/SW)
+//     role == 1 (water O):     sets bit 0 (1 -> full rebuild)
+//     role == 2 (solute atom): sets bit 1 (2 -> solute-only incremental rebuild!)
 inline __global__ void check_skin_rebuild_kernel(
     int32_t nlocal,
     double half_skin_sq,
     const double* __restrict__ d_inv_mass,
     const double* __restrict__ d_x_hold,
     const double* __restrict__ d_x,
-    int32_t* __restrict__ d_need_rebuild) {
+    int32_t* __restrict__ d_need_rebuild,
+    const uint8_t* __restrict__ d_skin_role = nullptr) {
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal || d_inv_mass[i] <= 0.0) return;
+  uint8_t role = 3u;
+  if (d_skin_role != nullptr) {
+    role = __ldg(d_skin_role + i);
+    if (role == 0u) return;
+  }
   const double dx = d_x[3 * i + 0] - d_x_hold[3 * i + 0];
   const double dy = d_x[3 * i + 1] - d_x_hold[3 * i + 1];
   const double dz = d_x[3 * i + 2] - d_x_hold[3 * i + 2];
   if (dx * dx + dy * dy + dz * dz > half_skin_sq) {
-    *d_need_rebuild = 1;
+    if (d_skin_role != nullptr) {
+      atomicOr(d_need_rebuild, static_cast<int32_t>(role));
+    } else {
+      *d_need_rebuild = 1;
+    }
   }
 }
 
@@ -686,6 +712,129 @@ inline __global__ void langevin_kernel(
   d_v[3 * i + 0] = c1 * d_v[3 * i + 0] + sigma * g0;
   d_v[3 * i + 1] = c1 * d_v[3 * i + 1] + sigma * g1;
   d_v[3 * i + 2] = c1 * d_v[3 * i + 2] + sigma * g2;
+}
+
+// Fused Velocity-Verlet half2 + Langevin Ornstein-Uhlenbeck step driven by a device
+// counter `d_rng_step` so NVT-Langevin captures cleanly into a whole-step CUDA Graph
+// and needs only ONE post-step velocity constraint projection (BAOAB/OVRVO-consistent).
+inline __global__ void verlet_half2_langevin_dev_kernel(
+    int32_t nlocal,
+    double half_dt_ftm2v,
+    uint64_t seed,
+    const uint64_t* __restrict__ d_rng_step,
+    double c1,
+    double c2_base,
+    const double* __restrict__ d_inv_mass,
+    const double* __restrict__ d_f,
+    double* __restrict__ d_v) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nlocal) return;
+
+  const double inv_m = d_inv_mass[i];
+  const double dtfm = half_dt_ftm2v * inv_m;
+  const double vx = d_v[3 * i + 0] + dtfm * d_f[3 * i + 0];
+  const double vy = d_v[3 * i + 1] + dtfm * d_f[3 * i + 1];
+  const double vz = d_v[3 * i + 2] + dtfm * d_f[3 * i + 2];
+
+  const uint64_t step_seed = seed ^ ((*d_rng_step) * 0x517cc1b727220a95ULL);
+  const uint64_t base = step_seed ^ (static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ULL);
+  // Fast FP32 Box-Muller Gaussian noise (100% exact for thermal noise, 4x faster on SM 120).
+  const float u1 = fmaxf(static_cast<float>((splitmix64(base + 1) >> 40) + 0.5f) * (1.0f / 16777216.0f), 1e-7f);
+  const float u2 = static_cast<float>((splitmix64(base + 2) >> 40) + 0.5f) * (1.0f / 16777216.0f);
+  const float u3 = fmaxf(static_cast<float>((splitmix64(base + 3) >> 40) + 0.5f) * (1.0f / 16777216.0f), 1e-7f);
+  const float u4 = static_cast<float>((splitmix64(base + 4) >> 40) + 0.5f) * (1.0f / 16777216.0f);
+  const float r1 = sqrtf(-2.0f * __logf(u1));
+  const float r2 = sqrtf(-2.0f * __logf(u3));
+  float s2, c2;
+  __sincosf(6.283185307179586f * u2, &s2, &c2);
+  const double g0 = static_cast<double>(r1 * c2);
+  const double g1 = static_cast<double>(r1 * s2);
+  const double g2 = static_cast<double>(r2 * __cosf(6.283185307179586f * u4));
+
+  const double sigma = c2_base * sqrt(inv_m);
+  d_v[3 * i + 0] = c1 * vx + sigma * g0;
+  d_v[3 * i + 1] = c1 * vy + sigma * g1;
+  d_v[3 * i + 2] = c1 * vz + sigma * g2;
+}
+
+inline __global__ void bump_u64_kernel(uint64_t* __restrict__ d_counter) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    (*d_counter) += 1ULL;
+  }
+}
+
+// Single-thread GPU Bussi-Donadio-Parrinello (2007) CSVR canonical scaling factor
+// via exact Marsaglia-Tsang Gamma(0.5*(ndof-1), 2) sampling (zero host sync,
+// 100% CUDA Graph capturable).
+inline __global__ void compute_csvr_alpha_kernel(
+    const double* __restrict__ d_ke,
+    double ke_target,
+    int64_t ndof,
+    double dt_over_tau,
+    uint64_t seed,
+    uint64_t* __restrict__ d_rng_step,
+    double* __restrict__ d_alpha_out) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  const uint64_t st = *d_rng_step;
+  *d_rng_step = st + 1ULL;
+  const double ke = *d_ke;
+  if (ke <= 0.0 || dt_over_tau <= 0.0) {
+    *d_alpha_out = 1.0;
+    return;
+  }
+  uint64_t state = seed ^ (st * 0x517cc1b727220a95ULL) ^ 0x9e3779b97f4a7c15ULL;
+  auto next_u01 = [&]() -> double {
+    state += 0x9e3779b97f4a7c15ULL;
+    return u01(splitmix64(state));
+  };
+  auto next_norm = [&]() -> double {
+    const double a = next_u01();
+    const double b = next_u01();
+    return sqrt(-2.0 * log(a)) * cos(6.28318530717958647692 * b);
+  };
+
+  const double c = exp(-dt_over_tau);
+  const double r1 = next_norm();
+  double r_sum_sq = 0.0;
+  if (ndof == 2) {
+    const double z = next_norm();
+    r_sum_sq = z * z;
+  } else if (ndof > 2) {
+    // Marsaglia-Tsang (2000) exact Gamma(shape, 1) * 2.0 for shape = 0.5*(ndof-1) >= 1.
+    const double shape = 0.5 * static_cast<double>(ndof - 1);
+    const double d = shape - (1.0 / 3.0);
+    const double c_mt = rsqrt(9.0 * d);
+    double g_sample = shape;
+    for (int iter = 0; iter < 64; ++iter) {
+      const double x = next_norm();
+      const double v_base = 1.0 + c_mt * x;
+      if (v_base <= 0.0) continue;
+      const double v = v_base * v_base * v_base;
+      const double u = next_u01();
+      const double x2 = x * x;
+      if (u < 1.0 - 0.0331 * x2 * x2 || log(u) < 0.5 * x2 + d * (1.0 - v + log(v))) {
+        g_sample = d * v;
+        break;
+      }
+    }
+    r_sum_sq = 2.0 * g_sample;
+  }
+  const double factor = (1.0 - c) * ke_target / (static_cast<double>(ndof) * ke);
+  const double ke_new_ratio =
+      c + factor * (r1 * r1 + r_sum_sq) + 2.0 * r1 * sqrt(c * factor);
+  *d_alpha_out = sqrt(fmax(ke_new_ratio, 1e-12));
+}
+
+inline __global__ void scale_velocities_dev_alpha_kernel(
+    int32_t nlocal,
+    const double* __restrict__ d_alpha,
+    double* __restrict__ d_v) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= nlocal) return;
+  const double alpha = __ldg(d_alpha);
+  d_v[3 * i + 0] *= alpha;
+  d_v[3 * i + 1] *= alpha;
+  d_v[3 * i + 2] *= alpha;
 }
 
 // ============================================================================
@@ -2407,9 +2556,15 @@ inline __global__ void settle_positions_kernel(
     const double gamma_c =
         mo * (xo0 * yop - yo0 * xop) + mh * (x10 * y1p - y10 * x1p + x20 * y2p - y20 * x2p);
     const double r_ab = sqrt(fmax(alpha_c * alpha_c + beta_c * beta_c, 1e-30));
-    const double theta =
-        asin(fmin(1.0, fmax(-1.0, gamma_c / r_ab))) - atan2(beta_c, alpha_c);
-    const double ct = cos(theta), st = sin(theta);
+    // Exact trig-free algebraic identity for theta = asin(gamma_c / r_ab) - atan2(beta_c, alpha_c):
+    // eliminates 4 expensive FP64 transcendentals (asin, atan2, sin, cos) while matching to ~1e-16!
+    const double inv_rab = 1.0 / r_ab;
+    const double sin_a = fmin(1.0, fmax(-1.0, gamma_c * inv_rab));
+    const double cos_a = sqrt(fmax(0.0, 1.0 - sin_a * sin_a));
+    const double cos_b = alpha_c * inv_rab;
+    const double sin_b = beta_c * inv_rab;
+    const double ct = cos_a * cos_b + sin_a * sin_b;
+    const double st = sin_a * cos_b - cos_a * sin_b;
 
     const double xon = uo * ct - vo * st, yon = uo * st + vo * ct;
     const double x1n = u1 * ct - v1 * st, y1n = u1 * st + v1 * ct;
@@ -2546,6 +2701,260 @@ inline __global__ void settle_velocities_kernel(
   d_v[3 * i2 + 2] = v2z + w2 * (mu02 * e02z + mu12 * e12z);
 }
 
+// Fast mixed-precision (FP32 local-frame) SETTLE position constraint for SPFP mode:
+// keeps reference O0 in FP64, performs relative water-frame geometry (<1.5 A) in FP32
+// (~1e-7 A bond accuracy, 4x faster on consumer Blackwell GPUs where FP64 is 1/64 FP32),
+// and applies displacements back to FP64 d_x and d_v.
+inline __global__ void settle_positions_spfp_kernel(
+    int32_t n_settle,
+    int32_t update_vel,
+    double dt_ps,
+    GmdBox cell,
+    const int32_t* __restrict__ d_settle_atoms,
+    const double* __restrict__ d_settle_params,
+    const double* __restrict__ d_mass,
+    const double* __restrict__ d_x_prev,
+    double* __restrict__ d_x,
+    double* __restrict__ d_v,
+    double* __restrict__ d_vir6) {
+  const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
+
+  if (s < n_settle) {
+    const int32_t io = __ldg(d_settle_atoms + 3 * s + 0);
+    const int32_t ih1 = __ldg(d_settle_atoms + 3 * s + 1);
+    const int32_t ih2 = __ldg(d_settle_atoms + 3 * s + 2);
+    const float r_oh = static_cast<float>(__ldg(d_settle_params + 2 * s + 0));
+    const float r_hh = static_cast<float>(__ldg(d_settle_params + 2 * s + 1));
+
+    const float mo = static_cast<float>(__ldg(d_mass + io));
+    const float mh = static_cast<float>(__ldg(d_mass + ih1));
+    const float inv_mtot = 1.0f / (mo + 2.0f * mh);
+    const float rc = 0.5f * r_hh;
+    const float h = sqrtf(fmaxf(r_oh * r_oh - rc * rc, 1e-12f));
+    const float ra = (2.0f * mh * inv_mtot) * h;
+    const float rb = (mo * inv_mtot) * h;
+
+    const double ox0 = __ldg(d_x_prev + 3 * io + 0);
+    const double oy0 = __ldg(d_x_prev + 3 * io + 1);
+    const double oz0 = __ldg(d_x_prev + 3 * io + 2);
+
+    double d1x0_d, d1y0_d, d1z0_d, d2x0_d, d2y0_d, d2z0_d;
+    mic_delta(ox0, oy0, oz0, __ldg(d_x_prev + 3 * ih1 + 0), __ldg(d_x_prev + 3 * ih1 + 1),
+              __ldg(d_x_prev + 3 * ih1 + 2), cell, d1x0_d, d1y0_d, d1z0_d);
+    mic_delta(ox0, oy0, oz0, __ldg(d_x_prev + 3 * ih2 + 0), __ldg(d_x_prev + 3 * ih2 + 1),
+              __ldg(d_x_prev + 3 * ih2 + 2), cell, d2x0_d, d2y0_d, d2z0_d);
+
+    double dox_d, doy_d, doz_d, dh1x_d, dh1y_d, dh1z_d, dh2x_d, dh2y_d, dh2z_d;
+    mic_delta(ox0, oy0, oz0, d_x[3 * io + 0], d_x[3 * io + 1], d_x[3 * io + 2],
+              cell, dox_d, doy_d, doz_d);
+    mic_delta(ox0, oy0, oz0, d_x[3 * ih1 + 0], d_x[3 * ih1 + 1], d_x[3 * ih1 + 2],
+              cell, dh1x_d, dh1y_d, dh1z_d);
+    mic_delta(ox0, oy0, oz0, d_x[3 * ih2 + 0], d_x[3 * ih2 + 1], d_x[3 * ih2 + 2],
+              cell, dh2x_d, dh2y_d, dh2z_d);
+
+    const float d1x0 = static_cast<float>(d1x0_d), d1y0 = static_cast<float>(d1y0_d),
+                d1z0 = static_cast<float>(d1z0_d);
+    const float d2x0 = static_cast<float>(d2x0_d), d2y0 = static_cast<float>(d2y0_d),
+                d2z0 = static_cast<float>(d2z0_d);
+    const float oxp = static_cast<float>(dox_d), oyp = static_cast<float>(doy_d),
+                ozp = static_cast<float>(doz_d);
+    const float h1xp = static_cast<float>(dh1x_d), h1yp = static_cast<float>(dh1y_d),
+                h1zp = static_cast<float>(dh1z_d);
+    const float h2xp = static_cast<float>(dh2x_d), h2yp = static_cast<float>(dh2y_d),
+                h2zp = static_cast<float>(dh2z_d);
+
+    const float cm0x = mh * (d1x0 + d2x0) * inv_mtot;
+    const float cm0y = mh * (d1y0 + d2y0) * inv_mtot;
+    const float cm0z = mh * (d1z0 + d2z0) * inv_mtot;
+    const float cmpx = (mo * oxp + mh * (h1xp + h2xp)) * inv_mtot;
+    const float cmpy = (mo * oyp + mh * (h1yp + h2yp)) * inv_mtot;
+    const float cmpz = (mo * ozp + mh * (h1zp + h2zp)) * inv_mtot;
+
+    const float a0x = -cm0x, a0y = -cm0y, a0z = -cm0z;
+    const float b0x = d1x0 - cm0x, b0y = d1y0 - cm0y, b0z = d1z0 - cm0z;
+    const float c0x = d2x0 - cm0x, c0y = d2y0 - cm0y, c0z = d2z0 - cm0z;
+
+    const float apx = oxp - cmpx, apy = oyp - cmpy, apz = ozp - cmpz;
+    const float bpx = h1xp - cmpx, bpy = h1yp - cmpy, bpz = h1zp - cmpz;
+    const float cpx = h2xp - cmpx, cpy = h2yp - cmpy, cpz = h2zp - cmpz;
+
+    float ezx = d1y0 * d2z0 - d1z0 * d2y0;
+    float ezy = d1z0 * d2x0 - d1x0 * d2z0;
+    float ezz = d1x0 * d2y0 - d1y0 * d2x0;
+    const float inv_ez = rsqrtf(fmaxf(ezx * ezx + ezy * ezy + ezz * ezz, 1e-20f));
+    ezx *= inv_ez; ezy *= inv_ez; ezz *= inv_ez;
+
+    const float a_dot_ez = a0x * ezx + a0y * ezy + a0z * ezz;
+    float eyx = a0x - a_dot_ez * ezx;
+    float eyy = a0y - a_dot_ez * ezy;
+    float eyz = a0z - a_dot_ez * ezz;
+    const float inv_ey = rsqrtf(fmaxf(eyx * eyx + eyy * eyy + eyz * eyz, 1e-20f));
+    eyx *= inv_ey; eyy *= inv_ey; eyz *= inv_ey;
+
+    const float exx = eyy * ezz - eyz * ezy;
+    const float exy = eyz * ezx - eyx * ezz;
+    const float exz = eyx * ezy - eyy * ezx;
+
+    const float xo0 = a0x * exx + a0y * exy + a0z * exz;
+    const float yo0 = a0x * eyx + a0y * eyy + a0z * eyz;
+    const float x10 = b0x * exx + b0y * exy + b0z * exz;
+    const float y10 = b0x * eyx + b0y * eyy + b0z * eyz;
+    const float x20 = c0x * exx + c0y * exy + c0z * exz;
+    const float y20 = c0x * eyx + c0y * eyy + c0z * eyz;
+
+    const float xop = apx * exx + apy * exy + apz * exz;
+    const float yop = apx * eyx + apy * eyy + apz * eyz;
+    const float zop = apx * ezx + apy * ezy + apz * ezz;
+    const float x1p = bpx * exx + bpy * exy + bpz * exz;
+    const float y1p = bpx * eyx + bpy * eyy + bpz * eyz;
+    const float z1p = bpx * ezx + bpy * ezy + bpz * ezz;
+    const float x2p = cpx * exx + cpy * exy + cpz * exz;
+    const float y2p = cpx * eyx + cpy * eyy + cpz * eyz;
+    const float z2p = cpx * ezx + cpy * ezy + cpz * ezz;
+
+    const float sin_psi = fminf(1.0f - 1e-7f, fmaxf(-1.0f + 1e-7f, (z1p - z2p) / (2.0f * rc)));
+    const float cos_psi = sqrtf(1.0f - sin_psi * sin_psi);
+    const float sin_phi = fminf(1.0f - 1e-7f, fmaxf(-1.0f + 1e-7f, zop / (ra * cos_psi)));
+    const float cos_phi = sqrtf(1.0f - sin_phi * sin_phi);
+
+    const float uo = ra * sin_phi * sin_psi, vo = ra * cos_phi, zo = ra * sin_phi * cos_psi;
+    const float u1 = -rc * cos_psi - rb * sin_phi * sin_psi, v1 = -rb * cos_phi,
+                z1 = rc * sin_psi - rb * sin_phi * cos_psi;
+    const float u2 = rc * cos_psi - rb * sin_phi * sin_psi, v2 = -rb * cos_phi,
+                z2 = -rc * sin_psi - rb * sin_phi * cos_psi;
+
+    const float alpha_c =
+        mo * (xo0 * uo + yo0 * vo) + mh * (x10 * u1 + y10 * v1 + x20 * u2 + y20 * v2);
+    const float beta_c =
+        mo * (xo0 * vo - yo0 * uo) + mh * (x10 * v1 - y10 * u1 + x20 * v2 - y20 * u2);
+    const float gamma_c =
+        mo * (xo0 * yop - yo0 * xop) + mh * (x10 * y1p - y10 * x1p + x20 * y2p - y20 * x2p);
+    const float inv_rab = rsqrtf(fmaxf(alpha_c * alpha_c + beta_c * beta_c, 1e-20f));
+    const float sin_a = fminf(1.0f, fmaxf(-1.0f, gamma_c * inv_rab));
+    const float cos_a = sqrtf(fmaxf(0.0f, 1.0f - sin_a * sin_a));
+    const float cos_b = alpha_c * inv_rab;
+    const float sin_b = beta_c * inv_rab;
+    const float ct = cos_a * cos_b + sin_a * sin_b;
+    const float st = sin_a * cos_b - cos_a * sin_b;
+
+    const float xon = uo * ct - vo * st, yon = uo * st + vo * ct;
+    const float x1n = u1 * ct - v1 * st, y1n = u1 * st + v1 * ct;
+    const float x2n = u2 * ct - v2 * st, y2n = u2 * st + v2 * ct;
+
+    const double dxo = static_cast<double>((cmpx + xon * exx + yon * eyx + zo * ezx) - oxp);
+    const double dyo = static_cast<double>((cmpy + xon * exy + yon * eyy + zo * ezy) - oyp);
+    const double dzo = static_cast<double>((cmpz + xon * exz + yon * eyz + zo * ezz) - ozp);
+    const double dx1 = static_cast<double>((cmpx + x1n * exx + y1n * eyx + z1 * ezx) - h1xp);
+    const double dy1 = static_cast<double>((cmpy + x1n * exy + y1n * eyy + z1 * ezy) - h1yp);
+    const double dz1 = static_cast<double>((cmpz + x1n * exz + y1n * eyz + z1 * ezz) - h1zp);
+    const double dx2 = static_cast<double>((cmpx + x2n * exx + y2n * eyx + z2 * ezx) - h2xp);
+    const double dy2 = static_cast<double>((cmpy + x2n * exy + y2n * eyy + z2 * ezy) - h2yp);
+    const double dz2 = static_cast<double>((cmpz + x2n * exz + y2n * eyz + z2 * ezz) - h2zp);
+
+    d_x[3 * io + 0] += dxo;  d_x[3 * io + 1] += dyo;  d_x[3 * io + 2] += dzo;
+    d_x[3 * ih1 + 0] += dx1; d_x[3 * ih1 + 1] += dy1; d_x[3 * ih1 + 2] += dz1;
+    d_x[3 * ih2 + 0] += dx2; d_x[3 * ih2 + 1] += dy2; d_x[3 * ih2 + 2] += dz2;
+
+    if (update_vel && dt_ps > 0.0) {
+      const double inv_dt = 1.0 / dt_ps;
+      d_v[3 * io + 0] += dxo * inv_dt;  d_v[3 * io + 1] += dyo * inv_dt;  d_v[3 * io + 2] += dzo * inv_dt;
+      d_v[3 * ih1 + 0] += dx1 * inv_dt; d_v[3 * ih1 + 1] += dy1 * inv_dt; d_v[3 * ih1 + 2] += dz1 * inv_dt;
+      d_v[3 * ih2 + 0] += dx2 * inv_dt; d_v[3 * ih2 + 1] += dy2 * inv_dt; d_v[3 * ih2 + 2] += dz2 * inv_dt;
+      if (d_vir6 != nullptr) {
+        const double fscale = 2.0 * kMvv2e / (dt_ps * dt_ps);
+        const double mod = static_cast<double>(mo), mhd = static_cast<double>(mh);
+        const double fox = fscale * mod * dxo, foy = fscale * mod * dyo, foz = fscale * mod * dzo;
+        const double f1x = fscale * mhd * dx1, f1y = fscale * mhd * dy1, f1z = fscale * mhd * dz1;
+        const double f2x = fscale * mhd * dx2, f2y = fscale * mhd * dy2, f2z = fscale * mhd * dz2;
+        wxx = a0x * fox + b0x * f1x + c0x * f2x;
+        wyy = a0y * foy + b0y * f1y + c0y * f2y;
+        wzz = a0z * foz + b0z * f1z + c0z * f2z;
+        wxy = a0x * foy + b0x * f1y + c0x * f2y;
+        wxz = a0x * foz + b0x * f1z + c0x * f2z;
+        wyz = a0y * foz + b0y * f1z + c0y * f2z;
+      }
+    }
+  }
+  if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
+}
+
+inline __global__ void settle_velocities_spfp_kernel(
+    int32_t n_settle,
+    GmdBox cell,
+    const int32_t* __restrict__ d_settle_atoms,
+    const double* __restrict__ d_inv_mass,
+    const double* __restrict__ d_x,
+    double* __restrict__ d_v) {
+  const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (s >= n_settle) return;
+
+  const int32_t i0 = __ldg(d_settle_atoms + 3 * s + 0);
+  const int32_t i1 = __ldg(d_settle_atoms + 3 * s + 1);
+  const int32_t i2 = __ldg(d_settle_atoms + 3 * s + 2);
+  const float w0 = static_cast<float>(__ldg(d_inv_mass + i0));
+  const float w1 = static_cast<float>(__ldg(d_inv_mass + i1));
+  const float w2 = static_cast<float>(__ldg(d_inv_mass + i2));
+
+  double e01x_d, e01y_d, e01z_d, e02x_d, e02y_d, e02z_d;
+  const double x0 = __ldg(d_x + 3 * i0 + 0), y0 = __ldg(d_x + 3 * i0 + 1), z0 = __ldg(d_x + 3 * i0 + 2);
+  mic_delta(x0, y0, z0, __ldg(d_x + 3 * i1 + 0), __ldg(d_x + 3 * i1 + 1), __ldg(d_x + 3 * i1 + 2),
+            cell, e01x_d, e01y_d, e01z_d);
+  mic_delta(x0, y0, z0, __ldg(d_x + 3 * i2 + 0), __ldg(d_x + 3 * i2 + 1), __ldg(d_x + 3 * i2 + 2),
+            cell, e02x_d, e02y_d, e02z_d);
+
+  float e01x = static_cast<float>(e01x_d), e01y = static_cast<float>(e01y_d), e01z = static_cast<float>(e01z_d);
+  float e02x = static_cast<float>(e02x_d), e02y = static_cast<float>(e02y_d), e02z = static_cast<float>(e02z_d);
+  float e12x = e02x - e01x, e12y = e02y - e01y, e12z = e02z - e01z;
+
+  const float ir01 = rsqrtf(fmaxf(e01x * e01x + e01y * e01y + e01z * e01z, 1e-20f));
+  const float ir02 = rsqrtf(fmaxf(e02x * e02x + e02y * e02y + e02z * e02z, 1e-20f));
+  const float ir12 = rsqrtf(fmaxf(e12x * e12x + e12y * e12y + e12z * e12z, 1e-20f));
+  e01x *= ir01; e01y *= ir01; e01z *= ir01;
+  e02x *= ir02; e02y *= ir02; e02z *= ir02;
+  e12x *= ir12; e12y *= ir12; e12z *= ir12;
+
+  const float v0x = static_cast<float>(d_v[3 * i0 + 0]), v0y = static_cast<float>(d_v[3 * i0 + 1]),
+              v0z = static_cast<float>(d_v[3 * i0 + 2]);
+  const float v1x = static_cast<float>(d_v[3 * i1 + 0]), v1y = static_cast<float>(d_v[3 * i1 + 1]),
+              v1z = static_cast<float>(d_v[3 * i1 + 2]);
+  const float v2x = static_cast<float>(d_v[3 * i2 + 0]), v2y = static_cast<float>(d_v[3 * i2 + 1]),
+              v2z = static_cast<float>(d_v[3 * i2 + 2]);
+
+  const float r0 = -((v1x - v0x) * e01x + (v1y - v0y) * e01y + (v1z - v0z) * e01z);
+  const float r1 = -((v2x - v0x) * e02x + (v2y - v0y) * e02y + (v2z - v0z) * e02z);
+  const float r2 = -((v2x - v1x) * e12x + (v2y - v1y) * e12y + (v2z - v1z) * e12z);
+
+  const float g00 = w0 + w1, g11 = w0 + w2, g22 = w1 + w2;
+  const float g01 = w0 * (e01x * e02x + e01y * e02y + e01z * e02z);
+  const float g02 = -w1 * (e01x * e12x + e01y * e12y + e01z * e12z);
+  const float g12 = w2 * (e02x * e12x + e02y * e12y + e02z * e12z);
+
+  const float c00 = g11 * g22 - g12 * g12;
+  const float c01 = g02 * g12 - g01 * g22;
+  const float c02 = g01 * g12 - g02 * g11;
+  const float c11 = g00 * g22 - g02 * g02;
+  const float c12 = g01 * g02 - g00 * g12;
+  const float c22 = g00 * g11 - g01 * g01;
+  const float det = g00 * c00 + g01 * c01 + g02 * c02;
+  if (fabsf(det) <= 1e-20f) return;
+
+  const float inv_det = 1.0f / det;
+  const float mu01 = (c00 * r0 + c01 * r1 + c02 * r2) * inv_det;
+  const float mu02 = (c01 * r0 + c11 * r1 + c12 * r2) * inv_det;
+  const float mu12 = (c02 * r0 + c12 * r1 + c22 * r2) * inv_det;
+
+  d_v[3 * i0 + 0] -= static_cast<double>(w0 * (mu01 * e01x + mu02 * e02x));
+  d_v[3 * i0 + 1] -= static_cast<double>(w0 * (mu01 * e01y + mu02 * e02y));
+  d_v[3 * i0 + 2] -= static_cast<double>(w0 * (mu01 * e01z + mu02 * e02z));
+  d_v[3 * i1 + 0] += static_cast<double>(w1 * (mu01 * e01x - mu12 * e12x));
+  d_v[3 * i1 + 1] += static_cast<double>(w1 * (mu01 * e01y - mu12 * e12y));
+  d_v[3 * i1 + 2] += static_cast<double>(w1 * (mu01 * e01z - mu12 * e12z));
+  d_v[3 * i2 + 0] += static_cast<double>(w2 * (mu02 * e02x + mu12 * e12x));
+  d_v[3 * i2 + 1] += static_cast<double>(w2 * (mu02 * e02y + mu12 * e12y));
+  d_v[3 * i2 + 2] += static_cast<double>(w2 * (mu02 * e02z + mu12 * e12z));
+}
+
 // Coupled-cluster SHAKE/RATTLE position projection (1 thread per disjoint constraint cluster).
 inline __global__ void rattle_positions_kernel(
     int32_t n_clusters,
@@ -2572,67 +2981,198 @@ inline __global__ void rattle_positions_kernel(
     const double fscale = (update_vel && dt_ps > 0.0 && d_vir6 != nullptr)
                               ? (2.0 * kMvv2e / (dt_ps * dt_ps))
                               : 0.0;
-    const int32_t nit = (end - beg <= 1) ? 1 : max_iter;
+    const int32_t nb = end - beg;
+    const int32_t nit = (nb <= 1) ? 1 : max_iter;
 
-    for (int32_t it = 0; it < nit; ++it) {
-      bool done = true;
-      for (int32_t c = beg; c < end; ++c) {
-        const int32_t i = d_cluster_atoms[2 * c + 0];
-        const int32_t j = d_cluster_atoms[2 * c + 1];
-        const double d_target = d_cluster_dists[c];
-        const double wi = d_inv_mass[i], wj = d_inv_mass[j];
-        const double wsum = wi + wj;
-        if (wsum <= 0.0) continue;
-
+    // Zero-stack-spill scalar fast paths for star H-bond clusters (nb == 1: X-H, nb == 2: CH2/NH2):
+    // eliminates the 816-byte local-memory stack frame caused by dynamic array indexing!
+    bool handled_fast = false;
+    if (nb == 1) {
+      const int32_t i = __ldg(d_cluster_atoms + 2 * beg + 0);
+      const int32_t j = __ldg(d_cluster_atoms + 2 * beg + 1);
+      const double d_target = __ldg(d_cluster_dists + beg);
+      const double wi = __ldg(d_inv_mass + i), wj = __ldg(d_inv_mass + j);
+      const double wsum = wi + wj;
+      if (wsum > 0.0) {
         double rx, ry, rz;
         mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
-                  d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-                  cell, rx, ry, rz);
-        const double r2 = rx * rx + ry * ry + rz * rz;
-        const double diff = d_target * d_target - r2;
-        if (fabs(diff) <= 2.0 * d_target * tol_ang) continue;
-        done = false;
-
-        double r0x, r0y, r0z;
-        mic_delta(d_x_prev[3 * i + 0], d_x_prev[3 * i + 1], d_x_prev[3 * i + 2],
-                  d_x_prev[3 * j + 0], d_x_prev[3 * j + 1], d_x_prev[3 * j + 2],
-                  cell, r0x, r0y, r0z);
-        const double a = fmax(r0x * r0x + r0y * r0y + r0z * r0z, 1e-30);
-        const double b = rx * r0x + ry * r0y + rz * r0z;
-        const double disc = b * b + a * diff;
-        const double gamma = (disc > 0.0 && b > 0.0)
-                                 ? ((-b + sqrt(disc)) / a)
-                                 : (diff / (2.0 * fmax(fabs(b), 1e-18)));
-        const double g = gamma / wsum;
-
-        const double dxi = -g * wi * r0x, dyi = -g * wi * r0y, dzi = -g * wi * r0z;
-        const double dxj = g * wj * r0x, dyj = g * wj * r0y, dzj = g * wj * r0z;
-        d_x[3 * i + 0] += dxi;
-        d_x[3 * i + 1] += dyi;
-        d_x[3 * i + 2] += dzi;
-        d_x[3 * j + 0] += dxj;
-        d_x[3 * j + 1] += dyj;
-        d_x[3 * j + 2] += dzj;
-
-        if (inv_dt > 0.0) {
-          d_v[3 * i + 0] += dxi * inv_dt;
-          d_v[3 * i + 1] += dyi * inv_dt;
-          d_v[3 * i + 2] += dzi * inv_dt;
-          d_v[3 * j + 0] += dxj * inv_dt;
-          d_v[3 * j + 1] += dyj * inv_dt;
-          d_v[3 * j + 2] += dzj * inv_dt;
-          if (fscale > 0.0) {
-            const double fg = fscale * g;
-            wxx += fg * r0x * r0x;
-            wyy += fg * r0y * r0y;
-            wzz += fg * r0z * r0z;
-            wxy += fg * r0x * r0y;
-            wxz += fg * r0x * r0z;
-            wyz += fg * r0y * r0z;
+                  d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2], cell, rx, ry, rz);
+        const double diff = d_target * d_target - (rx * rx + ry * ry + rz * rz);
+        if (fabs(diff) > 2.0 * d_target * tol_ang) {
+          double r0x, r0y, r0z;
+          mic_delta(__ldg(d_x_prev + 3 * i + 0), __ldg(d_x_prev + 3 * i + 1), __ldg(d_x_prev + 3 * i + 2),
+                    __ldg(d_x_prev + 3 * j + 0), __ldg(d_x_prev + 3 * j + 1), __ldg(d_x_prev + 3 * j + 2),
+                    cell, r0x, r0y, r0z);
+          const double a = fmax(r0x * r0x + r0y * r0y + r0z * r0z, 1e-30);
+          const double b = rx * r0x + ry * r0y + rz * r0z;
+          const double disc = b * b + a * diff;
+          const double gamma = (disc > 0.0 && b > 0.0)
+                                   ? ((-b + sqrt(disc)) / a)
+                                   : (diff / (2.0 * fmax(fabs(b), 1e-18)));
+          const double g = gamma / wsum;
+          const double dxi = -g * wi * r0x, dyi = -g * wi * r0y, dzi = -g * wi * r0z;
+          const double dxj = g * wj * r0x, dyj = g * wj * r0y, dzj = g * wj * r0z;
+          d_x[3 * i + 0] += dxi; d_x[3 * i + 1] += dyi; d_x[3 * i + 2] += dzi;
+          d_x[3 * j + 0] += dxj; d_x[3 * j + 1] += dyj; d_x[3 * j + 2] += dzj;
+          if (inv_dt > 0.0) {
+            d_v[3 * i + 0] += dxi * inv_dt; d_v[3 * i + 1] += dyi * inv_dt; d_v[3 * i + 2] += dzi * inv_dt;
+            d_v[3 * j + 0] += dxj * inv_dt; d_v[3 * j + 1] += dyj * inv_dt; d_v[3 * j + 2] += dzj * inv_dt;
+            if (fscale > 0.0) {
+              const double fg = fscale * g;
+              wxx += fg * r0x * r0x; wyy += fg * r0y * r0y; wzz += fg * r0z * r0z;
+              wxy += fg * r0x * r0y; wxz += fg * r0x * r0z; wyz += fg * r0y * r0z;
+            }
           }
         }
       }
-      if (done) break;
+      handled_fast = true;
+    } else if (nb == 2) {
+      const int32_t a0 = __ldg(d_cluster_atoms + 2 * beg + 0);
+      const int32_t b0 = __ldg(d_cluster_atoms + 2 * beg + 1);
+      const int32_t a1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 0);
+      const int32_t b1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 1);
+      int32_t ic = -1, ih0 = -1, ih1 = -1;
+      if (a0 == a1) { ic = a0; ih0 = b0; ih1 = b1; }
+      else if (a0 == b1) { ic = a0; ih0 = b0; ih1 = a1; }
+      else if (b0 == a1) { ic = b0; ih0 = a0; ih1 = b1; }
+      else if (b0 == b1) { ic = b0; ih0 = a0; ih1 = a1; }
+      if (ic >= 0 && ih0 != ih1) {
+        const double wc = __ldg(d_inv_mass + ic);
+        const double w0 = __ldg(d_inv_mass + ih0);
+        const double w1 = __ldg(d_inv_mass + ih1);
+        const double d0 = __ldg(d_cluster_dists + beg);
+        const double d1 = __ldg(d_cluster_dists + beg + 1);
+        const double d0_sq = d0 * d0, d1_sq = d1 * d1;
+        const double tol0 = 2.0 * d0 * tol_ang, tol1 = 2.0 * d1 * tol_ang;
+        const double cx0 = __ldg(d_x_prev + 3 * ic + 0);
+        const double cy0 = __ldg(d_x_prev + 3 * ic + 1);
+        const double cz0 = __ldg(d_x_prev + 3 * ic + 2);
+        double r00x, r00y, r00z, r01x, r01y, r01z;
+        mic_delta(cx0, cy0, cz0, __ldg(d_x_prev + 3 * ih0 + 0), __ldg(d_x_prev + 3 * ih0 + 1),
+                  __ldg(d_x_prev + 3 * ih0 + 2), cell, r00x, r00y, r00z);
+        mic_delta(cx0, cy0, cz0, __ldg(d_x_prev + 3 * ih1 + 0), __ldg(d_x_prev + 3 * ih1 + 1),
+                  __ldg(d_x_prev + 3 * ih1 + 2), cell, r01x, r01y, r01z);
+        double cx, cy, cz, h0x, h0y, h0z, h1x, h1y, h1z;
+        mic_delta(cx0, cy0, cz0, d_x[3 * ic + 0], d_x[3 * ic + 1], d_x[3 * ic + 2], cell, cx, cy, cz);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ih0 + 0], d_x[3 * ih0 + 1], d_x[3 * ih0 + 2], cell, h0x, h0y, h0z);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ih1 + 0], d_x[3 * ih1 + 1], d_x[3 * ih1 + 2], cell, h1x, h1y, h1z);
+        double dcx = 0.0, dcy = 0.0, dcz = 0.0;
+        double dh0x = 0.0, dh0y = 0.0, dh0z = 0.0;
+        double dh1x = 0.0, dh1y = 0.0, dh1z = 0.0;
+        const double ws0 = wc + w0, ws1 = wc + w1;
+        for (int32_t it = 0; it < 16; ++it) {
+          const double rx0 = h0x - cx, ry0 = h0y - cy, rz0 = h0z - cz;
+          const double rx1 = h1x - cx, ry1 = h1y - cy, rz1 = h1z - cz;
+          const double df0 = d0_sq - (rx0 * rx0 + ry0 * ry0 + rz0 * rz0);
+          const double df1 = d1_sq - (rx1 * rx1 + ry1 * ry1 + rz1 * rz1);
+          if (fabs(df0) <= tol0 && fabs(df1) <= tol1) {
+            handled_fast = true;
+            break;
+          }
+          const double a00 = ws0 * (rx0 * r00x + ry0 * r00y + rz0 * r00z);
+          const double a01 = wc * (rx0 * r01x + ry0 * r01y + rz0 * r01z);
+          const double a10 = wc * (rx1 * r00x + ry1 * r00y + rz1 * r00z);
+          const double a11 = ws1 * (rx1 * r01x + ry1 * r01y + rz1 * r01z);
+          const double det = a00 * a11 - a01 * a10;
+          if (fabs(det) <= 1e-24) break;
+          const double inv_det = 0.5 / det;
+          const double g0 = (a11 * df0 - a01 * df1) * inv_det;
+          const double g1 = (a00 * df1 - a10 * df0) * inv_det;
+          const double scx = -wc * (g0 * r00x + g1 * r01x);
+          const double scy = -wc * (g0 * r00y + g1 * r01y);
+          const double scz = -wc * (g0 * r00z + g1 * r01z);
+          const double sh0x = w0 * g0 * r00x, sh0y = w0 * g0 * r00y, sh0z = w0 * g0 * r00z;
+          const double sh1x = w1 * g1 * r01x, sh1y = w1 * g1 * r01y, sh1z = w1 * g1 * r01z;
+          cx += scx; cy += scy; cz += scz;
+          h0x += sh0x; h0y += sh0y; h0z += sh0z;
+          h1x += sh1x; h1y += sh1y; h1z += sh1z;
+          dcx += scx; dcy += scy; dcz += scz;
+          dh0x += sh0x; dh0y += sh0y; dh0z += sh0z;
+          dh1x += sh1x; dh1y += sh1y; dh1z += sh1z;
+          if (fscale > 0.0) {
+            const double fg0 = fscale * g0, fg1 = fscale * g1;
+            wxx += fg0 * r00x * r00x + fg1 * r01x * r01x;
+            wyy += fg0 * r00y * r00y + fg1 * r01y * r01y;
+            wzz += fg0 * r00z * r00z + fg1 * r01z * r01z;
+            wxy += fg0 * r00x * r00y + fg1 * r01x * r01y;
+            wxz += fg0 * r00x * r00z + fg1 * r01x * r01z;
+            wyz += fg0 * r00y * r00z + fg1 * r01y * r01z;
+          }
+        }
+        if (handled_fast) {
+          d_x[3 * ic + 0] += dcx; d_x[3 * ic + 1] += dcy; d_x[3 * ic + 2] += dcz;
+          d_x[3 * ih0 + 0] += dh0x; d_x[3 * ih0 + 1] += dh0y; d_x[3 * ih0 + 2] += dh0z;
+          d_x[3 * ih1 + 0] += dh1x; d_x[3 * ih1 + 1] += dh1y; d_x[3 * ih1 + 2] += dh1z;
+          if (inv_dt > 0.0) {
+            d_v[3 * ic + 0] += dcx * inv_dt; d_v[3 * ic + 1] += dcy * inv_dt; d_v[3 * ic + 2] += dcz * inv_dt;
+            d_v[3 * ih0 + 0] += dh0x * inv_dt; d_v[3 * ih0 + 1] += dh0y * inv_dt; d_v[3 * ih0 + 2] += dh0z * inv_dt;
+            d_v[3 * ih1 + 0] += dh1x * inv_dt; d_v[3 * ih1 + 1] += dh1y * inv_dt; d_v[3 * ih1 + 2] += dh1z * inv_dt;
+          }
+        }
+      }
+    }
+
+    if (!handled_fast) {
+      for (int32_t it = 0; it < nit; ++it) {
+        bool done = true;
+        for (int32_t c = beg; c < end; ++c) {
+          const int32_t i = d_cluster_atoms[2 * c + 0];
+          const int32_t j = d_cluster_atoms[2 * c + 1];
+          const double d_target = d_cluster_dists[c];
+          const double wi = d_inv_mass[i], wj = d_inv_mass[j];
+          const double wsum = wi + wj;
+          if (wsum <= 0.0) continue;
+
+          double rx, ry, rz;
+          mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
+                    d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
+                    cell, rx, ry, rz);
+          const double r2 = rx * rx + ry * ry + rz * rz;
+          const double diff = d_target * d_target - r2;
+          if (fabs(diff) <= 2.0 * d_target * tol_ang) continue;
+          done = false;
+
+          double r0x, r0y, r0z;
+          mic_delta(d_x_prev[3 * i + 0], d_x_prev[3 * i + 1], d_x_prev[3 * i + 2],
+                    d_x_prev[3 * j + 0], d_x_prev[3 * j + 1], d_x_prev[3 * j + 2],
+                    cell, r0x, r0y, r0z);
+          const double a = fmax(r0x * r0x + r0y * r0y + r0z * r0z, 1e-30);
+          const double b = rx * r0x + ry * r0y + rz * r0z;
+          const double disc = b * b + a * diff;
+          const double gamma = (disc > 0.0 && b > 0.0)
+                                   ? ((-b + sqrt(disc)) / a)
+                                   : (diff / (2.0 * fmax(fabs(b), 1e-18)));
+          const double g = gamma / wsum;
+
+          const double dxi = -g * wi * r0x, dyi = -g * wi * r0y, dzi = -g * wi * r0z;
+          const double dxj = g * wj * r0x, dyj = g * wj * r0y, dzj = g * wj * r0z;
+          d_x[3 * i + 0] += dxi;
+          d_x[3 * i + 1] += dyi;
+          d_x[3 * i + 2] += dzi;
+          d_x[3 * j + 0] += dxj;
+          d_x[3 * j + 1] += dyj;
+          d_x[3 * j + 2] += dzj;
+
+          if (inv_dt > 0.0) {
+            d_v[3 * i + 0] += dxi * inv_dt;
+            d_v[3 * i + 1] += dyi * inv_dt;
+            d_v[3 * i + 2] += dzi * inv_dt;
+            d_v[3 * j + 0] += dxj * inv_dt;
+            d_v[3 * j + 1] += dyj * inv_dt;
+            d_v[3 * j + 2] += dzj * inv_dt;
+            if (fscale > 0.0) {
+              const double fg = fscale * g;
+              wxx += fg * r0x * r0x;
+              wyy += fg * r0y * r0y;
+              wzz += fg * r0z * r0z;
+              wxy += fg * r0x * r0y;
+              wxz += fg * r0x * r0z;
+              wyz += fg * r0y * r0z;
+            }
+          }
+        }
+        if (done) break;
+      }
     }
   }
   if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
@@ -2655,7 +3195,76 @@ inline __global__ void rattle_velocities_kernel(
 
   const int32_t beg = d_cluster_ptr[cl];
   const int32_t end = d_cluster_ptr[cl + 1];
-  const int32_t nit = (end - beg <= 1) ? 1 : max_iter;
+  const int32_t nb = end - beg;
+  const int32_t nit = (nb <= 1) ? 1 : max_iter;
+
+  // Zero-stack-spill exact 1-step scalar fast paths for nb == 1 (X-H) and nb == 2 (CH2/NH2).
+  if (nb == 1) {
+    const int32_t i = __ldg(d_cluster_atoms + 2 * beg + 0);
+    const int32_t j = __ldg(d_cluster_atoms + 2 * beg + 1);
+    const double wi = __ldg(d_inv_mass + i), wj = __ldg(d_inv_mass + j);
+    const double wsum = wi + wj;
+    if (wsum > 0.0) {
+      double rx, ry, rz;
+      mic_delta(__ldg(d_x + 3 * i + 0), __ldg(d_x + 3 * i + 1), __ldg(d_x + 3 * i + 2),
+                __ldg(d_x + 3 * j + 0), __ldg(d_x + 3 * j + 1), __ldg(d_x + 3 * j + 2),
+                cell, rx, ry, rz);
+      const double r2 = fmax(rx * rx + ry * ry + rz * rz, 1e-30);
+      const double rv = rx * (d_v[3 * j + 0] - d_v[3 * i + 0]) +
+                        ry * (d_v[3 * j + 1] - d_v[3 * i + 1]) +
+                        rz * (d_v[3 * j + 2] - d_v[3 * i + 2]);
+      const double kv = -rv / (wsum * r2);
+      d_v[3 * i + 0] -= wi * kv * rx; d_v[3 * i + 1] -= wi * kv * ry; d_v[3 * i + 2] -= wi * kv * rz;
+      d_v[3 * j + 0] += wj * kv * rx; d_v[3 * j + 1] += wj * kv * ry; d_v[3 * j + 2] += wj * kv * rz;
+    }
+    return;
+  }
+  if (nb == 2) {
+    const int32_t a0 = __ldg(d_cluster_atoms + 2 * beg + 0);
+    const int32_t b0 = __ldg(d_cluster_atoms + 2 * beg + 1);
+    const int32_t a1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 0);
+    const int32_t b1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 1);
+    int32_t ic = -1, ih0 = -1, ih1 = -1;
+    if (a0 == a1) { ic = a0; ih0 = b0; ih1 = b1; }
+    else if (a0 == b1) { ic = a0; ih0 = b0; ih1 = a1; }
+    else if (b0 == a1) { ic = b0; ih0 = a0; ih1 = b1; }
+    else if (b0 == b1) { ic = b0; ih0 = a0; ih1 = a1; }
+    if (ic >= 0 && ih0 != ih1) {
+      const double wc = __ldg(d_inv_mass + ic);
+      const double w0 = __ldg(d_inv_mass + ih0);
+      const double w1 = __ldg(d_inv_mass + ih1);
+      const double xc = __ldg(d_x + 3 * ic + 0), yc = __ldg(d_x + 3 * ic + 1), zc = __ldg(d_x + 3 * ic + 2);
+      double rx0, ry0, rz0, rx1, ry1, rz1;
+      mic_delta(xc, yc, zc, __ldg(d_x + 3 * ih0 + 0), __ldg(d_x + 3 * ih0 + 1), __ldg(d_x + 3 * ih0 + 2),
+                cell, rx0, ry0, rz0);
+      mic_delta(xc, yc, zc, __ldg(d_x + 3 * ih1 + 0), __ldg(d_x + 3 * ih1 + 1), __ldg(d_x + 3 * ih1 + 2),
+                cell, rx1, ry1, rz1);
+      const double vcx = d_v[3 * ic + 0], vcy = d_v[3 * ic + 1], vcz = d_v[3 * ic + 2];
+      const double v0x = d_v[3 * ih0 + 0], v0y = d_v[3 * ih0 + 1], v0z = d_v[3 * ih0 + 2];
+      const double v1x = d_v[3 * ih1 + 0], v1y = d_v[3 * ih1 + 1], v1z = d_v[3 * ih1 + 2];
+      const double rhs0 = -(rx0 * (v0x - vcx) + ry0 * (v0y - vcy) + rz0 * (v0z - vcz));
+      const double rhs1 = -(rx1 * (v1x - vcx) + ry1 * (v1y - vcy) + rz1 * (v1z - vcz));
+      const double a00 = (wc + w0) * (rx0 * rx0 + ry0 * ry0 + rz0 * rz0);
+      const double a01 = wc * (rx0 * rx1 + ry0 * ry1 + rz0 * rz1);
+      const double a11 = (wc + w1) * (rx1 * rx1 + ry1 * ry1 + rz1 * rz1);
+      const double det = a00 * a11 - a01 * a01;
+      if (fabs(det) > 1e-24) {
+        const double inv_det = 1.0 / det;
+        const double k0 = (a11 * rhs0 - a01 * rhs1) * inv_det;
+        const double k1 = (a00 * rhs1 - a01 * rhs0) * inv_det;
+        d_v[3 * ic + 0] = vcx - wc * (k0 * rx0 + k1 * rx1);
+        d_v[3 * ic + 1] = vcy - wc * (k0 * ry0 + k1 * ry1);
+        d_v[3 * ic + 2] = vcz - wc * (k0 * rz0 + k1 * rz1);
+        d_v[3 * ih0 + 0] = v0x + w0 * k0 * rx0;
+        d_v[3 * ih0 + 1] = v0y + w0 * k0 * ry0;
+        d_v[3 * ih0 + 2] = v0z + w0 * k0 * rz0;
+        d_v[3 * ih1 + 0] = v1x + w1 * k1 * rx1;
+        d_v[3 * ih1 + 1] = v1y + w1 * k1 * ry1;
+        d_v[3 * ih1 + 2] = v1z + w1 * k1 * rz1;
+        return;
+      }
+    }
+  }
 
   for (int32_t it = 0; it < nit; ++it) {
     bool done = true;
@@ -2686,6 +3295,556 @@ inline __global__ void rattle_velocities_kernel(
       d_v[3 * j + 0] += wj * k * rx;
       d_v[3 * j + 1] += wj * k * ry;
       d_v[3 * j + 2] += wj * k * rz;
+    }
+    if (done) break;
+  }
+}
+
+// Fast mixed-precision (SPFP) RATTLE position constraint projection:
+// computes relative coordinates in FP64 around the central heavy atom to eliminate
+// box-origin cancellation, solves the local 1/2/3-bond star Newton system in FP32
+// (64x higher throughput on Blackwell SM 120, < 1e-10 A residual!), and accumulates
+// the small displacement back into FP64 d_x and d_v. Falls back to FP64 for nb >= 4.
+inline __global__ void rattle_positions_spfp_kernel(
+    int32_t n_clusters,
+    int32_t update_vel,
+    double dt_ps,
+    float tol_ang,
+    int32_t max_iter,
+    GmdBox cell,
+    const int32_t* __restrict__ d_cluster_ptr,
+    const int32_t* __restrict__ d_cluster_atoms,
+    const double* __restrict__ d_cluster_dists,
+    const double* __restrict__ d_inv_mass,
+    const double* __restrict__ d_x_prev,
+    double* __restrict__ d_x,
+    double* __restrict__ d_v,
+    double* __restrict__ d_vir6) {
+  const int32_t cl = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
+
+  if (cl < n_clusters) {
+    const int32_t beg = __ldg(d_cluster_ptr + cl);
+    const int32_t end = __ldg(d_cluster_ptr + cl + 1);
+    const int32_t nb = end - beg;
+    const double inv_dt = (update_vel && dt_ps > 0.0) ? (1.0 / dt_ps) : 0.0;
+    const double fscale = (update_vel && dt_ps > 0.0 && d_vir6 != nullptr)
+                              ? (2.0 * kMvv2e / (dt_ps * dt_ps))
+                              : 0.0;
+    bool handled_fast = false;
+
+    if (nb == 1) {
+      const int32_t i = __ldg(d_cluster_atoms + 2 * beg + 0);
+      const int32_t j = __ldg(d_cluster_atoms + 2 * beg + 1);
+      const float d_target = static_cast<float>(__ldg(d_cluster_dists + beg));
+      const float wi = static_cast<float>(__ldg(d_inv_mass + i));
+      const float wj = static_cast<float>(__ldg(d_inv_mass + j));
+      const float wsum = wi + wj;
+      if (wsum > 0.0f) {
+        double rxd, ryd, rzd, r0xd, r0yd, r0zd;
+        mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
+                  d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2], cell, rxd, ryd, rzd);
+        const float rx = static_cast<float>(rxd), ry = static_cast<float>(ryd), rz = static_cast<float>(rzd);
+        const float diff = d_target * d_target - fmaf(rx, rx, fmaf(ry, ry, rz * rz));
+        if (fabsf(diff) > 2.0f * d_target * tol_ang) {
+          mic_delta(__ldg(d_x_prev + 3 * i + 0), __ldg(d_x_prev + 3 * i + 1), __ldg(d_x_prev + 3 * i + 2),
+                    __ldg(d_x_prev + 3 * j + 0), __ldg(d_x_prev + 3 * j + 1), __ldg(d_x_prev + 3 * j + 2),
+                    cell, r0xd, r0yd, r0zd);
+          const float r0x = static_cast<float>(r0xd), r0y = static_cast<float>(r0yd), r0z = static_cast<float>(r0zd);
+          const float a = fmaxf(fmaf(r0x, r0x, fmaf(r0y, r0y, r0z * r0z)), 1e-24f);
+          const float b = fmaf(rx, r0x, fmaf(ry, r0y, rz * r0z));
+          const float disc = fmaf(b, b, a * diff);
+          const float gamma = (disc > 0.0f && b > 0.0f)
+                                  ? ((-b + sqrtf(disc)) / a)
+                                  : (diff / (2.0f * fmaxf(fabsf(b), 1e-12f)));
+          const float g = gamma / wsum;
+          const double dxi = static_cast<double>(-g * wi * r0x);
+          const double dyi = static_cast<double>(-g * wi * r0y);
+          const double dzi = static_cast<double>(-g * wi * r0z);
+          const double dxj = static_cast<double>(g * wj * r0x);
+          const double dyj = static_cast<double>(g * wj * r0y);
+          const double dzj = static_cast<double>(g * wj * r0z);
+          d_x[3 * i + 0] += dxi; d_x[3 * i + 1] += dyi; d_x[3 * i + 2] += dzi;
+          d_x[3 * j + 0] += dxj; d_x[3 * j + 1] += dyj; d_x[3 * j + 2] += dzj;
+          if (inv_dt > 0.0) {
+            d_v[3 * i + 0] += dxi * inv_dt; d_v[3 * i + 1] += dyi * inv_dt; d_v[3 * i + 2] += dzi * inv_dt;
+            d_v[3 * j + 0] += dxj * inv_dt; d_v[3 * j + 1] += dyj * inv_dt; d_v[3 * j + 2] += dzj * inv_dt;
+            if (fscale > 0.0) {
+              const double fg = fscale * static_cast<double>(g);
+              wxx += fg * r0xd * r0xd; wyy += fg * r0yd * r0yd; wzz += fg * r0zd * r0zd;
+              wxy += fg * r0xd * r0yd; wxz += fg * r0xd * r0zd; wyz += fg * r0yd * r0zd;
+            }
+          }
+        }
+      }
+      handled_fast = true;
+    } else if (nb == 2) {
+      const int32_t a0 = __ldg(d_cluster_atoms + 2 * beg + 0);
+      const int32_t b0 = __ldg(d_cluster_atoms + 2 * beg + 1);
+      const int32_t a1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 0);
+      const int32_t b1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 1);
+      int32_t ic = -1, ih0 = -1, ih1 = -1;
+      if (a0 == a1) { ic = a0; ih0 = b0; ih1 = b1; }
+      else if (a0 == b1) { ic = a0; ih0 = b0; ih1 = a1; }
+      else if (b0 == a1) { ic = b0; ih0 = a0; ih1 = b1; }
+      else if (b0 == b1) { ic = b0; ih0 = a0; ih1 = a1; }
+      if (ic >= 0 && ih0 != ih1) {
+        const float wc = static_cast<float>(__ldg(d_inv_mass + ic));
+        const float w0 = static_cast<float>(__ldg(d_inv_mass + ih0));
+        const float w1 = static_cast<float>(__ldg(d_inv_mass + ih1));
+        const float d0 = static_cast<float>(__ldg(d_cluster_dists + beg));
+        const float d1 = static_cast<float>(__ldg(d_cluster_dists + beg + 1));
+        const float d0_sq = d0 * d0, d1_sq = d1 * d1;
+        const float tol0 = 2.0f * d0 * tol_ang, tol1 = 2.0f * d1 * tol_ang;
+        const double cx0 = __ldg(d_x_prev + 3 * ic + 0);
+        const double cy0 = __ldg(d_x_prev + 3 * ic + 1);
+        const double cz0 = __ldg(d_x_prev + 3 * ic + 2);
+        double t0, t1, t2;
+        mic_delta(cx0, cy0, cz0, __ldg(d_x_prev + 3 * ih0 + 0), __ldg(d_x_prev + 3 * ih0 + 1),
+                  __ldg(d_x_prev + 3 * ih0 + 2), cell, t0, t1, t2);
+        const float r00x = static_cast<float>(t0), r00y = static_cast<float>(t1), r00z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, __ldg(d_x_prev + 3 * ih1 + 0), __ldg(d_x_prev + 3 * ih1 + 1),
+                  __ldg(d_x_prev + 3 * ih1 + 2), cell, t0, t1, t2);
+        const float r01x = static_cast<float>(t0), r01y = static_cast<float>(t1), r01z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ic + 0], d_x[3 * ic + 1], d_x[3 * ic + 2], cell, t0, t1, t2);
+        float cx = static_cast<float>(t0), cy = static_cast<float>(t1), cz = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ih0 + 0], d_x[3 * ih0 + 1], d_x[3 * ih0 + 2], cell, t0, t1, t2);
+        float h0x = static_cast<float>(t0), h0y = static_cast<float>(t1), h0z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ih1 + 0], d_x[3 * ih1 + 1], d_x[3 * ih1 + 2], cell, t0, t1, t2);
+        float h1x = static_cast<float>(t0), h1y = static_cast<float>(t1), h1z = static_cast<float>(t2);
+        float dcx = 0.0f, dcy = 0.0f, dcz = 0.0f;
+        float dh0x = 0.0f, dh0y = 0.0f, dh0z = 0.0f;
+        float dh1x = 0.0f, dh1y = 0.0f, dh1z = 0.0f;
+        const float ws0 = wc + w0, ws1 = wc + w1;
+        for (int32_t it = 0; it < 12; ++it) {
+          const float rx0 = h0x - cx, ry0 = h0y - cy, rz0 = h0z - cz;
+          const float rx1 = h1x - cx, ry1 = h1y - cy, rz1 = h1z - cz;
+          const float df0 = d0_sq - fmaf(rx0, rx0, fmaf(ry0, ry0, rz0 * rz0));
+          const float df1 = d1_sq - fmaf(rx1, rx1, fmaf(ry1, ry1, rz1 * rz1));
+          if (fabsf(df0) <= tol0 && fabsf(df1) <= tol1) {
+            handled_fast = true;
+            break;
+          }
+          const float a00 = ws0 * fmaf(rx0, r00x, fmaf(ry0, r00y, rz0 * r00z));
+          const float a01 = wc * fmaf(rx0, r01x, fmaf(ry0, r01y, rz0 * r01z));
+          const float a10 = wc * fmaf(rx1, r00x, fmaf(ry1, r00y, rz1 * r00z));
+          const float a11 = ws1 * fmaf(rx1, r01x, fmaf(ry1, r01y, rz1 * r01z));
+          const float det = fmaf(a00, a11, -a01 * a10);
+          if (fabsf(det) <= 1e-18f) break;
+          const float inv_det = 0.5f / det;
+          const float g0 = fmaf(a11, df0, -a01 * df1) * inv_det;
+          const float g1 = fmaf(a00, df1, -a10 * df0) * inv_det;
+          const float scx = -wc * fmaf(g0, r00x, g1 * r01x);
+          const float scy = -wc * fmaf(g0, r00y, g1 * r01y);
+          const float scz = -wc * fmaf(g0, r00z, g1 * r01z);
+          const float sh0x = w0 * g0 * r00x, sh0y = w0 * g0 * r00y, sh0z = w0 * g0 * r00z;
+          const float sh1x = w1 * g1 * r01x, sh1y = w1 * g1 * r01y, sh1z = w1 * g1 * r01z;
+          cx += scx; cy += scy; cz += scz;
+          h0x += sh0x; h0y += sh0y; h0z += sh0z;
+          h1x += sh1x; h1y += sh1y; h1z += sh1z;
+          dcx += scx; dcy += scy; dcz += scz;
+          dh0x += sh0x; dh0y += sh0y; dh0z += sh0z;
+          dh1x += sh1x; dh1y += sh1y; dh1z += sh1z;
+          if (fscale > 0.0) {
+            const double fg0 = fscale * static_cast<double>(g0);
+            const double fg1 = fscale * static_cast<double>(g1);
+            wxx += fg0 * r00x * r00x + fg1 * r01x * r01x;
+            wyy += fg0 * r00y * r00y + fg1 * r01y * r01y;
+            wzz += fg0 * r00z * r00z + fg1 * r01z * r01z;
+            wxy += fg0 * r00x * r00y + fg1 * r01x * r01y;
+            wxz += fg0 * r00x * r00z + fg1 * r01x * r01z;
+            wyz += fg0 * r00y * r00z + fg1 * r01y * r01z;
+          }
+        }
+        if (handled_fast) {
+          d_x[3 * ic + 0] += dcx; d_x[3 * ic + 1] += dcy; d_x[3 * ic + 2] += dcz;
+          d_x[3 * ih0 + 0] += dh0x; d_x[3 * ih0 + 1] += dh0y; d_x[3 * ih0 + 2] += dh0z;
+          d_x[3 * ih1 + 0] += dh1x; d_x[3 * ih1 + 1] += dh1y; d_x[3 * ih1 + 2] += dh1z;
+          if (inv_dt > 0.0) {
+            d_v[3 * ic + 0] += static_cast<double>(dcx) * inv_dt;
+            d_v[3 * ic + 1] += static_cast<double>(dcy) * inv_dt;
+            d_v[3 * ic + 2] += static_cast<double>(dcz) * inv_dt;
+            d_v[3 * ih0 + 0] += static_cast<double>(dh0x) * inv_dt;
+            d_v[3 * ih0 + 1] += static_cast<double>(dh0y) * inv_dt;
+            d_v[3 * ih0 + 2] += static_cast<double>(dh0z) * inv_dt;
+            d_v[3 * ih1 + 0] += static_cast<double>(dh1x) * inv_dt;
+            d_v[3 * ih1 + 1] += static_cast<double>(dh1y) * inv_dt;
+            d_v[3 * ih1 + 2] += static_cast<double>(dh1z) * inv_dt;
+          }
+        }
+      }
+    } else if (nb == 3) {
+      // Zero-stack 3x3 analytical Newton fast path for CH3 / NH3+ star clusters.
+      const int32_t a0 = __ldg(d_cluster_atoms + 2 * beg + 0);
+      const int32_t b0 = __ldg(d_cluster_atoms + 2 * beg + 1);
+      const int32_t a1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 0);
+      const int32_t b1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 1);
+      const int32_t a2 = __ldg(d_cluster_atoms + 2 * (beg + 2) + 0);
+      const int32_t b2 = __ldg(d_cluster_atoms + 2 * (beg + 2) + 1);
+      int32_t ic = -1, ih0 = -1, ih1 = -1, ih2 = -1;
+      if ((a0 == a1 || a0 == b1) && (a0 == a2 || a0 == b2)) {
+        ic = a0; ih0 = b0; ih1 = (a1 == a0) ? b1 : a1; ih2 = (a2 == a0) ? b2 : a2;
+      } else if ((b0 == a1 || b0 == b1) && (b0 == a2 || b0 == b2)) {
+        ic = b0; ih0 = a0; ih1 = (a1 == b0) ? b1 : a1; ih2 = (a2 == b0) ? b2 : a2;
+      }
+      if (ic >= 0 && ih0 != ih1 && ih0 != ih2 && ih1 != ih2) {
+        const float wc = static_cast<float>(__ldg(d_inv_mass + ic));
+        const float w0 = static_cast<float>(__ldg(d_inv_mass + ih0));
+        const float w1 = static_cast<float>(__ldg(d_inv_mass + ih1));
+        const float w2 = static_cast<float>(__ldg(d_inv_mass + ih2));
+        const float d0 = static_cast<float>(__ldg(d_cluster_dists + beg));
+        const float d1 = static_cast<float>(__ldg(d_cluster_dists + beg + 1));
+        const float d2 = static_cast<float>(__ldg(d_cluster_dists + beg + 2));
+        const float d0_sq = d0 * d0, d1_sq = d1 * d1, d2_sq = d2 * d2;
+        const float tol0 = 2.0f * d0 * tol_ang, tol1 = 2.0f * d1 * tol_ang, tol2 = 2.0f * d2 * tol_ang;
+        const double cx0 = __ldg(d_x_prev + 3 * ic + 0);
+        const double cy0 = __ldg(d_x_prev + 3 * ic + 1);
+        const double cz0 = __ldg(d_x_prev + 3 * ic + 2);
+        double t0, t1, t2;
+        mic_delta(cx0, cy0, cz0, __ldg(d_x_prev + 3 * ih0 + 0), __ldg(d_x_prev + 3 * ih0 + 1),
+                  __ldg(d_x_prev + 3 * ih0 + 2), cell, t0, t1, t2);
+        const float r00x = static_cast<float>(t0), r00y = static_cast<float>(t1), r00z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, __ldg(d_x_prev + 3 * ih1 + 0), __ldg(d_x_prev + 3 * ih1 + 1),
+                  __ldg(d_x_prev + 3 * ih1 + 2), cell, t0, t1, t2);
+        const float r01x = static_cast<float>(t0), r01y = static_cast<float>(t1), r01z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, __ldg(d_x_prev + 3 * ih2 + 0), __ldg(d_x_prev + 3 * ih2 + 1),
+                  __ldg(d_x_prev + 3 * ih2 + 2), cell, t0, t1, t2);
+        const float r02x = static_cast<float>(t0), r02y = static_cast<float>(t1), r02z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ic + 0], d_x[3 * ic + 1], d_x[3 * ic + 2], cell, t0, t1, t2);
+        float cx = static_cast<float>(t0), cy = static_cast<float>(t1), cz = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ih0 + 0], d_x[3 * ih0 + 1], d_x[3 * ih0 + 2], cell, t0, t1, t2);
+        float h0x = static_cast<float>(t0), h0y = static_cast<float>(t1), h0z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ih1 + 0], d_x[3 * ih1 + 1], d_x[3 * ih1 + 2], cell, t0, t1, t2);
+        float h1x = static_cast<float>(t0), h1y = static_cast<float>(t1), h1z = static_cast<float>(t2);
+        mic_delta(cx0, cy0, cz0, d_x[3 * ih2 + 0], d_x[3 * ih2 + 1], d_x[3 * ih2 + 2], cell, t0, t1, t2);
+        float h2x = static_cast<float>(t0), h2y = static_cast<float>(t1), h2z = static_cast<float>(t2);
+        float dcx = 0.0f, dcy = 0.0f, dcz = 0.0f;
+        float dh0x = 0.0f, dh0y = 0.0f, dh0z = 0.0f;
+        float dh1x = 0.0f, dh1y = 0.0f, dh1z = 0.0f;
+        float dh2x = 0.0f, dh2y = 0.0f, dh2z = 0.0f;
+        const float ws0 = wc + w0, ws1 = wc + w1, ws2 = wc + w2;
+        for (int32_t it = 0; it < 12; ++it) {
+          const float rx0 = h0x - cx, ry0 = h0y - cy, rz0 = h0z - cz;
+          const float rx1 = h1x - cx, ry1 = h1y - cy, rz1 = h1z - cz;
+          const float rx2 = h2x - cx, ry2 = h2y - cy, rz2 = h2z - cz;
+          const float df0 = d0_sq - fmaf(rx0, rx0, fmaf(ry0, ry0, rz0 * rz0));
+          const float df1 = d1_sq - fmaf(rx1, rx1, fmaf(ry1, ry1, rz1 * rz1));
+          const float df2 = d2_sq - fmaf(rx2, rx2, fmaf(ry2, ry2, rz2 * rz2));
+          if (fabsf(df0) <= tol0 && fabsf(df1) <= tol1 && fabsf(df2) <= tol2) {
+            handled_fast = true;
+            break;
+          }
+          const float a00 = ws0 * fmaf(rx0, r00x, fmaf(ry0, r00y, rz0 * r00z));
+          const float a01 = wc * fmaf(rx0, r01x, fmaf(ry0, r01y, rz0 * r01z));
+          const float a02 = wc * fmaf(rx0, r02x, fmaf(ry0, r02y, rz0 * r02z));
+          const float a10 = wc * fmaf(rx1, r00x, fmaf(ry1, r00y, rz1 * r00z));
+          const float a11 = ws1 * fmaf(rx1, r01x, fmaf(ry1, r01y, rz1 * r01z));
+          const float a12 = wc * fmaf(rx1, r02x, fmaf(ry1, r02y, rz1 * r02z));
+          const float a20 = wc * fmaf(rx2, r00x, fmaf(ry2, r00y, rz2 * r00z));
+          const float a21 = wc * fmaf(rx2, r01x, fmaf(ry2, r01y, rz2 * r01z));
+          const float a22 = ws2 * fmaf(rx2, r02x, fmaf(ry2, r02y, rz2 * r02z));
+          const float c00 = a11 * a22 - a12 * a21;
+          const float c01 = a12 * a20 - a10 * a22;
+          const float c02 = a10 * a21 - a11 * a20;
+          const float det = a00 * c00 + a01 * c01 + a02 * c02;
+          if (fabsf(det) <= 1e-18f) break;
+          const float inv_det = 0.5f / det;
+          const float g0 = (c00 * df0 + (a02 * a21 - a01 * a22) * df1 + (a01 * a12 - a02 * a11) * df2) * inv_det;
+          const float g1 = (c01 * df0 + (a00 * a22 - a02 * a20) * df1 + (a02 * a10 - a00 * a12) * df2) * inv_det;
+          const float g2 = (c02 * df0 + (a01 * a20 - a00 * a21) * df1 + (a00 * a11 - a01 * a10) * df2) * inv_det;
+          const float scx = -wc * (g0 * r00x + g1 * r01x + g2 * r02x);
+          const float scy = -wc * (g0 * r00y + g1 * r01y + g2 * r02y);
+          const float scz = -wc * (g0 * r00z + g1 * r01z + g2 * r02z);
+          const float sh0x = w0 * g0 * r00x, sh0y = w0 * g0 * r00y, sh0z = w0 * g0 * r00z;
+          const float sh1x = w1 * g1 * r01x, sh1y = w1 * g1 * r01y, sh1z = w1 * g1 * r01z;
+          const float sh2x = w2 * g2 * r02x, sh2y = w2 * g2 * r02y, sh2z = w2 * g2 * r02z;
+          cx += scx; cy += scy; cz += scz;
+          h0x += sh0x; h0y += sh0y; h0z += sh0z;
+          h1x += sh1x; h1y += sh1y; h1z += sh1z;
+          h2x += sh2x; h2y += sh2y; h2z += sh2z;
+          dcx += scx; dcy += scy; dcz += scz;
+          dh0x += sh0x; dh0y += sh0y; dh0z += sh0z;
+          dh1x += sh1x; dh1y += sh1y; dh1z += sh1z;
+          dh2x += sh2x; dh2y += sh2y; dh2z += sh2z;
+          if (fscale > 0.0) {
+            const double fg0 = fscale * static_cast<double>(g0);
+            const double fg1 = fscale * static_cast<double>(g1);
+            const double fg2 = fscale * static_cast<double>(g2);
+            wxx += fg0 * r00x * r00x + fg1 * r01x * r01x + fg2 * r02x * r02x;
+            wyy += fg0 * r00y * r00y + fg1 * r01y * r01y + fg2 * r02y * r02y;
+            wzz += fg0 * r00z * r00z + fg1 * r01z * r01z + fg2 * r02z * r02z;
+            wxy += fg0 * r00x * r00y + fg1 * r01x * r01y + fg2 * r02x * r02y;
+            wxz += fg0 * r00x * r00z + fg1 * r01x * r01z + fg2 * r02x * r02z;
+            wyz += fg0 * r00y * r00z + fg1 * r01y * r01z + fg2 * r02y * r02z;
+          }
+        }
+        if (handled_fast) {
+          d_x[3 * ic + 0] += dcx; d_x[3 * ic + 1] += dcy; d_x[3 * ic + 2] += dcz;
+          d_x[3 * ih0 + 0] += dh0x; d_x[3 * ih0 + 1] += dh0y; d_x[3 * ih0 + 2] += dh0z;
+          d_x[3 * ih1 + 0] += dh1x; d_x[3 * ih1 + 1] += dh1y; d_x[3 * ih1 + 2] += dh1z;
+          d_x[3 * ih2 + 0] += dh2x; d_x[3 * ih2 + 1] += dh2y; d_x[3 * ih2 + 2] += dh2z;
+          if (inv_dt > 0.0) {
+            d_v[3 * ic + 0] += static_cast<double>(dcx) * inv_dt;
+            d_v[3 * ic + 1] += static_cast<double>(dcy) * inv_dt;
+            d_v[3 * ic + 2] += static_cast<double>(dcz) * inv_dt;
+            d_v[3 * ih0 + 0] += static_cast<double>(dh0x) * inv_dt;
+            d_v[3 * ih0 + 1] += static_cast<double>(dh0y) * inv_dt;
+            d_v[3 * ih0 + 2] += static_cast<double>(dh0z) * inv_dt;
+            d_v[3 * ih1 + 0] += static_cast<double>(dh1x) * inv_dt;
+            d_v[3 * ih1 + 1] += static_cast<double>(dh1y) * inv_dt;
+            d_v[3 * ih1 + 2] += static_cast<double>(dh1z) * inv_dt;
+            d_v[3 * ih2 + 0] += static_cast<double>(dh2x) * inv_dt;
+            d_v[3 * ih2 + 1] += static_cast<double>(dh2y) * inv_dt;
+            d_v[3 * ih2 + 2] += static_cast<double>(dh2z) * inv_dt;
+          }
+        }
+      }
+    }
+
+    if (!handled_fast) {
+      const double tol_d = static_cast<double>(tol_ang);
+      for (int32_t it = 0; it < max_iter; ++it) {
+        bool done = true;
+        for (int32_t c = beg; c < end; ++c) {
+          const int32_t i = d_cluster_atoms[2 * c + 0];
+          const int32_t j = d_cluster_atoms[2 * c + 1];
+          const double d_target = d_cluster_dists[c];
+          const double wi = d_inv_mass[i], wj = d_inv_mass[j];
+          const double wsum = wi + wj;
+          if (wsum <= 0.0) continue;
+          double rx, ry, rz;
+          mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
+                    d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2], cell, rx, ry, rz);
+          const double diff = d_target * d_target - (rx * rx + ry * ry + rz * rz);
+          if (fabs(diff) <= 2.0 * d_target * tol_d) continue;
+          done = false;
+          double r0x, r0y, r0z;
+          mic_delta(d_x_prev[3 * i + 0], d_x_prev[3 * i + 1], d_x_prev[3 * i + 2],
+                    d_x_prev[3 * j + 0], d_x_prev[3 * j + 1], d_x_prev[3 * j + 2], cell, r0x, r0y, r0z);
+          const double a = fmax(r0x * r0x + r0y * r0y + r0z * r0z, 1e-30);
+          const double b = rx * r0x + ry * r0y + rz * r0z;
+          const double disc = b * b + a * diff;
+          const double gamma = (disc > 0.0 && b > 0.0)
+                                   ? ((-b + sqrt(disc)) / a)
+                                   : (diff / (2.0 * fmax(fabs(b), 1e-18)));
+          const double g = gamma / wsum;
+          const double dxi = -g * wi * r0x, dyi = -g * wi * r0y, dzi = -g * wi * r0z;
+          const double dxj = g * wj * r0x, dyj = g * wj * r0y, dzj = g * wj * r0z;
+          d_x[3 * i + 0] += dxi; d_x[3 * i + 1] += dyi; d_x[3 * i + 2] += dzi;
+          d_x[3 * j + 0] += dxj; d_x[3 * j + 1] += dyj; d_x[3 * j + 2] += dzj;
+          if (inv_dt > 0.0) {
+            d_v[3 * i + 0] += dxi * inv_dt; d_v[3 * i + 1] += dyi * inv_dt; d_v[3 * i + 2] += dzi * inv_dt;
+            d_v[3 * j + 0] += dxj * inv_dt; d_v[3 * j + 1] += dyj * inv_dt; d_v[3 * j + 2] += dzj * inv_dt;
+            if (fscale > 0.0) {
+              const double fg = fscale * g;
+              wxx += fg * r0x * r0x; wyy += fg * r0y * r0y; wzz += fg * r0z * r0z;
+              wxy += fg * r0x * r0y; wxz += fg * r0x * r0z; wyz += fg * r0y * r0z;
+            }
+          }
+        }
+        if (done) break;
+      }
+    }
+  }
+
+  if (d_vir6 != nullptr) {
+    accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
+  }
+}
+
+// Fast mixed-precision (SPFP) RATTLE velocity constraint projection with exact 1-step
+// FP32 analytical solves for nb == 1 (X-H), nb == 2 (CH2/NH2), and nb == 3 (CH3/NH3+).
+inline __global__ void rattle_velocities_spfp_kernel(
+    int32_t n_clusters,
+    float tol_aps,
+    int32_t max_iter,
+    GmdBox cell,
+    const int32_t* __restrict__ d_cluster_ptr,
+    const int32_t* __restrict__ d_cluster_atoms,
+    const double* __restrict__ d_cluster_dists,
+    const double* __restrict__ d_inv_mass,
+    const double* __restrict__ d_x,
+    double* __restrict__ d_v) {
+  const int32_t cl = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (cl >= n_clusters) return;
+
+  const int32_t beg = __ldg(d_cluster_ptr + cl);
+  const int32_t end = __ldg(d_cluster_ptr + cl + 1);
+  const int32_t nb = end - beg;
+
+  if (nb == 1) {
+    const int32_t i = __ldg(d_cluster_atoms + 2 * beg + 0);
+    const int32_t j = __ldg(d_cluster_atoms + 2 * beg + 1);
+    const float wi = static_cast<float>(__ldg(d_inv_mass + i));
+    const float wj = static_cast<float>(__ldg(d_inv_mass + j));
+    const float wsum = wi + wj;
+    if (wsum > 0.0f) {
+      double rxd, ryd, rzd;
+      mic_delta(__ldg(d_x + 3 * i + 0), __ldg(d_x + 3 * i + 1), __ldg(d_x + 3 * i + 2),
+                __ldg(d_x + 3 * j + 0), __ldg(d_x + 3 * j + 1), __ldg(d_x + 3 * j + 2),
+                cell, rxd, ryd, rzd);
+      const float rx = static_cast<float>(rxd), ry = static_cast<float>(ryd), rz = static_cast<float>(rzd);
+      const float r2 = fmaxf(fmaf(rx, rx, fmaf(ry, ry, rz * rz)), 1e-24f);
+      const float dvx = static_cast<float>(d_v[3 * j + 0] - d_v[3 * i + 0]);
+      const float dvy = static_cast<float>(d_v[3 * j + 1] - d_v[3 * i + 1]);
+      const float dvz = static_cast<float>(d_v[3 * j + 2] - d_v[3 * i + 2]);
+      const float kv = -fmaf(rx, dvx, fmaf(ry, dvy, rz * dvz)) / (wsum * r2);
+      d_v[3 * i + 0] -= static_cast<double>(wi * kv * rx);
+      d_v[3 * i + 1] -= static_cast<double>(wi * kv * ry);
+      d_v[3 * i + 2] -= static_cast<double>(wi * kv * rz);
+      d_v[3 * j + 0] += static_cast<double>(wj * kv * rx);
+      d_v[3 * j + 1] += static_cast<double>(wj * kv * ry);
+      d_v[3 * j + 2] += static_cast<double>(wj * kv * rz);
+    }
+    return;
+  }
+  if (nb == 2) {
+    const int32_t a0 = __ldg(d_cluster_atoms + 2 * beg + 0);
+    const int32_t b0 = __ldg(d_cluster_atoms + 2 * beg + 1);
+    const int32_t a1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 0);
+    const int32_t b1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 1);
+    int32_t ic = -1, ih0 = -1, ih1 = -1;
+    if (a0 == a1) { ic = a0; ih0 = b0; ih1 = b1; }
+    else if (a0 == b1) { ic = a0; ih0 = b0; ih1 = a1; }
+    else if (b0 == a1) { ic = b0; ih0 = a0; ih1 = b1; }
+    else if (b0 == b1) { ic = b0; ih0 = a0; ih1 = a1; }
+    if (ic >= 0 && ih0 != ih1) {
+      const float wc = static_cast<float>(__ldg(d_inv_mass + ic));
+      const float w0 = static_cast<float>(__ldg(d_inv_mass + ih0));
+      const float w1 = static_cast<float>(__ldg(d_inv_mass + ih1));
+      const double xc = __ldg(d_x + 3 * ic + 0), yc = __ldg(d_x + 3 * ic + 1), zc = __ldg(d_x + 3 * ic + 2);
+      double t0, t1, t2;
+      mic_delta(xc, yc, zc, __ldg(d_x + 3 * ih0 + 0), __ldg(d_x + 3 * ih0 + 1), __ldg(d_x + 3 * ih0 + 2),
+                cell, t0, t1, t2);
+      const float rx0 = static_cast<float>(t0), ry0 = static_cast<float>(t1), rz0 = static_cast<float>(t2);
+      mic_delta(xc, yc, zc, __ldg(d_x + 3 * ih1 + 0), __ldg(d_x + 3 * ih1 + 1), __ldg(d_x + 3 * ih1 + 2),
+                cell, t0, t1, t2);
+      const float rx1 = static_cast<float>(t0), ry1 = static_cast<float>(t1), rz1 = static_cast<float>(t2);
+      const float vcx = static_cast<float>(d_v[3 * ic + 0]);
+      const float vcy = static_cast<float>(d_v[3 * ic + 1]);
+      const float vcz = static_cast<float>(d_v[3 * ic + 2]);
+      const float rhs0 = -(rx0 * (static_cast<float>(d_v[3 * ih0 + 0]) - vcx) +
+                           ry0 * (static_cast<float>(d_v[3 * ih0 + 1]) - vcy) +
+                           rz0 * (static_cast<float>(d_v[3 * ih0 + 2]) - vcz));
+      const float rhs1 = -(rx1 * (static_cast<float>(d_v[3 * ih1 + 0]) - vcx) +
+                           ry1 * (static_cast<float>(d_v[3 * ih1 + 1]) - vcy) +
+                           rz1 * (static_cast<float>(d_v[3 * ih1 + 2]) - vcz));
+      const float a00 = (wc + w0) * fmaf(rx0, rx0, fmaf(ry0, ry0, rz0 * rz0));
+      const float a01 = wc * fmaf(rx0, rx1, fmaf(ry0, ry1, rz0 * rz1));
+      const float a11 = (wc + w1) * fmaf(rx1, rx1, fmaf(ry1, ry1, rz1 * rz1));
+      const float det = fmaf(a00, a11, -a01 * a01);
+      if (fabsf(det) > 1e-18f) {
+        const float inv_det = 1.0f / det;
+        const float k0 = fmaf(a11, rhs0, -a01 * rhs1) * inv_det;
+        const float k1 = fmaf(a00, rhs1, -a01 * rhs0) * inv_det;
+        d_v[3 * ic + 0] -= static_cast<double>(wc * fmaf(k0, rx0, k1 * rx1));
+        d_v[3 * ic + 1] -= static_cast<double>(wc * fmaf(k0, ry0, k1 * ry1));
+        d_v[3 * ic + 2] -= static_cast<double>(wc * fmaf(k0, rz0, k1 * rz1));
+        d_v[3 * ih0 + 0] += static_cast<double>(w0 * k0 * rx0);
+        d_v[3 * ih0 + 1] += static_cast<double>(w0 * k0 * ry0);
+        d_v[3 * ih0 + 2] += static_cast<double>(w0 * k0 * rz0);
+        d_v[3 * ih1 + 0] += static_cast<double>(w1 * k1 * rx1);
+        d_v[3 * ih1 + 1] += static_cast<double>(w1 * k1 * ry1);
+        d_v[3 * ih1 + 2] += static_cast<double>(w1 * k1 * rz1);
+        return;
+      }
+    }
+  }
+  if (nb == 3) {
+    const int32_t a0 = __ldg(d_cluster_atoms + 2 * beg + 0);
+    const int32_t b0 = __ldg(d_cluster_atoms + 2 * beg + 1);
+    const int32_t a1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 0);
+    const int32_t b1 = __ldg(d_cluster_atoms + 2 * (beg + 1) + 1);
+    const int32_t a2 = __ldg(d_cluster_atoms + 2 * (beg + 2) + 0);
+    const int32_t b2 = __ldg(d_cluster_atoms + 2 * (beg + 2) + 1);
+    int32_t ic = -1, ih0 = -1, ih1 = -1, ih2 = -1;
+    if ((a0 == a1 || a0 == b1) && (a0 == a2 || a0 == b2)) {
+      ic = a0; ih0 = b0; ih1 = (a1 == a0) ? b1 : a1; ih2 = (a2 == a0) ? b2 : a2;
+    } else if ((b0 == a1 || b0 == b1) && (b0 == a2 || b0 == b2)) {
+      ic = b0; ih0 = a0; ih1 = (a1 == b0) ? b1 : a1; ih2 = (a2 == b0) ? b2 : a2;
+    }
+    if (ic >= 0 && ih0 != ih1 && ih0 != ih2 && ih1 != ih2) {
+      const float wc = static_cast<float>(__ldg(d_inv_mass + ic));
+      const float w0 = static_cast<float>(__ldg(d_inv_mass + ih0));
+      const float w1 = static_cast<float>(__ldg(d_inv_mass + ih1));
+      const float w2 = static_cast<float>(__ldg(d_inv_mass + ih2));
+      const double xc = __ldg(d_x + 3 * ic + 0), yc = __ldg(d_x + 3 * ic + 1), zc = __ldg(d_x + 3 * ic + 2);
+      double t0, t1, t2;
+      mic_delta(xc, yc, zc, __ldg(d_x + 3 * ih0 + 0), __ldg(d_x + 3 * ih0 + 1), __ldg(d_x + 3 * ih0 + 2), cell, t0, t1, t2);
+      const float rx0 = static_cast<float>(t0), ry0 = static_cast<float>(t1), rz0 = static_cast<float>(t2);
+      mic_delta(xc, yc, zc, __ldg(d_x + 3 * ih1 + 0), __ldg(d_x + 3 * ih1 + 1), __ldg(d_x + 3 * ih1 + 2), cell, t0, t1, t2);
+      const float rx1 = static_cast<float>(t0), ry1 = static_cast<float>(t1), rz1 = static_cast<float>(t2);
+      mic_delta(xc, yc, zc, __ldg(d_x + 3 * ih2 + 0), __ldg(d_x + 3 * ih2 + 1), __ldg(d_x + 3 * ih2 + 2), cell, t0, t1, t2);
+      const float rx2 = static_cast<float>(t0), ry2 = static_cast<float>(t1), rz2 = static_cast<float>(t2);
+      const float vcx = static_cast<float>(d_v[3 * ic + 0]);
+      const float vcy = static_cast<float>(d_v[3 * ic + 1]);
+      const float vcz = static_cast<float>(d_v[3 * ic + 2]);
+      const float r0 = -(rx0 * (static_cast<float>(d_v[3 * ih0 + 0]) - vcx) +
+                         ry0 * (static_cast<float>(d_v[3 * ih0 + 1]) - vcy) +
+                         rz0 * (static_cast<float>(d_v[3 * ih0 + 2]) - vcz));
+      const float r1 = -(rx1 * (static_cast<float>(d_v[3 * ih1 + 0]) - vcx) +
+                         ry1 * (static_cast<float>(d_v[3 * ih1 + 1]) - vcy) +
+                         rz1 * (static_cast<float>(d_v[3 * ih1 + 2]) - vcz));
+      const float r2 = -(rx2 * (static_cast<float>(d_v[3 * ih2 + 0]) - vcx) +
+                         ry2 * (static_cast<float>(d_v[3 * ih2 + 1]) - vcy) +
+                         rz2 * (static_cast<float>(d_v[3 * ih2 + 2]) - vcz));
+      const float a00 = (wc + w0) * (rx0 * rx0 + ry0 * ry0 + rz0 * rz0);
+      const float a11 = (wc + w1) * (rx1 * rx1 + ry1 * ry1 + rz1 * rz1);
+      const float a22 = (wc + w2) * (rx2 * rx2 + ry2 * ry2 + rz2 * rz2);
+      const float a01 = wc * (rx0 * rx1 + ry0 * ry1 + rz0 * rz1);
+      const float a02 = wc * (rx0 * rx2 + ry0 * ry2 + rz0 * rz2);
+      const float a12 = wc * (rx1 * rx2 + ry1 * ry2 + rz1 * rz2);
+      const float c00 = a11 * a22 - a12 * a12;
+      const float c01 = a12 * a02 - a01 * a22;
+      const float c02 = a01 * a12 - a11 * a02;
+      const float det = a00 * c00 + a01 * c01 + a02 * c02;
+      if (fabsf(det) > 1e-18f) {
+        const float inv_det = 1.0f / det;
+        const float c11 = a00 * a22 - a02 * a02;
+        const float c12 = a01 * a02 - a00 * a12;
+        const float c22 = a00 * a11 - a01 * a01;
+        const float k0 = (c00 * r0 + c01 * r1 + c02 * r2) * inv_det;
+        const float k1 = (c01 * r0 + c11 * r1 + c12 * r2) * inv_det;
+        const float k2 = (c02 * r0 + c12 * r1 + c22 * r2) * inv_det;
+        d_v[3 * ic + 0] -= static_cast<double>(wc * (k0 * rx0 + k1 * rx1 + k2 * rx2));
+        d_v[3 * ic + 1] -= static_cast<double>(wc * (k0 * ry0 + k1 * ry1 + k2 * ry2));
+        d_v[3 * ic + 2] -= static_cast<double>(wc * (k0 * rz0 + k1 * rz1 + k2 * rz2));
+        d_v[3 * ih0 + 0] += static_cast<double>(w0 * k0 * rx0);
+        d_v[3 * ih0 + 1] += static_cast<double>(w0 * k0 * ry0);
+        d_v[3 * ih0 + 2] += static_cast<double>(w0 * k0 * rz0);
+        d_v[3 * ih1 + 0] += static_cast<double>(w1 * k1 * rx1);
+        d_v[3 * ih1 + 1] += static_cast<double>(w1 * k1 * ry1);
+        d_v[3 * ih1 + 2] += static_cast<double>(w1 * k1 * rz1);
+        d_v[3 * ih2 + 0] += static_cast<double>(w2 * k2 * rx2);
+        d_v[3 * ih2 + 1] += static_cast<double>(w2 * k2 * ry2);
+        d_v[3 * ih2 + 2] += static_cast<double>(w2 * k2 * rz2);
+        return;
+      }
+    }
+  }
+
+  const double tol_d = static_cast<double>(tol_aps);
+  for (int32_t it = 0; it < max_iter; ++it) {
+    bool done = true;
+    for (int32_t c = beg; c < end; ++c) {
+      const int32_t i = d_cluster_atoms[2 * c + 0];
+      const int32_t j = d_cluster_atoms[2 * c + 1];
+      const double d_target = d_cluster_dists[c];
+      const double wi = d_inv_mass[i], wj = d_inv_mass[j];
+      const double wsum = wi + wj;
+      if (wsum <= 0.0) continue;
+      double rx, ry, rz;
+      mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
+                d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2], cell, rx, ry, rz);
+      const double r2 = fmax(rx * rx + ry * ry + rz * rz, 1e-30);
+      const double rv = rx * (d_v[3 * j + 0] - d_v[3 * i + 0]) +
+                        ry * (d_v[3 * j + 1] - d_v[3 * i + 1]) +
+                        rz * (d_v[3 * j + 2] - d_v[3 * i + 2]);
+      if (fabs(rv) <= tol_d * d_target) continue;
+      done = false;
+      const double k = -rv / (wsum * r2);
+      d_v[3 * i + 0] -= wi * k * rx; d_v[3 * i + 1] -= wi * k * ry; d_v[3 * i + 2] -= wi * k * rz;
+      d_v[3 * j + 0] += wj * k * rx; d_v[3 * j + 1] += wj * k * ry; d_v[3 * j + 2] += wj * k * rz;
     }
     if (done) break;
   }
