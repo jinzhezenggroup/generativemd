@@ -85,7 +85,7 @@ jobs:
             --include "${{ github.workspace }}/src/*" \
             --include "${{ github.workspace }}/include/*" \
             --exclude '*/CMakeFiles/*' \
-            --ignore-errors mismatch,unused,inconsistent,empty
+            --ignore-errors mismatch,unused,inconsistent,empty,negative
 
       - name: Upload Python core coverage artifact
         if: matrix.python-version == '3.13'
