@@ -20,7 +20,7 @@ def _has_gpu() -> bool:
 
         lib = _load_core_lib()
         return bool(lib.gmd_has_cuda())
-    except Exception:
+    except (OSError, RuntimeError, AttributeError):
         return False
 
 
