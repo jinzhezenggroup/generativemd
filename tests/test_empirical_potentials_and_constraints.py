@@ -8,50 +8,20 @@ from __future__ import annotations
 
 import importlib.metadata
 import math
-import shutil
 from pathlib import Path
 
 import generativemd as gmd
 import numpy as np
 import pytest
-
-
-def _has_core_lib() -> bool:
-    from generativemd.core.simulation import _find_core_lib
-
-    return _find_core_lib() is not None
-
-
-def _has_gqc() -> bool:
-    try:
-        import generative_compiler.mlip
-        import generative_compiler.tensor  # noqa: F401
-
-        return True
-    except ImportError:
-        return False
-
-
-def _has_gpu() -> bool:
-    import os
-
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda() or shutil.which("nvcc") is None:
-        return False
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is not None and cvd.strip() in ("", "-1", "NoDevFiles"):
-        return False
-    try:
-        probe = gmd.System(
-            symbols=["Ar"],
-            positions=np.array([[1.0, 1.0, 1.0]], dtype=np.float64),
-            box=(10.0, 10.0, 10.0),
-        )
-        with gmd.Simulation(probe, device="cuda"):
-            return True
-    except (OSError, RuntimeError):
-        return False
+from _capabilities import (
+    has_core_lib as _has_core_lib,
+)
+from _capabilities import (
+    has_cuda_gpu_and_compiler as _has_gpu,
+)
+from _capabilities import (
+    has_generative_compiler as _has_gqc,
+)
 
 
 def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):

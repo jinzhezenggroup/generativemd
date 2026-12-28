@@ -14,14 +14,7 @@ except ImportError:
     from test_triclinic_and_barostat import _build_triclinic_molecular_system
 
 
-def _has_gpu() -> bool:
-    try:
-        from generativemd.core.simulation import _load_core_lib
-
-        lib = _load_core_lib()
-        return bool(lib.gmd_has_cuda())
-    except (OSError, RuntimeError, AttributeError):
-        return False
+from _capabilities import has_cuda_gpu as _has_gpu
 
 
 def _build_spce_box(n_side: int = 6, coul_method: str = "pme", rcut: float = 9.0) -> gmd.System:

@@ -16,8 +16,6 @@
 from __future__ import annotations
 
 import math
-import shutil
-import subprocess
 from pathlib import Path
 
 import generativemd as gmd
@@ -29,26 +27,12 @@ HBAR_EV_PS = 6.582119569e-4
 MVV2E = 1.0364269656262174e-4
 
 
-def _has_core_lib() -> bool:
-    from generativemd.core.simulation import _find_core_lib
-
-    return _find_core_lib() is not None
-
-
-def _has_gpu_and_gqc() -> bool:
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda() or shutil.which("nvcc") is None:
-        return False
-    try:
-        import generativeqc  # noqa: F401
-
-        out = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5
-        )
-        return "GPU " in out
-    except (ImportError, OSError, subprocess.SubprocessError):
-        return False
+from _capabilities import (
+    has_core_lib as _has_core_lib,
+)
+from _capabilities import (
+    has_cuda_gpu_and_compiler as _has_gpu_and_gqc,
+)
 
 
 def test_universal_cv_algebra_gradients_and_trajectory_projection() -> None:

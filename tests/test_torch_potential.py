@@ -226,22 +226,11 @@ def test_torch_potential_cache_identity_public_wrapper(tmp_path) -> None:
         assert trace_calls == 5
 
 
+@pytest.mark.gpu
+@pytest.mark.cuda_compiler
 def test_torch_potential_distinct_static_scales_cuda_parity(tmp_path) -> None:
     """Compile two Pair(scale) models with identical state_dict on CUDA and verify distinct E & F."""
-    import shutil
-    import subprocess
-
     import generativemd as gmd
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda() or shutil.which("nvcc") is None:
-        pytest.skip("Requires CUDA GPU, nvcc, and CUDA-enabled libgmd_core.so")
-    try:
-        out = subprocess.check_output(["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5)
-        if "GPU " not in out:
-            pytest.skip("No visible CUDA GPU")
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("nvidia-smi unavailable")
 
     class Pair(torch.nn.Module):
         def __init__(self, scale: float) -> None:

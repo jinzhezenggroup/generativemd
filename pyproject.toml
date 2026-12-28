@@ -119,3 +119,10 @@ sdist.exclude = [
 [tool.pytest.ini_options]
 pythonpath = ["python", "tests"]
 testpaths = ["tests"]
+markers = [
+    "core_lib: requires built libgmd_core.so native library",
+    "gpu: requires CUDA-enabled libgmd_core.so and a visible CUDA GPU",
+    "cuda_compiler: requires visible CUDA GPU, nvcc, and generative-compiler for AOT CUDA builds",
+    "compiler: requires generative-compiler Python package",
+    "mpi: requires MPI-enabled libgmd_core.so and mpirun",
+]
