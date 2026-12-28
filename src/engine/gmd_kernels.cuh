@@ -743,8 +743,8 @@ inline __global__ void verlet_half2_langevin_dev_kernel(
   const float u2 = static_cast<float>((splitmix64(base + 2) >> 40) + 0.5f) * (1.0f / 16777216.0f);
   const float u3 = fmaxf(static_cast<float>((splitmix64(base + 3) >> 40) + 0.5f) * (1.0f / 16777216.0f), 1e-7f);
   const float u4 = static_cast<float>((splitmix64(base + 4) >> 40) + 0.5f) * (1.0f / 16777216.0f);
-  const float r1 = sqrtf(-2.0f * __logf(u1));
-  const float r2 = sqrtf(-2.0f * __logf(u3));
+  const float r1 = sqrtf(fmaxf(-2.0f * __logf(u1), 0.0f));
+  const float r2 = sqrtf(fmaxf(-2.0f * __logf(u3), 0.0f));
   float s2, c2;
   __sincosf(6.283185307179586f * u2, &s2, &c2);
   const double g0 = static_cast<double>(r1 * c2);
@@ -3059,6 +3059,7 @@ inline __global__ void rattle_positions_kernel(
         double dcx = 0.0, dcy = 0.0, dcz = 0.0;
         double dh0x = 0.0, dh0y = 0.0, dh0z = 0.0;
         double dh1x = 0.0, dh1y = 0.0, dh1z = 0.0;
+        double g0_sum = 0.0, g1_sum = 0.0;
         const double ws0 = wc + w0, ws1 = wc + w1;
         for (int32_t it = 0; it < 16; ++it) {
           const double rx0 = h0x - cx, ry0 = h0y - cy, rz0 = h0z - cz;
@@ -3089,8 +3090,11 @@ inline __global__ void rattle_positions_kernel(
           dcx += scx; dcy += scy; dcz += scz;
           dh0x += sh0x; dh0y += sh0y; dh0z += sh0z;
           dh1x += sh1x; dh1y += sh1y; dh1z += sh1z;
+          g0_sum += g0; g1_sum += g1;
+        }
+        if (handled_fast) {
           if (fscale > 0.0) {
-            const double fg0 = fscale * g0, fg1 = fscale * g1;
+            const double fg0 = fscale * g0_sum, fg1 = fscale * g1_sum;
             wxx += fg0 * r00x * r00x + fg1 * r01x * r01x;
             wyy += fg0 * r00y * r00y + fg1 * r01y * r01y;
             wzz += fg0 * r00z * r00z + fg1 * r01z * r01z;
@@ -3098,8 +3102,6 @@ inline __global__ void rattle_positions_kernel(
             wxz += fg0 * r00x * r00z + fg1 * r01x * r01z;
             wyz += fg0 * r00y * r00z + fg1 * r01y * r01z;
           }
-        }
-        if (handled_fast) {
           d_x[3 * ic + 0] += dcx; d_x[3 * ic + 1] += dcy; d_x[3 * ic + 2] += dcz;
           d_x[3 * ih0 + 0] += dh0x; d_x[3 * ih0 + 1] += dh0y; d_x[3 * ih0 + 2] += dh0z;
           d_x[3 * ih1 + 0] += dh1x; d_x[3 * ih1 + 1] += dh1y; d_x[3 * ih1 + 2] += dh1z;
@@ -3303,7 +3305,7 @@ inline __global__ void rattle_velocities_kernel(
 // Fast mixed-precision (SPFP) RATTLE position constraint projection:
 // computes relative coordinates in FP64 around the central heavy atom to eliminate
 // box-origin cancellation, solves the local 1/2/3-bond star Newton system in FP32
-// (64x higher throughput on Blackwell SM 120, < 1e-10 A residual!), and accumulates
+// (64x higher throughput on Blackwell SM 120, < 1e-5 A residual), and accumulates
 // the small displacement back into FP64 d_x and d_v. Falls back to FP64 for nb >= 4.
 inline __global__ void rattle_positions_spfp_kernel(
     int32_t n_clusters,
@@ -3415,6 +3417,7 @@ inline __global__ void rattle_positions_spfp_kernel(
         float dcx = 0.0f, dcy = 0.0f, dcz = 0.0f;
         float dh0x = 0.0f, dh0y = 0.0f, dh0z = 0.0f;
         float dh1x = 0.0f, dh1y = 0.0f, dh1z = 0.0f;
+        double g0_sum = 0.0, g1_sum = 0.0;
         const float ws0 = wc + w0, ws1 = wc + w1;
         for (int32_t it = 0; it < 12; ++it) {
           const float rx0 = h0x - cx, ry0 = h0y - cy, rz0 = h0z - cz;
@@ -3445,9 +3448,13 @@ inline __global__ void rattle_positions_spfp_kernel(
           dcx += scx; dcy += scy; dcz += scz;
           dh0x += sh0x; dh0y += sh0y; dh0z += sh0z;
           dh1x += sh1x; dh1y += sh1y; dh1z += sh1z;
+          g0_sum += static_cast<double>(g0);
+          g1_sum += static_cast<double>(g1);
+        }
+        if (handled_fast) {
           if (fscale > 0.0) {
-            const double fg0 = fscale * static_cast<double>(g0);
-            const double fg1 = fscale * static_cast<double>(g1);
+            const double fg0 = fscale * g0_sum;
+            const double fg1 = fscale * g1_sum;
             wxx += fg0 * r00x * r00x + fg1 * r01x * r01x;
             wyy += fg0 * r00y * r00y + fg1 * r01y * r01y;
             wzz += fg0 * r00z * r00z + fg1 * r01z * r01z;
@@ -3455,8 +3462,6 @@ inline __global__ void rattle_positions_spfp_kernel(
             wxz += fg0 * r00x * r00z + fg1 * r01x * r01z;
             wyz += fg0 * r00y * r00z + fg1 * r01y * r01z;
           }
-        }
-        if (handled_fast) {
           d_x[3 * ic + 0] += dcx; d_x[3 * ic + 1] += dcy; d_x[3 * ic + 2] += dcz;
           d_x[3 * ih0 + 0] += dh0x; d_x[3 * ih0 + 1] += dh0y; d_x[3 * ih0 + 2] += dh0z;
           d_x[3 * ih1 + 0] += dh1x; d_x[3 * ih1 + 1] += dh1y; d_x[3 * ih1 + 2] += dh1z;
@@ -3522,6 +3527,7 @@ inline __global__ void rattle_positions_spfp_kernel(
         float dh0x = 0.0f, dh0y = 0.0f, dh0z = 0.0f;
         float dh1x = 0.0f, dh1y = 0.0f, dh1z = 0.0f;
         float dh2x = 0.0f, dh2y = 0.0f, dh2z = 0.0f;
+        double g0_sum = 0.0, g1_sum = 0.0, g2_sum = 0.0;
         const float ws0 = wc + w0, ws1 = wc + w1, ws2 = wc + w2;
         for (int32_t it = 0; it < 12; ++it) {
           const float rx0 = h0x - cx, ry0 = h0y - cy, rz0 = h0z - cz;
@@ -3566,10 +3572,15 @@ inline __global__ void rattle_positions_spfp_kernel(
           dh0x += sh0x; dh0y += sh0y; dh0z += sh0z;
           dh1x += sh1x; dh1y += sh1y; dh1z += sh1z;
           dh2x += sh2x; dh2y += sh2y; dh2z += sh2z;
+          g0_sum += static_cast<double>(g0);
+          g1_sum += static_cast<double>(g1);
+          g2_sum += static_cast<double>(g2);
+        }
+        if (handled_fast) {
           if (fscale > 0.0) {
-            const double fg0 = fscale * static_cast<double>(g0);
-            const double fg1 = fscale * static_cast<double>(g1);
-            const double fg2 = fscale * static_cast<double>(g2);
+            const double fg0 = fscale * g0_sum;
+            const double fg1 = fscale * g1_sum;
+            const double fg2 = fscale * g2_sum;
             wxx += fg0 * r00x * r00x + fg1 * r01x * r01x + fg2 * r02x * r02x;
             wyy += fg0 * r00y * r00y + fg1 * r01y * r01y + fg2 * r02y * r02y;
             wzz += fg0 * r00z * r00z + fg1 * r01z * r01z + fg2 * r02z * r02z;
@@ -3577,8 +3588,6 @@ inline __global__ void rattle_positions_spfp_kernel(
             wxz += fg0 * r00x * r00z + fg1 * r01x * r01z + fg2 * r02x * r02z;
             wyz += fg0 * r00y * r00z + fg1 * r01y * r01z + fg2 * r02y * r02z;
           }
-        }
-        if (handled_fast) {
           d_x[3 * ic + 0] += dcx; d_x[3 * ic + 1] += dcy; d_x[3 * ic + 2] += dcz;
           d_x[3 * ih0 + 0] += dh0x; d_x[3 * ih0 + 1] += dh0y; d_x[3 * ih0 + 2] += dh0z;
           d_x[3 * ih1 + 0] += dh1x; d_x[3 * ih1 + 1] += dh1y; d_x[3 * ih1 + 2] += dh1z;

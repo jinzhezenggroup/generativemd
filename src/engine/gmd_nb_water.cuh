@@ -1424,7 +1424,7 @@ struct GpuWaterClusterNbState {
 
   int32_t* d_water_atoms = nullptr;   // [3 * n_water]
   int32_t* d_solute_atoms = nullptr;  // [n_solute]
-  uint8_t* d_skip_skin = nullptr;     // [nlocal]: 1 for water H1/H2, 0 otherwise
+  uint8_t* d_skip_skin = nullptr;     // [nlocal]: 0=water H (skip), 1=water O (bit 0), 2=solute (bit 1)
 
   // Water cluster state (8 waters/cluster)
   int32_t n_wi = 0, n_wg = 0, n_wall = 0, total_wp = 0;
@@ -1642,6 +1642,9 @@ struct GpuWaterClusterNbState {
                  "solute_atoms H2D");
       check_cuda(cudaMalloc(&d_s_gcnt, static_cast<size_t>(n_solute + 1) * sizeof(int32_t)), "s_gcnt");
       check_cuda(cudaMalloc(&d_s_goff, static_cast<size_t>(n_solute + 1) * sizeof(int32_t)), "s_goff");
+      check_cuda(cudaStreamCreateWithFlags(&aux_nb_stream, cudaStreamNonBlocking), "aux_nb_stream");
+      check_cuda(cudaEventCreateWithFlags(&ev_aux_start, cudaEventDisableTiming), "ev_aux_start");
+      check_cuda(cudaEventCreateWithFlags(&ev_aux_done, cudaEventDisableTiming), "ev_aux_done");
     }
     check_cuda(cudaMalloc(&d_span3, 3 * sizeof(uint32_t)), "span3");
     check_cuda(cudaHostAlloc(&h_span3, 3 * sizeof(uint32_t), cudaHostAllocDefault), "h_span3");
@@ -2540,16 +2543,12 @@ struct GpuWaterClusterNbState {
 
     // Overlap S-S + S-W concurrently with W3-W3 on aux_nb_stream (all write via atomicAdd
     // into d_f_f32, eliminating the ~38 us serial tail on solvated proteins!).
-    const bool use_aux_nb = (n_wi > 0 && total_wp > 0 && n_si > 0 && (total_sp > 0 || total_sw > 0));
-    if (use_aux_nb && aux_nb_stream == nullptr) {
-      cudaStreamCreateWithFlags(&aux_nb_stream, cudaStreamNonBlocking);
-      cudaEventCreateWithFlags(&ev_aux_start, cudaEventDisableTiming);
-      cudaEventCreateWithFlags(&ev_aux_done, cudaEventDisableTiming);
-    }
-    cudaStream_t sol_stream = (use_aux_nb && aux_nb_stream != nullptr) ? aux_nb_stream : stream;
+    const bool use_aux_nb = (n_wi > 0 && total_wp > 0 && n_si > 0 &&
+                             (total_sp > 0 || total_sw > 0) && aux_nb_stream != nullptr);
+    cudaStream_t sol_stream = use_aux_nb ? aux_nb_stream : stream;
     if (sol_stream != stream) {
-      cudaEventRecord(ev_aux_start, stream);
-      cudaStreamWaitEvent(sol_stream, ev_aux_start, 0);
+      check_cuda(cudaEventRecord(ev_aux_start, stream), "ev_aux_start record");
+      check_cuda(cudaStreamWaitEvent(sol_stream, ev_aux_start, 0), "ev_aux_start wait");
     }
 
     auto dispatch = [&](auto coul_tag, auto lrc_tag, auto ev_tag) {
@@ -2683,8 +2682,8 @@ struct GpuWaterClusterNbState {
     }
 
     if (sol_stream != stream) {
-      cudaEventRecord(ev_aux_done, sol_stream);
-      cudaStreamWaitEvent(stream, ev_aux_done, 0);
+      check_cuda(cudaEventRecord(ev_aux_done, sol_stream), "ev_aux_done record");
+      check_cuda(cudaStreamWaitEvent(stream, ev_aux_done, 0), "ev_aux_done wait");
     }
 
     if (!defer_add_f32) {

@@ -1372,8 +1372,8 @@ struct GpuClusterNbState {
     std::vector<float4> h_tab(kEwaldGTabN);
     // y(r^2) = -alpha^3 * Phi(alpha^2 * r^2), dy/d(r^2) = -alpha^5 * Phi'(alpha^2 * r^2),
     // where Phi(s) = (erf(sqrt(s)) - (2/sqrt(pi))*sqrt(s)*exp(-s)) / s^(3/2) is entire in s.
-    auto eval_y = [a2, a3, a5](double r2, double& y, double& dy) {
-      if (a2 <= 0.0) {
+    auto eval_y = [alpha_d, a2, a3, a5](double r2, double& y, double& dy) {
+      if (alpha_d <= 0.0) {
         y = 0.0;
         dy = 0.0;
         return;
@@ -1419,9 +1419,10 @@ struct GpuClusterNbState {
       check_cuda(cudaMalloc(&d_ewald_g_tab, static_cast<size_t>(kEwaldGTabN) * sizeof(float4)),
                  "ewald_g_tab");
     }
-    check_cuda(cudaMemcpyAsync(d_ewald_g_tab, h_tab.data(),
-                               static_cast<size_t>(kEwaldGTabN) * sizeof(float4),
-                               cudaMemcpyHostToDevice, stream),
+    (void)stream;
+    check_cuda(cudaMemcpy(d_ewald_g_tab, h_tab.data(),
+                          static_cast<size_t>(kEwaldGTabN) * sizeof(float4),
+                          cudaMemcpyHostToDevice),
                "ewald_g_tab H2D");
     ewald_g_inv_du = static_cast<float>(static_cast<double>(kEwaldGTabN) / r2_max);
     ewald_g_alpha = alpha_d;

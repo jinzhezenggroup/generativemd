@@ -266,6 +266,13 @@ def test_system_with_hmr_conserves_mass_and_skips_water() -> None:
     sol_h_indices = [192 + k for k in (1, 2, 3, 5, 6, 8)]
     np.testing.assert_allclose(sys_hmr.masses[sol_h_indices], 3.024, atol=1e-12)
 
+    # Regression check for 4.0 amu HMR on -CH3 bonded to C: C mass drops to 3.035 <= 3.5,
+    # and must NOT be misclassified as H on the subsequent C-C bond!
+    sys_hmr4 = sys_p.with_hmr(h_mass_amu=4.0, min_heavy_mass_amu=2.0, skip_water=True)
+    np.testing.assert_allclose(np.sum(sys_hmr4.masses), np.sum(sys_p.masses), rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(sys_hmr4.masses[192], 12.011 - 3.0 * (4.0 - 1.008), atol=1e-10)
+    np.testing.assert_allclose(sys_hmr4.masses[192 + 4], 12.011 - 2.0 * (4.0 - 1.008), atol=1e-10)
+
 
 @pytest.mark.skipif(not _has_gpu(), reason="Requires CUDA GPU and compiled libgmd_core.so")
 @pytest.mark.parametrize("coul_method", ["pme", "dsf"])

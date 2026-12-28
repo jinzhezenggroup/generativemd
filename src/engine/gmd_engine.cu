@@ -1312,7 +1312,7 @@ struct gmd_engine_t {
               d_x, d_f, d_pe_ptr, d_vir_ptr);
         }
       }
-      if (overlap_bonded && coul_method == GMD_COUL_PME &&
+      if (overlap_bonded && overlap_pme && coul_method == GMD_COUL_PME &&
           n_excl_pairs_pme > 0 && d_excl_pairs_pme != nullptr) {
         gmd::pme_excluded_erf_correction_spfp_kernel<<<(n_excl_pairs_pme + 127) / 128, 128, 0,
                                                        b_stream>>>(
@@ -3473,13 +3473,15 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       // Check skin rebuild flag BEFORE choosing whole-step CUDA Graph vs rebuild path:
       // when *h_need_rebuild == 0 on a check_every step, this step STILL runs inside the
       // whole-step CUDA Graph (zero non-graph fallback steps except actual rebuilds!).
+      // Never widen eff_check_every under NPT (barostat rescales box every check_every)
+      // or when caller explicitly requests check_every == 1 (strict zero-lag rebuilds).
       const int64_t eff_check_every =
-          (stage->check_every > 0)
+          (stage->check_every > 0 || use_npt)
               ? check_every
               : ((handle->water_nb.active && handle->skin >= 1.8 && dt_fs <= 2.5) ? 10 : check_every);
       bool pre_need_rebuild = false;
       bool pre_solute_only = false;
-      if (handle->skin > 0.0 && step > 0 && (step % eff_check_every == 0) && !need_baro) {
+      if (handle->skin > 0.0 && eff_check_every > 1 && (step % eff_check_every == 0) && !need_baro) {
         GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                      sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
         GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
@@ -3498,7 +3500,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const double graph_p2 = use_langevin ? lang_c2_base : (use_csvr ? dt_over_tau : 0.0);
       const bool can_whole_step_graph =
           handle->models.empty() && handle->has_topology && !handle->qmmm.active &&
-          !use_npt && handle->skin > 0.0 && step > 0 && !pre_need_rebuild &&
+          !use_npt && handle->skin > 0.0 && eff_check_every > 1 && !pre_need_rebuild &&
           !need_thermo && !need_traj && !need_baro &&
           !handle->topo_whole_step_disabled;
       if (can_whole_step_graph) {
@@ -3632,22 +3634,27 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
 
       // B. Amortized neighbor rebuild check (zero sync on steady-state steps!).
       bool do_rebuild = false;
+      bool post_solute_only = false;
       if (handle->skin <= 0.0) {
         do_rebuild = true;
       } else if (pre_need_rebuild) {
         do_rebuild = true;
-      } else if (step % eff_check_every == 0 && (step == 0 || need_baro)) {
+      } else if (eff_check_every == 1 || need_baro) {
         GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                      sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
         GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
-        do_rebuild = (*handle->h_need_rebuild != 0);
+        const int32_t rb_mask = *handle->h_need_rebuild;
+        do_rebuild = (rb_mask != 0);
+        post_solute_only = (rb_mask == 2) && handle->water_nb.active &&
+                           handle->water_nb.has_water_grid && !need_baro;
       }
 
       if (do_rebuild) {
         // Re-check d_need_rebuild after this step's skin check when attempting solute-only
-        // rebuild so a water O that crossed half_skin on THIS step upgrades cleanly to full!
-        bool do_sol_only = pre_solute_only && !need_baro && step > 0;
-        if (do_sol_only) {
+        // rebuild from a pre-step check so a water O crossing half_skin on THIS step upgrades
+        // cleanly to a full rebuild!
+        bool do_sol_only = post_solute_only;
+        if (!do_sol_only && pre_solute_only && !need_baro) {
           GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                        sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
           GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));

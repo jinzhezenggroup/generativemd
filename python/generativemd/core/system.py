@@ -771,8 +771,12 @@ class System:
                     ):
                         water_atoms[o] = water_atoms[h1] = water_atoms[h2] = True
 
+        orig_masses = masses.copy()
+
         def _is_h(idx: int) -> bool:
-            return (out.symbols[idx] in ("H", "D") or 0.5 <= masses[idx] <= 3.5) and not water_atoms[idx]
+            return (
+                out.symbols[idx] in ("H", "D") or 0.5 <= orig_masses[idx] <= 3.5
+            ) and not water_atoms[idx]
 
         pairs: list[tuple[int, int]] = []
         seen: set[tuple[int, int]] = set()
