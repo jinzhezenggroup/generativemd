@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..core.system import System
+from ..core.system import System, _minimum_image_fn
 
 CV_OP_DISTANCE = 0
 CV_OP_ANGLE = 1
@@ -27,19 +27,6 @@ CV_OP_COM_DISTANCE = 4
 CV_OP_GYRATION = 5
 CV_OP_RMSD = 6
 CV_OP_ENERGY = 7
-
-
-def _mic_delta_1d(
-    a: np.ndarray,
-    b: np.ndarray,
-    box: np.ndarray,
-    pbc: tuple[bool, bool, bool],
-) -> np.ndarray:
-    d = b - a
-    for ax in range(3):
-        if pbc[ax] and box[ax] > 0.0:
-            d[ax] -= box[ax] * round(float(d[ax]) / float(box[ax]))
-    return d
 
 
 @dataclass(frozen=True)
@@ -107,8 +94,6 @@ class CVPrimitiveSpec:
     ) -> tuple[float, np.ndarray, float]:
         """Evaluate `(value, d_val_d_pos_N3, d_val_d_U)` for geometric or energy primitives."""
         pos = system.positions
-        box = system.box
-        pbc = system.pbc
         masses = system.masses if system.masses is not None else np.ones(system.n_atoms)
         grad = np.zeros_like(pos)
 
@@ -119,9 +104,10 @@ class CVPrimitiveSpec:
                 )
             return float(potential_energy_ev), grad, 1.0
 
+        mic = _minimum_image_fn(system.box, system.tilt, system.pbc)
         if self.kind == CV_OP_DISTANCE:
             i, j = self.group_a[0], self.group_a[1]
-            d = _mic_delta_1d(pos[i], pos[j], box, pbc)
+            d = mic(pos[j] - pos[i])
             r = max(float(np.linalg.norm(d)), 1e-15)
             grad[i] -= d / r
             grad[j] += d / r
@@ -129,8 +115,8 @@ class CVPrimitiveSpec:
 
         if self.kind == CV_OP_ANGLE:
             i, j, k = self.group_a[0], self.group_a[1], self.group_a[2]
-            u = _mic_delta_1d(pos[j], pos[i], box, pbc)
-            w = _mic_delta_1d(pos[j], pos[k], box, pbc)
+            u = mic(pos[i] - pos[j])
+            w = mic(pos[k] - pos[j])
             ru = max(float(np.linalg.norm(u)), 1e-15)
             rw = max(float(np.linalg.norm(w)), 1e-15)
             c = max(-1.0, min(1.0, float(np.dot(u, w)) / (ru * rw)))
@@ -145,9 +131,9 @@ class CVPrimitiveSpec:
 
         if self.kind == CV_OP_DIHEDRAL:
             i, j, k, l_at = self.group_a[:4]
-            b1 = _mic_delta_1d(pos[i], pos[j], box, pbc)
-            b2 = _mic_delta_1d(pos[j], pos[k], box, pbc)
-            b3 = _mic_delta_1d(pos[k], pos[l_at], box, pbc)
+            b1 = mic(pos[j] - pos[i])
+            b2 = mic(pos[k] - pos[j])
+            b3 = mic(pos[l_at] - pos[k])
             m = np.cross(b1, b2)
             n = np.cross(b2, b3)
             b2_sq = max(float(np.dot(b2, b2)), 1e-30)
@@ -175,7 +161,7 @@ class CVPrimitiveSpec:
                 for jb in self.group_b:
                     if ia == jb:
                         continue
-                    d = _mic_delta_1d(pos[ia], pos[jb], box, pbc)
+                    d = mic(pos[jb] - pos[ia])
                     r = max(float(np.linalg.norm(d)), 1e-15)
                     u = r * inv_r0
                     if abs(u - 1.0) < 1e-5:
@@ -199,7 +185,7 @@ class CVPrimitiveSpec:
             mb = np.maximum(masses[gb], 1e-12)
             ca = np.sum(pos[ga] * ma[:, None], axis=0) / np.sum(ma)
             cb = np.sum(pos[gb] * mb[:, None], axis=0) / np.sum(mb)
-            d = _mic_delta_1d(ca, cb, box, pbc)
+            d = mic(cb - ca)
             r = max(float(np.linalg.norm(d)), 1e-15)
             for idx_k, ia in enumerate(ga):
                 grad[ia] -= (ma[idx_k] / np.sum(ma)) * (d / r)
