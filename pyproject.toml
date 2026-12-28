@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "generativemd"
-version = "0.2.0"
+version = "0.2.1"
 description = "Compiler-generated, GPU-resident molecular dynamics across force fields, MLIPs, and QM/MM"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
-    "generative-compiler",
+    "generative-compiler>=0.1.8",
 ]
 
 [project.urls]
@@ -26,7 +26,7 @@ cuda = [
     "nvidia-cufft-cu12",
 ]
 compiler = [
-    "generative-compiler",
+    "generative-compiler>=0.1.8",
 ]
 torch = ["torch>=2.4"]
 jax = ["jax>=0.4.28"]

@@ -179,7 +179,7 @@ from .workflows.thermal import (
     compute_thermal_conductivity_nemd,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "ABF",
