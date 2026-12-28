@@ -152,3 +152,130 @@ def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
     assert abs(float(np.asarray(res.outputs["energy"])) - e_ref.item()) < 1e-4
     np.testing.assert_allclose(np.asarray(res.outputs["atom_energy"]), ea_ref.detach().numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(np.asarray(res.outputs["edge_grad"]), g_ref.detach().numpy(), rtol=1e-4, atol=1e-4)
+
+
+def test_torch_potential_cache_identity_public_wrapper(tmp_path) -> None:
+    """Verify gmd.torch_potential cache hit for identical models and miss on static/code/opaque changes."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import generativemd as gmd
+
+    class Pair(torch.nn.Module):
+        def __init__(self, scale: float) -> None:
+            super().__init__()
+            self.k = torch.nn.Parameter(torch.tensor(1.0))
+            self.scale = scale
+
+        def forward(self, ev, di, si, dt):
+            return self.scale * self.k * (ev * ev).sum()
+
+    class OpaqueCfg:
+        def __init__(self, val: float) -> None:
+            self.val = val
+
+    class PairWithOpaque(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.k = torch.nn.Parameter(torch.tensor(1.0))
+            self.cfg = OpaqueCfg(val)
+
+        def forward(self, ev, di, si, dt):
+            return self.cfg.val * self.k * (ev * ev).sum()
+
+    trace_calls = 0
+
+    def fake_trace(*args, **kwargs):
+        nonlocal trace_calls
+        trace_calls += 1
+        return SimpleNamespace(weight_feeds={}), SimpleNamespace()
+
+    def fake_compile(traced, spec, out_dir, *, model_id, **kwargs):
+        so_path = Path(out_dir) / f"{model_id}.so"
+        so_path.write_bytes(f"marker-{trace_calls}".encode())
+        return SimpleNamespace(so_path=str(so_path))
+
+    with (
+        patch("generativemd.core.compiler.detect_cuda_arch", return_value="120"),
+        patch("generative_compiler.torch_fx.trace_torch_edge_mlip", side_effect=fake_trace),
+        patch("generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle", side_effect=fake_compile),
+    ):
+        b1 = gmd.torch_potential(Pair(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
+        b1_dup = gmd.torch_potential(Pair(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
+        b2 = gmd.torch_potential(Pair(2.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
+
+        assert b1.so_path == b1_dup.so_path
+        assert b1.so_path != b2.so_path
+        assert trace_calls == 2
+
+        # Opaque non-fingerprintable module attribute must bypass cache reuse unless cache_key is supplied.
+        op1 = gmd.torch_potential(PairWithOpaque(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
+        op2 = gmd.torch_potential(PairWithOpaque(2.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
+        assert op1.so_path != op2.so_path
+        assert trace_calls == 4
+
+        # Explicit user cache_key enables cache reuse for opaque objects.
+        ok1 = gmd.torch_potential(
+            PairWithOpaque(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path, cache_key="pair-v1"
+        )
+        ok2 = gmd.torch_potential(
+            PairWithOpaque(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path, cache_key="pair-v1"
+        )
+        assert ok1.so_path == ok2.so_path
+        assert trace_calls == 5
+
+
+def test_torch_potential_distinct_static_scales_cuda_parity(tmp_path) -> None:
+    """Compile two Pair(scale) models with identical state_dict on CUDA and verify distinct E & F."""
+    import shutil
+    import subprocess
+
+    import generativemd as gmd
+    from generativemd.core.simulation import _core_has_cuda
+
+    if not _core_has_cuda() or shutil.which("nvcc") is None:
+        pytest.skip("Requires CUDA GPU, nvcc, and CUDA-enabled libgmd_core.so")
+    try:
+        out = subprocess.check_output(["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        if "GPU " not in out:
+            pytest.skip("No visible CUDA GPU")
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("nvidia-smi unavailable")
+
+    class Pair(torch.nn.Module):
+        def __init__(self, scale: float) -> None:
+            super().__init__()
+            self.k = torch.nn.Parameter(torch.tensor(0.25))
+            self.scale = scale
+
+        def forward(self, ev, di, si, dt):
+            r2 = (ev * ev).sum(dim=-1)
+            e_edge = 0.5 * self.scale * self.k * r2
+            atom_e = torch.zeros(dt.shape[0], dtype=ev.dtype)
+            atom_e = atom_e.index_add(0, di, e_edge)
+            return atom_e.sum(), atom_e
+
+    s = gmd.System(
+        symbols=["Ar", "Ar"],
+        positions=np.array([[1.0, 1.0, 1.0], [2.5, 1.0, 1.0]], dtype=np.float64),
+        box=(12.0, 12.0, 12.0),
+    )
+    b1 = gmd.torch_potential(Pair(1.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path)
+    b2 = gmd.torch_potential(Pair(2.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path)
+    b2_clean = gmd.torch_potential(
+        Pair(2.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path / "clean"
+    )
+    assert b1.so_path != b2.so_path
+
+    with gmd.Simulation(s, b1, device="cuda") as sim1:
+        e1, f1, _ = sim1.eval(compute_virial=False)
+    with gmd.Simulation(s, b2, device="cuda") as sim2:
+        e2, f2, _ = sim2.eval(compute_virial=False)
+    with gmd.Simulation(s, b2_clean, device="cuda") as sim_clean:
+        e2_c, f2_c, _ = sim_clean.eval(compute_virial=False)
+
+    np.testing.assert_allclose(e2, 2.0 * e1, rtol=1e-10)
+    np.testing.assert_allclose(f2, 2.0 * f1, rtol=1e-10)
+    np.testing.assert_allclose(e2, e2_c, rtol=1e-12)
+    np.testing.assert_allclose(f2, f2_c, rtol=1e-12)
