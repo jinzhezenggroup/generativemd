@@ -198,6 +198,10 @@ typedef struct gmd_topology_desc_t {
   int32_t n_constraints;
   const int32_t* constraint_atoms;   // [2 * n_constraints]: (i, j) 0-based
   const double* constraint_dists;    // [n_constraints]: d_ij [Angstrom]
+
+  // Optional mixed-precision short-range nonbonded evaluation (AMBER SPFP / OpenMM Mixed):
+  // 0 = pure FP64 (default); 1 = FP64 coord diff + FP32 pair LJ/erfc + FP64 force/energy accum.
+  int32_t mixed_precision;
 } gmd_topology_desc_t;
 
 // Optional native QM/MM electrostatic-embedding descriptor (APCE periodic PBC or open boundary).
@@ -751,6 +755,17 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
                                      double* out_abf_pmf_ev,
                                      int32_t abf_bins,
                                      gmd_enhanced_result_t* out_result);
+
+// Multi-window batched GPU QM/MM evaluation & lockstep MD (single batched QM solve per step).
+int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
+                                   int32_t n_handles,
+                                   double* out_pe_ev,
+                                   double** out_forces_ev_ang);
+
+int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
+                                        int32_t n_handles,
+                                        const gmd_stage_desc_t* stages,
+                                        gmd_stage_result_t* out_results);
 
 // Run a complete declarative `gmd.toml` workflow on single-node or multi-node communicator.
 int32_t gmd_run_toml_file(const char* toml_path, int32_t verbose);

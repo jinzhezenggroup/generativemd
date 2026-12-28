@@ -1988,6 +1988,266 @@ inline __global__ void nonbonded_csr_dsf_kernel(
   if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
 }
 
+// Mixed-precision SPFP (AMBER SPFP / OpenMM Mixed) short-range nonbonded kernel:
+//   - Coordinate differences (xj - xi) computed in FP64 (zero large-box cancellation)
+//   - Pair LJ 12-6/9-6 & Taylor-2 erfc/exp Coulomb evaluated in FP32 (64x throughput on GB202)
+//   - Per-atom forces, potential energy, and virial accumulated in FP64
+__device__ __forceinline__ void eval_erfc_gauss_fp32(
+    float ar,
+    const float2* __restrict__ d_erfc_tab_f,
+    float& erfc_ar,
+    float& two_over_sqrtpi_exp) {
+  if (d_erfc_tab_f != nullptr && ar < 8.0f) {
+    const int32_t idx = __float2int_rn(ar * 256.0f);
+    const float xk = static_cast<float>(idx) * (1.0f / 256.0f);
+    const float d = ar - xk;
+    const float2 fg = __ldg(d_erfc_tab_f + idx);
+    const float f0 = fg.x;
+    const float g0 = fg.y;
+    const float c1 = -2.0f * xk;
+    const float c2 = fmaf(2.0f * xk, xk, -1.0f);
+    two_over_sqrtpi_exp = g0 * fmaf(d, fmaf(d, c2, c1), 1.0f);
+    erfc_ar = fmaf(-g0 * d, fmaf(d, fmaf(d, (1.0f / 3.0f) * c2, 0.5f * c1), 1.0f), f0);
+  } else {
+    erfc_ar = erfcf(ar);
+    two_over_sqrtpi_exp = 1.1283791670955126f * __expf(-ar * ar);
+  }
+}
+
+template <int kLjForm = 0, int kSubWarp = 8>
+inline __global__ void nonbonded_csr_dsf_spfp_kernel(
+    int32_t nlocal,
+    int32_t comb_rule,
+    int32_t coul_method,
+    int32_t disp_lrc,
+    int32_t n_lj_types,
+    const int32_t* __restrict__ d_atom_lj_type,
+    const double* __restrict__ d_lj_sig_tab,
+    const double* __restrict__ d_lj_eps_tab,
+    GmdBox cell,
+    double rcut_d,
+    double alpha_d,
+    const int32_t* __restrict__ d_row_ptr,
+    const int32_t* __restrict__ d_col_idx,
+    const int32_t* __restrict__ d_tag,
+    const int32_t* __restrict__ d_excl_row_ptr,
+    const int32_t* __restrict__ d_excl_col_idx,
+    const double* __restrict__ d_q,
+    const double* __restrict__ d_sigma,
+    const double* __restrict__ d_epsilon,
+    const double* __restrict__ d_x,
+    double* __restrict__ d_f,
+    double* __restrict__ d_pe,
+    double* __restrict__ d_vir6,
+    const float2* __restrict__ d_erfc_tab_f = nullptr) {
+  static_assert(kSubWarp == 1 || kSubWarp == 4 || kSubWarp == 8 || kSubWarp == 16,
+                "kSubWarp must divide 32");
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int sublane = (kSubWarp == 1) ? 0 : (threadIdx.x & (kSubWarp - 1));
+  const int32_t i = (kSubWarp == 1) ? tid : (tid / kSubWarp);
+
+  double ei_acc = 0.0;
+  double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
+
+  if (i < nlocal) {
+    const double xi = __ldg(d_x + 3 * i + 0);
+    const double yi = __ldg(d_x + 3 * i + 1);
+    const double zi = __ldg(d_x + 3 * i + 2);
+    const int32_t owner_i = d_tag ? (__ldg(d_tag + i) - 1) : i;
+    const float q_pref_i = static_cast<float>(kCoulombEvAng * __ldg(d_q + owner_i));
+    const bool use_lj_tab = (n_lj_types > 0 && d_atom_lj_type != nullptr);
+    const int32_t ti_base = use_lj_tab ? (__ldg(d_atom_lj_type + owner_i) * n_lj_types) : 0;
+    const float sig_i = use_lj_tab ? 0.0f : static_cast<float>(__ldg(d_sigma + owner_i));
+    const float eps_i = use_lj_tab ? 0.0f : static_cast<float>(__ldg(d_epsilon + owner_i));
+
+    const float rcut = static_cast<float>(rcut_d);
+    const float alpha = static_cast<float>(alpha_d);
+    const float rcut2 = rcut * rcut;
+    const float inv_rc = 1.0f / rcut;
+    const float inv_rc2 = inv_rc * inv_rc;
+    const float inv_rc3 = inv_rc2 * inv_rc;
+    const float inv_rc6 = inv_rc3 * inv_rc3;
+    const float inv_rc9 = inv_rc6 * inv_rc3;
+    const float inv_rc12 = inv_rc6 * inv_rc6;
+
+    float A_rc = 0.0f;
+    float B_rc = 0.0f;
+    if (coul_method != 1) {
+      float erfc_arc, g_arc;
+      eval_erfc_gauss_fp32(alpha * rcut, d_erfc_tab_f, erfc_arc, g_arc);
+      A_rc = erfc_arc * inv_rc;
+      B_rc = erfc_arc * inv_rc2 + g_arc * alpha * inv_rc;
+    }
+
+    const int32_t ex_beg = d_excl_row_ptr ? __ldg(d_excl_row_ptr + owner_i) : 0;
+    const int32_t ex_end = d_excl_row_ptr ? __ldg(d_excl_row_ptr + owner_i + 1) : 0;
+
+    double fix = 0.0, fiy = 0.0, fiz = 0.0;
+    const int32_t beg = __ldg(d_row_ptr + i);
+    const int32_t end = __ldg(d_row_ptr + i + 1);
+
+    for (int32_t e = beg + sublane; e < end; e += kSubWarp) {
+      const int32_t j = __ldg(d_col_idx + e);
+      const double dx_d = __ldg(d_x + 3 * j + 0) - xi;
+      const double dy_d = __ldg(d_x + 3 * j + 1) - yi;
+      const double dz_d = __ldg(d_x + 3 * j + 2) - zi;
+      const float dx = static_cast<float>(dx_d);
+      const float dy = static_cast<float>(dy_d);
+      const float dz = static_cast<float>(dz_d);
+      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+      if (r2 >= rcut2 || r2 <= 1e-12f) continue;
+
+      const int32_t owner_j = __ldg(d_tag + j) - 1;
+
+      const float qq =
+          (q_pref_i != 0.0f) ? (q_pref_i * static_cast<float>(__ldg(d_q + owner_j))) : 0.0f;
+      float sig = 0.0f, eps = 0.0f;
+      if (use_lj_tab) {
+        const int32_t tab_idx = ti_base + __ldg(d_atom_lj_type + owner_j);
+        eps = static_cast<float>(__ldg(d_lj_eps_tab + tab_idx));
+        if (eps > 0.0f) sig = static_cast<float>(__ldg(d_lj_sig_tab + tab_idx));
+      } else if (eps_i > 0.0f) {
+        const float eps_j = static_cast<float>(__ldg(d_epsilon + owner_j));
+        if (eps_j > 0.0f) {
+          const float sig_j = static_cast<float>(__ldg(d_sigma + owner_j));
+          if (comb_rule == 1) {
+            sig = sqrtf(sig_i * sig_j);
+            eps = sqrtf(eps_i * eps_j);
+          } else if (comb_rule == 2) {
+            const float s3i = sig_i * sig_i * sig_i;
+            const float s3j = sig_j * sig_j * sig_j;
+            const float s6i = s3i * s3i;
+            const float s6j = s3j * s3j;
+            const float s6 = 0.5f * (s6i + s6j);
+            sig = cbrtf(sqrtf(s6));
+            eps = 2.0f * sqrtf(eps_i * eps_j) * (s3i * s3j) / (s6i + s6j);
+          } else {
+            sig = 0.5f * (sig_i + sig_j);
+            eps = sqrtf(eps_i * eps_j);
+          }
+        }
+      }
+      if (qq == 0.0f && (eps <= 0.0f || sig <= 0.0f)) continue;
+
+      if (ex_end > ex_beg) {
+        int32_t lo_k = ex_beg, hi_k = ex_end - 1;
+        bool in_excl = false;
+        while (lo_k <= hi_k) {
+          const int32_t mid = (lo_k + hi_k) >> 1;
+          const int32_t ex_j = __ldg(d_excl_col_idx + mid);
+          if (ex_j == owner_j) {
+            in_excl = true;
+            break;
+          }
+          if (ex_j < owner_j) lo_k = mid + 1;
+          else hi_k = mid - 1;
+        }
+        if (in_excl && cell.is_nearest_image(dx_d, dy_d, dz_d)) continue;
+      }
+
+      const float inv_r = rsqrtf(r2);
+      const float r = r2 * inv_r;
+      const float inv_r2 = inv_r * inv_r;
+
+      float u_pair = 0.0f;
+      float f_mag_over_r = 0.0f;
+
+      if (eps > 0.0f && sig > 0.0f) {
+        if constexpr (kLjForm == 1) {
+          const float sig3 = sig * sig * sig;
+          const float sig6 = sig3 * sig3;
+          const float sig9 = sig6 * sig3;
+          const float inv_r3 = inv_r2 * inv_r;
+          const float inv_r6 = inv_r3 * inv_r3;
+          const float sr6 = sig6 * inv_r6;
+          const float sr9 = sig9 * (inv_r6 * inv_r3);
+          const float sc6 = sig6 * inv_rc6;
+          const float sc9 = sig9 * inv_rc9;
+          if (disp_lrc) {
+            u_pair += eps * (2.0f * sr9 - 3.0f * sr6 - 2.0f * sc9 + 3.0f * sc6);
+            f_mag_over_r += 18.0f * eps * (sr9 - sr6) * inv_r2;
+          } else {
+            const float u_r = eps * (2.0f * sr9 - 3.0f * sr6);
+            const float u_rc = eps * (2.0f * sc9 - 3.0f * sc6);
+            const float f_rc = 18.0f * eps * (sc9 - sc6) * inv_rc;
+            const float f_r = 18.0f * eps * (sr9 - sr6) * inv_r;
+            u_pair += u_r - u_rc + (r - rcut) * f_rc;
+            f_mag_over_r += (f_r - f_rc) * inv_r;
+          }
+        } else {
+          const float sig2 = sig * sig;
+          const float sig6 = sig2 * sig2 * sig2;
+          const float sig12 = sig6 * sig6;
+          const float inv_r6 = inv_r2 * inv_r2 * inv_r2;
+          const float sr6 = sig6 * inv_r6;
+          const float sr12 = sig12 * (inv_r6 * inv_r6);
+          const float sc6 = sig6 * inv_rc6;
+          const float sc12 = sig12 * inv_rc12;
+          if (disp_lrc) {
+            u_pair += 4.0f * eps * (sr12 - sr6 - sc12 + sc6);
+            f_mag_over_r += 24.0f * eps * (2.0f * sr12 - sr6) * inv_r2;
+          } else {
+            const float u_r = 4.0f * eps * (sr12 - sr6);
+            const float u_rc = 4.0f * eps * (sc12 - sc6);
+            const float f_rc = 24.0f * eps * (2.0f * sc12 - sc6) * inv_rc;
+            const float f_r = 24.0f * eps * (2.0f * sr12 - sr6) * inv_r;
+            u_pair += u_r - u_rc + (r - rcut) * f_rc;
+            f_mag_over_r += (f_r - f_rc) * inv_r;
+          }
+        }
+      }
+
+      if (qq != 0.0f) {
+        float erfc_ar, g_ar;
+        eval_erfc_gauss_fp32(alpha * r, d_erfc_tab_f, erfc_ar, g_ar);
+        const float A_r = erfc_ar * inv_r;
+        const float B_r = fmaf(g_ar * alpha, inv_r, erfc_ar * inv_r2);
+        if (coul_method == 1) {
+          u_pair = fmaf(qq, A_r, u_pair);
+          f_mag_over_r = fmaf(qq * B_r, inv_r, f_mag_over_r);
+        } else {
+          u_pair = fmaf(qq, A_r - A_rc + (r - rcut) * B_rc, u_pair);
+          f_mag_over_r = fmaf(qq * (B_r - B_rc), inv_r, f_mag_over_r);
+        }
+      }
+
+      const double dfx = -static_cast<double>(f_mag_over_r * dx);
+      const double dfy = -static_cast<double>(f_mag_over_r * dy);
+      const double dfz = -static_cast<double>(f_mag_over_r * dz);
+      fix += dfx;
+      fiy += dfy;
+      fiz += dfz;
+      ei_acc += 0.5 * static_cast<double>(u_pair);
+
+      if (d_vir6 != nullptr) {
+        wxx += -0.5 * dx_d * dfx;
+        wyy += -0.5 * dy_d * dfy;
+        wzz += -0.5 * dz_d * dfz;
+        wxy += -0.5 * dx_d * dfy;
+        wxz += -0.5 * dx_d * dfz;
+        wyz += -0.5 * dy_d * dfz;
+      }
+    }
+
+    if constexpr (kSubWarp > 1) {
+      #pragma unroll
+      for (int off = kSubWarp >> 1; off > 0; off >>= 1) {
+        fix += __shfl_down_sync(0xFFFFFFFFu, fix, off, kSubWarp);
+        fiy += __shfl_down_sync(0xFFFFFFFFu, fiy, off, kSubWarp);
+        fiz += __shfl_down_sync(0xFFFFFFFFu, fiz, off, kSubWarp);
+      }
+    }
+    if (sublane == 0) {
+      d_f[3 * i + 0] += fix;
+      d_f[3 * i + 1] += fiy;
+      d_f[3 * i + 2] += fiz;
+    }
+  }
+
+  if (d_pe != nullptr) accum_energy_warp(ei_acc, d_pe);
+  if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
+}
+
 // ============================================================================
 // Holonomic Rigid Constraint Kernels: Analytical SETTLE & Coupled-Cluster RATTLE
 // ============================================================================

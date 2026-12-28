@@ -871,3 +871,103 @@ def run_ptwte_wtm(
         wtm_biases=tuple(wtm_list),
         checkpoint_paths=tuple(ckpt_paths),
     )
+
+
+def eval_batched_qmmm(sims: Sequence[Simulation]) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Evaluate potential energies and forces across ``B`` GPU QM/MM simulations in one batched QM solve.
+
+    All ``Simulation`` instances must reside on the same CUDA device and use
+    ``engine="generativeqc"`` with semiempirical ``GFN2-xTB`` QM/MM.
+    """
+    n_win = len(sims)
+    if n_win == 0:
+        return np.empty(0, dtype=np.float64), []
+    lib = _load_core_lib()
+    c_handles = (c_void_p * n_win)(*[s._handle for s in sims])
+    pe_arr = np.zeros(n_win, dtype=np.float64)
+    forces_list = [np.empty((s.n_atoms, 3), dtype=np.float64) for s in sims]
+    c_fptrs = (ctypes.POINTER(c_double) * n_win)(*[_ptr_f64(f) for f in forces_list])
+    rc = lib.gmd_engine_batch_eval_qmmm(c_handles, n_win, _ptr_f64(pe_arr), c_fptrs)
+    if rc != 0:
+        err = lib.gmd_engine_last_error(sims[0]._handle)
+        msg = err.decode("utf-8", errors="replace") if err else "unknown error"
+        raise RuntimeError(f"Batched QM/MM evaluation failed: {msg}")
+    return pe_arr, forces_list
+
+
+def run_batched_qmmm(
+    sims: Sequence[Simulation],
+    steps: int,
+    *,
+    warmup: int = 0,
+    integrator: Integrator | None = None,
+    init_temp: float | None = None,
+    thermo: int = 0,
+    check_every: int = 5,
+    seeds: Sequence[int] | None = None,
+    traj_paths: Sequence[str | Path | None] | None = None,
+    traj_every: int = 100,
+    traj_append: bool = False,
+    verbose: bool = False,
+) -> list[StageResult]:
+    """Run ``B`` GPU QM/MM MD windows in lockstep with ONE batched GPU GFN2-xTB solve per step.
+
+    Drives all ``B`` windows (e.g. Umbrella Sampling windows or parallel trajectories) together so
+    all ``B`` QM Hamiltonians are diagonalized in a single batched cuSOLVER call on the GPU,
+    multiplying aggregate QM/MM throughput across RTX/datacenter GPUs.
+    """
+    n_win = len(sims)
+    if n_win == 0:
+        return []
+    lib = _load_core_lib()
+    integ = integrator if integrator is not None else sims[0].integrator
+    ens_b = integ.ensemble.encode("utf-8")
+
+    c_handles = (c_void_p * n_win)(*[s._handle for s in sims])
+    c_stages = (_CStageDesc * n_win)()
+    c_results = (_CStageResult * n_win)()
+    traj_bytes: list[bytes | None] = []
+
+    for i, sim in enumerate(sims):
+        sim.integrator = integ
+        if init_temp is not None:
+            init_t = float(init_temp)
+            sim._has_initialized_vel = True
+        elif not sim._has_initialized_vel and integ.ensemble != "nve":
+            init_t = float(integ.temp_k)
+            sim._has_initialized_vel = True
+        else:
+            init_t = -1.0
+            sim._has_initialized_vel = True
+
+        tp = traj_paths[i] if (traj_paths is not None and i < len(traj_paths)) else None
+        tb = str(tp).encode("utf-8") if tp is not None else None
+        traj_bytes.append(tb)
+
+        sd = c_stages[i]
+        sd.name = ens_b
+        sd.ensemble = ens_b
+        sd.steps = int(steps)
+        sd.warmup = int(warmup)
+        sd.dt_fs = float(integ.dt_fs)
+        sd.temp_k = float(integ.temp_k)
+        sd.tau_fs = float(integ.tau_fs)
+        sd.init_temp_k = init_t
+        sd.seed = int(seeds[i] if seeds is not None else sim.seed)
+        sd.thermo_every = int(thermo)
+        sd.check_every = int(check_every)
+        sd.compute_virial = 0
+        sd.traj_path = tb
+        sd.traj_every = int(traj_every) if tb is not None else 0
+        sd.traj_append = 1 if traj_append else 0
+        sd.dump_forces_path = None
+        sd.verbose = 1 if verbose else 0
+
+    rc = lib.gmd_engine_batch_run_stage_qmmm(c_handles, n_win, c_stages, c_results)
+    if rc != 0:
+        err = lib.gmd_engine_last_error(sims[0]._handle)
+        msg = err.decode("utf-8", errors="replace") if err else "unknown error"
+        raise RuntimeError(f"Batched QM/MM MD stage failed: {msg}")
+    for sim in sims:
+        sim.seed = (sim.seed + 1) & 0xFFFFFFFFFFFFFFFF
+    return [StageResult._from_c(c_results[i]) for i in range(n_win)]

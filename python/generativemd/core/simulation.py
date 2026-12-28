@@ -162,6 +162,7 @@ class _CTopologyDesc(ctypes.Structure):
         ("n_constraints", c_int32),
         ("constraint_atoms", POINTER(c_int32)),
         ("constraint_dists", POINTER(c_double)),
+        ("mixed_precision", c_int32),
     ]
 
 
@@ -533,6 +534,22 @@ def _load_core_lib() -> ctypes.CDLL:
     lib.gmd_engine_eval.argtypes = [c_void_p, POINTER(c_double), POINTER(c_double), POINTER(c_double)]
     lib.gmd_engine_eval.restype = c_int32
 
+    lib.gmd_engine_batch_eval_qmmm.argtypes = [
+        POINTER(c_void_p),
+        c_int32,
+        POINTER(c_double),
+        POINTER(POINTER(c_double)),
+    ]
+    lib.gmd_engine_batch_eval_qmmm.restype = c_int32
+
+    lib.gmd_engine_batch_run_stage_qmmm.argtypes = [
+        POINTER(c_void_p),
+        c_int32,
+        POINTER(_CStageDesc),
+        POINTER(_CStageResult),
+    ]
+    lib.gmd_engine_batch_run_stage_qmmm.restype = c_int32
+
     lib.gmd_engine_run_stage.argtypes = [c_void_p, POINTER(_CStageDesc), POINTER(_CStageResult)]
     lib.gmd_engine_run_stage.restype = c_int32
 
@@ -833,6 +850,7 @@ def _populate_c_topology(tp: Topology, ctopo: _CTopologyDesc) -> None:
     ctopo.n_constraints = tp.n_constraints
     ctopo.constraint_atoms = _ptr_i32(tp.constraint_atoms)
     ctopo.constraint_dists = _ptr_f64(tp.constraint_dists)
+    ctopo.mixed_precision = 1 if tp.mixed_precision else 0
 
 
 class Simulation:

@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes.util
 import math
 import os
 import subprocess
 from pathlib import Path
 
+import generativemd as gmd
 import numpy as np
 import pytest
-
-import generativemd as gmd
-
-import ctypes.util
 
 XTB_CANDIDATES = [
     os.environ.get("GMD_XTBLOOM_LIB", ""),
@@ -295,3 +293,86 @@ def test_generativeqc_gfn2_xtb_periodic_tip4p_and_link_h_fd_forces() -> None:
             periodic=True,
         )
         _assert_fd_forces(sys_eth, pot_lnk, [0, c_mm, c_mm + 1])
+
+
+def test_spfp_mixed_precision_nonbonded_parity() -> None:
+    """Verify SPFP mixed-precision nonbonded kernel matches FP64 reference closely."""
+    if not gmd.simulation._load_core_lib().gmd_has_cuda():
+        pytest.skip("CUDA backend unavailable")
+    qm_pos = np.array([[10.0, 10.0, 10.0], [10.76, 10.59, 10.0], [9.24, 10.59, 10.0]])
+    mm_orig = [(13.1, 10.2, 10.4), (7.2, 9.5, 11.3), (10.5, 13.4, 9.2)]
+    sys_fp64, _ = _build_qm_tip4p_system(qm_pos, ["O", "H", "H"], mm_orig)
+    sys_spfp = sys_fp64.copy()
+    assert sys_spfp.topology is not None
+    sys_spfp.topology.mixed_precision = True
+
+    sim64 = gmd.Simulation(sys_fp64, None, device="cuda")
+    sim64.run(steps=0, integrator=gmd.NVE(dt_fs=1.0))
+    sim32 = gmd.Simulation(sys_spfp, None, device="cuda")
+    sim32.run(steps=0, integrator=gmd.NVE(dt_fs=1.0))
+
+    assert abs(sim64.potential_energy - sim32.potential_energy) < 1e-4
+    assert np.max(np.abs(sim64.forces - sim32.forces)) < 1e-4
+
+
+def test_batched_qmmm_gpu_parity() -> None:
+    """Verify multi-window batched GPU GFN2-xTB QM/MM matches independent single-window runs."""
+    gqc_lib = _find_lib(GQC_CANDIDATES)
+    if gqc_lib is None:
+        pytest.skip("libgenerativeqc.so unavailable")
+    if not gmd.simulation._load_core_lib().gmd_has_cuda():
+        pytest.skip("CUDA backend unavailable")
+    # Skip cleanly if loaded libgenerativeqc.so predates batch QM/MM C API symbols.
+    lib_probe = ctypes.CDLL(gqc_lib)
+    if not hasattr(lib_probe, "generativeqc_batch_set_external_electrostatics_v1"):
+        pytest.skip("libgenerativeqc.so lacks generativeqc_batch_set_external_electrostatics_v1")
+
+    base_qm = np.array([[10.0, 10.0, 10.0], [10.76, 10.59, 10.0], [9.24, 10.59, 10.0]])
+    mm_orig = [(13.1, 10.2, 10.4), (7.2, 9.5, 11.3), (10.5, 13.4, 9.2)]
+    pot = gmd.qmmm(
+        engine="generativeqc",
+        lib_path=gqc_lib,
+        qm_atoms=[0, 1, 2],
+        qm_atomic_numbers=[8, 1, 1],
+        method="gfn2-xtb",
+        backend="cuda",
+        charge=0,
+        cutoff_ang=8.0,
+        periodic=True,
+    )
+
+    n_win = 4
+    rng = np.random.default_rng(2026)
+    systems = []
+    for _ in range(n_win):
+        qm_p = base_qm + rng.normal(0.0, 0.03, size=base_qm.shape)
+        s, _ = _build_qm_tip4p_system(qm_p, ["O", "H", "H"], mm_orig)
+        systems.append(s)
+
+    # 1. Single-point energy & force parity: batched vs independent single-window.
+    sims_batch = [gmd.Simulation(s.copy(), pot, device="cuda") for s in systems]
+    sims_ref = [gmd.Simulation(s.copy(), pot, device="cuda") for s in systems]
+    try:
+        pe_b, f_b = gmd.eval_batched_qmmm(sims_batch)
+        for i in range(n_win):
+            pe_r, f_r, _ = sims_ref[i].eval()
+            assert abs(pe_b[i] - pe_r) < 1e-8
+            assert np.max(np.abs(f_b[i] - f_r)) < 1e-7
+
+        # 2. 5-step NVE lockstep MD trajectory parity.
+        integ = gmd.NVE(dt_fs=0.5)
+        seeds = [1001 + i for i in range(n_win)]
+        res_b = gmd.run_batched_qmmm(
+            sims_batch, steps=5, integrator=integ, init_temp=300.0, seeds=seeds, thermo=1
+        )
+        for i in range(n_win):
+            res_r = sims_ref[i].run(
+                steps=5, integrator=integ, init_temp=300.0, seed=seeds[i], thermo=1
+            )
+            assert abs(res_b[i].final_pe_ev - res_r.final_pe_ev) < 1e-6
+            assert np.max(np.abs(sims_batch[i].positions - sims_ref[i].positions)) < 1e-6
+    finally:
+        for s in sims_batch:
+            s.close()
+        for s in sims_ref:
+            s.close()

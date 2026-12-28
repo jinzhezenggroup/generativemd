@@ -1089,8 +1089,11 @@ constexpr int32_t kMethodGfn1Xtb = 23;
 struct Context;
 struct System;
 struct Calculation;
+struct Batch;
 struct KsOptions;
 struct HostResources;
+
+constexpr uint32_t kBatchEnableWarmStarts = 1u << 0;
 
 struct ContextDesc {
   uint32_t struct_size;
@@ -1261,6 +1264,30 @@ struct ResultDesc {
   int32_t executed_backend;
 };
 
+struct BatchInputDesc {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  const double* coordinates;
+  uint32_t coordinate_count;
+};
+
+struct BatchItemResultDesc {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  int32_t status;
+  double energy;
+  double* forces;
+  uint32_t force_count;
+  uint32_t iterations;
+  double energy_change;
+  double density_rms;
+  int32_t converged;
+  int32_t executed_backend;
+  uint32_t bucket_id;
+  int32_t warm_start_used;
+  int32_t warm_start_fallback;
+};
+
 using CtxCreateFn = int32_t (*)(const ContextDesc*, Context**);
 using CtxDestroyFn = void (*)(Context*);
 using CtxLastDetailFn = const char* (*)(const Context*);
@@ -1283,7 +1310,17 @@ using CalcPrepareNamedKsFn =
 using CalcExecuteFn = int32_t (*)(Calculation*, ResultDesc*);
 using CalcGetQmmmFn = int32_t (*)(const Calculation*, QmmmResultDescV1*);
 using CalcDestroyFn = void (*)(Calculation*);
+using BatchPrepareFn =
+    int32_t (*)(Context*, const System* const*, uint32_t, const MethodDesc*, uint32_t, Batch**);
+using BatchSetExtElecFn =
+    int32_t (*)(Batch*, uint32_t, const ExternalElectrostaticsDescV1*);
+using BatchExecuteFn =
+    int32_t (*)(Batch*, const BatchInputDesc*, uint32_t, BatchItemResultDesc*, uint32_t);
+using BatchGetQmmmFn = int32_t (*)(const Batch*, uint32_t, QmmmResultDescV1*);
+using BatchDestroyFn = void (*)(Batch*);
 }  // namespace gqc_abi
+
+class GenerativeQcBatchSession;
 
 class GenerativeQcDriver {
  public:
@@ -1675,6 +1712,10 @@ class GenerativeQcDriver {
     return out;
   }
 
+  bool is_xtb() const noexcept { return is_xtb_; }
+  int32_t charge() const noexcept { return charge_; }
+  uint32_t multiplicity() const noexcept { return multiplicity_; }
+
   void close() {
     if (ctx_ && ctx_destroy_) ctx_destroy_(ctx_);
     ctx_ = nullptr;
@@ -1683,6 +1724,7 @@ class GenerativeQcDriver {
   }
 
  private:
+  friend class GenerativeQcBatchSession;
   void resolve_method(const std::string& raw, uint32_t mult) {
     const std::string low = to_lower_str(raw.empty() ? "pbe" : raw);
     const bool open = mult > 1u;
@@ -1770,6 +1812,241 @@ class GenerativeQcDriver {
   uint32_t max_iter_ = 128u;
   double etol_ = 1e-9;
   double dtol_ = 1e-8;
+};
+
+struct BatchQmInput {
+  const std::vector<int32_t>* qm_z = nullptr;
+  const std::vector<double>* qm_xyz_ang = nullptr;
+  const std::vector<double>* mm_xyz_ang = nullptr;
+  const std::vector<double>* mm_charges = nullptr;
+  const std::vector<double>* shift_ha = nullptr;
+  const std::vector<double>* resp_ha = nullptr;
+  int32_t charge = 0;
+  uint32_t multiplicity = 1u;
+};
+
+// Persistent multi-window GenerativeQC GFN2-xTB QM/MM batch session (warm-started across MD steps).
+class GenerativeQcBatchSession {
+ public:
+  GenerativeQcBatchSession(const GenerativeQcDriver& drv, const std::vector<BatchQmInput>& init_items)
+      : drv_(drv), n_items_(init_items.size()) {
+    if (!drv_.dl_ || !drv_.ctx_ || !drv_.is_xtb_) {
+      throw std::runtime_error(
+          "Batched QM/MM requires engine='generativeqc' with semiempirical GFN2-xTB");
+    }
+    if (n_items_ == 0) {
+      throw std::runtime_error("GenerativeQcBatchSession requires at least one window");
+    }
+    auto load_sym = [&](const char* name) -> void* {
+      void* s = dlsym(drv_.dl_, name);
+      if (!s) {
+        throw std::runtime_error(
+            std::string("QM/MM batched execution requires GenerativeQC symbol ") + name);
+      }
+      return s;
+    };
+    batch_prep_ = reinterpret_cast<gqc_abi::BatchPrepareFn>(load_sym("generativeqc_batch_prepare"));
+    batch_set_ext_ = reinterpret_cast<gqc_abi::BatchSetExtElecFn>(
+        load_sym("generativeqc_batch_set_external_electrostatics_v1"));
+    batch_exec_ = reinterpret_cast<gqc_abi::BatchExecuteFn>(load_sym("generativeqc_batch_execute"));
+    batch_qmmm_ = reinterpret_cast<gqc_abi::BatchGetQmmmFn>(
+        load_sym("generativeqc_batch_get_qmmm_result_v1"));
+    batch_destroy_ =
+        reinterpret_cast<gqc_abi::BatchDestroyFn>(load_sym("generativeqc_batch_destroy"));
+
+    std::vector<gqc_abi::System*> sys_handles(n_items_, nullptr);
+    struct SysGuard {
+      gqc_abi::SysDestroyFn fn;
+      std::vector<gqc_abi::System*>& v;
+      ~SysGuard() {
+        for (auto* s : v) {
+          if (s && fn) fn(s);
+        }
+      }
+    } guard{drv_.sys_destroy_, sys_handles};
+
+    for (std::size_t b = 0; b < n_items_; ++b) {
+      const auto& item = init_items[b];
+      const std::size_t nqm = item.qm_z->size();
+      std::vector<gqc_abi::Atom> atoms(nqm);
+      for (std::size_t i = 0; i < nqm; ++i) {
+        atoms[i].atomic_number = (*item.qm_z)[i];
+        atoms[i].x = (*item.qm_xyz_ang)[3 * i + 0] / kBohrToAng;
+        atoms[i].y = (*item.qm_xyz_ang)[3 * i + 1] / kBohrToAng;
+        atoms[i].z = (*item.qm_xyz_ang)[3 * i + 2] / kBohrToAng;
+      }
+      gqc_abi::SystemDesc sdesc{};
+      sdesc.struct_size = sizeof(sdesc);
+      sdesc.abi_version = gqc_abi::kAbiVersion;
+      sdesc.atoms = atoms.data();
+      sdesc.atom_count = static_cast<uint32_t>(nqm);
+      sdesc.charge = item.charge;
+      sdesc.multiplicity = item.multiplicity;
+      sdesc.basis_representation = gqc_abi::kBasisSpherical;
+      check_st("system_create", drv_.sys_create_(drv_.ctx_, &sdesc, &sys_handles[b]));
+
+      const std::size_t nmm = item.mm_charges ? item.mm_charges->size() : 0u;
+      const bool has_ext = (nmm > 0) || (item.shift_ha && !item.shift_ha->empty()) ||
+                           (item.resp_ha && !item.resp_ha->empty());
+      if (has_ext) {
+        std::vector<double> mm_bohr(3 * nmm);
+        for (std::size_t k = 0; k < 3 * nmm; ++k) mm_bohr[k] = (*item.mm_xyz_ang)[k] / kBohrToAng;
+        gqc_abi::ExternalElectrostaticsDescV1 ed{};
+        ed.struct_size = sizeof(ed);
+        ed.abi_version = gqc_abi::kAbiVersion;
+        ed.point_xyz_bohr = (nmm > 0) ? mm_bohr.data() : nullptr;
+        ed.point_charges = (nmm > 0) ? item.mm_charges->data() : nullptr;
+        ed.point_count = nmm;
+        ed.periodic_mm_shift_hartree =
+            (item.shift_ha && !item.shift_ha->empty()) ? item.shift_ha->data() : nullptr;
+        ed.periodic_image_response_hartree =
+            (item.resp_ha && !item.resp_ha->empty()) ? item.resp_ha->data() : nullptr;
+        check_st("system_set_external_electrostatics_v1",
+                 drv_.sys_set_ext_(drv_.ctx_, sys_handles[b], &ed));
+      }
+    }
+
+    gqc_abi::MethodDesc md{};
+    md.struct_size = sizeof(md);
+    md.abi_version = gqc_abi::kAbiVersion;
+    md.method = drv_.carrier_;
+    md.max_iterations = drv_.max_iter_;
+    md.diis_history = 8u;
+    md.energy_tolerance = drv_.etol_;
+    md.density_tolerance = drv_.dtol_;
+    md.screening_tolerance = 1e-12;
+    md.density_fitting_mode = gqc_abi::kDfNone;
+    md.precision_mode = gqc_abi::kPrecFp64;
+
+    check_st("batch_prepare",
+             batch_prep_(drv_.ctx_, sys_handles.data(), static_cast<uint32_t>(n_items_), &md,
+                         gqc_abi::kBatchEnableWarmStarts, &batch_));
+  }
+
+  ~GenerativeQcBatchSession() {
+    if (batch_ && batch_destroy_) batch_destroy_(batch_);
+    batch_ = nullptr;
+  }
+
+  GenerativeQcBatchSession(const GenerativeQcBatchSession&) = delete;
+  GenerativeQcBatchSession& operator=(const GenerativeQcBatchSession&) = delete;
+
+  void eval(const std::vector<BatchQmInput>& items, std::vector<QmEvalOutput>& outputs) {
+    if (items.size() != n_items_) {
+      throw std::runtime_error("GenerativeQcBatchSession::eval item count mismatch");
+    }
+    outputs.resize(n_items_);
+    qm_bohr_buf_.resize(n_items_);
+    std::vector<gqc_abi::BatchInputDesc> b_inputs(n_items_);
+    std::vector<gqc_abi::BatchItemResultDesc> b_results(n_items_);
+    std::vector<uint8_t> has_ext_vec(n_items_, 0u);
+
+    for (std::size_t b = 0; b < n_items_; ++b) {
+      const auto& item = items[b];
+      const std::size_t nqm = item.qm_z->size();
+      const std::size_t nmm = item.mm_charges ? item.mm_charges->size() : 0u;
+
+      auto& qxyz = qm_bohr_buf_[b];
+      qxyz.resize(3 * nqm);
+      for (std::size_t k = 0; k < 3 * nqm; ++k) qxyz[k] = (*item.qm_xyz_ang)[k] / kBohrToAng;
+
+      const bool has_ext = (nmm > 0) || (item.shift_ha && !item.shift_ha->empty()) ||
+                           (item.resp_ha && !item.resp_ha->empty());
+      has_ext_vec[b] = has_ext ? 1u : 0u;
+      if (has_ext) {
+        mm_bohr_scratch_.resize(3 * nmm);
+        for (std::size_t k = 0; k < 3 * nmm; ++k) {
+          mm_bohr_scratch_[k] = (*item.mm_xyz_ang)[k] / kBohrToAng;
+        }
+        gqc_abi::ExternalElectrostaticsDescV1 ed{};
+        ed.struct_size = sizeof(ed);
+        ed.abi_version = gqc_abi::kAbiVersion;
+        ed.point_xyz_bohr = (nmm > 0) ? mm_bohr_scratch_.data() : nullptr;
+        ed.point_charges = (nmm > 0) ? item.mm_charges->data() : nullptr;
+        ed.point_count = nmm;
+        ed.periodic_mm_shift_hartree =
+            (item.shift_ha && !item.shift_ha->empty()) ? item.shift_ha->data() : nullptr;
+        ed.periodic_image_response_hartree =
+            (item.resp_ha && !item.resp_ha->empty()) ? item.resp_ha->data() : nullptr;
+        check_st("batch_set_external_electrostatics_v1",
+                 batch_set_ext_(batch_, static_cast<uint32_t>(b), &ed));
+      } else {
+        check_st("batch_set_external_electrostatics_v1(clear)",
+                 batch_set_ext_(batch_, static_cast<uint32_t>(b), nullptr));
+      }
+
+      auto& out = outputs[b];
+      out.qm_forces_ha_bohr.assign(3 * nqm, 0.0);
+      out.scf_charges.assign(nqm, 0.0);
+      out.mm_forces_ha_bohr.assign(3 * nmm, 0.0);
+
+      b_inputs[b] = {};
+      b_inputs[b].struct_size = sizeof(b_inputs[b]);
+      b_inputs[b].abi_version = gqc_abi::kAbiVersion;
+      b_inputs[b].coordinates = qxyz.data();
+      b_inputs[b].coordinate_count = static_cast<uint32_t>(qxyz.size());
+
+      b_results[b] = {};
+      b_results[b].struct_size = sizeof(b_results[b]);
+      b_results[b].abi_version = gqc_abi::kAbiVersion;
+      b_results[b].forces = out.qm_forces_ha_bohr.data();
+      b_results[b].force_count = static_cast<uint32_t>(out.qm_forces_ha_bohr.size());
+    }
+
+    check_st("batch_execute",
+             batch_exec_(batch_, b_inputs.data(), static_cast<uint32_t>(n_items_),
+                         b_results.data(), static_cast<uint32_t>(n_items_)));
+
+    for (std::size_t b = 0; b < n_items_; ++b) {
+      if (b_results[b].status != gqc_abi::kStatusSuccess || b_results[b].converged == 0) {
+        std::ostringstream oss;
+        oss << "GenerativeQC batch window " << b << " failed (status=" << b_results[b].status
+            << ", converged=" << b_results[b].converged << ")";
+        if (drv_.ctx_ && drv_.ctx_detail_) {
+          if (const char* d = drv_.ctx_detail_(drv_.ctx_); d && d[0]) oss << ": " << d;
+        }
+        throw std::runtime_error(oss.str());
+      }
+      outputs[b].energy_hartree = b_results[b].energy;
+      if (has_ext_vec[b]) {
+        const std::size_t nmm = items[b].mm_charges ? items[b].mm_charges->size() : 0u;
+        gqc_abi::QmmmResultDescV1 qd{};
+        qd.struct_size = sizeof(qd);
+        qd.abi_version = gqc_abi::kAbiVersion;
+        if (nmm > 0) {
+          qd.point_forces_hartree_bohr = outputs[b].mm_forces_ha_bohr.data();
+          qd.point_force_capacity = outputs[b].mm_forces_ha_bohr.size();
+        }
+        qd.mulliken_charges = outputs[b].scf_charges.data();
+        qd.mulliken_charge_capacity = outputs[b].scf_charges.size();
+        check_st("batch_get_qmmm_result_v1",
+                 batch_qmmm_(batch_, static_cast<uint32_t>(b), &qd));
+      }
+    }
+  }
+
+ private:
+  void check_st(const char* what, int32_t st) const {
+    if (st != gqc_abi::kStatusSuccess) {
+      std::ostringstream oss;
+      oss << "GenerativeQC " << what << " failed (status=" << st << ")";
+      if (drv_.ctx_ && drv_.ctx_detail_) {
+        if (const char* d = drv_.ctx_detail_(drv_.ctx_); d && d[0]) oss << ": " << d;
+      }
+      throw std::runtime_error(oss.str());
+    }
+  }
+
+  const GenerativeQcDriver& drv_;
+  std::size_t n_items_ = 0;
+  gqc_abi::Batch* batch_ = nullptr;
+  gqc_abi::BatchPrepareFn batch_prep_ = nullptr;
+  gqc_abi::BatchSetExtElecFn batch_set_ext_ = nullptr;
+  gqc_abi::BatchExecuteFn batch_exec_ = nullptr;
+  gqc_abi::BatchGetQmmmFn batch_qmmm_ = nullptr;
+  gqc_abi::BatchDestroyFn batch_destroy_ = nullptr;
+  std::vector<std::vector<double>> qm_bohr_buf_;
+  std::vector<double> mm_bohr_scratch_;
 };
 
 // ============================================================================
@@ -2173,6 +2450,13 @@ class QmmmManager {
                                         resp_ha)
                     : xtb_driver_->eval(qm_all_z, qm_xyz_bohr, mm_xyz_bohr, mm_charges, shift_ha,
                                         resp_ha);
+  }
+
+  bool supports_gqc_batch() const noexcept {
+    return use_gqc_ && gqc_driver_ != nullptr && gqc_driver_->is_xtb();
+  }
+  const GenerativeQcDriver* gqc_driver() const noexcept {
+    return use_gqc_ ? gqc_driver_.get() : nullptr;
   }
 
   DirectEwald ewald_cache;
