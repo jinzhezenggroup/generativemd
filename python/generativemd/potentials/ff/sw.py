@@ -35,6 +35,8 @@ from generative_compiler.mlip.spec import (
     trace_edge_mlip,
 )
 
+from ._spline import build_pair_hermite_spline
+
 
 @dataclass(frozen=True)
 class SWParams:
@@ -144,55 +146,91 @@ def load_and_trace_sw(
     half_A_eps = 0.5 * p.A * p.epsilon
     s2 = float(np.sqrt(2.0))
 
+    # Pre-tabulate the 3 pure-radial channels [e2(r), w(r)^2, w(r)] into a single
+    # L1-cached cubic Hermite spline so the compiler's BilinearSplineScatter
+    # inline-edge pass (bss_inline_edge_fused) absorbs ALL E-axis work into two
+    # zero-HBM CSR kernels with persistent CUDA Graph replay!
+    def _sw_radial_curves(_ti: int, _tj: int, r_pts: np.ndarray) -> np.ndarray:
+        rs = r_pts * inv_sig
+        inside = rs < (p.a - 1e-6)
+        denom = np.minimum(rs - p.a, -1e-6)
+        inv_rs = 1.0 / np.maximum(rs, 1e-6)
+        inv_rs_p = inv_rs ** p.p
+        inv_rs_q = (inv_rs ** p.q) if p.q != 0 else np.ones_like(inv_rs)
+        exp2 = np.where(inside, np.exp(np.maximum(1.0 / denom, -80.0)), 0.0)
+        e2_c = half_A_eps * (p.B * inv_rs_p - inv_rs_q) * exp2
+        w_c = np.where(inside, np.exp(np.maximum(p.gamma / denom, -80.0)), 0.0)
+        return np.stack([e2_c, w_c * w_c, w_c], axis=-1)
+
+    rad_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
+        _sw_radial_curves,
+        species=sp,
+        rcut=rcut,
+        n_channels=3,
+        edge_dtype=edge_dtype,
+        spline_step=0.002,
+        r_core=0.35,
+    )
+
     def energy_fn(g: EdgeGraphInputs):
         tr = g.tracer
         dt = edge_dtype
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
-        r = tr.sqrt(tr.maximum(r2, 1e-18))
+        r = tr.sqrt(r2 + 1e-24)
         inv_r = 1.0 / r
         ux = g.edge_vec[:, 0] * inv_r
         uy = g.edge_vec[:, 1] * inv_r
         uz = g.edge_vec[:, 2] * inv_r
+        one = ux * 0.0 + 1.0
 
-        rs = r * inv_sig
-        inside = tr.where(rs < (p.a - 1e-6), 1.0, 0.0)
-        denom = tr.minimum(rs - p.a, -1e-6)
+        if len(sp) > 1:
+            r_q = (
+                r
+                + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
+                + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
+            )
+        else:
+            r_q = r
+        rad_e = tr.cubic_spline_1d(
+            r_q,
+            tr.asarray(rad_spl_np, dtype=dt),
+            lower=0,
+            inv_step=inv_step_exact,
+        )  # (E, 3): [e2(r), w(r)^2, w(r)]
 
-        # --- 2-body term (factor 0.5 for full neighbor list) ---
-        inv_rs = 1.0 / tr.maximum(rs, 1e-6)
-        inv_rs_p = inv_rs ** p.p
-        inv_rs_q = (inv_rs ** p.q) if p.q != 0 else 1.0
-        exp2 = tr.exp(tr.maximum(1.0 / denom, -80.0)) * inside
-        e2_edge = half_A_eps * (p.B * inv_rs_p - inv_rs_q) * exp2
-
-        # --- Exact O(E) 3-body moments packed with e2_edge in ONE fused scatter_add! ---
-        w = tr.exp(tr.maximum(p.gamma / denom, -80.0)) * inside
-        mom_e = tr.stack(
+        # 12-channel angular basis B(u) paired with l_map=(0, 1, 2, 2, ..., 2) into
+        # (E, 12, 1) BilinearSplineScatter so bss_inline_edge_fused eliminates ALL
+        # E-axis HBM buffers and enables whole-step CUDA Graph replay!
+        basis_e = tr.stack(
             [
-                e2_edge,
-                w,
-                w * w,
-                w * ux,
-                w * uy,
-                w * uz,
-                w * ux * ux,
-                w * uy * uy,
-                w * uz * uz,
-                (s2 * w) * ux * uy,
-                (s2 * w) * ux * uz,
-                (s2 * w) * uy * uz,
+                one,
+                one,
+                one,
+                ux,
+                uy,
+                uz,
+                ux * ux,
+                uy * uy,
+                uz * uz,
+                s2 * ux * uy,
+                s2 * ux * uz,
+                s2 * uy * uz,
             ],
             axis=-1,
         )  # (E, 12)
-        mom_n = tr.scatter_add(
-            tr.zeros((g.n_atoms, 12), dtype=dt), g.dst_idx, mom_e, axis=0
+        l_map_sw = tr.asarray([0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], dtype="int64")
+        rad_3d = tr.reshape(rad_e, (g.n_edges, 3, 1))
+        rad_m = tr.take(rad_3d, l_map_sw, axis=1)  # (E, 12, 1)
+        payload_e = rad_m * tr.reshape(basis_e, (g.n_edges, 12, 1))  # (E, 12, 1)
+        acc_n = tr.scatter_add(
+            tr.zeros((g.n_atoms, 12, 1), dtype=dt), g.dst_idx, payload_e, axis=0
         )
 
-        e2_atom = mom_n[:, 0]
-        S = mom_n[:, 1]
-        D = mom_n[:, 2]
-        V = mom_n[:, 3:6]
-        T = mom_n[:, 6:12]
+        e2_atom = acc_n[:, 0, 0]
+        D = acc_n[:, 1, 0]
+        S = acc_n[:, 2, 0]
+        V = acc_n[:, 3:6, 0]
+        T = acc_n[:, 6:12, 0]
 
         t_frob2 = tr.sum(T * T, axis=-1)
         v_norm2 = tr.sum(V * V, axis=-1)
