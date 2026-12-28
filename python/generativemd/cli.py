@@ -94,7 +94,10 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.out_dir,
             force_recompile=True,
         )
-        print(f"Compiled bundle: {bnd.so_path}")
+        if len(bnd.so_paths) > 1:
+            print("Compiled bundle:", ", ".join(str(p) for p in bnd.so_paths))
+        else:
+            print(f"Compiled bundle: {bnd.so_path}")
         return 0
 
     if args.cmd == "run":

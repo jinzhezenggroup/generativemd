@@ -25,7 +25,10 @@ from generative_compiler.mlip.spec import (
 )
 
 from .._basis import _real_sph_harm_basis, _stack_channels
-from ._spline import build_pair_hermite_spline
+from ._spline import build_pair_hermite_spline, trace_csr_fused_pair_potential
+
+# Uncorrected sigma bond order BO'_{ij} smoothly switches to exact 0 on [4.5, 5.0] A.
+REAXFF_BO_RCUT = 5.0
 
 
 @dataclass(frozen=True)
@@ -118,28 +121,105 @@ def _reax_angle_legendre_coeffs(p_val2: float, theta0: float, lmax: int) -> np.n
     )
 
 
-def load_and_trace_reaxff(
-    source: str | Path | ReaxFFParams = "cho",
-    *,
-    species: typing.Sequence[str] | None = None,
-    lmax: int = 6,
-    edge_dtype: str = "float64",
-    trace_n_atoms: int = 17,
-    trace_n_edges: int = 29,
-    **_kwargs: typing.Any,
-) -> tuple[TracedMlipProgram, MlipModelSpec]:
-    """Trace differentiable ReaxFF reactive force field into dynamic ``(N, E)`` TensorIR."""
+def _resolve_reaxff_params(
+    source: str | Path | ReaxFFParams,
+    species: typing.Sequence[str] | None,
+) -> tuple[ReaxFFParams, tuple[str, ...], list[int]]:
     if isinstance(source, ReaxFFParams):
         p = source
     elif str(source).strip().lower() == "cho":
         p = make_cho_reaxff_preset()
     else:
         raise ValueError(f"Unknown ReaxFF preset '{source}'; pass 'cho' or a ReaxFFParams object")
-
     sp = tuple(species) if species is not None else p.species
     idx = [p.species.index(s) for s in sp]
-    P = len(sp)
+    return p, sp, idx
+
+
+def _eval_reax_bo_curve(
+    p: ReaxFFParams,
+    idx: list[int],
+    ti: int,
+    tj: int,
+    r_pts: np.ndarray,
+) -> np.ndarray:
+    """Evaluate uncorrected sigma bond order BO'_{ij}(r) in FP64 (identically 0 for r >= 5.0 A)."""
+    r_sig = float(p.r_sigma[idx[ti], idx[tj]])
+    p_bo1 = float(p.p_bo1[idx[ti], idx[tj]])
+    p_bo2 = float(p.p_bo2[idx[ti], idx[tj]])
+    u_bo = np.clip((r_pts - 4.5) / 0.5, 0.0, 1.0)
+    sw_bo = 1.0 - (u_bo**3) * (10.0 - 15.0 * u_bo + 6.0 * u_bo * u_bo)
+    rr_pow = np.exp(np.clip(p_bo2 * np.log(np.maximum(r_pts / r_sig, 1e-12)), -40.0, 20.0))
+    return np.exp(np.maximum(p_bo1 * rr_pow, -60.0)) * sw_bo
+
+
+def _eval_reax_vdw_curve(
+    p: ReaxFFParams,
+    idx: list[int],
+    ti: int,
+    tj: int,
+    r_pts: np.ndarray,
+) -> np.ndarray:
+    """Evaluate directed-edge shielded tapered Morse E_vdW(r) = 0.5 * V_vdW(r) in FP64."""
     rcut = float(p.rcut)
+    x_t = np.clip(r_pts / rcut, 0.0, 1.0)
+    x2 = x_t * x_t
+    x4 = x2 * x2
+    taper = 1.0 + x4 * (-35.0 + x_t * (84.0 + x_t * (-70.0 + 20.0 * x_t)))
+    gamma_w = float(p.gamma_w[idx[ti], idx[tj]])
+    r_vdw = float(p.r_vdw[idx[ti], idx[tj]])
+    alpha_vdw = float(p.alpha_vdw[idx[ti], idx[tj]])
+    D_vdw = float(p.D_vdw[idx[ti], idx[tj]])
+    f13 = (r_pts**1.55 + (1.0 / gamma_w) ** 1.55) ** (1.0 / 1.55)
+    arg = alpha_vdw * (1.0 - f13 / r_vdw)
+    exp_a = np.exp(np.clip(arg, -60.0, 20.0))
+    exp_half = np.exp(np.clip(0.5 * arg, -60.0, 20.0))
+    return 0.5 * taper * D_vdw * (exp_a - 2.0 * exp_half)
+
+
+def load_and_trace_reaxff_vdw(
+    source: str | Path | ReaxFFParams = "cho",
+    *,
+    species: typing.Sequence[str] | None = None,
+    edge_dtype: str = "float64",
+    trace_n_atoms: int = 4,
+    trace_n_edges: int = 12,
+    **_kwargs: typing.Any,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace ReaxFF long-range shielded tapered Morse E_vdW into CSR-fused zero-HBM CUDA spline.
+
+    Splitting long-range 2-body ``E_vdW`` (``rcut = 10 A``) from short-range many-body
+    bond-order terms (``rcut = 5 A``) lets ``E_vdW`` hit ``BssInlineEdge`` CSR-spline fusion
+    (zero HBM edge intermediates) while cutting bond-order edge count by ~8x.
+    """
+    p, sp, idx = _resolve_reaxff_params(source, species)
+    return trace_csr_fused_pair_potential(
+        lambda ti, tj, r_pts: _eval_reax_vdw_curve(p, idx, ti, tj, r_pts),
+        species=sp,
+        rcut=float(p.rcut),
+        architecture="reactive-reaxff-vdw",
+        edge_dtype=edge_dtype,
+        spline_step=0.005,
+        r_core=0.35,
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=trace_n_edges,
+    )
+
+
+def _trace_reaxff_core(
+    source: str | Path | ReaxFFParams,
+    *,
+    species: typing.Sequence[str] | None,
+    lmax: int,
+    edge_dtype: str,
+    trace_n_atoms: int,
+    trace_n_edges: int,
+    include_vdw: bool,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace ReaxFF bond-order + many-body energy (optionally fused with 2-body E_vdW)."""
+    p, sp, idx = _resolve_reaxff_params(source, species)
+    P = len(sp)
+    rcut = float(p.rcut) if include_vdw else min(float(p.rcut), REAXFF_BO_RCUT)
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
 
     def _pair(arr: np.ndarray) -> np.ndarray:
@@ -164,63 +244,35 @@ def load_and_trace_reaxff(
     ang_w_mat = ang_w_mat.astype(np_dt)
     ang_self_a = ang_self_a.astype(np_dt)
 
-    r_sig_p = _pair(p.r_sigma)
-    p_bo1_p = _pair(p.p_bo1)
-    p_bo2_p = _pair(p.p_bo2)
     De_p = _pair(p.De_sigma)
     p_be1_p = _pair(p.p_be1)
     p_be2_p = _pair(p.p_be2)
-    p_ovun1_p = _pair(p.p_ovun1)
-    D_vdw_p = _pair(p.D_vdw)
-    r_vdw_p = _pair(p.r_vdw)
-    alpha_vdw_p = _pair(p.alpha_vdw)
-    gamma_w_p = _pair(p.gamma_w)
+    ovun1_De_p = (p.p_ovun1[np.ix_(idx, idx)] * p.De_sigma[np.ix_(idx, idx)]).astype(np_dt)
 
-    # Pre-tabulate pure 1D radial functions [bo_p(r), e_vdw_e(r)] into a single
-    # exact 2-channel Hermite cubic spline (eliminates 6 pow/log/exp transcendentals
-    # per edge across all long-range rcut=10 A pairs with <1e-10 eV error).
-    r_sig_f64 = p.r_sigma[np.ix_(idx, idx)].astype(np.float64)
-    p_bo1_f64 = p.p_bo1[np.ix_(idx, idx)].astype(np.float64)
-    p_bo2_f64 = p.p_bo2[np.ix_(idx, idx)].astype(np.float64)
-    D_vdw_f64 = p.D_vdw[np.ix_(idx, idx)].astype(np.float64)
-    r_vdw_f64 = p.r_vdw[np.ix_(idx, idx)].astype(np.float64)
-    alpha_vdw_f64 = p.alpha_vdw[np.ix_(idx, idx)].astype(np.float64)
-    gamma_w_f64 = p.gamma_w[np.ix_(idx, idx)].astype(np.float64)
+    if include_vdw:
 
-    def _reax_radial_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
-        x_t = np.clip(r_pts / rcut, 0.0, 1.0)
-        x2 = x_t * x_t
-        x4 = x2 * x2
-        taper = 1.0 + x4 * (-35.0 + x_t * (84.0 + x_t * (-70.0 + 20.0 * x_t)))
+        def _reax_radial_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+            bo_p = _eval_reax_bo_curve(p, idx, ti, tj, r_pts)
+            e_vdw = _eval_reax_vdw_curve(p, idx, ti, tj, r_pts)
+            return np.stack([bo_p, e_vdw], axis=-1)
 
-        u_bo = np.clip((r_pts - 4.5) / 0.5, 0.0, 1.0)
-        sw_bo = 1.0 - (u_bo**3) * (10.0 - 15.0 * u_bo + 6.0 * u_bo * u_bo)
-        rr_pow = np.exp(
-            np.clip(
-                p_bo2_f64[ti, tj] * np.log(np.maximum(r_pts / r_sig_f64[ti, tj], 1e-12)),
-                -40.0,
-                20.0,
-            )
-        )
-        bo_p = np.exp(np.maximum(p_bo1_f64[ti, tj] * rr_pow, -60.0)) * sw_bo
+        n_rad_ch = 2
+    else:
 
-        f13 = (r_pts**1.55 + (1.0 / gamma_w_f64[ti, tj]) ** 1.55) ** (1.0 / 1.55)
-        arg = alpha_vdw_f64[ti, tj] * (1.0 - f13 / r_vdw_f64[ti, tj])
-        exp_a = np.exp(np.clip(arg, -60.0, 20.0))
-        exp_half = np.exp(np.clip(0.5 * arg, -60.0, 20.0))
-        e_vdw = 0.5 * taper * D_vdw_f64[ti, tj] * (exp_a - 2.0 * exp_half)
-        return np.stack([bo_p, e_vdw], axis=-1)
+        def _reax_radial_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+            return _eval_reax_bo_curve(p, idx, ti, tj, r_pts)[:, None]
+
+        n_rad_ch = 1
 
     rad_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
         _reax_radial_curves,
         species=sp,
         rcut=rcut,
-        n_channels=2,
+        n_channels=n_rad_ch,
         edge_dtype=edge_dtype,
         spline_step=0.005,
         r_core=0.35,
     )
-    del r_sig_p, p_bo1_p, p_bo2_p, D_vdw_p, r_vdw_p, alpha_vdw_p, gamma_w_p
 
     def energy_fn(g: EdgeGraphInputs):
         tr = g.tracer
@@ -238,7 +290,7 @@ def load_and_trace_reaxff(
         De = tr.indexed_select(tr.asarray(De_p, dtype=dt), pair_axes)
         pbe1 = tr.indexed_select(tr.asarray(p_be1_p, dtype=dt), pair_axes)
         pbe2 = tr.indexed_select(tr.asarray(p_be2_p, dtype=dt), pair_axes)
-        ovun1 = tr.indexed_select(tr.asarray(p_ovun1_p, dtype=dt), pair_axes)
+        ovun1_De = tr.indexed_select(tr.asarray(ovun1_De_p, dtype=dt), pair_axes)
 
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-18))
@@ -247,7 +299,7 @@ def load_and_trace_reaxff(
         uy = g.edge_vec[:, 1] * inv_r
         uz = g.edge_vec[:, 2] * inv_r
 
-        # 1. Spline-evaluated uncorrected bond order BO'_{ij} and shielded Morse E_vdW
+        # 1. Spline-evaluated uncorrected bond order BO'_{ij} (and optional shielded Morse E_vdW)
         r_pair = (
             tr.clip(r, 0.0, rcut + 0.01)
             + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
@@ -258,11 +310,10 @@ def load_and_trace_reaxff(
             tr.asarray(rad_spl_np, dtype=dt),
             lower=0,
             inv_step=inv_step_exact,
-        )  # (E, 2): [bo_p, e_vdw_e]
+        )
         bo_p = rad_e[:, 0]
-        e_vdw_e = rad_e[:, 1]
 
-        # 2. Symmetric bond-order correction BO_{ij}
+        # 2. Symmetric bond-order correction BO_{ij} (1-exp log-sum-exp for f3)
         val_i = tr.take(t_val, g.dst_type, axis=0)
         bo_sum_p = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, bo_p, axis=0)
         delta_p = bo_sum_p - val_i
@@ -275,21 +326,23 @@ def load_and_trace_reaxff(
         a_i = -p.p_boc2 * dp_i
         a_j = -p.p_boc2 * dp_j
         m_a = tr.maximum(a_i, a_j)
-        f3 = (-1.0 / p.p_boc2) * (
-            m_a + tr.log(0.5 * (tr.exp(a_i - m_a) + tr.exp(a_j - m_a)))
-        )
+        min_a = a_i + a_j - m_a
+        f3 = (-1.0 / p.p_boc2) * (m_a + tr.log(0.5 * (1.0 + tr.exp(min_a - m_a))))
         val_i_e = tr.take(t_val, g.dst_type_e, axis=0)
         val_j_e = tr.take(t_val, g.src_type_e, axis=0)
-        f1_i = 0.5 * (val_i_e + f2) / (val_i_e + f2 + f3 * f3 + 1e-12)
-        f1_j = 0.5 * (val_j_e + f2) / (val_j_e + f2 + f3 * f3 + 1e-12)
-        bo = bo_p * (0.5 * (f1_i + f1_j))
+        f3_sq = f3 * f3 + 1e-12
+        vf_i = val_i_e + f2
+        vf_j = val_j_e + f2
+        bo = bo_p * (0.25 * (vf_i / (vf_i + f3_sq) + vf_j / (vf_j + f3_sq)))
 
-        # 3-6. Pack E_bond + E_vdW, bo_sum, ov_weight, D_i, and 3-body spherical moments
-        # into ONE fused (E, C_sh + 4) scatter_add instead of 6 separate scatters!
+        # 3-6. Pack E_bond (+ optional E_vdW), bo_sum, ov_weight, D_i, and 3-body spherical
+        # moments into ONE fused (E, C_sh + 4) scatter_add instead of 6 separate scatters.
         bo_safe = tr.maximum(bo, 1e-12)
         bo_pow = tr.exp(pbe2 * tr.log(bo_safe))
-        e_pair_e = -0.5 * De * bo * tr.exp(pbe1 * (1.0 - bo_pow)) + e_vdw_e
-        ov_w_e = ovun1 * De * bo
+        e_pair_e = -0.5 * De * bo * tr.exp(pbe1 * (1.0 - bo_pow))
+        if include_vdw:
+            e_pair_e = e_pair_e + rad_e[:, 1]
+        ov_w_e = ovun1_De * bo
         f7 = 1.0 - tr.exp(-p.p_val3 * (bo * bo))
         basis = _real_sph_harm_basis(tr, ux, uy, uz, lmax)
         Z = _stack_channels(tr, [ch for row in basis for ch in row])
@@ -342,9 +395,53 @@ def load_and_trace_reaxff(
         energy_fn,
         rcut=rcut,
         species=sp,
-        architecture="reactive-reaxff",
+        architecture="reactive-reaxff" if include_vdw else "reactive-reaxff-bo",
         edge_dtype=edge_dtype,
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+    )
+
+
+def load_and_trace_reaxff_bo(
+    source: str | Path | ReaxFFParams = "cho",
+    *,
+    species: typing.Sequence[str] | None = None,
+    lmax: int = 6,
+    edge_dtype: str = "float64",
+    trace_n_atoms: int = 17,
+    trace_n_edges: int = 29,
+    **_kwargs: typing.Any,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace ReaxFF short-range bond-order & many-body terms (``rcut = 5.0 A``)."""
+    return _trace_reaxff_core(
+        source,
+        species=species,
+        lmax=lmax,
+        edge_dtype=edge_dtype,
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=trace_n_edges,
+        include_vdw=False,
+    )
+
+
+def load_and_trace_reaxff(
+    source: str | Path | ReaxFFParams = "cho",
+    *,
+    species: typing.Sequence[str] | None = None,
+    lmax: int = 6,
+    edge_dtype: str = "float64",
+    trace_n_atoms: int = 17,
+    trace_n_edges: int = 29,
+    **_kwargs: typing.Any,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace differentiable ReaxFF reactive force field into dynamic ``(N, E)`` TensorIR."""
+    return _trace_reaxff_core(
+        source,
+        species=species,
+        lmax=lmax,
+        edge_dtype=edge_dtype,
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=trace_n_edges,
+        include_vdw=True,
     )
