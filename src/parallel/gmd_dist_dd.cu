@@ -916,8 +916,11 @@ struct gmd_dist_dd_t {
   }
 
   // Dynamic 3-axis atom migration across neighboring 3D bricks (`x -> y -> z`).
-  void migrate_and_rebuild() {
-    pull_local_state_into_owned(/*sync_v=*/true);
+  // Pass `pull_first=false` when the caller has already updated `owned` directly (e.g. barostat).
+  void migrate_and_rebuild(bool pull_first = true) {
+    if (pull_first) {
+      pull_local_state_into_owned(/*sync_v=*/true);
+    }
     update_subbox_geometry();
     for (auto& rec : owned) wrap_coord_primary(rec.x);
 
@@ -2124,6 +2127,46 @@ struct gmd_dist_dd_t {
     }
   }
 
+  void compute_global_ke_tensor6(double ke6_glob[6]) {
+    double ke6_loc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+#ifdef GMD_HAS_CUDA
+    if (use_cuda) {
+      if (nlocal > 0) {
+        GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
+        GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_ke, 0, 6 * sizeof(double), stream));
+        gmd::kinetic_tensor6_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
+            nlocal, d_mass, d_v, d_ke);
+        GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_ke, d_ke, 6 * sizeof(double),
+                                          cudaMemcpyDeviceToHost, stream));
+        GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+        for (int c = 0; c < 6; ++c) ke6_loc[c] = h_ke[c];
+      }
+    } else
+#endif
+    {
+      double k0 = 0.0, k1 = 0.0, k2 = 0.0, k3 = 0.0, k4 = 0.0, k5 = 0.0;
+      #pragma omp parallel for num_threads(num_threads) reduction(+ : k0, k1, k2, k3, k4, k5) schedule(static)
+      for (int32_t i = 0; i < nlocal; ++i) {
+        const double m = gmd::kMvv2e * owned[i].mass;
+        if (m <= 0.0) continue;
+        const double vx = h_v_loc[3 * i + 0], vy = h_v_loc[3 * i + 1], vz = h_v_loc[3 * i + 2];
+        k0 += m * vx * vx;
+        k1 += m * vy * vy;
+        k2 += m * vz * vz;
+        k3 += m * vx * vy;
+        k4 += m * vx * vz;
+        k5 += m * vy * vz;
+      }
+      ke6_loc[0] = k0;
+      ke6_loc[1] = k1;
+      ke6_loc[2] = k2;
+      ke6_loc[3] = k3;
+      ke6_loc[4] = k4;
+      ke6_loc[5] = k5;
+    }
+    comm->allreduce_sum_f64(ke6_loc, ke6_glob, 6);
+  }
+
   double compute_global_ke() {
     double ke_loc = 0.0;
 #ifdef GMD_HAS_CUDA
@@ -2654,13 +2697,13 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
       GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_map_array,
                                    static_cast<size_t>(eng->n_total + 1) * sizeof(int32_t)));
       GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_need_rebuild, sizeof(int32_t)));
-      GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_ke, sizeof(double)));
+      GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_ke, 6 * sizeof(double)));
       GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_topo_ev7, 7 * sizeof(double)));
       GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_fire4, 4 * sizeof(double)));
 
       GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_need_rebuild, sizeof(int32_t), cudaHostAllocDefault));
       GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_scalar_i32, sizeof(int32_t), cudaHostAllocDefault));
-      GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_ke, sizeof(double), cudaHostAllocDefault));
+      GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_ke, 6 * sizeof(double), cudaHostAllocDefault));
       GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_topo_ev7, 7 * sizeof(double), cudaHostAllocDefault));
       GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_fire4, 4 * sizeof(double), cudaHostAllocDefault));
 
@@ -2869,6 +2912,56 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     const bool verbose = (stage->verbose != 0) && is_root;
     const std::string ens =
         gmd::fmt_detail::to_lower(stage->ensemble ? stage->ensemble : "nve");
+    const bool use_min = (ens == "minimize" || ens == "min" || ens == "fire");
+    const bool use_nve = (ens == "nve");
+    const bool use_csvr = (ens == "csvr" || ens == "nvt_csvr" || ens == "nvt");
+    const bool use_langevin = (ens == "langevin" || ens == "nvt_langevin");
+    const bool use_npt = (ens == "npt" || ens == "npt_crescale" || ens == "crescale");
+
+    // Validate ensemble and barostat options before mutating velocities, box, or trajectory files.
+    if (!use_min && !use_nve && !use_csvr && !use_langevin && !use_npt) {
+      throw std::runtime_error("Unsupported DistDD ensemble '" + ens +
+                               "'; expected nve, nvt_csvr, nvt_langevin, npt_crescale, or minimize");
+    }
+    if (use_npt) {
+      const int32_t bmode = stage->barostat_mode;
+      if (bmode == GMD_BARO_TRICLINIC) {
+        throw std::runtime_error(
+            "Distributed C-rescale does not support triclinic barostat mode "
+            "(spatial domain decomposition requires an orthorhombic cell); "
+            "use the single-system Simulation engine instead.");
+      }
+      if (bmode != GMD_BARO_ISOTROPIC && bmode != GMD_BARO_SEMIISOTROPIC &&
+          bmode != GMD_BARO_ANISOTROPIC) {
+        throw std::runtime_error("Unknown DistDD barostat_mode code: " + std::to_string(bmode));
+      }
+      if (std::fabs(stage->surface_tension_bar_ang) > 0.0 && bmode != GMD_BARO_SEMIISOTROPIC) {
+        throw std::runtime_error(
+            "Distributed C-rescale surface tension requires semiisotropic barostat mode.");
+      }
+      if (stage->has_press_tensor != 0) {
+        if (std::fabs(stage->press_target6_bar[3]) > 1e-12 ||
+            std::fabs(stage->press_target6_bar[4]) > 1e-12 ||
+            std::fabs(stage->press_target6_bar[5]) > 1e-12) {
+          throw std::runtime_error(
+              "Distributed C-rescale does not support off-diagonal shear pressure targets "
+              "(spatial domain decomposition requires an orthorhombic cell).");
+        }
+        if (bmode == GMD_BARO_ISOTROPIC &&
+            (std::fabs(stage->press_target6_bar[0] - stage->press_target6_bar[1]) > 1e-12 ||
+             std::fabs(stage->press_target6_bar[0] - stage->press_target6_bar[2]) > 1e-12)) {
+          throw std::runtime_error(
+              "Isotropic distributed C-rescale cannot accept unequal diagonal pressure targets; "
+              "use coupling='anisotropic' or 'semiisotropic'.");
+        }
+        if (bmode == GMD_BARO_SEMIISOTROPIC &&
+            std::fabs(stage->press_target6_bar[0] - stage->press_target6_bar[1]) > 1e-12) {
+          throw std::runtime_error(
+              "Semi-isotropic distributed C-rescale requires equal P_xx and P_yy targets.");
+        }
+      }
+    }
+
     const uint64_t seed = (stage->seed != 0) ? stage->seed : 12345ULL;
     const int64_t check_every =
         std::max<int64_t>(1, stage->check_every > 0 ? stage->check_every : 5);
@@ -3054,6 +3147,10 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       res.final_volume_ang3 = handle->box[0] * handle->box[1] * handle->box[2];
       res.converged = converged;
       for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+      for (int a = 0; a < 3; ++a) {
+        res.final_box_ang[a] = handle->box[a];
+        res.final_tilt_ang[a] = 0.0;
+      }
       if (out_result) *out_result = res;
       return 0;
     }
@@ -3064,10 +3161,6 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       handle->init_maxwell_boltzmann_distributed(stage->init_temp_k, seed);
     }
 
-    const bool use_csvr = (ens == "csvr" || ens == "nvt_csvr" || ens == "nvt");
-    const bool use_langevin = (ens == "langevin" || ens == "nvt_langevin");
-    const bool use_npt = (ens == "npt" || ens == "npt_crescale" || ens == "crescale");
-
     const double dt_fs = (stage->dt_fs > 0.0) ? stage->dt_fs : 0.5;
     const double dt_ps = dt_fs * 1e-3;
     const double temp_k = (stage->temp_k >= 0.0) ? stage->temp_k : 300.0;
@@ -3075,18 +3168,22 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     const double tau_p_fs = (stage->tau_p_fs > 0.0) ? stage->tau_p_fs : 1000.0;
     const double beta_t =
         (stage->compressibility_bar_inv > 0.0) ? stage->compressibility_bar_inv : 4.5e-5;
-    const double press_target_bar = stage->press_bar;
 
     double pe0 = 0.0, vir6[6] = {};
     handle->evaluate_distributed(/*ago=*/0, /*need_e=*/true,
                                  /*need_v=*/(stage->compute_virial != 0 || use_npt), &pe0, vir6);
-    const double ke0 = handle->compute_global_ke();
+    double ke6_0[6] = {};
+    handle->compute_global_ke_tensor6(ke6_0);
+    const double ke0 = 0.5 * (ke6_0[0] + ke6_0[1] + ke6_0[2]);
     const double temp0 = 2.0 * ke0 / (static_cast<double>(ndof) * gmd::kBoltzEv);
     const double vol0 = handle->box[0] * handle->box[1] * handle->box[2];
-    double press_bar =
-        ((stage->compute_virial != 0 || use_npt) && vol0 > 0.0)
-            ? ((2.0 * ke0 + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol0) * gmd::kEvAng3ToBar)
-            : 0.0;
+    double press6_bar[6] = {};
+    double press_bar = 0.0;
+    if ((stage->compute_virial != 0 || use_npt) && vol0 > 0.0) {
+      const double conv0 = gmd::kEvAng3ToBar / vol0;
+      for (int c = 0; c < 6; ++c) press6_bar[c] = (ke6_0[c] + vir6[c]) * conv0;
+      press_bar = (press6_bar[0] + press6_bar[1] + press6_bar[2]) / 3.0;
+    }
 
     if (verbose) {
       std::printf(
@@ -3106,13 +3203,19 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       res.final_temp_k = temp0;
       res.final_press_bar = press_bar;
       res.final_volume_ang3 = vol0;
-      for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+      for (int c = 0; c < 6; ++c) {
+        res.virial6_ev[c] = vir6[c];
+        res.final_press6_bar[c] = press6_bar[c];
+      }
+      for (int a = 0; a < 3; ++a) {
+        res.final_box_ang[a] = handle->box[a];
+        res.final_tilt_ang[a] = 0.0;
+      }
       if (out_result) *out_result = res;
       return 0;
     }
 
     std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
-    std::normal_distribution<double> norm_dist(0.0, 1.0);
     const double half_dt_ftm2v = 0.5 * dt_ps * gmd::kFtm2v;
     const double half_skin_sq = (0.5 * handle->skin) * (0.5 * handle->skin);
     const double dt_over_tau = (tau_fs > 0.0) ? (dt_fs / tau_fs) : 0.0;
@@ -3267,7 +3370,14 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       }
 
       if (use_csvr || use_npt) {
-        const double ke_now = handle->compute_global_ke();
+        double ke6_now[6] = {};
+        double ke_now = 0.0;
+        if (use_npt) {
+          handle->compute_global_ke_tensor6(ke6_now);
+          ke_now = 0.5 * (ke6_now[0] + ke6_now[1] + ke6_now[2]);
+        } else {
+          ke_now = handle->compute_global_ke();
+        }
         double alpha = 1.0;
         if (is_root) {
           alpha = dist_bussi_alpha(ke_now, target_ke, ndof, dt_over_tau, rng);
@@ -3287,31 +3397,36 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
         }
 
         if (use_npt) {
-          const double ke_after = ke_now * alpha * alpha;
-          const double vol = handle->box[0] * handle->box[1] * handle->box[2];
-          const double p_inst =
-              (2.0 * ke_after + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol) * gmd::kEvAng3ToBar;
-          double mu = 1.0;
+          const double alpha2 = alpha * alpha;
+          for (int c = 0; c < 6; ++c) ke6_now[c] *= alpha2;
+
+          // Compute orthorhombic C-rescale factors on rank 0 using the shared cell barostat helper
+          // (supports isotropic, semi-isotropic with optional surface tension, and anisotropic).
+          double mu3[3] = {1.0, 1.0, 1.0};
           if (is_root) {
-            const double d_ln_v =
-                -(dt_fs / tau_p_fs) * beta_t * (press_target_bar - p_inst) +
-                std::sqrt(2.0 * gmd::kBoltzEv * temp_k * beta_t * (dt_fs / tau_p_fs) /
-                          (vol * gmd::kEvAng3ToBar)) *
-                    norm_dist(rng);
-            mu = std::exp(std::clamp(d_ln_v / 3.0, -0.05, 0.05));
+            const double zero_tilt[3] = {0.0, 0.0, 0.0};
+            gmd::GmdBox cell = gmd::GmdBox::make(handle->lo, handle->box, zero_tilt, handle->pbc);
+            const gmd::CRescaleStep bstep = gmd::compute_crescale_step(
+                cell, ke6_now, vir6, *stage, temp_k, dt_fs, tau_p_fs, beta_t, rng);
+            mu3[0] = bstep.m00;
+            mu3[1] = bstep.m11;
+            mu3[2] = bstep.m22;
+            press_bar = bstep.press_iso_bar;
+            for (int c = 0; c < 6; ++c) press6_bar[c] = bstep.press6_bar[c];
           }
-          handle->comm->bcast_raw(&mu, sizeof(double), /*root=*/0);
-          const double inv_mu = 1.0 / mu;
+          handle->comm->bcast_raw(mu3, 3 * sizeof(double), /*root=*/0);
 
           handle->pull_local_state_into_owned(/*sync_v=*/true);
-          for (int a = 0; a < 3; ++a) handle->box[a] *= mu;
+          for (int a = 0; a < 3; ++a) handle->box[a] *= mu3[a];
           for (auto& rec : handle->owned) {
             for (int a = 0; a < 3; ++a) {
-              rec.x[a] = handle->lo[a] + (rec.x[a] - handle->lo[a]) * mu;
-              rec.v[a] *= inv_mu;
+              rec.x[a] = handle->lo[a] + (rec.x[a] - handle->lo[a]) * mu3[a];
+              rec.v[a] /= mu3[a];
             }
           }
-          handle->migrate_and_rebuild();
+          // `owned` already holds the affine-rescaled coordinates and velocities; do not
+          // overwrite them with the pre-rescale device/host buffers during migration.
+          handle->migrate_and_rebuild(/*pull_first=*/false);
           ago = 0;
           ++rebuild_count;
         }
@@ -3329,17 +3444,25 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       }
 
       if (need_thermo) {
-        const double ke = handle->compute_global_ke();
+        double ke = 0.0;
+        if (need_v) {
+          double ke6[6] = {};
+          handle->compute_global_ke_tensor6(ke6);
+          ke = 0.5 * (ke6[0] + ke6[1] + ke6[2]);
+          const double vol = handle->box[0] * handle->box[1] * handle->box[2];
+          if (vol > 0.0) {
+            const double conv = gmd::kEvAng3ToBar / vol;
+            for (int c = 0; c < 6; ++c) press6_bar[c] = (ke6[c] + vir6[c]) * conv;
+            press_bar = (press6_bar[0] + press6_bar[1] + press6_bar[2]) / 3.0;
+          }
+        } else {
+          ke = handle->compute_global_ke();
+        }
         const double etot = pe + ke;
         const double temp = 2.0 * ke / (static_cast<double>(ndof) * gmd::kBoltzEv);
         last_pe = pe;
         last_ke = ke;
         last_temp = temp;
-        if (need_v) {
-          const double vol = handle->box[0] * handle->box[1] * handle->box[2];
-          press_bar =
-              (2.0 * ke + vir6[0] + vir6[1] + vir6[2]) / (3.0 * vol) * gmd::kEvAng3ToBar;
-        }
         if (in_prod) {
           prod_etot_min = std::min(prod_etot_min, etot);
           prod_etot_max = std::max(prod_etot_max, etot);
@@ -3407,7 +3530,14 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     res.final_press_bar = press_bar;
     res.final_volume_ang3 = handle->box[0] * handle->box[1] * handle->box[2];
     res.nve_drift_mev_per_atom = drift_mev;
-    for (int c = 0; c < 6; ++c) res.virial6_ev[c] = vir6[c];
+    for (int c = 0; c < 6; ++c) {
+      res.virial6_ev[c] = vir6[c];
+      res.final_press6_bar[c] = press6_bar[c];
+    }
+    for (int a = 0; a < 3; ++a) {
+      res.final_box_ang[a] = handle->box[a];
+      res.final_tilt_ang[a] = 0.0;
+    }
     if (out_result) *out_result = res;
     return 0;
   } catch (const std::exception& ex) {
