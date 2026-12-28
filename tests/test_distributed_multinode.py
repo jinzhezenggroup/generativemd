@@ -277,6 +277,33 @@ def _worker_tcp_3d_brick_cpu(
 
 
 @pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
+@pytest.mark.parametrize("tilt", [(4.0, 0.0, 0.0), (0.0, -2.0, 0.0), (0.0, 0.0, 1.0)])
+def test_domain_decomposition_rejects_tilted_cells(tilt: tuple[float, float, float]) -> None:
+    from generativemd.core.simulation import _core_has_cuda
+
+    # For xy=4 the bond across the y boundary is at equilibrium. Ignoring
+    # the tilt changes its length from 1 to sqrt(17) Angstrom.
+    system = gmd.System(
+        symbols=["Ar", "Ar"],
+        positions=np.array([[1.0, 0.5, 1.0], [5.0, 9.5, 1.0]]),
+        box=(10.0, 10.0, 10.0),
+        tilt=tilt,
+        topology=gmd.Topology(
+            bond_atoms=np.array([[0, 1]], dtype=np.int32),
+            bond_params=np.array([[2.0, 1.0]]),
+        ),
+    )
+    with (
+        gmd.DistributedContext.init("tcp", rank=0, world_size=1, local_rank=0) as ctx,
+        pytest.raises(RuntimeError, match="orthorhombic"),
+    ):
+        gmd.DistributedSimulation(system, comm=ctx, device="cpu")
+    if _core_has_cuda():
+        with pytest.raises(RuntimeError, match="orthorhombic"):
+            gmd.DomainDecomposedSimulation(system, devices=[0])
+
+
+@pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
 def test_tcp_4proc_3d_brick_dd_cpu_and_pme_parity() -> None:
     sys_mol = _build_charged_molecular_fluid(27)
     with gmd.Simulation(sys_mol, device="cpu", threads=4, skin=1.0) as ref_sim:

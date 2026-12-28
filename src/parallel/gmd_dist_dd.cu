@@ -2303,6 +2303,12 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
   }
 
   try {
+    // Ownership and periodic halo shifts use the diagonal box lengths.
+    if (gmd::GmdBox::make(sys->lo, sys->box, sys->tilt, sys->pbc).is_triclinic) {
+      throw std::runtime_error(
+          "Spatial domain decomposition requires an orthorhombic cell. "
+          "Use the single-system engine for triclinic cells.");
+    }
     auto eng = std::make_unique<gmd_dist_dd_t>();
     if (comm_h && comm_h->impl) {
       eng->comm = comm_h->impl;
