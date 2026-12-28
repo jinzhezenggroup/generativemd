@@ -13,6 +13,7 @@
 <p align="center">
   <a href="https://md.jinzhezeng.group/en/latest/"><img src="https://img.shields.io/readthedocs/generativemd" alt="Documentation"></a>
   <a href="https://github.com/jinzhezenggroup/generativemd/actions/workflows/ci.yml"><img src="https://github.com/jinzhezenggroup/generativemd/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://codecov.io/gh/jinzhezenggroup/generativemd"><img src="https://codecov.io/gh/jinzhezenggroup/generativemd/graph/badge.svg" alt="Codecov"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
   <a href="https://md.jinzhezeng.group/en/latest/guide/parallel-and-hpc.html"><img src="https://img.shields.io/badge/Backends-CUDA%2012%2B%20%7C%20OpenMP%20%7C%20MPI%20%7C%20TCP-0D9488.svg" alt="Backends"></a>
 </p>

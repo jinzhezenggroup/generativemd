@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
@@ -24,7 +27,7 @@ jobs:
       - name: Install native build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ lcov
 
       - name: Build CPU-only native core and install package
         env:
@@ -35,17 +38,72 @@ jobs:
           python -m pip install --no-build-isolation ".[dev]"
           gmd --version
 
+      - name: Build coverage-instrumented CPU native core (Python 3.13)
+        if: matrix.python-version == '3.13'
+        run: |
+          # Build into a persistent directory so .gcno/.gcda files survive for lcov
+          # (scikit-build-core deletes its temporary build directory after pip install).
+          cmake -S . -B build-cov -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DGMD_ENABLE_CUDA=OFF \
+            -DCMAKE_CXX_FLAGS="-fprofile-arcs -ftest-coverage -fprofile-update=single" \
+            -DCMAKE_SHARED_LINKER_FLAGS="--coverage" \
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+          cmake --build build-cov
+          ./build-cov/gmd --version
+
       - name: Ruff lint check
         run: ruff check python tests examples scripts docs/conf.py
 
       - name: Check auto-generated README method catalog
         run: python -m generativemd.catalog --check-readme
 
-      - name: Run full CPU-capable test suite (capability-based collection)
+      - name: Run full CPU-capable test suite (Python 3.11)
+        if: matrix.python-version != '3.13'
         env:
           OMP_NUM_THREADS: "2"
         run: |
           pytest -rs
+
+      - name: Run full CPU-capable test suite with Python & C++ coverage (Python 3.13)
+        if: matrix.python-version == '3.13'
+        env:
+          OMP_NUM_THREADS: "2"
+          GMD_CORE_LIB: "${{ github.workspace }}/build-cov/libgmd_core.so"
+        run: |
+          pytest -rs \
+            --cov=generativemd \
+            --cov-branch \
+            --cov-report=xml:coverage-python-core.xml \
+            --cov-report=term-missing:skip-covered
+
+      - name: Collect C++ CPU coverage (lcov)
+        if: matrix.python-version == '3.13'
+        run: |
+          lcov --capture --directory build-cov \
+            --output-file coverage-cpp-cpu.info \
+            --include "${{ github.workspace }}/src/*" \
+            --include "${{ github.workspace }}/include/*" \
+            --exclude '*/CMakeFiles/*' \
+            --ignore-errors mismatch,unused,inconsistent,empty
+
+      - name: Upload Python core coverage artifact
+        if: matrix.python-version == '3.13'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-python-core
+          path: coverage-python-core.xml
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload C++ CPU coverage artifact
+        if: matrix.python-version == '3.13'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-cpp-cpu
+          path: coverage-cpp-cpu.info
+          if-no-files-found: error
+          retention-days: 7
 
   optional-frameworks-cpu:
     runs-on: ubuntu-latest
@@ -72,12 +130,104 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
           python -m pip install "jax[cpu]>=0.4.28"
 
-      - name: Run CPU PyTorch and JAX adapter & cache suites
+      - name: Run CPU PyTorch and JAX adapter & cache suites with coverage
         env:
           OMP_NUM_THREADS: "2"
           JAX_PLATFORMS: "cpu"
         run: |
           pytest -rs \
+            --cov=generativemd \
+            --cov-branch \
+            --cov-report=xml:coverage-python-optional.xml \
+            --cov-report=term-missing:skip-covered \
             tests/test_torch_potential.py \
             tests/test_jax_potential.py \
             tests/test_cache_and_serialization_matrix.py
+
+      - name: Upload Python optional frameworks coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-python-optional
+          path: coverage-python-optional.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  upload-coverage:
+    name: Upload coverage to Codecov
+    runs-on: ubuntu-latest
+    needs: [lint-and-test, optional-frameworks-cpu]
+    if: ${{ !cancelled() && (needs.lint-and-test.result == 'success' || needs.optional-frameworks-cpu.result == 'success') }}
+    # Coverage upload is observability rather than a correctness gate; keep OIDC
+    # isolated from jobs that build or execute pull-request code.
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download Python core coverage
+        id: download_py_core
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-python-core
+          path: coverage/python-core
+
+      - name: Upload Python core coverage to Codecov
+        if: ${{ !cancelled() && steps.download_py_core.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: coverage/python-core/coverage-python-core.xml
+          flags: python-core
+          name: generativemd-python-core
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+          version: v11.3.1
+
+      - name: Download Python optional frameworks coverage
+        id: download_py_opt
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-python-optional
+          path: coverage/python-optional
+
+      - name: Upload Python optional frameworks coverage to Codecov
+        if: ${{ !cancelled() && steps.download_py_opt.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: coverage/python-optional/coverage-python-optional.xml
+          flags: python-optional
+          name: generativemd-python-optional
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+          version: v11.3.1
+
+      - name: Download C++ CPU coverage
+        id: download_cpp_cpu
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage-cpp-cpu
+          path: coverage/cpp-cpu
+
+      - name: Upload C++ CPU coverage to Codecov
+        if: ${{ !cancelled() && steps.download_cpp_cpu.outcome == 'success' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          files: coverage/cpp-cpu/coverage-cpp-cpu.info
+          flags: cpp-cpu
+          name: generativemd-cpp-cpu
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+          version: v11.3.1
