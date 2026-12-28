@@ -35,7 +35,7 @@ from typing import Any
 
 import numpy as np
 
-from ..core.system import System, read_trajectory_extxyz
+from ..core.system import System, _minimum_image_fn, read_trajectory_extxyz
 
 THZ_TO_CM_INV = 33.356409519815204
 ANG2_PS_TO_CM2_S = 1e-4
@@ -89,6 +89,8 @@ class TrajectoryView:
         if isinstance(source, TrajectoryView):
             self.coords = source.coords
             self.boxes = source.boxes
+            self.tilts = source.tilts
+            self.pbc = source.pbc
             self.dt_ps = source.dt_ps
             self.symbols = source.symbols
             self.masses = source.masses
@@ -105,6 +107,8 @@ class TrajectoryView:
             frames_list = list(source)
             self.coords = np.stack([f.positions for f in frames_list], axis=0)
             self.boxes = np.stack([f.box for f in frames_list], axis=0)
+            self.tilts = np.stack([f.tilt for f in frames_list], axis=0)
+            self.pbc = np.asarray([f.pbc for f in frames_list], dtype=bool)
             f0 = frames_list[0]
             self.symbols: list[str] | None = list(symbols) if symbols is not None else list(f0.symbols)
             self.masses = (
@@ -135,6 +139,8 @@ class TrajectoryView:
             self.boxes = (
                 np.broadcast_to(bx.reshape(1, 3), (arr.shape[0], 3)).copy() if bx.ndim == 1 else bx
             )
+            self.tilts = np.zeros((arr.shape[0], 3), dtype=np.float64)
+            self.pbc = np.ones((arr.shape[0], 3), dtype=bool)
             n_at = arr.shape[1]
             self.symbols = list(symbols) if symbols is not None else None
             self.masses = (
@@ -173,6 +179,9 @@ class TrajectoryView:
             self.n_atoms, self.symbols
         )
 
+    def _mic(self, frame: int) -> Callable[[np.ndarray], np.ndarray]:
+        return _minimum_image_fn(self.boxes[frame], self.tilts[frame], self.pbc[frame])
+
     @property
     def unwrapped_coords(self) -> np.ndarray:
         """Lazily computed & cached continuous PBC-unwrapped trajectory `(T, N, 3)`."""
@@ -182,8 +191,9 @@ class TrajectoryView:
             for f in range(1, self.n_frames):
                 step_d = self.coords[f] - self.coords[f - 1]
                 bx = 0.5 * (self.boxes[f] + self.boxes[f - 1])
-                step_d -= bx[None, :] * np.round(step_d / bx[None, :])
-                unw[f] = unw[f - 1] + step_d
+                tilt = 0.5 * (self.tilts[f] + self.tilts[f - 1])
+                mic = _minimum_image_fn(bx, tilt, self.pbc[f] & self.pbc[f - 1])
+                unw[f] = unw[f - 1] + mic(step_d)
             self._unwrapped_cache = unw
         return self._unwrapped_cache
 
@@ -337,14 +347,14 @@ def compute_rdf(
     vol_sum = 0.0
     for f in range(n_frames):
         bx = boxes[f]
+        mic = tv._mic(f)
         vol_sum += float(bx[0] * bx[1] * bx[2])
         pa = coords[f, idx_a]
         pb = coords[f, idx_b]
         chunk = max(1, 2_000_000 // max(1, n_b))
         for start in range(0, n_a, chunk):
             sub_a = pa[start : start + chunk]
-            d = pb[None, :, :] - sub_a[:, None, :]
-            d -= bx[None, None, :] * np.round(d / bx[None, None, :])
+            d = mic(pb[None, :, :] - sub_a[:, None, :])
             r = np.linalg.norm(d, axis=-1)
             if same_set:
                 rows = np.arange(start, start + len(sub_a))[:, None]
@@ -441,12 +451,11 @@ def compute_adf(
     ang_cnt = 0
 
     for f in range(tv.n_frames):
-        bx = tv.boxes[f]
+        mic = tv._mic(f)
         pos = tv.coords[f]
         pn = pos[idx_n]
         for ic in idx_c:
-            d = pn - pos[ic][None, :]
-            d -= bx[None, :] * np.round(d / bx[None, :])
+            d = mic(pn - pos[ic][None, :])
             r = np.linalg.norm(d, axis=-1)
             mask = (r > 1e-8) & (r < rcut_ang)
             vecs = d[mask] / r[mask, None]
@@ -526,10 +535,9 @@ def compute_steinhardt_ql(
     qb_out = {lv: np.zeros((n_f, n_at), dtype=np.float64) for lv in ls}
 
     for f in range(n_f):
-        bx = tv.boxes[f]
+        mic = tv._mic(f)
         pos = tv.coords[f]
-        d = pos[None, :, :] - pos[:, None, :]
-        d -= bx[None, None, :] * np.round(d / bx[None, None, :])
+        d = mic(pos[None, :, :] - pos[:, None, :])
         r = np.linalg.norm(d, axis=-1)
         nbr_mask = (r > 1e-8) & (r < rcut_ang)
         n_nbr = np.sum(nbr_mask, axis=1)  # (N,)
@@ -615,13 +623,12 @@ def compute_hydrogen_bonds(
     frame_sets: list[set[tuple[int, int, int]]] = []
 
     for f in range(tv.n_frames):
-        bx = tv.boxes[f]
+        mic = tv._mic(f)
         pos = tv.coords[f]
         hb_set: set[tuple[int, int, int]] = set()
         if idx_d.size > 0 and idx_h.size > 0 and idx_a.size > 0:
             # Find covalent D-H pairs
-            d_dh = pos[idx_h][None, :, :] - pos[idx_d][:, None, :]
-            d_dh -= bx[None, None, :] * np.round(d_dh / bx[None, None, :])
+            d_dh = mic(pos[idx_h][None, :, :] - pos[idx_d][:, None, :])
             r_dh = np.linalg.norm(d_dh, axis=-1)
             di_loc, hi_loc = np.where((r_dh > 1e-6) & (r_dh <= r_dh_cut_ang))
 
@@ -632,16 +639,14 @@ def compute_hydrogen_bonds(
                 r_hd_val = float(r_dh[di_loc[k_pair], hi_loc[k_pair]])
 
                 # Candidate acceptors within r_da_cut_ang of D
-                d_da = pos[idx_a] - pos[id_at][None, :]
-                d_da -= bx[None, :] * np.round(d_da / bx[None, :])
+                d_da = mic(pos[idx_a] - pos[id_at][None, :])
                 r_da = np.linalg.norm(d_da, axis=-1)
                 cand_a = np.where((r_da > 1e-6) & (r_da <= r_da_cut_ang))[0]
                 for ca in cand_a:
                     ia_at = int(idx_a[ca])
                     if ia_at in (id_at, ih_at):
                         continue
-                    v_ha = pos[ia_at] - pos[ih_at]
-                    v_ha -= bx * np.round(v_ha / bx)
+                    v_ha = mic(pos[ia_at] - pos[ih_at])
                     r_ha = max(float(np.linalg.norm(v_ha)), 1e-12)
                     cos_dha = float(np.dot(v_hd, v_ha)) / (r_hd_val * r_ha)
                     if cos_dha <= cos_max:

@@ -659,3 +659,64 @@ def test_toml_triclinic_and_barostat_modes(tmp_path: Path) -> None:
     assert len(frames) == 2
     assert frames[-1].is_triclinic
     assert np.all(np.isfinite(frames[-1].positions))
+
+
+def test_triclinic_python_cv_and_trajectory_images() -> None:
+    s = gmd.System(
+        symbols=["O", "H", "O", "Ar"],
+        positions=np.array([[2.0, 2.0, 2.0], [2.0, 3.0, 2.0], [2.0, 4.8, 2.0], [3.0, 2.0, 2.0]]),
+        box=(10.0, 10.0, 10.0),
+        tilt=(4.0, -1.0, 2.0),
+    )
+    image = s.copy()
+    image.positions[1] -= s.cell[1]
+    image.positions[2] += s.cell[2]
+    tv = gmd.TrajectoryView(gmd.TrajectoryView([s, image]))
+    np.testing.assert_allclose(tv.unwrapped_coords[1], s.positions, atol=1e-12)
+    np.testing.assert_allclose(gmd.CV.distance(0, 1).project([s, image]), [1.0, 1.0])
+    np.testing.assert_allclose(gmd.compute_rdf(tv, r_max=1.5).coordination_number[-1], 1.5)
+    adf = gmd.compute_adf([image], center_species="O", rcut_ang=1.5)
+    np.testing.assert_allclose(adf.mean_angle_deg, 90.0)
+    q4 = gmd.compute_steinhardt_ql(tv, degrees=(4,), rcut_ang=1.5).ql_per_atom[4]
+    np.testing.assert_allclose(q4[1], q4[0], atol=1e-12)
+    np.testing.assert_array_equal(gmd.compute_hydrogen_bonds(tv).counts_per_frame, [1, 1])
+
+
+def test_python_cv_skew_cell_nearest_image_and_gradient() -> None:
+    # All fractional components are below 0.5, but translating by -b is shorter.
+    cell = np.array([[10.0, 0.0, 0.0], [5.0, np.sqrt(75.0), 0.0], [0.0, 0.0, 10.0]])
+    pos = np.array([[0.0, 0.0, 0.0], [0.43, 0.47, 0.1]]) @ cell
+    s = gmd.System(symbols=["Ar", "Ar"], positions=pos, cell=cell)
+    dr = _brute_force_mic(pos[0], pos[1], cell)
+    distance, gradient = gmd.CV.distance(0, 1).evaluate_with_grad(s)
+    np.testing.assert_allclose(distance, np.linalg.norm(dr))
+    np.testing.assert_allclose(gradient, np.array([-dr, dr]) / np.linalg.norm(dr), atol=1e-12)
+
+
+@pytest.mark.parametrize("xy", [0.0, 4.0])
+def test_trajectory_preserves_open_boundaries(xy: float) -> None:
+    s = gmd.System(
+        symbols=["Ar", "Ar"],
+        positions=np.array([[1.0, 0.5, 1.0], [1.0, 9.5, 1.0]]),
+        box=(10.0, 10.0, 10.0),
+        tilt=(xy, 0.0, 0.0),
+        pbc=(True, False, True),
+    )
+    next_frame = s.copy()
+    next_frame.positions[0] = [11.0, 9.5, 1.0]
+    tv = gmd.TrajectoryView([s, next_frame])
+    np.testing.assert_allclose(tv.unwrapped_coords[1, 0], [1.0, 9.5, 1.0])
+    assert gmd.compute_rdf([s], r_max=2.0).coordination_number[-1] == 0.0
+
+
+def test_partial_pbc_translates_whole_lattice_vectors() -> None:
+    # Only b is periodic. Crossing that face must also shift Cartesian x.
+    s = gmd.System(
+        symbols=["Ar", "Ar"],
+        positions=np.array([[1.0, 0.5, 1.0], [5.0, 9.5, 1.0]]),
+        box=(10.0, 10.0, 10.0),
+        tilt=(4.0, 0.0, 0.0),
+        pbc=(False, True, False),
+    )
+    np.testing.assert_allclose(gmd.CV.distance(0, 1).evaluate(s), 1.0)
+    np.testing.assert_allclose(gmd.compute_rdf([s], r_max=2.0).coordination_number[-1], 1.0)

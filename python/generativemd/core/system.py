@@ -15,7 +15,9 @@ import math
 import re
 import struct
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +102,58 @@ def cell_from_box_tilt(
         ],
         dtype=np.float64,
     )
+
+
+def _minimum_image_fn(
+    box: np.ndarray, tilt: np.ndarray, pbc: tuple[bool, bool, bool] | np.ndarray
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Prepare a minimum-image map for Cartesian displacements of shape (..., 3)."""
+    periodic = np.asarray(pbc, dtype=bool) & (box > 0.0)
+    if not np.any(periodic) or not np.any(np.abs(tilt) > 1e-12):
+        lengths = np.where(periodic, box, 0.0)
+        divisors = np.where(periodic, box, 1.0)
+
+        def orthogonal(delta: np.ndarray) -> np.ndarray:
+            return delta - np.rint(delta / divisors) * lengths
+
+        return orthogonal
+
+    # Project onto only the periodic lattice vectors. Motion perpendicular to
+    # their span contributes the same squared distance to every candidate.
+    basis = cell_from_box_tilt(box, tilt)[periodic]
+    dual = np.linalg.pinv(basis)
+    dual_norms = np.linalg.norm(dual, axis=0)
+
+    def triclinic(delta: np.ndarray) -> np.ndarray:
+        frac = delta @ dual
+        nearest = np.rint(frac)
+        wrapped = delta - nearest @ basis
+        if not delta.size or len(basis) == 1:
+            return wrapped
+
+        # Fractional rounding is only a starting point in a skew lattice.
+        # Any shorter image has projected length <= R, hence its coefficient
+        # along axis i is bounded by R * ||dual_i||. The starting coefficients
+        # are in [-0.5, 0.5], giving finite bounds on integer corrections.
+        projected = (frac - nearest) @ basis
+        start_sq = np.sum(projected * projected, axis=-1)
+        limits = np.floor(0.5 + np.sqrt(np.max(start_sq)) * dual_norms).astype(int)
+        if not np.any(limits):
+            return wrapped
+        best = wrapped.copy()
+        best_sq = start_sq
+        for offset in product(*(range(-n, n + 1) for n in limits)):
+            if not any(offset):
+                continue
+            shift = np.asarray(offset) @ basis
+            trial_sq = start_sq + shift @ shift - 2.0 * (projected @ shift)
+            closer = trial_sq < best_sq
+            if np.any(closer):
+                np.copyto(best, wrapped - shift, where=closer[..., None])
+                best_sq = np.minimum(best_sq, trial_sq)
+        return best
+
+    return triclinic
 
 
 def cell_from_lengths_angles(
