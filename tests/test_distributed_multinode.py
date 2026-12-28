@@ -21,7 +21,6 @@ import json
 import math
 import multiprocessing as mp
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -37,30 +36,18 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def _has_core_lib() -> bool:
-    from generativemd.core.simulation import _find_core_lib
-
-    return _find_core_lib() is not None
-
-
-def _has_gpu_and_gqc() -> bool:
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda() or shutil.which("nvcc") is None:
-        return False
-    try:
-        import generativeqc  # noqa: F401
-
-        out = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5
-        )
-        return "GPU " in out
-    except (ImportError, OSError, subprocess.SubprocessError):
-        return False
-
-
-def _has_mpirun() -> bool:
-    return _has_core_lib() and gmd.DistributedContext.has_mpi() and (shutil.which("mpirun") is not None)
+from _capabilities import (
+    has_core_lib as _has_core_lib,
+)
+from _capabilities import (
+    has_cuda_gpu as _has_cuda_gpu,
+)
+from _capabilities import (
+    has_cuda_gpu_and_compiler as _has_gpu_and_gqc,
+)
+from _capabilities import (
+    has_mpirun as _has_mpirun,
+)
 
 
 def _find_free_tcp_port() -> int:
@@ -279,7 +266,6 @@ def _worker_tcp_3d_brick_cpu(
 @pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
 @pytest.mark.parametrize("tilt", [(4.0, 0.0, 0.0), (0.0, -2.0, 0.0), (0.0, 0.0, 1.0)])
 def test_domain_decomposition_rejects_tilted_cells(tilt: tuple[float, float, float]) -> None:
-    from generativemd.core.simulation import _core_has_cuda
 
     # For xy=4 the bond across the y boundary is at equilibrium. Ignoring
     # the tilt changes its length from 1 to sqrt(17) Angstrom.
@@ -298,7 +284,7 @@ def test_domain_decomposition_rejects_tilted_cells(tilt: tuple[float, float, flo
         pytest.raises(RuntimeError, match="orthorhombic"),
     ):
         gmd.DistributedSimulation(system, comm=ctx, device="cpu")
-    if _core_has_cuda():
+    if _has_cuda_gpu():
         with pytest.raises(RuntimeError, match="orthorhombic"):
             gmd.DomainDecomposedSimulation(system, devices=[0])
 

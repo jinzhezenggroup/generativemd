@@ -9,37 +9,13 @@
 from __future__ import annotations
 
 import math
-import shutil
-import subprocess
 from pathlib import Path
 
 import generativemd as gmd
 import numpy as np
 import pytest
 
-
-def _has_gpu_and_compiler() -> bool:
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda():
-        return False
-    if shutil.which("nvcc") is None:
-        return False
-    try:
-        import generativeqc  # noqa: F401
-
-        out = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5
-        )
-        return "GPU " in out
-    except (ImportError, OSError, subprocess.SubprocessError):
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not _has_gpu_and_compiler(),
-    reason="Requires CUDA GPU, nvcc, libgmd_core.so, and generativeqc compiler",
-)
+pytestmark = [pytest.mark.gpu, pytest.mark.cuda_compiler]
 
 
 def _make_diamond_si(nx: int = 1, ny: int = 1, nz: int = 1, a: float = 5.43095) -> gmd.System:

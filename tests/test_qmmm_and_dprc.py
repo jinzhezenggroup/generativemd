@@ -11,6 +11,7 @@ from pathlib import Path
 import generativemd as gmd
 import numpy as np
 import pytest
+from _capabilities import has_cuda_gpu
 
 XTB_CANDIDATES = [
     os.environ.get("GMD_XTBLOOM_LIB", ""),
@@ -172,8 +173,8 @@ def test_xtbloom_periodic_tip4p_and_link_h_fd_forces() -> None:
     """Verify exact analytical vs central FD forces for periodic xtbloom + TIP4P-Ew + Link-H."""
     xtb_lib = _find_lib(XTB_CANDIDATES)
     assert xtb_lib is not None
-    if not gmd.simulation._load_core_lib().gmd_has_cuda():
-        pytest.skip("CUDA backend unavailable")
+    if not has_cuda_gpu():
+        pytest.skip("Requires CUDA-enabled libgmd_core.so and a visible CUDA GPU")
 
     qm_pos = np.array([[10.0, 10.0, 10.0], [10.76, 10.59, 10.0], [9.24, 10.59, 10.0]])
     mm_orig = [(13.1, 10.2, 10.4), (7.2, 9.5, 11.3)]
@@ -223,8 +224,8 @@ def test_generativeqc_periodic_tip4p_and_link_h_fd_forces() -> None:
     """Verify exact analytical vs central FD forces for periodic GenerativeQC DFT + TIP4P-Ew + Link-H."""
     gqc_lib = _find_lib(GQC_CANDIDATES)
     assert gqc_lib is not None
-    if not gmd.simulation._load_core_lib().gmd_has_cuda():
-        pytest.skip("CUDA backend unavailable")
+    if not has_cuda_gpu():
+        pytest.skip("Requires CUDA-enabled libgmd_core.so and a visible CUDA GPU")
 
     qm_pos = np.array([[10.0, 10.0, 10.0], [10.76, 10.59, 10.0], [9.24, 10.59, 10.0]])
     mm_orig = [(13.1, 10.2, 10.4), (7.2, 9.5, 11.3)]
@@ -249,8 +250,8 @@ def test_generativeqc_gfn2_xtb_periodic_tip4p_and_link_h_fd_forces() -> None:
     """Verify exact analytical vs central FD forces for GenerativeQC's native GFN2-xTB (CPU & CUDA)."""
     gqc_lib = _find_lib(GQC_CANDIDATES)
     assert gqc_lib is not None
-    if not gmd.simulation._load_core_lib().gmd_has_cuda():
-        pytest.skip("CUDA backend unavailable")
+    if not has_cuda_gpu():
+        pytest.skip("Requires CUDA-enabled libgmd_core.so and a visible CUDA GPU")
 
     qm_pos = np.array([[10.0, 10.0, 10.0], [10.76, 10.59, 10.0], [9.24, 10.59, 10.0]])
     mm_orig = [(13.1, 10.2, 10.4), (7.2, 9.5, 11.3)]
@@ -297,8 +298,8 @@ def test_generativeqc_gfn2_xtb_periodic_tip4p_and_link_h_fd_forces() -> None:
 
 def test_spfp_mixed_precision_nonbonded_parity() -> None:
     """Verify SPFP mixed-precision nonbonded kernel matches FP64 reference closely."""
-    if not gmd.simulation._load_core_lib().gmd_has_cuda():
-        pytest.skip("CUDA backend unavailable")
+    if not has_cuda_gpu():
+        pytest.skip("Requires CUDA-enabled libgmd_core.so and a visible CUDA GPU")
     qm_pos = np.array([[10.0, 10.0, 10.0], [10.76, 10.59, 10.0], [9.24, 10.59, 10.0]])
     mm_orig = [(13.1, 10.2, 10.4), (7.2, 9.5, 11.3), (10.5, 13.4, 9.2)]
     sys_fp64, _ = _build_qm_tip4p_system(qm_pos, ["O", "H", "H"], mm_orig)
@@ -336,8 +337,8 @@ def test_batched_qmmm_gpu_parity() -> None:
     gqc_lib = _find_lib(GQC_CANDIDATES)
     if gqc_lib is None:
         pytest.skip("libgenerativeqc.so unavailable")
-    if not gmd.simulation._load_core_lib().gmd_has_cuda():
-        pytest.skip("CUDA backend unavailable")
+    if not has_cuda_gpu():
+        pytest.skip("Requires CUDA-enabled libgmd_core.so and a visible CUDA GPU")
     # Skip cleanly if loaded libgenerativeqc.so predates batch QM/MM C API symbols.
     lib_probe = ctypes.CDLL(gqc_lib)
     if not hasattr(lib_probe, "generativeqc_batch_set_external_electrostatics_v1"):

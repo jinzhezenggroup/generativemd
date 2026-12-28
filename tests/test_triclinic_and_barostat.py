@@ -2,41 +2,13 @@
 
 from __future__ import annotations
 
-import ctypes
 import math
-import os
-import subprocess
 from pathlib import Path
 
 import generativemd as gmd
 import numpy as np
 import pytest
-
-
-def _has_cuda_and_core() -> bool:
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda():
-        return False
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is not None and cvd.strip() in ("", "-1", "NoDevFiles"):
-        return False
-    try:
-        cudart = ctypes.CDLL("libcudart.so")
-        cnt = ctypes.c_int(0)
-        rc = cudart.cudaGetDeviceCount(ctypes.byref(cnt))
-        if rc == 0 and cnt.value > 0:
-            return True
-    except OSError:
-        pass
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5
-        )
-        return "GPU " in out and cvd is not None
-    except (OSError, subprocess.SubprocessError):
-        return False
-
+from _capabilities import has_cuda_gpu as _has_cuda_and_core
 
 HAS_CUDA = _has_cuda_and_core()
 

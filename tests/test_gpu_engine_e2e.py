@@ -13,24 +13,7 @@ import numpy as np
 import pytest
 from test_formats_and_toml import _write_sample_amber, _write_sample_gromacs
 
-
-def _has_cuda_and_core() -> bool:
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda():
-        return False
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5
-        )
-        return "GPU " in out
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not _has_cuda_and_core(), reason="Requires built libgmd_core.so and visible CUDA GPU"
-)
+pytestmark = pytest.mark.gpu
 
 
 def test_gpu_topology_analytic_forces_and_virial_vs_finite_diff(tmp_path: Path) -> None:

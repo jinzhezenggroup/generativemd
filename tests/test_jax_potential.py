@@ -121,22 +121,11 @@ def test_jax_potential_cache_hit_and_hash_sensitivity(tmp_path: Path) -> None:
         assert "_v2_" in b1.so_path.parent.name
 
 
+@pytest.mark.gpu
+@pytest.mark.cuda_compiler
 def test_jax_potential_distinct_pytree_keys_cuda_parity(tmp_path: Path) -> None:
     """Compile two JAX potentials with identical leaves but distinct dict keys on CUDA."""
-    import shutil
-    import subprocess
-
     jnp = pytest.importorskip("jax.numpy")
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda() or shutil.which("nvcc") is None:
-        pytest.skip("Requires CUDA GPU, nvcc, and CUDA-enabled libgmd_core.so")
-    try:
-        out = subprocess.check_output(["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5)
-        if "GPU " not in out:
-            pytest.skip("No visible CUDA GPU")
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("nvidia-smi unavailable")
 
     def pair(p, ev, di, si, dt):
         r2 = jnp.sum(ev * ev, axis=-1)

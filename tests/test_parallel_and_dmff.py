@@ -12,8 +12,6 @@
 from __future__ import annotations
 
 import math
-import shutil
-import subprocess
 from pathlib import Path
 
 import generativemd as gmd
@@ -23,35 +21,12 @@ import pytest
 COULOMB_EV_ANG = 14.39964547842567
 
 
-def _has_core_lib() -> bool:
-    from generativemd.core.simulation import _find_core_lib
-
-    return _find_core_lib() is not None
-
-
-def _has_gpu() -> bool:
-    from generativemd.core.simulation import _core_has_cuda
-
-    if not _core_has_cuda() or shutil.which("nvcc") is None:
-        return False
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5
-        )
-        return "GPU " in out
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _has_gpu_and_gqc() -> bool:
-    if not _has_gpu():
-        return False
-    try:
-        import generativeqc  # noqa: F401
-
-        return True
-    except ImportError:
-        return False
+from _capabilities import (
+    has_cuda_gpu as _has_gpu,
+)
+from _capabilities import (
+    has_cuda_gpu_and_compiler as _has_gpu_and_gqc,
+)
 
 
 def _make_nacl_rocksalt(nx: int = 2, ny: int = 2, nz: int = 2, a: float = 5.64) -> gmd.System:
