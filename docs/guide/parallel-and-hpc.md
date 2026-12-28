@@ -18,6 +18,17 @@ Both spatial decomposition engines require an **orthorhombic** cell, even with o
 For a triclinic cell, use `gmd.Simulation` without spatial decomposition. Removing the tilt changes
 the periodic images and can change energies and forces.
 
+Because the actual single-GPU vs. multi-GPU crossover depends strongly on model arithmetic intensity,
+GPU interconnect (NVLink vs. PCIe), and neighbor-list rebuild frequency, use the reproducible
+benchmark runner to measure your target hardware and regenerate scaling tables from raw JSON:
+
+```bash
+python scripts/benchmark_dd_crossover.py \
+  --workloads sw,mlip --mlip-model path/to/model.so \
+  --sizes 64,512,4096,16384,65536 --repeats 3 --steps 500 \
+  --output dd_crossover.json --markdown dd_crossover.md
+```
+
 ---
 
 ## 2. Multi-Core OpenMP CPU Execution
