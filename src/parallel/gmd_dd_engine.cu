@@ -13,6 +13,7 @@
 //   6. GPU-local Velocity Verlet / FIRE / CSVR / Langevin integration + automatic atom migration
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_dd_potential.hpp"
 
 #ifdef GMD_HAS_CUDA
 
@@ -1214,6 +1215,7 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
     GMD_DD_CUDA_TRY(cudaGetDeviceCount(&ngpu));
     if (ngpu <= 0) throw std::runtime_error("No CUDA GPUs available for gmd_dd_engine_create");
 
+    gmd::validate_dd_potential(*pot);
     dd->n_total = sys->n_atoms;
     dd->n_domains = n_domains;
     dd->skin = (pot->skin_ang >= 0.0) ? pot->skin_ang : 1.0;
