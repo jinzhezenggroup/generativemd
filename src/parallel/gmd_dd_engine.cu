@@ -1218,11 +1218,11 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
           "Spatial domain decomposition requires an orthorhombic cell. "
           "Use the single-system engine for triclinic cells.");
     }
+    gmd::validate_dd_potential(*pot, /*is_slab_dd=*/true);
     int ngpu = 0;
     GMD_DD_CUDA_TRY(cudaGetDeviceCount(&ngpu));
     if (ngpu <= 0) throw std::runtime_error("No CUDA GPUs available for gmd_dd_engine_create");
 
-    gmd::validate_dd_potential(*pot);
     dd->n_total = sys->n_atoms;
     dd->n_domains = n_domains;
     dd->skin = (pot->skin_ang >= 0.0) ? pot->skin_ang : 1.0;

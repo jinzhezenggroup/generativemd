@@ -428,6 +428,8 @@ class DistributedSimulation:
     ) -> None:
         self.bundle = make_potential(potential)
         self.bundle._validate_spatial_dd()
+        if self.bundle.include_topology and system.topology is not None:
+            system.topology._validate_spatial_dd(is_slab_dd=False)
         self._lib = _get_dist_lib()
         self._handle = c_void_p(None)
         self._owns_comm = comm is None

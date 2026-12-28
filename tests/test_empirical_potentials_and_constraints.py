@@ -9,7 +9,6 @@ from __future__ import annotations
 import importlib.metadata
 import math
 import shutil
-import subprocess
 from pathlib import Path
 
 import generativemd as gmd
@@ -34,16 +33,24 @@ def _has_gqc() -> bool:
 
 
 def _has_gpu() -> bool:
+    import os
+
     from generativemd.core.simulation import _core_has_cuda
 
     if not _core_has_cuda() or shutil.which("nvcc") is None:
         return False
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip() in ("", "-1", "NoDevFiles"):
+        return False
     try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=5
+        probe = gmd.System(
+            symbols=["Ar"],
+            positions=np.array([[1.0, 1.0, 1.0]], dtype=np.float64),
+            box=(10.0, 10.0, 10.0),
         )
-        return "GPU " in out
-    except (OSError, subprocess.SubprocessError):
+        with gmd.Simulation(probe, device="cuda"):
+            return True
+    except (OSError, RuntimeError):
         return False
 
 
@@ -934,8 +941,15 @@ def test_settle_rigid_water_and_coupled_rattle_2fs_dynamics() -> None:
             assert abs(res.final_press_bar) < 2.0, (
                 f"{dev} rotating rigid rotor pressure should vanish, got {res.final_press_bar} bar"
             )
-            r12 = np.linalg.norm(_mic_vec(sim.positions[0], sim.positions[1], sim.box))
-            assert abs(r12 - 2.0) < 1e-12
+            d12 = _mic_vec(sim.positions[0], sim.positions[1], sim.box)
+            v12 = sim.velocities[1] - sim.velocities[0]
+            assert abs(float(np.linalg.norm(d12)) - 2.0) < 1e-12
+            # Relative velocity must stay tangent to the constraint sphere.
+            assert abs(float(np.dot(d12, v12))) < 1e-11
+            # Temperature DOF must deduct the holonomic bond constraint: 3*2 - 3 - 1 = 2 DOF.
+            k_boltz_ev = 8.617333262145179e-5
+            expected_temp_k = 2.0 * res.final_ke_ev / (2.0 * k_boltz_ev)
+            assert abs(res.final_temp_k - expected_temp_k) < 1e-8
 
     # B. Analytical SETTLE rigid SPC/E water at dt = 2.0 fs (NVE conservation + exact geometry/velocities)
     wat = _make_spce_water_box(n_side=2, spacing=3.6)
@@ -956,6 +970,10 @@ def test_settle_rigid_water_and_coupled_rattle_2fs_dynamics() -> None:
             assert res.nve_drift_mev_per_atom < 1.5, (
                 f"{dev} SETTLE 2.0fs NVE drift too large: {res.nve_drift_mev_per_atom} meV/atom"
             )
+            # 8 rigid waters: 3*24 - 3 (COM) - 3*8 (SETTLE) = 45 DOF.
+            k_boltz_ev = 8.617333262145179e-5
+            expected_wat_temp = 2.0 * res.final_ke_ev / (45.0 * k_boltz_ev)
+            assert abs(res.final_temp_k - expected_wat_temp) < 1e-6
             xyz = sim.positions
             vel = sim.velocities
             bx = sim.box
@@ -1021,6 +1039,138 @@ def test_settle_rigid_water_and_coupled_rattle_2fs_dynamics() -> None:
                 d_ch = _mic_vec(xyz[c_idx], xyz[h_idx], sim.box)
                 assert abs(float(np.linalg.norm(d_ch)) - 1.09) < 1e-9
                 assert abs(float(np.dot(vel[h_idx] - vel[c_idx], d_ch))) < 1e-9
+
+
+@pytest.mark.parametrize("engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation])
+def test_spatial_dd_rejects_constraints_settle_and_unsupported_topology(engine: type) -> None:
+    """Spatial DD must reject holonomic constraints, SETTLE, and unsupported topology terms."""
+    dimer_constrained = gmd.System(
+        symbols=["Ar", "Ar"],
+        box=(10.0, 10.0, 10.0),
+        positions=np.array([[1.0, 1.0, 1.0], [3.0, 1.0, 1.0]], dtype=np.float64),
+        velocities=np.array([[0.0, -4.0, 0.0], [0.0, 4.0, 0.0]], dtype=np.float64),
+        topology=gmd.Topology(
+            bond_atoms=np.array([[0, 1]], dtype=np.int32),
+            bond_params=np.array([[1.0, 2.0]], dtype=np.float64),
+            constraint_atoms=np.array([[0, 1]], dtype=np.int32),
+            constraint_dists=np.array([2.0], dtype=np.float64),
+        ),
+    )
+    with pytest.raises(ValueError, match="constraints"):
+        engine(dimer_constrained, "topology")
+
+    wat_settle = _make_spce_water_box(n_side=1, spacing=4.0).apply_constraints("water")
+    with pytest.raises(ValueError, match="SETTLE"):
+        engine(wat_settle, "topology")
+
+    dihedral_sys = gmd.System(
+        symbols=["C", "C", "C", "C"],
+        box=(12.0, 12.0, 12.0),
+        positions=np.array(
+            [[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [2.0, 2.0, 1.0], [2.0, 2.0, 2.0]],
+            dtype=np.float64,
+        ),
+        topology=gmd.Topology(
+            dihedral_atoms=np.array([[0, 1, 2, 3]], dtype=np.int32),
+            dihedral_params=np.array([[0.2, 2.0, 0.0]], dtype=np.float64),
+        ),
+    )
+    with pytest.raises(ValueError, match="dihedrals"):
+        engine(dihedral_sys, "topology")
+
+    if engine is gmd.DomainDecomposedSimulation:
+        angle_sys = gmd.System(
+            symbols=["O", "H", "H"],
+            box=(10.0, 10.0, 10.0),
+            positions=np.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [1.0, 2.0, 1.0]], dtype=np.float64),
+            topology=gmd.Topology(
+                angle_atoms=np.array([[1, 0, 2]], dtype=np.int32),
+                angle_params=np.array([[2.0, 1.8]], dtype=np.float64),
+            ),
+        )
+        with pytest.raises(ValueError, match="angle"):
+            engine(angle_sys, "topology")
+
+
+@pytest.mark.skipif(not _has_core_lib(), reason="Requires compiled libgmd_core.so")
+def test_native_dist_dd_c_api_rejects_constraints_and_settle() -> None:
+    """Direct C API callers of gmd_dist_dd_create must also reject constraints and SETTLE."""
+    import ctypes
+
+    from generativemd.core.distributed import _CDistDdDesc, _get_dist_lib
+    from generativemd.core.simulation import (
+        _CPotentialDesc,
+        _CSystemDesc,
+        _CTopologyDesc,
+        _populate_c_topology,
+        _ptr_f64,
+        _ptr_i32,
+    )
+
+    lib = _get_dist_lib()
+    for sys_obj, match_tok in (
+        (
+            gmd.System(
+                symbols=["Ar", "Ar"],
+                box=(10.0, 10.0, 10.0),
+                positions=np.array([[1.0, 1.0, 1.0], [3.0, 1.0, 1.0]], dtype=np.float64),
+                topology=gmd.Topology(
+                    constraint_atoms=np.array([[0, 1]], dtype=np.int32),
+                    constraint_dists=np.array([2.0], dtype=np.float64),
+                ),
+            ),
+            "constraints",
+        ),
+        (
+            _make_spce_water_box(n_side=1, spacing=4.0).apply_constraints("water"),
+            "SETTLE",
+        ),
+    ):
+        sp_names, atom_sp = sys_obj.species_encoding()
+        sp_bytes = [s.encode("utf-8") for s in sp_names]
+        c_sp_arr = (ctypes.c_char_p * len(sp_bytes))(*sp_bytes)
+
+        csys = _CSystemDesc()
+        csys.n_atoms = sys_obj.n_atoms
+        csys.n_species = len(sp_names)
+        csys.species_names = c_sp_arr
+        csys.atom_species = _ptr_i32(atom_sp)
+        csys.masses = _ptr_f64(sys_obj.masses)
+        csys.positions = _ptr_f64(sys_obj.positions)
+        csys.velocities = _ptr_f64(sys_obj.velocities)
+        csys.atom_ids = _ptr_i32(sys_obj.atom_ids)
+        for a in range(3):
+            csys.lo[a] = float(sys_obj.lo[a])
+            csys.box[a] = float(sys_obj.box[a])
+            csys.tilt[a] = float(sys_obj.tilt[a])
+            csys.pbc[a] = 1 if sys_obj.pbc[a] else 0
+
+        ctopo = _CTopologyDesc()
+        assert sys_obj.topology is not None
+        _populate_c_topology(sys_obj.topology, ctopo)
+        cpot = _CPotentialDesc()
+        cpot.n_models = 0
+        cpot.models = None
+        cpot.topology = ctypes.pointer(ctopo)
+        cpot.skin_ang = 1.0
+
+        ddd = _CDistDdDesc()
+        ddd.backend = b"cpu"
+        ddd.device_id = -1
+        ddd.num_threads = 1
+        ddd.halo_layers = 1
+
+        handle = ctypes.c_void_p(None)
+        rc = lib.gmd_dist_dd_create(
+            ctypes.byref(csys),
+            ctypes.byref(cpot),
+            None,
+            ctypes.byref(ddd),
+            ctypes.byref(handle),
+        )
+        assert rc != 0 and not handle.value
+        err = lib.gmd_dist_dd_last_error(None).decode("utf-8", errors="replace")
+        assert match_tok in err
 
 
 # ============================================================================
