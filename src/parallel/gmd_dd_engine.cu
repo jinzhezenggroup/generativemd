@@ -17,6 +17,7 @@
 #ifdef GMD_HAS_CUDA
 
 #include <generativeqc/c_api/mlip_cuda.h>
+#include "gmd_cell.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_kernels.cuh"
 
@@ -1210,6 +1211,12 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
   auto dd = std::make_unique<gmd_dd_engine_t>();
 
   try {
+    // Ownership and periodic halo shifts use the diagonal box lengths.
+    if (gmd::GmdBox::make(sys->lo, sys->box, sys->tilt, sys->pbc).is_triclinic) {
+      throw std::runtime_error(
+          "Spatial domain decomposition requires an orthorhombic cell. "
+          "Use the single-system engine for triclinic cells.");
+    }
     int ngpu = 0;
     GMD_DD_CUDA_TRY(cudaGetDeviceCount(&ngpu));
     if (ngpu <= 0) throw std::runtime_error("No CUDA GPUs available for gmd_dd_engine_create");

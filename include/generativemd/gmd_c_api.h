@@ -436,6 +436,7 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
 // ============================================================================
 // Multi-GPU Spatial Domain Decomposition Engine (`gmd_dd_engine_*`)
 // ============================================================================
+// Spatial decomposition requires an orthorhombic cell, including for one domain.
 int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
                              const gmd_potential_desc_t* pot,
                              int32_t n_domains,
@@ -699,6 +700,7 @@ typedef struct gmd_dist_dd_desc_t {
   int32_t halo_layers;  // <=0 defaults to 1; L>=1 sets ghost depth L*r_cut + skin (multi-hop GNNs)
 } gmd_dist_dd_desc_t;
 
+// Spatial decomposition requires an orthorhombic cell, including for one domain.
 int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
                            const gmd_potential_desc_t* pot,
                            gmd_comm_handle_t comm,

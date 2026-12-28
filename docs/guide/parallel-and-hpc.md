@@ -14,6 +14,10 @@
 | **Massive single trajectory across nodes** (`50,000 – 100,000,000+` atoms) | **Multi-Node 3D Brick Spatial DD** (`gmd.DistributedSimulation` / `srun gmd --dist mpi --dd-grid Px,Py,Pz`) | $O(N/P)$ memory per GPU, $O((N/P)^{2/3})$ Plimpton 6-way surface communication |
 | **Massive system + Quantum PIMD or Multi-Walker Free Energy** (e.g. 64+ GPUs) | **2D `ReplicaGroup × SpatialGroup` Split** (`rep_comm, sp_comm = ctx.split_2d(n_replicas=...)`) | Combines spatial DD within each replica and bead/walker scaling across replicas |
 
+Both spatial decomposition engines require an **orthorhombic** cell, even with one domain or one rank.
+For a triclinic cell, use `gmd.Simulation` without spatial decomposition. Removing the tilt changes
+the periodic images and can change energies and forces.
+
 ---
 
 ## 2. Multi-Core OpenMP CPU Execution
