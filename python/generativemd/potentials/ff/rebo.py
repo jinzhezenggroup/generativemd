@@ -32,6 +32,7 @@ from generative_compiler.mlip.spec import (
 )
 
 from .._basis import _real_sph_harm_basis, _stack_channels
+from ._spline import trace_csr_fused_pair_potential
 
 
 @dataclass(frozen=True)
@@ -281,4 +282,79 @@ def load_and_trace_rebo(
         trace_n_atoms=trace_n_atoms,
         trace_n_edges=trace_n_edges,
         include_src_idx=True,
+    )
+
+
+def load_and_trace_rebo_cov(
+    source: str | Path | REBOParams = "airebo",
+    *,
+    species: typing.Sequence[str] | None = None,
+    lmax: int = 6,
+    edge_dtype: str = "float64",
+    trace_n_atoms: int = 4,
+    trace_n_edges: int = 12,
+    **_kwargs: typing.Any,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace ONLY the short-range covalent REBO term at rcut = max(dmax) + 0.05 (~40x fewer edges than AIREBO)."""
+    params = load_rebo_params(source)
+    sp = tuple(species) if species is not None else (("C",) if str(source).strip().lower() == "c_rebo" else params.species)
+    idx = [params.species.index(s) for s in sp]
+    sub = np.ix_(idx, idx)
+    rcut_cov = float(np.max(params.dmax[sub])) + 0.05
+    cov_params = REBOParams(**{**params.__dict__, "include_lj": False, "rcut": rcut_cov})
+    return load_and_trace_rebo(
+        cov_params,
+        species=sp,
+        lmax=lmax,
+        edge_dtype=edge_dtype,
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=trace_n_edges,
+    )
+
+
+def load_and_trace_airebo_lj(
+    source: str | Path | REBOParams = "airebo",
+    *,
+    species: typing.Sequence[str] | None = None,
+    edge_dtype: str = "float64",
+    trace_n_atoms: int = 4,
+    trace_n_edges: int = 12,
+    **_kwargs: typing.Any,
+) -> tuple[TracedMlipProgram, MlipModelSpec]:
+    """Trace ONLY the long-range Stuart AIREBO distance-switched LJ term via zero-HBM CSR spline fusion."""
+    params = load_rebo_params(source)
+    sp = tuple(species) if species is not None else (("C",) if str(source).strip().lower() == "c_rebo" else params.species)
+    idx = [params.species.index(s) for s in sp]
+    sub = np.ix_(idx, idx)
+    rcut = float(params.rcut)
+    dmin_m = params.dmin[sub]
+    dmax_m = params.dmax[sub]
+    inv_dw_m = 1.0 / np.maximum(dmax_m - dmin_m, 1e-8)
+    four_eps_m = 4.0 * params.lj_eps[sub]
+    sig2_m = params.lj_sig[sub] ** 2
+    sr2_c = sig2_m / (rcut * rcut)
+    sr6_c = sr2_c**3
+    lj_sh_m = four_eps_m * (sr6_c * sr6_c - sr6_c)
+
+    def _airebo_lj_half(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
+        u_cov = np.clip((r_pts - dmin_m[ti, tj]) * inv_dw_m[ti, tj], 0.0, 1.0)
+        fc_cov = np.where(r_pts < dmax_m[ti, tj], 0.5 * (1.0 + np.cos(math.pi * u_cov)), 0.0)
+        s_noncov = 1.0 - fc_cov * fc_cov * (3.0 - 2.0 * fc_cov)
+        u_in = np.clip((r_pts - dmax_m[ti, tj]) / 0.80, 0.0, 1.0)
+        s_in = (u_in * u_in) * (3.0 - 2.0 * u_in)
+        sr2 = sig2_m[ti, tj] / np.maximum(r_pts * r_pts, 1.0)
+        sr6 = sr2 * sr2 * sr2
+        v_lj = np.where(r_pts < rcut, four_eps_m[ti, tj] * (sr6 * sr6 - sr6) - lj_sh_m[ti, tj], 0.0)
+        return 0.5 * s_noncov * s_in * v_lj
+
+    return trace_csr_fused_pair_potential(
+        _airebo_lj_half,
+        species=sp,
+        rcut=rcut,
+        architecture="classical-airebo-lj",
+        edge_dtype=edge_dtype,
+        spline_step=0.004,
+        r_core=0.50,
+        trace_n_atoms=trace_n_atoms,
+        trace_n_edges=trace_n_edges,
     )
