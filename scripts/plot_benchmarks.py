@@ -216,58 +216,75 @@ def plot_scaling_and_classical_ff() -> None:
     ax1.spines["right"].set_visible(False)
     ax1.legend(loc="lower left", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=7.6)
 
-    # --- Panel B: Peak Million Atom-Steps/s across MLIPs + Classical/Many-Body/BioMM FFs ---
+    # --- Panel B: Peak Million Atom-Steps/s across Classical/BioMM/Many-Body FFs & MLIPs ---
     ff_names = [
+        "Stillinger-Weber Si\n(262k, BSS-Inline)",
+        "ApoA1-92k NVT\n(CHARMM+PME, SPFP)",
         "LJ 12-6 Ar (8.5 Å)\n(108k, CSR-Fused)",
-        "NEP89 Si\n(64k, TensorIR)",
-        "NEP4-3body Si\n(262k, TensorIR)",
-        "Stillinger-Weber Si\n(262k, O(E) TensorIR)",
-        "DPA4C-Mini Water\n(65.5k, TensorCore)",
-        "SPC/E + SETTLE\n(129k, Subwarp-8 CUDA)",
+        "Water-32k PME\n(SPC/E+SETTLE, SPFP)",
+        "DHFR-23.5k HMR\n(AMBER+PME, 4 fs)",
+        "NEP89 Diamond Si\n(64k, Strict FP32)",
+        "Vashishta-3B SiO2\n(24k, Wide-M BSS)",
+        "DPA4C-Mini Water\n(65.5k, FP16 / FP32)",
     ][::-1]
-    mas_vals = [266.62, 123.03, 101.88, 76.75, 47.45, 6.78][::-1]
+    mas_vals = [1116.4, 275.3, 266.6, 229.7, 185.3, 123.0, 80.4, 47.5][::-1]
     notes = [
-        "266.6 M/s (14.8× fusion!)",
-        "123.0 M/s (7.4× WPE)",
-        "101.9 M/s (2.9× WPE)",
-        "76.8 M/s (NVE 0.03)",
-        "47.5 M/s (31.3 ns/d)",
-        "6.8 M/s (9Å, 1.9B pairs/s)",
+        "1,116 M/s (1.12 G/s, 8.0×!)",
+        "275.3 M/s (3.06× OpenMM)",
+        "266.6 M/s (14.8× fusion)",
+        "229.7 M/s (2.49× OpenMM)",
+        "185.3 M/s (2.72 µs/d, 3.46×)",
+        "123.0 M/s (15.2× GPUMD)",
+        "80.4 M/s (11.0× Wide-M)",
+        "47.5 M/s (FP32: 40.6 M/s)",
     ][::-1]
-    bar_cols = [C_AMBER, C_PRIMARY, C_TEAL, C_TEAL, C_TEAL, C_PRIMARY]
+    bar_cols = [
+        C_AMBER,   # DPA4C-Mini
+        C_TEAL,    # Vashishta
+        C_TEAL,    # NEP89
+        C_PRIMARY, # DHFR
+        C_PRIMARY, # Water-32k
+        C_TEAL,    # LJ
+        C_PRIMARY, # ApoA1
+        C_TEAL,    # SW
+    ]
 
     y2 = np.arange(len(ff_names))
-    b_ff = ax2.barh(y2, mas_vals, height=0.62, color=bar_cols, edgecolor="none", zorder=3)
+    b_ff = ax2.barh(y2, mas_vals, height=0.64, color=bar_cols, edgecolor="none", zorder=3)
     for rect, val, note in zip(b_ff, mas_vals, notes, strict=True):
         ax2.text(
-            val + 4.0,
+            val * 1.12,
             rect.get_y() + rect.get_height() / 2.0,
             note,
             va="center",
             ha="left",
-            fontsize=8.2,
+            fontsize=8.0,
             fontweight="bold",
             color=C_TEXT,
         )
 
+    ax2.set_xscale("log")
     ax2.set_yticks(y2)
-    ax2.set_yticklabels(ff_names, fontsize=8.4)
-    ax2.set_xlabel("Sustained Throughput (Million atom-steps / sec)", fontsize=9.5, fontweight="bold")
-    ax2.set_title("B. Sustained Throughput: MLIPs & Classical / BioMM FFs", fontsize=10.8, fontweight="bold", pad=10, loc="left")
-    ax2.set_xlim(0, 385.0)
-    ax2.grid(axis="x", zorder=0)
+    ax2.set_yticklabels(ff_names, fontsize=8.1)
+    ax2.set_xticks([10, 50, 100, 500, 1000])
+    ax2.set_xticklabels(["10", "50", "100", "500", "1,000"], fontsize=8.5)
+    ax2.minorticks_off()
+    ax2.set_xlabel("Sustained Throughput (Million atom-steps / sec, log scale)", fontsize=9.2, fontweight="bold")
+    ax2.set_title("B. Sustained Throughput: Classical / BioMM (vs OpenMM) & MLIPs", fontsize=10.1, fontweight="bold", pad=10, loc="left")
+    ax2.set_xlim(10.0, 26000.0)
+    ax2.grid(axis="x", which="major", zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
 
     ax2.text(
-        0.97,
-        0.10,
-        "CPU & Multi-Node Scaling:\n• 16-core OpenMP CPU: 13.2× (<1e-12 GPU parity)\n• 3D Brick DD (MPI & TCP): <1e-10 parity",
+        0.98,
+        0.04,
+        "CPU & Multi-Node:\n• 16-core OpenMP: 13.2×\n• 3D Brick DD: <1e-10",
         transform=ax2.transAxes,
         ha="right",
         va="bottom",
-        fontsize=8.0,
-        bbox={"boxstyle": "round,pad=0.45", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"},
+        fontsize=7.6,
+        bbox={"boxstyle": "round,pad=0.38", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"},
     )
 
     fig.tight_layout()
