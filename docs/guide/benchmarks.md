@@ -22,10 +22,10 @@ Full 118-element pretrained OMol25 **`DPA4C-Air`** ($C_0=64, l_{\max}=3, R=4, H=
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |
 | **`DPA4C-Air` (`fp16`)** | **`827.6 ns/d`** (`104.4 µs`) | **`597.0 ns/d`** | **`220.4 ns/d`** | **`75.4 ns/d`** | **`38.18 ns/d`** | **`2.00× – 3.55×`** *(~35–55× vs eager `.pt`)* | `\|ΔE\|=0.38 meV/at`, `NVE=0.21 meV/at` |
 | **`DPA4C-Air` (`fp16_fast`)** | **`836.0 ns/d`** (`103.3 µs`) | **`608.4 ns/d`** | **`229.2 ns/d`** | **`78.2 ns/d`** | **`39.84 ns/d`** | **`2.09× – 3.59×`** | `\|ΔE\|=0.60 meV/at`, `NVE=0.14 meV/at` |
-| **`DPA4C-Air` (Strict `fp32`)** | **`720.2 ns/d`** (`120.0 µs`) | **`446.2 ns/d`** | **`171.6 ns/d`** | **`59.8 ns/d`** | **`25.72 ns/d`** | **`1.35× – 3.09×`** *(same IEEE FP32!)* | `\|ΔE\|=0.0000 meV/at`, `F_RMSE=6.9e-7 eV/Å` |
-| `LAMMPS deepmd/kk .pt2` (Air) | `233.0 ns/d` (`370.8 µs`) | `181.0 ns/d` | `96.8 ns/d` | `40.6 ns/d` | `19.04 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
+| **`DPA4C-Air` (Strict `fp32`, 0-spill)** | **`753.9 ns/d`** (`114.6 µs`) | **`469.6 ns/d`** | **`194.6 ns/d`** | **`68.3 ns/d`** | **`28.58 ns/d`** | **`1.47× – 3.03×`** *(same IEEE FP32! `21.7 M/s` @ `65k`)* | `\|ΔE\|=0.0000 meV/at`, `F_RMSE=9.2e-7 eV/Å`, 0 spill |
+| `LAMMPS deepmd/kk .pt2` (Air) | `248.4 ns/d` (`347.8 µs`) | `190.0 ns/d` | `99.6 ns/d` | `41.5 ns/d` | `19.46 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
 | **`DPA4C-Mini` (`fp16`)** | **`1,040.0 ns/d`** (`83.1 µs`) | **`801.6 ns/d`** | **`412.8 ns/d`** | **`141.8 ns/d`** | **`62.54 ns/d`** | **`1.69× – 4.16×`** *(`1.04 µs/d` @ `1 fs`)* | `\|ΔE\|=0.34 meV/at`, `NVE=0.08 meV/at` |
-| **`DPA4C-Mini` (Strict `fp32`)** | **`1,062.8 ns/d`** (`81.3 µs`) | **`680.0 ns/d`** | **`321.2 ns/d`** | **`117.4 ns/d`** | **`50.12 ns/d`** | **`1.35× – 4.25×`** *(same IEEE FP32!)* | `\|ΔE\|=0.0000 meV/at`, `10 ps NVE=-0.015 meV/at/ps` |
+| **`DPA4C-Mini` (Strict `fp32`, 0-spill)** | **`1,062.8 ns/d`** (`81.3 µs`) | **`680.0 ns/d`** | **`321.2 ns/d`** | **`117.4 ns/d`** | **`53.56 ns/d`** | **`1.45× – 4.25×`** *(same IEEE FP32! `40.6 M/s` @ `65k`)* | `\|ΔE\|=0.0000 meV/at`, `10 ps NVE=-0.015 meV/at/ps` |
 | `LAMMPS deepmd/kk .pt2` (Mini) | `249.8 ns/d` (`345.9 µs`) | `227.4 ns/d` | `154.0 ns/d` | `74.2 ns/d` | `37.00 ns/d` | `1.00×` *(compressed AOT `.pt2`)* | Reference baseline |
 | **`NEP89` (Strict `fp32`, Same H₂O Grid)** | **`821.4 ns/d`** (`105.2 µs`) | **`665.6 ns/d`** | **`404.5 ns/d`** | **`162.7 ns/d`** | **`72.65 ns/d`** | **`6.96× – 9.61×`** vs `GPUMD-WPE` | `\|ΔE\|<=0.0004 meV/at`, `55.1 M/s` @ `65k` |
 | `GPUMD-WPE` (`NEP89`, Same H₂O Grid) | `116.1 ns/d` (`744.2 µs`) | `69.3 ns/d` | `49.1 ns/d` | `22.2 ns/d` | `10.44 ns/d` | `1.00×` *(closed-source WPE)* | Reference baseline |
@@ -68,10 +68,27 @@ Every model below is compiled through the **exact same model-agnostic Array-API 
 | **`Orb-v3-25M`** (`inf-omat`, 25.5M + ZBL) | `fp16` (`1.65 MB`) | `N = 96 / 384 / 1,536` | **`4.78 / 1.12 / 0.36 ns/d`** | **`1.68× – 5.23×`** vs native PyTorch | `\|ΔE\|=0.013 meV/at`, `NVE=0.016` |
 | **`DPA4-Air`** (118-el 3-Block SO(3)+Lebedev) | `fp16` (`3.56 MB`) | `N = 96 / 1,536` | **`2.76 / 0.20 ns/d`** | **`4.38×`** (`N=96`); **`N=1,536` runs without OOM** *(PyTorch+Triton OOMs >31 GiB)* | `\|ΔE\|=0.016 meV/at`, `NVE=0.065` |
 | **`LJ 12-6` Ar** (Compiler CSR-Spline Fusion, $r_c=8.51\text{ Å}$) | `fp32` (`0.92 MB`, `slots=5`) | `N = 32,000 / 108,000` | **`216.5 / 266.6 M atom-step/s`** (`1.17 µs/d` @ `32k`) | **`9.39× – 14.80×`** vs unfused algebraic TensorIR (`slots=24`) | Zero HBM edge buffers, `< 1e-8 eV` spline parity |
-| **`Stillinger-Weber`** Si (Pure Array-API $O(E)$) | `fp32` (`1.02 MB`) | `N = 262,144` | **`76.75 M atom-step/s`** | Pure Array-API compiled kernel | `NVE drift = 0.030 meV/at` |
-| **`SPC/E` + `SETTLE`** (Subwarp-8 CUDA, $r_c=9.0\text{ Å}$) | `fp64` (`libgmd_core.so`) | `N = 31,944 / 128,625` | **`6.46 / 6.78 M atom-step/s`** (`34.9 ns/d` @ `32k`, `2 fs`) | 8-lane subwarp shuffle (zero `atomicAdd`, `~1.9B pairs/s`) | Exact analytical `SETTLE` + `< 2 ULP` FP64 parity |
+| **`Stillinger-Weber`** Si (Zero-HBM Inline-Edge BSS) | `fp32` (`1.02 MB`) | `N = 64,000 / 262,144` | **`1,047.4 / 367.9 ns/d`** (**`1,116.4 M atom-step/s` = `1.12 G/s`**) | **`6.67× – 8.01×`** vs unfused algebraic (`mW 64k @ 5 fs`: **`3.23 µs/d`**) | `F_RMSE=3.9e-6 eV/Å`, NVE drift `0.0043 meV/at` |
+| **`Vashishta-3B`** SiO₂ ($l_{\max}=12$, Wide-M BSS) | `fp32` (`1.05 MB`) | `N = 24,000` (`1 fs`) | **`289.6 ns/d`** (**`80.4 M atom-step/s`**) | **`11.02×`** vs pre-Wide-M baseline (`26.3 ns/d`) | Exact parity `\|ΔE\|=2.5e-9 eV/at`, `F_RMSE=4.2e-8 eV/Å` |
+| **`AIREBO`** Graphite (Compiler Fusion) | `fp32` (`1.08 MB`) | `N = 19,200` (`0.5 fs`) | **`75.2 ns/d`** (**`33.4 M atom-step/s`**) | **`27.32×`** vs unfused baseline (`2.75 ns/d`) | `\|ΔE\|=8.9e-11 eV` exact parity |
 | **Multi-Core OpenMP CPU Engine** | `fp64` (`--device cpu`) | `16` threads vs `1` thread | **`13.2×` speedup** | Lock-free thread-local force buffers | `< 1e-12` parity vs GPU |
 | **Multi-Node 3D Brick DD (`MPI` & `TCP`)** | `fp64` + MLIP `.so` | `4` 3D bricks (`2×2×1`) | Exact linear halo decomposition | Reverse ghost-force folding | `< 1e-10` 60-step dynamic trajectory parity |
+
+---
+
+## 3.5. Biomolecular & Explicit-Solvent MD vs. OpenMM 8.6.1 CUDA (Steady-Clock RTX 5090)
+
+Head-to-head on the exact same **NVIDIA RTX 5090** with identical force fields, cutoffs, PME grids, and constraints (`compute-sanitizer memcheck`: **0 errors**; SPFP vs FP64 force parity `F_RMSE < 6e-7 eV/Å`), powered by 8×4 register-shuffle `W3-W3`/`S-W` nonbonded kernels, singularity-cancelled $r^2$-indexed SMEM Hermite Ewald, 4-stream concurrent PME overlap, split-horizon solute/solvent rebuilds, and whole-step NVE/NVT CUDA Graphs:
+
+| Benchmark System (RTX 5090) | OpenMM 8.6.1 CUDA | **`GenerativeMD` (SPFP CUDA Graph)** | Throughput | **Speedup vs. OpenMM** |
+| :--- | ---: | ---: | ---: | ---: |
+| **Water-32k NVE** (`SPC/E + PME + SETTLE`, `rc=9Å, 2 fs`) | `499.6 ns/d` (`0.346 ms`) | **`1,242.8 ns/d`** (`0.139 ms`) | **`229.7 M/s`** | **`2.49×`** |
+| **DHFR-23.5k NVE** (`AMBER + PME`, `rc=9Å, 2 fs`) | `1,065.5 ns/d` (`0.162 ms`) | **`1,334.0 ns/d`** (`0.130 ms`) | **`181.9 M/s`** | **`1.25×`** |
+| **DHFR-23.5k NVT** (`AMBER + PME`, `rc=9Å, 2 fs`) | `395.6 ns/d` (`0.437 ms`) | **`1,336.7 ns/d`** (`0.129 ms`) | **`182.3 M/s`** | **`3.38×`** |
+| **DHFR-23.5k-HMR NVT** (`AMBER + PME`, `rc=9Å, 4 fs`) | `1,703.8 ns/d` (`0.203 ms`) | **`2,512.0 ns/d`** (`0.138 ms`) | **`171.3 M/s`** | **`1.47×`** |
+| **DHFR-23.5k-HMR NVT** (`AMBER + PME`, `rc=8Å, 4 fs`) | `786.1 ns/d` (`0.440 ms`) | **`2,717.9 ns/d` (`2.72 µs/d`)** (`0.127 ms`) | **`185.3 M/s`** | **`3.46×`** |
+| **ApoA1-92k NVT** (`CHARMM + PME`, `rc=9Å, 2 fs`) | `168.3 ns/d` (`1.027 ms`) | **`515.8 ns/d`** (`0.335 ms`) | **`275.3 M/s`** | **`3.06×`** |
+| **ApoA1-92k-HMR NVT** (`CHARMM + PME`, `rc=9Å, 4 fs`) | — | **`1,008.5 ns/d` (`1.01 µs/d`)** (`0.343 ms`) | **`269.2 M/s`** | — |
 
 ---
 
