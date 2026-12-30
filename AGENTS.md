@@ -12,7 +12,7 @@
 
 2. **`generative-compiler` (`jinzhezenggroup/generative-compiler`, sibling checkout typically at `../generative-compiler`)**:
    - Owns the shared TensorIR graph/IR, symbolic reverse-mode AD, dynamic `(N, E)` / `(N, M)` planning, kernel fusion, and code generation backends (`cuda_resident_dynamic_emit.py`, `cpu_resident_dynamic_emit.py`, `webgpu_emit.py`).
-   - Owns the standalone MLIP AOT exporters and model-agnostic C ABI bridges (`generative_compiler/mlip/cuda_export.py`, `cpu_export.py`, `wasm_export.py`, `include/generative_compiler/c_api/mlip_cuda.h`).
+   - Owns the standalone MLIP AOT exporters and model-agnostic C ABI bridges under `generative_compiler/mlip/` (e.g., `cuda_export.py`, `wasm_export.py`, and CPU `.so` exporters) and `include/generative_compiler/c_api/mlip_cuda.h`.
    - Owns the unmodified PyTorch (`torch_fx`) and JAX (`jax_jaxpr`) tracing frontends.
 
 ### When to Modify `generative-compiler` vs. `generativemd`
@@ -21,7 +21,7 @@ When resolving issues or implementing new features, **do not work around compile
 
 - **Modify `generative-compiler` (and open a corresponding PR there)** when the task involves:
   - Precision modes in dynamic TensorIR emission (e.g., `fp64` GEMM/weight/kernel emission in `cuda_resident_dynamic_emit.py` or `cpu_resident_dynamic_emit.py`).
-  - Compilation targets and MLIP AOT exporters (e.g., OpenMP CPU `.so` emission `export_mlip_cpu` or C ABI bridge changes).
+  - Compilation targets and MLIP AOT exporters (e.g., adding or extending OpenMP CPU `.so` emission or C ABI bridge codegen under `generative_compiler/mlip/`).
   - TensorIR operators, symbolic AD rules, fusion passes, or `torch_fx` / `jax_jaxpr` tracing blockers.
 - **Modify `generativemd`** for MD engine integrators/minimizers, neighbor lists, CPU/GPU runtime `dlopen` loading, potential math/parameter frontends (e.g., `deepmd`, `dftd3`), Python API, CLI/TOML, docs, and tests.
 - Whenever `generativemd` adopts a newly added `generative-compiler` capability, keep graceful version/capability detection and clear error messages so users on an older installed `generative-compiler` get an actionable upgrade message rather than an opaque internal crash.

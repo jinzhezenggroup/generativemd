@@ -808,7 +808,7 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
 
     p = Path(spec)
     suf = p.suffix.lower()
-    if suf in (".pt", ".pth", ".dp", ".pb", ".jax") or (
+    if suf in (".pt", ".pth", ".pt2", ".dp", ".pb", ".jax") or (
         suf == ".json" and "deepmd" in p.name.lower()
     ):
         return "deepmd", spec

@@ -84,8 +84,8 @@ class ClassMethodCatalogEntry:
 _POTENTIAL_HINTS: dict[str, tuple[str, str, str, str, str]] = {
     "deepmd": (
         "mlip",
-        "`.pt`, `.pth`, `.dp`, `.json`, `.jax` (`head=...` for multi-task)",
-        "`.pt` / `.pth` / `.dp` / `.json`（多任务传 `head=...`）",
+        "`.pt`, `.pth`, `.pt2`, `.dp`, `.json`, `.jax` (`head=...` for multi-task)",
+        "`.pt` / `.pth` / `.pt2` / `.dp` / `.json`（多任务传 `head=...`）",
         "Unified DeePMD-kit frontend auto-detecting single- & multi-task DPA4C, DPA4, DPA-4.5, DPA3, and `se_e2_a`",
         "统一 DeePMD 前端：自动识别单任务与多任务 `DPA4C`、`DPA4`、`DPA-4.5`、`DPA3` 与 `se_e2_a`",
     ),

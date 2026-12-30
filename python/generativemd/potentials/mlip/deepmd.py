@@ -1101,14 +1101,15 @@ def load_and_trace_deepmd(
 
     # 1b. Legacy TensorFlow frozen graphs (.pb) cannot be loaded directly via torch.load.
     # Provide an actionable conversion hint and warn about the upstream TF se_atten_v2 block.
-    if suf == ".pb":
+    if suf == ".pb" and not path.is_dir():
+        dp_out = path.with_suffix(".dp")
         raise ValueError(
             f"TensorFlow frozen graph {path} (.pb) cannot be loaded directly by "
             "GenerativeMD's deepmd.dpmodel frontend.\n"
             "  - For compatible legacy TensorFlow architectures (se_e2_a, se_e2_r, "
             "se_e3, dpa2, dpa3), first convert to a backend-agnostic .dp checkpoint:\n"
-            f"      dp convert-backend {path.name} {path.stem}.dp\n"
-            f"    and then pass '{path.stem}.dp' to gmd.potential(..., frontend='deepmd').\n"
+            f"      dp convert-backend {path} {dp_out}\n"
+            f"    and then pass '{dp_out}' to gmd.potential(..., frontend='deepmd').\n"
             "  - NOTE: Models trained with TensorFlow (dp --tf) using 'se_atten_v2' "
             "(or 'se_atten' with smooth_type_embedding=True) CANNOT be converted across "
             "backends due to a permanent upstream deepmd-kit mathematical incompatibility "
