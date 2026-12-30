@@ -24,6 +24,8 @@ atomic model:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from generative_compiler.tensor import execute
@@ -890,3 +892,19 @@ def test_deepmd_fparam_and_species_subset() -> None:
         tr_sub, spec_sub, coords, atype_rev, edge_dtype="float64"
     )
     assert np.allclose(ae_got_sub, ae_ref_sub, atol=1e-7)
+
+
+def test_deepmd_pb_raises_actionable_error(tmp_path: Path) -> None:
+    """Passing a legacy TensorFlow .pb file must raise an actionable ValueError before torch.load."""
+    pb_file = tmp_path / "frozen_model.pb"
+    pb_file.write_bytes(b"\x08\x01\x12\x04fake-protobuf-bytes")
+
+    with pytest.raises(ValueError) as exc_info:
+        load_and_trace_deepmd(pb_file)
+
+    msg = str(exc_info.value)
+    assert "dp convert-backend" in msg
+    assert "se_atten_v2" in msg
+    assert "smooth_type_embedding" in msg
+    assert "dp --pt" in msg
+    assert "dp --jax" in msg

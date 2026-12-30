@@ -252,6 +252,14 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 :lang: zh
 ```
 
+:::{warning}
+**DeePMD-kit 后端兼容性提醒（请使用 `dp --pt` 或 `dp --jax`，切勿用 TensorFlow 后端训练 `se_atten_v2`）**：
+`GenerativeMD` 的统一 `deepmd` 前端基于 `deepmd.dpmodel`（`deepmd-kit >= 3.2`）进行追踪编译。面向 `GenerativeMD` 训练新的 DeePMD 势函数时，请务必使用 **PyTorch（`dp --pt`）** 或 **JAX（`dp --jax`）** 后端（输出 `.pt`、`.pth`、`.pt2`、`.dp` 或 `.jax`）。
+
+- **旧版 TensorFlow `.pb` 冻结图**：兼容的旧版 TF 架构（`se_e2_a`、`se_e2_r`、`se_e3`、`dpa2`、`dpa3`）需先执行 `dp convert-backend model.pb model.dp` 转换为 `.dp` 后再交给 `gmd.potential("model.dp", frontend="deepmd")` 加载。
+- **TensorFlow 后端训练的 `se_atten_v2` 无法转换也无法使用**：请**勿**在旧版 TensorFlow（`dp --tf`）后端上训练 `se_atten_v2`（或开启 `smooth_type_embedding=True` 的 `se_atten`）。由于上游 `deepmd-kit` 中 TF 后端的 `smooth_type_embedding` 公式与 `dpmodel`/PyTorch/JAX 存在永久性的数学不一致，`dp convert-backend` 会直接报错中止（`RuntimeError: The implementation for smooth_type_embedding is inconsistent with other backends`），必须改用 `dp --pt` 或 `dp --jax` 重新训练。
+:::
+
 ### 四档数值精度与混合势叠加（`pot1 + pot2`）
 
 - `precision="fp32"`：**默认与通用生产首选**（严苛 IEEE-754 单精度计算 + FP64 坐标/力归约/积分，力误差 $< 10^{-6}\text{ eV/\AA}$，适用于常规 NVT/NPT/NVE、结构弛豫、声子谱、弹性常数与 `CI-NEB`）。

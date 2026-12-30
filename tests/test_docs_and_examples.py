@@ -233,3 +233,34 @@ def test_default_precision_is_fp32(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert 'precision="fp32"' in deepmd_doc
     assert 'precision = "fp32"' in deepmd_doc
     assert "fp16" not in deepmd_doc
+
+
+def test_deepmd_pb_error_guard_without_deepmd_runtime(tmp_path: Path) -> None:
+    """Verify .pb guard raises an actionable ValueError without requiring deepmd or torch."""
+    from generativemd.core.compiler import _infer_frontend
+    from generativemd.potentials.mlip.deepmd import load_and_trace_deepmd
+
+    # Frontend auto-inference covers .pb, uppercase .PB, and .pt2.
+    assert _infer_frontend("models/legacy.pb") == ("deepmd", "models/legacy.pb")
+    assert _infer_frontend("models/LEGACY.PB") == ("deepmd", "models/LEGACY.PB")
+    assert _infer_frontend("models/dpa4c.pt2") == ("deepmd", "models/dpa4c.pt2")
+
+    # Missing .pb raises FileNotFoundError before extension dispatch.
+    with pytest.raises(FileNotFoundError):
+        load_and_trace_deepmd(tmp_path / "missing.pb")
+
+    subdir = tmp_path / "nested"
+    subdir.mkdir()
+    for fname in ("legacy_tf_se_atten_v2.pb", "LEGACY_TF.PB"):
+        pb_file = subdir / fname
+        pb_file.write_bytes(b"not-a-pickle-or-zip")
+
+        with pytest.raises(ValueError) as exc_info:
+            load_and_trace_deepmd(pb_file)
+
+        msg = str(exc_info.value)
+        assert f"dp convert-backend {pb_file} {pb_file.with_suffix('.dp')}" in msg
+        assert "se_atten_v2" in msg
+        assert "smooth_type_embedding" in msg
+        assert "dp --pt" in msg
+        assert "dp --jax" in msg
