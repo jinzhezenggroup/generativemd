@@ -83,6 +83,8 @@ def soft_sphere(r, xp):
     return 0.08 * (u * u * u)
 ```
 
+> **DeePMD-kit Backend Note**: `GenerativeMD` traces `deepmd.dpmodel` (`deepmd-kit >= 3.2`). Train new DeePMD models with the **PyTorch (`dp --pt`)** or **JAX (`dp --jax`)** backend (`.pt`, `.pth`, `.pt2`, `.dp`, `.jax`). Legacy TensorFlow `.pb` models for `se_e2_a`/`se_e2_r`/`se_e3`/`dpa2`/`dpa3` must be converted first via `dp convert-backend model.pb model.dp`; TensorFlow-trained `se_atten_v2` (or `se_atten` with `smooth_type_embedding=True`) **cannot** be converted across backends due to a permanent upstream `deepmd-kit` incompatibility.
+
 ### 2. Concurrent Multi-Window Sampling & Standalone HPC CLI
 
 ```python

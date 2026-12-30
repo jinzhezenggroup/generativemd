@@ -233,3 +233,21 @@ def test_default_precision_is_fp32(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert 'precision="fp32"' in deepmd_doc
     assert 'precision = "fp32"' in deepmd_doc
     assert "fp16" not in deepmd_doc
+
+
+def test_deepmd_pb_error_guard_without_deepmd_runtime(tmp_path: Path) -> None:
+    """Verify .pb guard raises an actionable ValueError without requiring deepmd or torch."""
+    from generativemd.potentials.mlip.deepmd import load_and_trace_deepmd
+
+    pb_file = tmp_path / "legacy_tf_se_atten_v2.pb"
+    pb_file.write_bytes(b"not-a-pickle-or-zip")
+
+    with pytest.raises(ValueError) as exc_info:
+        load_and_trace_deepmd(pb_file)
+
+    msg = str(exc_info.value)
+    assert "dp convert-backend" in msg
+    assert "se_atten_v2" in msg
+    assert "smooth_type_embedding" in msg
+    assert "dp --pt" in msg
+    assert "dp --jax" in msg
