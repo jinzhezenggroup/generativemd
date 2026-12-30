@@ -84,10 +84,10 @@ class ClassMethodCatalogEntry:
 _POTENTIAL_HINTS: dict[str, tuple[str, str, str, str, str]] = {
     "deepmd": (
         "mlip",
-        "`.pt`, `.pth`, `.pt2`, `.dp`, `.json`, `.jax` (`head=...` for multi-task)",
-        "`.pt` / `.pth` / `.pt2` / `.dp` / `.json`（多任务传 `head=...`）",
-        "Unified DeePMD-kit frontend auto-detecting single- & multi-task DPA4C, DPA4, DPA-4.5, DPA3, and `se_e2_a`",
-        "统一 DeePMD 前端：自动识别单任务与多任务 `DPA4C`、`DPA4`、`DPA-4.5`、`DPA3` 与 `se_e2_a`",
+        "`.pt`, `.pth`, `.pt2`, `.dp`, `.pb`, `.json`, `.jax` (`head=...` for multi-task)",
+        "`.pt` / `.pth` / `.pt2` / `.dp` / `.pb` / `.json`（多任务传 `head=...`）",
+        "Unified DeePMD-kit frontend auto-detecting single- & multi-task DPA4C, DPA4, DPA-4.5, DPA3, `se_atten_v2`, and `se_e2_a` (incl. zero-TF `.pb`)",
+        "统一 DeePMD 前端：自动识别单任务与多任务 `DPA4C`、`DPA4`、`DPA-4.5`、`DPA3`、`se_atten_v2` 与 `se_e2_a`（含零 TF 依赖 `.pb` 直载）",
     ),
     "nep": (
         "mlip",
@@ -495,7 +495,7 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
             f"| :--- | :--- |\n"
             f"| **Zero-Array-API PyTorch MLIPs** (`gmd.torch_potential`) | {t_ad} *(compiles unmodified `torch.nn.Module` via Core ATen FX into zero-PyTorch `.so`)* |\n"
             f"| **Zero-Array-API JAX / Flax MLIPs** (`gmd.jax_potential`) | {j_ad} *(compiles unmodified JAX/Flax/GRACE via `ClosedJaxpr` into zero-JAX `.so`)* |\n"
-            f"| **Native Array-API MLIPs ({cnt['n_mlips']})** (`potentials.mlip`) | {mlips} *(unified `deepmd` delegates to upstream `deepmd.dpmodel`: DPA4C, DPA4, DPA-4.5, DPA3 & SeA)* |\n"
+            f"| **Native Array-API MLIPs ({cnt['n_mlips']})** (`potentials.mlip`) | {mlips} *(unified `deepmd` supports DPA4C, DPA4, DPA-4.5, DPA3, `se_atten_v2`, `se_e2_a/r`, `se_e3`, incl. zero-TF `.pb`)* |\n"
             f"| **CSR-Fused Pairwise Potentials ({sum(1 for p in pots if p.category == 'pairwise')})** (`potentials.ff`) | {pairs} |\n"
             f"| **$O(E)$ Many-Body & Reactive FFs ({sum(1 for p in pots if p.category == 'manybody')})** (`potentials.ff`) | {many} |\n"
             f"| **DFT Dispersion Overlays ({cnt['n_dispersion']})** (`potentials.dispersion`) | {disp} *(composable with any MLIP: `pot_mlip + gmd.potential(\"dftd3:pbe\")`)* |\n"
