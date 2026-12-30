@@ -12,7 +12,7 @@
 
 2. **`generative-compiler` (`jinzhezenggroup/generative-compiler`, sibling checkout typically at `../generative-compiler`)**:
    - Owns the shared TensorIR graph/IR, symbolic reverse-mode AD, dynamic `(N, E)` / `(N, M)` planning, kernel fusion, and code generation backends (`cuda_resident_dynamic_emit.py`, `cpu_resident_dynamic_emit.py`, `webgpu_emit.py`).
-   - Owns the standalone MLIP AOT exporters and model-agnostic C ABI bridges under `generative_compiler/mlip/` (e.g., `cuda_export.py`, `wasm_export.py`, and CPU `.so` exporters) and `include/generative_compiler/c_api/mlip_cuda.h`.
+   - Owns the standalone MLIP AOT exporters and model-agnostic C ABI bridges under `generative_compiler/mlip/` (e.g., `cuda_export.py`, `cpu_export.py`, `wasm_export.py`) and `include/generative_compiler/c_api/mlip_cuda.h`.
    - Owns the unmodified PyTorch (`torch_fx`) and JAX (`jax_jaxpr`) tracing frontends.
 
 ### When to Modify `generative-compiler` vs. `generativemd`

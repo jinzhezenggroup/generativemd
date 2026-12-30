@@ -164,6 +164,11 @@ _STAGE_FIELDS_CONTRACT: dict[str, tuple[str, str]] = {
     "has_press_tensor": ("supported_diag_only", "rejected_with_npt"),
     "press_target6_bar": ("supported_diag_only", "rejected_with_npt"),
     "surface_tension_bar_ang": ("supported_semiiso_only", "rejected_with_npt"),
+    "min_style": ("rejected_non_fire", "rejected_with_min"),
+    "relax_cell_mask": ("rejected_nonzero", "rejected_with_min"),
+    "relax_cell_couple": ("rejected_nonzero", "rejected_with_min"),
+    "pmax_bar": ("rejected_with_relax_cell", "rejected_with_min"),
+    "lbfgs_memory": ("rejected_with_lbfgs", "rejected_with_min"),
 }
 
 

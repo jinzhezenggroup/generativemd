@@ -14,6 +14,7 @@
 #ifndef GENERATIVEMD_GMD_CPU_ENGINE_HPP
 #define GENERATIVEMD_GMD_CPU_ENGINE_HPP
 
+#include <dlfcn.h>
 #include <omp.h>
 
 #include <algorithm>
@@ -30,8 +31,10 @@
 #include <string>
 #include <vector>
 
+#include "generativeqc/c_api/mlip_cuda.h"
 #include "generativemd/gmd_c_api.h"
 #include "gmd_formats.hpp"
+#include "gmd_minimize.hpp"
 
 namespace gmd {
 
@@ -206,6 +209,249 @@ struct CpuEngine {
 
   // Thread-local scratch [num_threads][3 * n_atoms]
   std::vector<std::vector<double>> tls_f;
+
+  // Optional compiled CPU/host MLIP bundles loaded via dlopen (`mlip_cuda.h` host C ABI)
+  struct CpuMlipModel {
+    void* dl = nullptr;
+    gqc_mlip_cuda_handle_t handle = nullptr;
+    gqc_mlip_cuda_get_info_fn get_info = nullptr;
+    gqc_mlip_cuda_create_fn create = nullptr;
+    gqc_mlip_cuda_destroy_fn destroy = nullptr;
+    gqc_mlip_cuda_eval_host_fn eval_host = nullptr;
+    gqc_mlip_cuda_last_error_fn last_error = nullptr;
+    double rcut = 0.0;
+    double scale = 1.0;
+    std::vector<int32_t> sys_to_model_type;
+    std::vector<int32_t> active_atoms;  // empty -> all atoms
+  };
+  std::vector<CpuMlipModel> cpu_mlip_models;
+  double max_mlip_rcut = 0.0;
+
+  CpuEngine() = default;
+  CpuEngine(const CpuEngine&) = delete;
+  CpuEngine& operator=(const CpuEngine&) = delete;
+
+  ~CpuEngine() {
+    for (auto& m : cpu_mlip_models) {
+      if (m.handle && m.destroy) m.destroy(m.handle);
+      if (m.dl) dlclose(m.dl);
+    }
+    cpu_mlip_models.clear();
+  }
+
+  void evaluate_cpu_mlips(bool need_e, bool need_v, double& pe, double vir6_loc[6]) {
+    if (cpu_mlip_models.empty()) return;
+    sync_cell();
+    for (auto& m : cpu_mlip_models) {
+      const bool has_subset = !m.active_atoms.empty();
+      const int32_t nloc = has_subset ? static_cast<int32_t>(m.active_atoms.size()) : n_atoms;
+      if (nloc <= 0) continue;
+
+      const double rc = m.rcut;
+      const double rc2 = rc * rc;
+      // Build local + periodic ghost atoms within rc of the primary cell
+      std::vector<double> x_all;
+      std::vector<int32_t> type_all;
+      std::vector<int32_t> ghost_owner;
+      x_all.reserve(static_cast<size_t>(nloc) * 3 * 2);
+      type_all.reserve(static_cast<size_t>(nloc) * 2);
+      ghost_owner.reserve(static_cast<size_t>(nloc) * 2);
+
+      std::vector<double> frac_loc(static_cast<size_t>(nloc) * 3);
+      for (int32_t k = 0; k < nloc; ++k) {
+        const int32_t gi = has_subset ? m.active_atoms[k] : k;
+        double xi = x[3 * gi + 0], yi = x[3 * gi + 1], zi = x[3 * gi + 2];
+        cell.wrap_point(xi, yi, zi);
+        x_all.push_back(xi);
+        x_all.push_back(yi);
+        x_all.push_back(zi);
+        const int32_t sp = atom_species[gi];
+        const int32_t mt = (sp >= 0 && sp < static_cast<int32_t>(m.sys_to_model_type.size()))
+                               ? m.sys_to_model_type[sp]
+                               : -1;
+        if (mt < 0) {
+          throw std::runtime_error("CPU MLIP model does not cover system species '" +
+                                   species_names[sp] + "'");
+        }
+        type_all.push_back(mt);
+        ghost_owner.push_back(k);
+        double s0, s1, s2;
+        cell.cart_to_frac(xi - lo[0], yi - lo[1], zi - lo[2], s0, s1, s2);
+        frac_loc[3 * k + 0] = s0;
+        frac_loc[3 * k + 1] = s1;
+        frac_loc[3 * k + 2] = s2;
+      }
+
+      int32_t n_img[3] = {0, 0, 0};
+      double margin_f[3] = {0.0, 0.0, 0.0};
+      for (int a = 0; a < 3; ++a) {
+        if (pbc[a]) {
+          margin_f[a] = (rc + 1e-4) / std::max(cell.h_perp[a], 1e-6);
+          n_img[a] = std::max(1, static_cast<int32_t>(std::ceil(margin_f[a])));
+        }
+      }
+      for (int sz = -n_img[2]; sz <= n_img[2]; ++sz) {
+        for (int sy = -n_img[1]; sy <= n_img[1]; ++sy) {
+          for (int sx = -n_img[0]; sx <= n_img[0]; ++sx) {
+            if (sx == 0 && sy == 0 && sz == 0) continue;
+            double shx, shy, shz;
+            cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
+                              static_cast<double>(sz), shx, shy, shz);
+            for (int32_t k = 0; k < nloc; ++k) {
+              const double fs0 = frac_loc[3 * k + 0] + sx;
+              const double fs1 = frac_loc[3 * k + 1] + sy;
+              const double fs2 = frac_loc[3 * k + 2] + sz;
+              if (pbc[0] && (fs0 < -margin_f[0] || fs0 > 1.0 + margin_f[0])) continue;
+              if (pbc[1] && (fs1 < -margin_f[1] || fs1 > 1.0 + margin_f[1])) continue;
+              if (pbc[2] && (fs2 < -margin_f[2] || fs2 > 1.0 + margin_f[2])) continue;
+              x_all.push_back(x_all[3 * k + 0] + shx);
+              x_all.push_back(x_all[3 * k + 1] + shy);
+              x_all.push_back(x_all[3 * k + 2] + shz);
+              type_all.push_back(type_all[k]);
+              ghost_owner.push_back(k);
+            }
+          }
+        }
+      }
+      const int32_t nall = static_cast<int32_t>(type_all.size());
+
+      // Build exact neighbor list for all local atoms (O(N) 3D spatial grid for large systems)
+      std::vector<std::vector<int32_t>> nbr_rows(nloc);
+      if (nall <= 192) {
+        #pragma omp parallel for num_threads(num_threads) schedule(static)
+        for (int32_t i = 0; i < nloc; ++i) {
+          const double xi = x_all[3 * i + 0], yi = x_all[3 * i + 1], zi = x_all[3 * i + 2];
+          auto& row = nbr_rows[i];
+          for (int32_t j = 0; j < nall; ++j) {
+            if (j == i) continue;
+            const double dx = x_all[3 * j + 0] - xi;
+            const double dy = x_all[3 * j + 1] - yi;
+            const double dz = x_all[3 * j + 2] - zi;
+            const double r2 = dx * dx + dy * dy + dz * dz;
+            if (r2 > 0.0 && r2 < rc2) row.push_back(j);
+          }
+        }
+      } else {
+        double bmin[3] = {x_all[0], x_all[1], x_all[2]};
+        double bmax[3] = {x_all[0], x_all[1], x_all[2]};
+        for (int32_t k = 1; k < nall; ++k) {
+          for (int a = 0; a < 3; ++a) {
+            const double v_a = x_all[3 * k + a];
+            if (v_a < bmin[a]) bmin[a] = v_a;
+            if (v_a > bmax[a]) bmax[a] = v_a;
+          }
+        }
+        const double inv_h = 1.0 / std::max(rc, 1e-3);
+        int32_t gn[3] = {1, 1, 1};
+        for (int a = 0; a < 3; ++a) {
+          gn[a] = std::clamp(static_cast<int32_t>(std::floor((bmax[a] - bmin[a]) * inv_h)) + 1, 1, 256);
+        }
+        const double step[3] = {
+            std::max(rc, (bmax[0] - bmin[0] + 1e-3) / gn[0]),
+            std::max(rc, (bmax[1] - bmin[1] + 1e-3) / gn[1]),
+            std::max(rc, (bmax[2] - bmin[2] + 1e-3) / gn[2]),
+        };
+        const int32_t ncells = gn[0] * gn[1] * gn[2];
+        std::vector<int32_t> head(ncells, -1), next(nall, -1), cid(nall, 0);
+        for (int32_t k = 0; k < nall; ++k) {
+          const int32_t cx = std::clamp(static_cast<int32_t>((x_all[3 * k + 0] - bmin[0]) / step[0]), 0, gn[0] - 1);
+          const int32_t cy = std::clamp(static_cast<int32_t>((x_all[3 * k + 1] - bmin[1]) / step[1]), 0, gn[1] - 1);
+          const int32_t cz = std::clamp(static_cast<int32_t>((x_all[3 * k + 2] - bmin[2]) / step[2]), 0, gn[2] - 1);
+          const int32_t c = (cz * gn[1] + cy) * gn[0] + cx;
+          cid[k] = c;
+          next[k] = head[c];
+          head[c] = k;
+        }
+        #pragma omp parallel for num_threads(num_threads) schedule(static)
+        for (int32_t i = 0; i < nloc; ++i) {
+          const double xi = x_all[3 * i + 0], yi = x_all[3 * i + 1], zi = x_all[3 * i + 2];
+          const int32_t c0 = cid[i];
+          const int32_t cx0 = c0 % gn[0], tmp = c0 / gn[0], cy0 = tmp % gn[1], cz0 = tmp / gn[1];
+          auto& row = nbr_rows[i];
+          for (int dz = -1; dz <= 1; ++dz) {
+            const int32_t cz = cz0 + dz;
+            if (cz < 0 || cz >= gn[2]) continue;
+            for (int dy = -1; dy <= 1; ++dy) {
+              const int32_t cy = cy0 + dy;
+              if (cy < 0 || cy >= gn[1]) continue;
+              for (int dx = -1; dx <= 1; ++dx) {
+                const int32_t cx = cx0 + dx;
+                if (cx < 0 || cx >= gn[0]) continue;
+                const int32_t nc = (cz * gn[1] + cy) * gn[0] + cx;
+                for (int32_t j = head[nc]; j >= 0; j = next[j]) {
+                  if (j == i) continue;
+                  const double rx = x_all[3 * j + 0] - xi;
+                  const double ry = x_all[3 * j + 1] - yi;
+                  const double rz = x_all[3 * j + 2] - zi;
+                  const double r2 = rx * rx + ry * ry + rz * rz;
+                  if (r2 > 0.0 && r2 < rc2) row.push_back(j);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      std::vector<int32_t> ilist(nloc), numneigh(nloc);
+      std::vector<const int32_t*> firstneigh(nloc);
+      for (int32_t i = 0; i < nloc; ++i) {
+        ilist[i] = i;
+        numneigh[i] = static_cast<int32_t>(nbr_rows[i].size());
+        firstneigh[i] = nbr_rows[i].empty() ? nullptr : nbr_rows[i].data();
+      }
+
+      gqc_mlip_cuda_host_view_t hv{};
+      hv.nlocal = nloc;
+      hv.nall = nall;
+      hv.inum = nloc;
+      hv.ilist = ilist.data();
+      hv.numneigh = numneigh.data();
+      hv.firstneigh = firstneigh.data();
+      hv.neigh_mask = 0;
+      hv.x = x_all.data();
+      hv.type = type_all.data();
+      hv.ghost_owner = ghost_owner.data();
+      hv.coord_to_angstrom = 1.0;
+      hv.energy_from_ev = 1.0;
+      hv.force_from_ev_ang = 1.0;
+      hv.virial_from_ev = 1.0;
+      hv.compute_energy = need_e ? 1 : 0;
+      hv.compute_virial = need_v ? 1 : 0;
+      hv.newton_pair = 1;
+      hv.total_charge = 0.0;
+      hv.spin_multiplicity = 1.0;
+
+      std::vector<double> f_m(static_cast<size_t>(nall) * 3, 0.0);
+      double e_m = 0.0;
+      double v_m[6] = {};
+      const int32_t rc_eval =
+          m.eval_host(m.handle, &hv, f_m.data(), nullptr, need_e ? &e_m : nullptr,
+                      need_v ? v_m : nullptr);
+      if (rc_eval != 0) {
+        const char* err_s = m.last_error ? m.last_error(m.handle) : "eval_host failed";
+        throw std::runtime_error(std::string("CPU MLIP eval_host failed (rc=") +
+                                 std::to_string(rc_eval) + "): " + (err_s ? err_s : ""));
+      }
+      // Fold any residual unfolded ghost forces (safe no-op when bridge already folds via ghost_owner)
+      for (int32_t k = nloc; k < nall; ++k) {
+        const int32_t own = ghost_owner[k];
+        f_m[3 * own + 0] += f_m[3 * k + 0];
+        f_m[3 * own + 1] += f_m[3 * k + 1];
+        f_m[3 * own + 2] += f_m[3 * k + 2];
+      }
+      const double sc = m.scale;
+      if (need_e) pe += sc * e_m;
+      if (need_v) {
+        for (int c = 0; c < 6; ++c) vir6_loc[c] += sc * v_m[c];
+      }
+      for (int32_t k = 0; k < nloc; ++k) {
+        const int32_t gi = has_subset ? m.active_atoms[k] : k;
+        f[3 * gi + 0] += sc * f_m[3 * k + 0];
+        f[3 * gi + 1] += sc * f_m[3 * k + 1];
+        f[3 * gi + 2] += sc * f_m[3 * k + 2];
+      }
+    }
+  }
 
   inline void host_mic(double ax, double ay, double az,
                        double bx, double by, double bz,
@@ -1341,6 +1587,10 @@ struct CpuEngine {
       f[k] = s;
     }
 
+    if (!cpu_mlip_models.empty()) {
+      evaluate_cpu_mlips(need_e, need_v, pe, vir6_loc);
+    }
+
     if (n_vsites > 0) {
       redistribute_virtual_site_forces(need_v ? vir6_loc : nullptr);
     }
@@ -1352,18 +1602,14 @@ struct CpuEngine {
   }
 
   void init(const gmd_system_desc_t& sys, const gmd_potential_desc_t& pot, int32_t req_threads) {
-    if (pot.n_models > 0) {
-      throw std::runtime_error(
-          "Compiled CUDA MLIP bundle (.so) requires backend='cuda'; CPU OpenMP engine supports "
-          "classical and DMFF force-field topologies");
-    }
     if (pot.qmmm != nullptr) {
       throw std::runtime_error(
           "QM/MM electrostatic embedding requires backend='cuda' (the external QM engine itself "
           "can still run on CPU via qmmm(..., backend='cpu'))");
     }
-    if (!pot.topology) {
-      throw std::runtime_error("CPU OpenMP engine requires a non-null molecular topology");
+    if (!pot.topology && pot.n_models <= 0) {
+      throw std::runtime_error(
+          "CPU OpenMP engine requires at least one compiled CPU MLIP bundle or molecular topology");
     }
     n_atoms = sys.n_atoms;
     num_threads = std::max<int32_t>(1, req_threads > 0 ? req_threads : omp_get_max_threads());
@@ -1401,6 +1647,85 @@ struct CpuEngine {
     }
     f.assign(static_cast<size_t>(n_atoms) * 3, 0.0);
 
+    // Load compiled CPU/host-capable MLIP bundle(s) if provided.
+    max_mlip_rcut = 0.0;
+    if (pot.n_models > 0 && pot.models == nullptr) {
+      throw std::runtime_error("pot.n_models > 0 but pot.models is null");
+    }
+    for (int32_t m = 0; m < pot.n_models; ++m) {
+      const auto& mb = pot.models[m];
+      if (mb.dprc_mode != 0) {
+        throw std::runtime_error("Dynamic DPRc halo mode currently requires backend='cuda'");
+      }
+      if (!mb.so_path || !mb.so_path[0]) {
+        throw std::runtime_error("Empty model so_path in gmd_potential_desc_t");
+      }
+      CpuMlipModel cm;
+      cm.scale = (mb.has_scale != 0) ? mb.scale : 1.0;
+      if (mb.n_active_atoms > 0) {
+        if (mb.active_atoms == nullptr) {
+          throw std::runtime_error("n_active_atoms > 0 but active_atoms is null in CPU MLIP bundle");
+        }
+        cm.active_atoms.assign(mb.active_atoms, mb.active_atoms + mb.n_active_atoms);
+        for (int32_t idx : cm.active_atoms) {
+          if (idx < 0 || idx >= n_atoms) {
+            throw std::runtime_error("active_atoms index out of range in CPU MLIP bundle");
+          }
+        }
+      }
+      cm.dl = dlopen(mb.so_path, RTLD_NOW | RTLD_LOCAL);
+      if (!cm.dl) {
+        const char* dlerr = dlerror();
+        throw std::runtime_error(std::string("Failed to dlopen MLIP bundle '") + mb.so_path +
+                                 "': " + (dlerr ? dlerr : "unknown error"));
+      }
+      auto fail_load = [&](const std::string& msg) {
+        if (cm.handle && cm.destroy) cm.destroy(cm.handle);
+        if (cm.dl) dlclose(cm.dl);
+        throw std::runtime_error(msg);
+      };
+      cm.get_info = reinterpret_cast<gqc_mlip_cuda_get_info_fn>(dlsym(cm.dl, "gqc_mlip_cuda_get_info"));
+      cm.create = reinterpret_cast<gqc_mlip_cuda_create_fn>(dlsym(cm.dl, "gqc_mlip_cuda_create"));
+      cm.destroy = reinterpret_cast<gqc_mlip_cuda_destroy_fn>(dlsym(cm.dl, "gqc_mlip_cuda_destroy"));
+      cm.eval_host = reinterpret_cast<gqc_mlip_cuda_eval_host_fn>(dlsym(cm.dl, "gqc_mlip_cuda_eval_host"));
+      cm.last_error = reinterpret_cast<gqc_mlip_cuda_last_error_fn>(dlsym(cm.dl, "gqc_mlip_cuda_last_error"));
+      if (!cm.get_info || !cm.create || !cm.destroy || !cm.eval_host) {
+        fail_load(std::string("Shared library '") + mb.so_path +
+                  "' does not export required gqc_mlip_cuda_* host C ABI symbols");
+      }
+      const gqc_mlip_cuda_info_t* info = cm.get_info();
+      if (!info || info->abi_version != GQC_MLIP_CUDA_ABI_VERSION) {
+        fail_load(std::string("Unsupported MLIP C ABI version in '") + mb.so_path + "'");
+      }
+      if ((info->capabilities & GQC_MLIP_CUDA_CAP_HOST_EVAL) == 0u) {
+        fail_load(std::string("MLIP bundle '") + mb.so_path +
+                  "' does not advertise GQC_MLIP_CUDA_CAP_HOST_EVAL; recompile with target='cpu'");
+      }
+      const int32_t crc = cm.create(mb.weights_path, &cm.handle);
+      if (crc != 0 || !cm.handle) {
+        const char* err_s = cm.last_error ? cm.last_error(nullptr) : "create failed";
+        fail_load(std::string("gqc_mlip_cuda_create failed for '") + mb.so_path + "': " +
+                  (err_s ? err_s : ""));
+      }
+      if (info->rcut_angstrom <= 0.0 || !std::isfinite(info->rcut_angstrom)) {
+        fail_load(std::string("Invalid rcut_angstrom in CPU MLIP bundle '") + mb.so_path + "'");
+      }
+      cm.rcut = info->rcut_angstrom;
+      if (cm.rcut > max_mlip_rcut) max_mlip_rcut = cm.rcut;
+      cm.sys_to_model_type.assign(sys.n_species, -1);
+      for (int32_t s = 0; s < sys.n_species; ++s) {
+        for (int32_t t = 0; t < info->n_types; ++t) {
+          if (info->type_names && info->type_names[t] &&
+              species_names[s] == info->type_names[t]) {
+            cm.sys_to_model_type[s] = t;
+            break;
+          }
+        }
+      }
+      cpu_mlip_models.push_back(std::move(cm));
+    }
+
+    if (pot.topology) {
     const auto& tp = *pot.topology;
     if (tp.n_bonds > 0) {
       bond_atoms.assign(tp.bond_atoms, tp.bond_atoms + 2 * tp.n_bonds);
@@ -1531,6 +1856,7 @@ struct CpuEngine {
       p14_atoms.assign(tp.pairs14_atoms, tp.pairs14_atoms + 2 * tp.n_pairs14);
       p14_scales.assign(tp.pairs14_scales, tp.pairs14_scales + 2 * tp.n_pairs14);
     }
+    }  // if (pot.topology)
 
     precompute_lrc_sums();
     tls_f.assign(num_threads, std::vector<double>(static_cast<size_t>(n_atoms) * 3, 0.0));
@@ -1980,8 +2306,66 @@ struct CpuEngine {
           stage.traj_path, n_atoms, stage.dt_fs > 0.0 ? stage.dt_fs : 0.5, stage.traj_append != 0);
     }
 
-    // Mode A: OpenMP CPU FIRE 2.0 Minimization
-    if (ens == "minimize" || ens == "min" || ens == "fire") {
+    // Mode A: OpenMP CPU Structural Minimization (FIRE 2.0 / CG / L-BFGS + optional `box/relax`)
+    if (ens == "minimize" || ens == "min" || ens == "fire" ||
+        ens == "cg" || ens == "lbfgs" || ens == "l-bfgs" ||
+        ens == "minimize_cg" || ens == "minimize_lbfgs") {
+      const MinimizeConfig mcfg = min_detail::parse_minimize_config(stage, ens, pbc);
+      if (mcfg.style != "fire" || mcfg.any_cell_relax) {
+        std::fill(v.begin(), v.end(), 0.0);
+        rebuild_neighbors();
+        bool have_prev_box = false;
+        double prev_box[3] = {box[0], box[1], box[2]};
+        double prev_tilt[3] = {tilt[0], tilt[1], tilt[2]};
+        auto eval_cb = [&](const std::vector<double>& x_in, const double lo_in[3],
+                           const double box_in[3], const double tilt_in[3], bool need_v,
+                           double& pe_out, std::vector<double>& f_out, double vir_out[6],
+                           int64_t& rebuilds_ref) {
+          x = x_in;
+          bool cell_changed = !have_prev_box;
+          for (int a = 0; a < 3; ++a) {
+            lo[a] = lo_in[a];
+            if (std::fabs(box_in[a] - prev_box[a]) > 1e-12 ||
+                std::fabs(tilt_in[a] - prev_tilt[a]) > 1e-12) {
+              cell_changed = true;
+            }
+            box[a] = box_in[a];
+            tilt[a] = tilt_in[a];
+            prev_box[a] = box_in[a];
+            prev_tilt[a] = tilt_in[a];
+          }
+          have_prev_box = true;
+          sync_cell();
+          if (cell_changed || check_need_rebuild()) {
+            rebuild_neighbors();
+            ++rebuilds_ref;
+          }
+          evaluate(/*need_e=*/true, need_v, pe_out, vir_out);
+          f_out = f;
+        };
+        auto traj_cb = [&](int64_t st_idx, double pe_now) {
+          if (traj) {
+            traj->write_frame(st_idx, 0.0, pe_now, lo, box, pbc, species_names, atom_species,
+                              x.data(), nullptr, tilt);
+          }
+        };
+        std::vector<double> x_opt = x;
+        double lo_opt[3] = {lo[0], lo[1], lo[2]};
+        double box_opt[3] = {box[0], box[1], box[2]};
+        double tilt_opt[3] = {tilt[0], tilt[1], tilt[2]};
+        run_general_minimize(n_atoms, inv_mass.data(), x_opt, lo_opt, box_opt, tilt_opt, stage,
+                             mcfg, sname, "cpu", eval_cb, traj_cb, res);
+        x = x_opt;
+        for (int a = 0; a < 3; ++a) {
+          lo[a] = lo_opt[a];
+          box[a] = box_opt[a];
+          tilt[a] = tilt_opt[a];
+        }
+        sync_cell();
+        rebuild_neighbors();
+        std::fill(v.begin(), v.end(), 0.0);
+        return;
+      }
       const double fmax_tol = (stage.fmax_ev_ang > 0.0) ? stage.fmax_ev_ang : 0.05;
       const double max_step = (stage.max_step_ang > 0.0) ? stage.max_step_ang : 0.10;
       double dt_ps = ((stage.dt_fs > 0.0) ? stage.dt_fs : 1.0) * 1e-3;

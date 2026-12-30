@@ -277,6 +277,11 @@ typedef struct gmd_stage_desc_t {
   int32_t has_press_tensor;         // 0 = use scalar press_bar; 1 = use press_target6_bar
   double press_target6_bar[6];      // {Pxx, Pyy, Pzz, Pxy, Pxz, Pyz} in bar
   double surface_tension_bar_ang;   // Optional total box surface tension gamma in bar*A (1 mN/m = 100 bar*A)
+  const char* min_style;            // nullable/"fire" | "cg" | "lbfgs" (for minimize stages)
+  int32_t relax_cell_mask[6];       // {xx, yy, zz, xy, xz, yz}: 0=fixed, 1=relax (`fix box/relax`)
+  int32_t relax_cell_couple;        // 0=aniso/none, 1=iso, 2=xy
+  double pmax_bar;                  // cell stress convergence tolerance in bar (<=0 defaults to 1.0)
+  int32_t lbfgs_memory;             // L-BFGS history depth m (<=0 defaults to 10)
 } gmd_stage_desc_t;
 
 typedef struct gmd_stage_result_t {

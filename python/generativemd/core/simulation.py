@@ -11,6 +11,7 @@ import ctypes
 import os
 import shutil
 import sysconfig
+from collections.abc import Sequence
 from ctypes import (
     POINTER,
     c_char_p,
@@ -249,6 +250,11 @@ class _CStageDesc(ctypes.Structure):
         ("has_press_tensor", c_int32),
         ("press_target6_bar", c_double * 6),
         ("surface_tension_bar_ang", c_double),
+        ("min_style", c_char_p),
+        ("relax_cell_mask", c_int32 * 6),
+        ("relax_cell_couple", c_int32),
+        ("pmax_bar", c_double),
+        ("lbfgs_memory", c_int32),
     ]
 
 
@@ -899,7 +905,12 @@ class Simulation:
             csys.pbc[a] = 1 if self.system.pbc[a] else 0
 
         so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]
-        w_bytes = [str(w).encode("utf-8") if w is not None else None for w in self.bundle.weights_paths]
+        w_paths = (
+            self.bundle.weights_paths
+            if len(self.bundle.weights_paths) == len(self.bundle.so_paths)
+            else (None,) * len(self.bundle.so_paths)
+        )
+        w_bytes = [str(w).encode("utf-8") if w is not None else None for w in w_paths]
         scales = self.bundle.resolved_scales()
         act_sp = self.bundle.resolved_active_species()
         act_at = self.bundle.resolved_active_atoms()
@@ -1196,12 +1207,132 @@ class Simulation:
         steps: int = 1000,
         max_step: float = 0.10,
         dt_fs: float = 1.0,
+        method: str = "fire",
+        relax_cell: bool | str | Sequence[bool] | None = None,
+        couple: str | None = None,
+        target_pressure: float | Sequence[float] = 0.0,
+        pmax_bar: float = 1.0,
+        lbfgs_memory: int = 10,
+        virial: bool | None = None,
         thermo: int = 0,
         traj: str | Path | None = None,
         traj_every: int = 10,
         verbose: bool = False,
     ) -> StageResult:
-        """Relax atomic coordinates on GPU using the FIRE energy minimizer."""
+        """Relax atomic coordinates (and optionally cell parameters) on GPU or CPU.
+
+        Parameters
+        ----------
+        fmax : float
+            Force convergence threshold ``max_i |F_i|`` in eV/A (default 0.05).
+        steps : int
+            Maximum minimization iterations.
+        max_step : float
+            Maximum per-step atomic displacement in Angstrom (default 0.10).
+        dt_fs : float
+            Initial FIRE timestep in fs (ignored by CG / L-BFGS).
+        method : {"fire", "cg", "lbfgs"}
+            Minimization algorithm: FIRE 2.0 (``"fire"``), Polak-Ribiere+
+            Conjugate Gradient (``"cg"``), or Nocedal two-loop L-BFGS (``"lbfgs"``).
+        relax_cell : bool | str | Sequence[bool] | None
+            Optional LAMMPS ``fix box/relax``-style cell relaxation mask:
+
+            - ``None`` or ``False``: fixed cell (default).
+            - ``True`` or ``"iso"`` / ``"isotropic"``: isotropic 3D cell relaxation.
+            - ``"aniso"`` / ``"anisotropic"``: independent (x, y, z) lengths.
+            - ``"xy"``: coupled (x, y) slab/bilayer relaxation with fixed z vacuum.
+            - ``"z"`` / ``"1d"``: 1D axial relaxation along z with fixed x, y vacuum.
+            - ``"triclinic"`` / ``"full"``: all 6 cell components (xx, yy, zz, xy, xz, yz).
+            - 3-element bool sequence ``(rx, ry, rz)`` or 6-element bool sequence
+              ``(xx, yy, zz, xy, xz, yz)`` for arbitrary selective axis relaxation.
+        couple : {"none", "aniso", "iso", "xy"} | None
+            Cell-axis coupling mode overriding the default inferred from ``relax_cell``.
+        target_pressure : float | Sequence[float]
+            Target pressure/stress in bar: scalar isotropic ``P``, 3-tuple
+            ``(Px, Py, Pz)``, or 6-tuple ``(Pxx, Pyy, Pzz, Pxy, Pxz, Pyz)``.
+        pmax_bar : float
+            Active cell-stress convergence tolerance in bar when ``relax_cell`` is enabled.
+        lbfgs_memory : int
+            History depth ``m`` for ``method="lbfgs"`` (default 10).
+        """
+        style_s = str(method).strip().lower()
+        if style_s in ("l-bfgs", "l_bfgs"):
+            style_s = "lbfgs"
+        if style_s not in ("fire", "cg", "lbfgs"):
+            raise ValueError(f"Unknown minimize method {method!r}; expected 'fire', 'cg', or 'lbfgs'")
+
+        mask6 = [0, 0, 0, 0, 0, 0]
+        couple_id = 0
+        if relax_cell is True:
+            mask6 = [1, 1, 1, 0, 0, 0]
+            couple_id = 1
+        elif isinstance(relax_cell, str):
+            rc_s = relax_cell.strip().lower()
+            if rc_s in ("none", "false", "fixed", ""):
+                pass
+            elif rc_s in ("iso", "isotropic"):
+                mask6 = [1, 1, 1, 0, 0, 0]
+                couple_id = 1
+            elif rc_s in ("aniso", "anisotropic"):
+                mask6 = [1, 1, 1, 0, 0, 0]
+                couple_id = 0
+            elif rc_s == "xy":
+                mask6 = [1, 1, 0, 0, 0, 0]
+                couple_id = 2
+            elif rc_s in ("z", "1d"):
+                mask6 = [0, 0, 1, 0, 0, 0]
+                couple_id = 0
+            elif rc_s in ("triclinic", "full"):
+                mask6 = [1, 1, 1, 1, 1, 1]
+                couple_id = 0
+            else:
+                raise ValueError(
+                    f"Unknown relax_cell preset {relax_cell!r}; expected bool, "
+                    "'iso', 'aniso', 'xy', 'z', 'triclinic', or 3-/6-bool sequence"
+                )
+        elif relax_cell is not None and relax_cell is not False:
+            seq = list(relax_cell)
+            if len(seq) not in (3, 6):
+                raise ValueError(
+                    f"relax_cell sequence must have length 3 or 6, got {len(seq)}"
+                )
+            for idx, flag in enumerate(seq):
+                mask6[idx] = 1 if bool(flag) else 0
+
+        if couple is not None:
+            cp_s = str(couple).strip().lower()
+            if cp_s in ("none", "aniso", "anisotropic"):
+                couple_id = 0
+            elif cp_s in ("iso", "isotropic"):
+                couple_id = 1
+            elif cp_s == "xy":
+                couple_id = 2
+            else:
+                raise ValueError(f"Unknown couple mode {couple!r}; expected 'none', 'aniso', 'iso', or 'xy'")
+
+        if int(lbfgs_memory) < 1:
+            raise ValueError(f"lbfgs_memory must be >= 1, got {lbfgs_memory}")
+        if float(pmax_bar) <= 0.0:
+            raise ValueError(f"pmax_bar must be positive, got {pmax_bar}")
+        any_relax = any(mask6)
+        if any_relax:
+            pbc_flags = tuple(bool(b) for b in self.system.pbc)
+            for ax_i, ax_name in enumerate(("x", "y", "z")):
+                if mask6[ax_i] and not pbc_flags[ax_i]:
+                    raise ValueError(
+                        f"Cannot relax non-periodic cell axis '{ax_name}' "
+                        f"(system.pbc={pbc_flags}); disable relax_cell along non-periodic axes."
+                    )
+            for comp_i, (a, b, cname) in (
+                (3, (0, 1, "xy")),
+                (4, (0, 2, "xz")),
+                (5, (1, 2, "yz")),
+            ):
+                if mask6[comp_i] and not (pbc_flags[a] and pbc_flags[b]):
+                    raise ValueError(
+                        f"Cannot relax triclinic '{cname}' shear component when "
+                        f"system.pbc={pbc_flags} is non-periodic along that plane."
+                    )
         sd = _CStageDesc()
         sd.name = b"minimize"
         sd.ensemble = b"minimize"
@@ -1212,6 +1343,33 @@ class Simulation:
         sd.max_step_ang = float(max_step)
         sd.thermo_every = int(thermo)
         sd.check_every = 1
+        sd.compute_virial = 1 if (any_relax if virial is None else virial) else 0
+        style_b = style_s.encode("utf-8")
+        sd.min_style = style_b
+        for c_i in range(6):
+            sd.relax_cell_mask[c_i] = mask6[c_i]
+        sd.relax_cell_couple = int(couple_id)
+        sd.pmax_bar = float(pmax_bar)
+        sd.lbfgs_memory = int(lbfgs_memory)
+        if isinstance(target_pressure, (int, float, np.number)) and not isinstance(
+            target_pressure, bool
+        ):
+            sd.press_bar = float(target_pressure)
+            sd.has_press_tensor = 0
+        else:
+            tp_seq = [float(v) for v in target_pressure]
+            if len(tp_seq) == 3:
+                tp6 = [tp_seq[0], tp_seq[1], tp_seq[2], 0.0, 0.0, 0.0]
+            elif len(tp_seq) == 6:
+                tp6 = tp_seq
+            else:
+                raise ValueError(
+                    f"target_pressure sequence must have length 3 or 6, got {len(tp_seq)}"
+                )
+            sd.has_press_tensor = 1
+            sd.press_bar = (tp6[0] + tp6[1] + tp6[2]) / 3.0
+            for c_i in range(6):
+                sd.press_target6_bar[c_i] = tp6[c_i]
         traj_b = str(traj).encode("utf-8") if traj is not None else None
         sd.traj_path = traj_b
         sd.traj_every = int(traj_every) if traj is not None else 0
@@ -1219,7 +1377,7 @@ class Simulation:
 
         cr = _CStageResult()
         self._check_rc(self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr)))
-        # FIRE leaves velocities zeroed; allow subsequent NVT/NVE run() to draw thermal velocities if requested.
+        # Minimization leaves velocities zeroed; allow subsequent NVT/NVE run() to draw thermal velocities if requested.
         self._has_initialized_vel = False
         return StageResult._from_c(cr)
 

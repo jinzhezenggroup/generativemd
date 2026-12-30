@@ -75,6 +75,30 @@ Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordi
 | `"fp16"` | Mixed-precision TensorCore FP16 GEMMs with FP32 accumulation *(opt-in)* | Optional large-scale (`> 10,000` atom) equilibrated NVT/NPT throughput after verifying energy/force accuracy |
 | `"fp16_fast"` | Full fused TensorCore FP16 datapath *(opt-in)* | Exploratory screening only after explicit stability & accuracy validation |
 
+### Selecting `target` (CUDA GPU vs. Standalone CPU / OpenMP MLIP)
+
+Pass `target="cuda"` (default), `target="cpu"`, or `target="auto"` (or set `GMD_COMPILE_TARGET=cpu`) on `gmd.potential(...)`, `gmd.torch_potential(...)`, `gmd.jax_potential(...)`, `gmd.custom_potential(...)`, or `gmd-py compile --target cpu`:
+
+- `target="cuda"`: Compiles a CUDA GPU `.so` bundle (`nvcc`) for GPU execution.
+- `target="cpu"`: Compiles a zero-CUDA C++17 / OpenMP host `.so` bundle (via `generative_compiler.mlip.cpu_export`, supporting `precision="fp32"` or `"fp64"`) that loads and executes natively inside `CpuEngine` (`gmd.Simulation(sys, pot, device="cpu")` or `device="auto"`), even on CPU-only (`-DGMD_ENABLE_CUDA=OFF`) builds without `nvcc` or an NVIDIA GPU.
+- `target="auto"`: Uses `"cuda"` when `nvcc` is available, and falls back to `"cpu"` on CPU-only hosts.
+
+### Standalone Grimme DFT-D3 Dispersion Parameters
+
+`generativemd.potentials.dispersion.dftd3` bundles the exact 86-element Grimme D3 reference tables (`R0AB` pairwise cutoff radii, `C6` reference grids, covalent radii, and `r2r4` ratios) directly inside the package (`d3_production.bin`). Both BJ damping (`damping="bj"`, default) and original zero-damping (`damping="zero"`) are supported, along with explicit coordination-number cutoff (`r_cn_cut`) and optional unswitched cutoff mode (`switching=False`) for exact numerical parity with LAMMPS `pair_style dispersion/d3` and `s-dftd3`:
+
+```python
+pot_d3_zero = gmd.potential(
+    "dftd3:pbe",
+    species=["C", "H"],
+    damping="zero",
+    rcut=40.0,
+    r_cn_cut=10.0,
+    switching=False,
+    precision="fp64",
+)
+```
+
 :::{note}
 **PyTorch / JAX module requirements**: `gmd.torch_potential` (`make_fx` / Core ATen) and `gmd.jax_potential` (`make_jaxpr`) compile **pure-energy edge-graph** callables with dynamic axes `(N, E)`, no internal `autograd.grad` / neighbor-list search, no data-dependent Python control flow, and no opaque third-party CUDA/C++ extensions (disable e.g. `enable_cueq=False` on `mace-torch`; `e3nn` TorchScript modules are unscripted automatically). See [PyTorch MLIP Compiler](../potentials/torch_mlip.md) and [JAX / Flax MLIP Compiler](../potentials/jax_mlip.md) for the exact `(edge_vec, dst_idx, src_idx, dst_type)` contract and concrete `mace-torch`, `nequip`, `flax.linen`, and `grace` examples.
 :::
