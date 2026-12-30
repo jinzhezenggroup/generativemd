@@ -851,11 +851,11 @@ VALID_COMPILE_TARGETS: tuple[str, ...] = ("cuda", "cpu", "auto")
 
 def _resolve_compile_target(target: str | None) -> str:
     """Resolve compilation backend target (``'cuda'`` or ``'cpu'``)."""
-    raw = target if target is not None else os.environ.get("GMD_COMPILE_TARGET", "cuda")
+    raw = target if target is not None else (os.environ.get("GMD_COMPILE_TARGET") or "cuda")
     t = str(raw).strip().lower()
     if t not in VALID_COMPILE_TARGETS:
         raise ValueError(
-            f"Unsupported compilation target {target!r}; expected one of {VALID_COMPILE_TARGETS}"
+            f"Unsupported compilation target {raw!r}; expected one of {VALID_COMPILE_TARGETS}"
         )
     if t == "auto":
         return "cuda" if shutil.which("nvcc") is not None else "cpu"

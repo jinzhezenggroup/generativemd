@@ -429,6 +429,26 @@ def test_dftd3_r_cn_cut_and_unswitched_analytical_parity() -> None:
     e_unsw, _ = _eval_traced_d3(dimer, rcut=5.0, r_cn_cut=5.0, switching=False)
     assert abs(e_sw) < abs(e_unsw)
 
+    # Near-cutoff unswitched accuracy check (guards against Hermite spline outer zero-clamping
+    # on both grid-aligned and non-grid-aligned rcut such as 20 Bohr = 10.583544 A).
+    for rc_edge in (5.0, 10.583544):
+        r_near = rc_edge - 0.0005
+        d_near = np.array([[0.0, 0.0, 0.0], [r_near, 0.0, 0.0]], dtype=np.float64)
+        p_near = dftd3.load_d3_params(
+            "pbe", damping="zero", rcut=rc_edge, r_cn_cut=min(6.0, rc_edge), switching=False
+        )
+        e_n, f_n = _eval_traced_d3(d_near, rcut=rc_edge, r_cn_cut=p_near.r_cn_cut, switching=False)
+        e_n_ref = _analytical_d3_zero_energy(d_near, types[:2], p_near, tables)
+        assert e_n == pytest.approx(e_n_ref, rel=1e-7, abs=1e-10)
+        h_n = 1e-5
+        d_p = np.array([[0.0, 0.0, 0.0], [r_near + h_n, 0.0, 0.0]], dtype=np.float64)
+        d_m = np.array([[0.0, 0.0, 0.0], [r_near - h_n, 0.0, 0.0]], dtype=np.float64)
+        f_n_ref = -(
+            _analytical_d3_zero_energy(d_p, types[:2], p_near, tables)
+            - _analytical_d3_zero_energy(d_m, types[:2], p_near, tables)
+        ) / (2.0 * h_n)
+        assert f_n[1, 0] == pytest.approx(f_n_ref, rel=1e-4, abs=1e-7)
+
 
 # ===========================================================================
 # PART 2: CG, L-BFGS, and Variable-Cell (`relax_cell`) Minimization
@@ -584,6 +604,28 @@ def test_variable_cell_2d_xy_and_triclinic_cpu() -> None:
         assert np.max(np.abs(res_tri.final_press6_bar)) < 1.0
 
 
+    # Part C: Non-hydrostatic anisotropic uniaxial stress target (1000, 0, 0) bar converges
+    # cleanly without O(|D - I| * |P_ext|) equilibrium stress bias!
+    s_aniso = _make_fcc_lj_system(a=5.25, n_rep=2, perturb=0.03)
+    with gmd.Simulation(s_aniso, gmd.potential("topology"), device="cpu") as sim:
+        res_a = sim.minimize(
+            method="lbfgs",
+            relax_cell="aniso",
+            target_pressure=(1000.0, 0.0, 0.0),
+            fmax=1e-4,
+            pmax_bar=1.0,
+            steps=600,
+        )
+        assert res_a.converged, (
+            f"Anisotropic uniaxial stress relax failed: fmax={res_a.final_fmax_ev_ang}, "
+            f"P6={res_a.final_press6_bar}"
+        )
+        assert abs(res_a.final_press6_bar[0] - 1000.0) < 1.0
+        assert abs(res_a.final_press6_bar[1]) < 1.0
+        assert abs(res_a.final_press6_bar[2]) < 1.0
+        assert res_a.final_box_ang[0] < res_a.final_box_ang[1] - 0.1
+
+
 @pytest.mark.core_lib
 def test_minimize_validation_and_dist_dd_fail_closed() -> None:
     """Invalid minimize arguments raise ValueError; DistDD rejects CG/L-BFGS and relax_cell."""
@@ -598,6 +640,18 @@ def test_minimize_validation_and_dist_dd_fail_closed() -> None:
             sim.minimize(relax_cell="aniso", couple="bogus")
         with pytest.raises(ValueError, match="lbfgs_memory"):
             sim.minimize(method="lbfgs", lbfgs_memory=0)
+        # NumPy scalar target_pressure is accepted cleanly
+        res_np = sim.minimize(method="lbfgs", relax_cell="iso", target_pressure=np.float64(0.0), steps=5)
+        assert np.isfinite(res_np.final_pe_ev)
+
+    # Non-periodic axis cannot be relaxed
+    s_slab = _make_fcc_lj_system(a=5.45, n_rep=2)
+    s_slab.pbc = (True, True, False)
+    with gmd.Simulation(s_slab, gmd.potential("topology"), device="cpu") as sim_slab:
+        with pytest.raises(ValueError, match="non-periodic"):
+            sim_slab.minimize(relax_cell="iso")
+        with pytest.raises(ValueError, match="non-periodic"):
+            sim_slab.minimize(relax_cell="triclinic")
 
     # Direct C API fail-closed test for DistDD on min_style='lbfgs' and relax_cell_mask
     from generativemd.core.distributed import _CDistDdDesc, _get_dist_lib
@@ -688,6 +742,11 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
 
     monkeypatch.setenv("GMD_COMPILE_TARGET", "cpu")
     assert compiler._resolve_compile_target(None) == "cpu"
+    monkeypatch.setenv("GMD_COMPILE_TARGET", "")
+    assert compiler._resolve_compile_target(None) == "cuda"
+    monkeypatch.setenv("GMD_COMPILE_TARGET", "bogus_env")
+    with pytest.raises(ValueError, match="bogus_env"):
+        compiler._resolve_compile_target(None)
     monkeypatch.delenv("GMD_COMPILE_TARGET", raising=False)
     assert compiler._resolve_compile_target(None) == "cuda"
 

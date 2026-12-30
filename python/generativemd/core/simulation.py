@@ -1236,6 +1236,7 @@ class Simulation:
             Conjugate Gradient (``"cg"``), or Nocedal two-loop L-BFGS (``"lbfgs"``).
         relax_cell : bool | str | Sequence[bool] | None
             Optional LAMMPS ``fix box/relax``-style cell relaxation mask:
+
             - ``None`` or ``False``: fixed cell (default).
             - ``True`` or ``"iso"`` / ``"isotropic"``: isotropic 3D cell relaxation.
             - ``"aniso"`` / ``"anisotropic"``: independent (x, y, z) lengths.
@@ -1314,6 +1315,24 @@ class Simulation:
         if float(pmax_bar) <= 0.0:
             raise ValueError(f"pmax_bar must be positive, got {pmax_bar}")
         any_relax = any(mask6)
+        if any_relax:
+            pbc_flags = tuple(bool(b) for b in self.system.pbc)
+            for ax_i, ax_name in enumerate(("x", "y", "z")):
+                if mask6[ax_i] and not pbc_flags[ax_i]:
+                    raise ValueError(
+                        f"Cannot relax non-periodic cell axis '{ax_name}' "
+                        f"(system.pbc={pbc_flags}); disable relax_cell along non-periodic axes."
+                    )
+            for comp_i, (a, b, cname) in (
+                (3, (0, 1, "xy")),
+                (4, (0, 2, "xz")),
+                (5, (1, 2, "yz")),
+            ):
+                if mask6[comp_i] and not (pbc_flags[a] and pbc_flags[b]):
+                    raise ValueError(
+                        f"Cannot relax triclinic '{cname}' shear component when "
+                        f"system.pbc={pbc_flags} is non-periodic along that plane."
+                    )
         sd = _CStageDesc()
         sd.name = b"minimize"
         sd.ensemble = b"minimize"
@@ -1332,7 +1351,9 @@ class Simulation:
         sd.relax_cell_couple = int(couple_id)
         sd.pmax_bar = float(pmax_bar)
         sd.lbfgs_memory = int(lbfgs_memory)
-        if isinstance(target_pressure, (int, float)):
+        if isinstance(target_pressure, (int, float, np.number)) and not isinstance(
+            target_pressure, bool
+        ):
             sd.press_bar = float(target_pressure)
             sd.has_press_tensor = 0
         else:

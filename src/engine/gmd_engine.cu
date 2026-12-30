@@ -1915,33 +1915,41 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       req_dev = opts->device_id;
     }
 
-    // Probe whether any supplied MLIP .so is CPU-only (HOST_EVAL without DEVICE_EVAL)
-    // so `backend="auto"` transparently dispatches CPU-compiled MLIPs to CpuEngine.
-    bool any_cpu_only_mlip = false;
-    std::string cpu_only_mlip_path;
-    for (int32_t m = 0; m < pot->n_models; ++m) {
-      const char* so_p = pot->models[m].so_path;
-      if (!so_p || !so_p[0]) continue;
-      void* probe_dl = dlopen(so_p, RTLD_NOW | RTLD_LOCAL);
-      if (probe_dl) {
-        auto fn_info = reinterpret_cast<gqc_mlip_cuda_get_info_fn>(
-            dlsym(probe_dl, "gqc_mlip_cuda_get_info"));
-        if (fn_info) {
-          const gqc_mlip_cuda_info_t* info = fn_info();
-          if (info && (info->capabilities & GQC_MLIP_CUDA_CAP_HOST_EVAL) != 0u &&
-              (info->capabilities & GQC_MLIP_CUDA_CAP_DEVICE_EVAL) == 0u) {
-            any_cpu_only_mlip = true;
-            cpu_only_mlip_path = so_p;
-          }
-        }
-        dlclose(probe_dl);
-      }
-      if (any_cpu_only_mlip) break;
+    if (pot->n_models > 0 && pot->models == nullptr) {
+      throw std::runtime_error("pot->n_models > 0 but pot->models is null");
     }
 
     bool use_cpu = false;
 #ifdef GMD_HAS_CUDA
-    if (req_backend == "cpu" || req_backend == "omp" || req_backend == "openmp") {
+    // Probe whether any supplied MLIP .so is CPU-only (HOST_EVAL without DEVICE_EVAL)
+    // so `backend="auto"` transparently dispatches CPU-compiled MLIPs to CpuEngine.
+    bool any_cpu_only_mlip = false;
+    std::string cpu_only_mlip_path;
+    const bool explicit_cpu =
+        (req_backend == "cpu" || req_backend == "omp" || req_backend == "openmp");
+    if (!explicit_cpu) {
+      for (int32_t m = 0; m < pot->n_models; ++m) {
+        const char* so_p = pot->models[m].so_path;
+        if (!so_p || !so_p[0]) continue;
+        void* probe_dl = dlopen(so_p, RTLD_NOW | RTLD_LOCAL);
+        if (probe_dl) {
+          auto fn_info = reinterpret_cast<gqc_mlip_cuda_get_info_fn>(
+              dlsym(probe_dl, "gqc_mlip_cuda_get_info"));
+          if (fn_info) {
+            const gqc_mlip_cuda_info_t* info = fn_info();
+            if (info && (info->capabilities & GQC_MLIP_CUDA_CAP_HOST_EVAL) != 0u &&
+                (info->capabilities & GQC_MLIP_CUDA_CAP_DEVICE_EVAL) == 0u) {
+              any_cpu_only_mlip = true;
+              cpu_only_mlip_path = so_p;
+            }
+          }
+          dlclose(probe_dl);
+        }
+        if (any_cpu_only_mlip) break;
+      }
+    }
+
+    if (explicit_cpu) {
       use_cpu = true;
     } else if (req_backend == "cuda" || req_backend == "gpu") {
       if (any_cpu_only_mlip) {
@@ -1951,7 +1959,13 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       }
       use_cpu = false;
     } else if (req_backend == "auto") {
-      if (any_cpu_only_mlip && pot->qmmm == nullptr) {
+      if (any_cpu_only_mlip) {
+        if (pot->qmmm != nullptr) {
+          throw std::runtime_error(
+              "MLIP bundle '" + cpu_only_mlip_path +
+              "' was compiled for CPU host execution only, which cannot be combined with "
+              "GPU-only QM/MM embedding; recompile the MLIP with target='cuda'.");
+        }
         use_cpu = true;
       } else {
         int dev_count = 0;
@@ -3152,9 +3166,13 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                                    h_traj_v.size() * sizeof(double),
                                    cudaMemcpyDeviceToHost, handle->stream));
       GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      const bool is_min_ens =
+          (ens == "minimize" || ens == "min" || ens == "fire" || ens == "cg" ||
+           ens == "lbfgs" || ens == "l-bfgs" || ens == "minimize_cg" ||
+           ens == "minimize_lbfgs");
       traj->write_frame(st_idx, t_fs, pe_now, handle->lo, handle->box, handle->pbc,
                         handle->species_names, handle->h_atom_species,
-                        h_traj_x.data(), (ens == "minimize") ? nullptr : h_traj_v.data(),
+                        h_traj_x.data(), is_min_ens ? nullptr : h_traj_v.data(),
                         handle->tilt);
     };
 
@@ -3164,7 +3182,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     if (ens == "minimize" || ens == "min" || ens == "fire" ||
         ens == "cg" || ens == "lbfgs" || ens == "l-bfgs" ||
         ens == "minimize_cg" || ens == "minimize_lbfgs") {
-      const gmd::MinimizeConfig mcfg = gmd::min_detail::parse_minimize_config(*stage, ens);
+      const gmd::MinimizeConfig mcfg =
+          gmd::min_detail::parse_minimize_config(*stage, ens, handle->pbc);
       if (mcfg.style != "fire" || mcfg.any_cell_relax) {
         GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
                                      static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
@@ -3192,12 +3211,12 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                            const double box_in[3], const double tilt_in[3], bool need_v,
                            double& pe_out, std::vector<double>& f_out, double vir_out[6],
                            int64_t& rebuilds_ref) {
-          bool need_rb = !have_prev_box || (handle->skin <= 0.0);
+          bool cell_changed = !have_prev_box;
           for (int a = 0; a < 3; ++a) {
             handle->lo[a] = lo_in[a];
             if (std::fabs(box_in[a] - prev_box[a]) > 1e-12 ||
                 std::fabs(tilt_in[a] - prev_tilt[a]) > 1e-12) {
-              need_rb = true;
+              cell_changed = true;
             }
             handle->box[a] = box_in[a];
             handle->tilt[a] = tilt_in[a];
@@ -3205,7 +3224,13 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             prev_tilt[a] = tilt_in[a];
           }
           have_prev_box = true;
-          handle->sync_cell();
+          bool need_rb = cell_changed || (handle->skin <= 0.0);
+          if (cell_changed) {
+            // Recompute n_img, ghost_aabb, cell grid dimensions & CUB buffers for new cell!
+            handle->update_box_grid();
+          } else {
+            handle->sync_cell();
+          }
           if (!need_rb) {
             for (int32_t i = 0; i < handle->nlocal; ++i) {
               const double dx = x_in[3 * i + 0] - x_hold_host[3 * i + 0];
@@ -3251,7 +3276,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           handle->box[a] = box_opt[a];
           handle->tilt[a] = tilt_opt[a];
         }
-        handle->sync_cell();
+        handle->update_box_grid();
         GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x, x_opt.data(),
                                      x_opt.size() * sizeof(double),
                                      cudaMemcpyHostToDevice, handle->stream));
@@ -4395,7 +4420,7 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
       if (auto it = st.find("zero_vel"); it != st.end() && it->second.as_bool(false)) {
         sd.init_temp_k = 0.0;
       }
-      sd.press_bar = get_num({"press_bar", "pressure"}, 1.0);
+      sd.press_bar = get_num({"press_bar", "pressure"}, is_min ? 0.0 : 1.0);
       sd.barostat_mode = GMD_BARO_ISOTROPIC;
       {
         const std::string bmode =
@@ -4443,12 +4468,16 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
       sd.lbfgs_memory = static_cast<int32_t>(get_i64({"lbfgs_memory", "memory"}, 10));
       sd.relax_cell_couple = 0;
       if (auto it = st.find("relax_cell"); it != st.end()) {
-        if (it->second.kind == gmd::TomlValue::kBool && it->second.as_bool(false)) {
-          sd.relax_cell_mask[0] = sd.relax_cell_mask[1] = sd.relax_cell_mask[2] = 1;
-          sd.relax_cell_couple = 1;
+        if (it->second.kind == gmd::TomlValue::kBool) {
+          if (it->second.as_bool(false)) {
+            sd.relax_cell_mask[0] = sd.relax_cell_mask[1] = sd.relax_cell_mask[2] = 1;
+            sd.relax_cell_couple = 1;
+          }
         } else if (it->second.kind == gmd::TomlValue::kString) {
           const std::string rc = gmd::fmt_detail::to_lower(it->second.as_string(""));
-          if (rc == "iso" || rc == "isotropic") {
+          if (rc.empty() || rc == "none" || rc == "false" || rc == "fixed") {
+            // Fixed cell
+          } else if (rc == "iso" || rc == "isotropic") {
             sd.relax_cell_mask[0] = sd.relax_cell_mask[1] = sd.relax_cell_mask[2] = 1;
             sd.relax_cell_couple = 1;
           } else if (rc == "aniso" || rc == "anisotropic") {
@@ -4460,12 +4489,22 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
             sd.relax_cell_mask[2] = 1;
           } else if (rc == "triclinic" || rc == "full") {
             for (int c = 0; c < 6; ++c) sd.relax_cell_mask[c] = 1;
+          } else {
+            throw std::runtime_error("Unknown TOML relax_cell preset '" + rc +
+                                     "' (expected false, true, 'iso', 'aniso', 'xy', 'z', "
+                                     "'triclinic', or a 3-/6-bool array)");
           }
         } else if (it->second.kind == gmd::TomlValue::kArray) {
           const auto& arr = it->second.arr;
-          for (size_t c = 0; c < arr.size() && c < 6; ++c) {
+          if (arr.size() != 3 && arr.size() != 6) {
+            throw std::runtime_error("TOML relax_cell array must have length 3 or 6, got " +
+                                     std::to_string(arr.size()));
+          }
+          for (size_t c = 0; c < arr.size(); ++c) {
             sd.relax_cell_mask[c] = arr[c].as_bool(false) ? 1 : 0;
           }
+        } else {
+          throw std::runtime_error("TOML relax_cell must be a bool, string preset, or 3-/6-bool array");
         }
       }
       {
@@ -4473,7 +4512,11 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
             gmd::fmt_detail::to_lower(get_str(st, {"relax_cell_couple", "couple"}, ""));
         if (rc_c == "iso" || rc_c == "isotropic") sd.relax_cell_couple = 1;
         else if (rc_c == "xy") sd.relax_cell_couple = 2;
-        else if (rc_c == "aniso" || rc_c == "none") sd.relax_cell_couple = 0;
+        else if (rc_c == "aniso" || rc_c == "anisotropic" || rc_c == "none") sd.relax_cell_couple = 0;
+        else if (!rc_c.empty()) {
+          throw std::runtime_error("Unknown TOML relax_cell_couple '" + rc_c +
+                                   "' (expected 'none', 'aniso', 'iso', or 'xy')");
+        }
       }
       sd.seed = static_cast<uint64_t>(get_i64({"seed"}, 12345));
       sd.thermo_every = get_i64({"thermo_every", "thermo"}, 10);

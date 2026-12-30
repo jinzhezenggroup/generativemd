@@ -227,6 +227,10 @@ struct CpuEngine {
   std::vector<CpuMlipModel> cpu_mlip_models;
   double max_mlip_rcut = 0.0;
 
+  CpuEngine() = default;
+  CpuEngine(const CpuEngine&) = delete;
+  CpuEngine& operator=(const CpuEngine&) = delete;
+
   ~CpuEngine() {
     for (auto& m : cpu_mlip_models) {
       if (m.handle && m.destroy) m.destroy(m.handle);
@@ -1645,6 +1649,9 @@ struct CpuEngine {
 
     // Load compiled CPU/host-capable MLIP bundle(s) if provided.
     max_mlip_rcut = 0.0;
+    if (pot.n_models > 0 && pot.models == nullptr) {
+      throw std::runtime_error("pot.n_models > 0 but pot.models is null");
+    }
     for (int32_t m = 0; m < pot.n_models; ++m) {
       const auto& mb = pot.models[m];
       if (mb.dprc_mode != 0) {
@@ -1655,7 +1662,10 @@ struct CpuEngine {
       }
       CpuMlipModel cm;
       cm.scale = (mb.has_scale != 0) ? mb.scale : 1.0;
-      if (mb.n_active_atoms > 0 && mb.active_atoms != nullptr) {
+      if (mb.n_active_atoms > 0) {
+        if (mb.active_atoms == nullptr) {
+          throw std::runtime_error("n_active_atoms > 0 but active_atoms is null in CPU MLIP bundle");
+        }
         cm.active_atoms.assign(mb.active_atoms, mb.active_atoms + mb.n_active_atoms);
         for (int32_t idx : cm.active_atoms) {
           if (idx < 0 || idx >= n_atoms) {
@@ -1696,6 +1706,9 @@ struct CpuEngine {
         const char* err_s = cm.last_error ? cm.last_error(nullptr) : "create failed";
         fail_load(std::string("gqc_mlip_cuda_create failed for '") + mb.so_path + "': " +
                   (err_s ? err_s : ""));
+      }
+      if (info->rcut_angstrom <= 0.0 || !std::isfinite(info->rcut_angstrom)) {
+        fail_load(std::string("Invalid rcut_angstrom in CPU MLIP bundle '") + mb.so_path + "'");
       }
       cm.rcut = info->rcut_angstrom;
       if (cm.rcut > max_mlip_rcut) max_mlip_rcut = cm.rcut;
@@ -2297,7 +2310,7 @@ struct CpuEngine {
     if (ens == "minimize" || ens == "min" || ens == "fire" ||
         ens == "cg" || ens == "lbfgs" || ens == "l-bfgs" ||
         ens == "minimize_cg" || ens == "minimize_lbfgs") {
-      const MinimizeConfig mcfg = min_detail::parse_minimize_config(stage, ens);
+      const MinimizeConfig mcfg = min_detail::parse_minimize_config(stage, ens, pbc);
       if (mcfg.style != "fire" || mcfg.any_cell_relax) {
         std::fill(v.begin(), v.end(), 0.0);
         rebuild_neighbors();
@@ -2349,6 +2362,7 @@ struct CpuEngine {
           tilt[a] = tilt_opt[a];
         }
         sync_cell();
+        rebuild_neighbors();
         std::fill(v.begin(), v.end(), 0.0);
         return;
       }

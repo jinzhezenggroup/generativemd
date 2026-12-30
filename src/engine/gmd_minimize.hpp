@@ -59,7 +59,8 @@ inline std::string lower_ascii(const char* s) {
 }
 
 inline MinimizeConfig parse_minimize_config(const gmd_stage_desc_t& stage,
-                                            const std::string& ens_lower) {
+                                            const std::string& ens_lower,
+                                            const int32_t* pbc = nullptr) {
   MinimizeConfig cfg;
   std::string st = lower_ascii(stage.min_style);
   if (st.empty()) {
@@ -89,6 +90,28 @@ inline MinimizeConfig parse_minimize_config(const gmd_stage_desc_t& stage,
   for (int c = 0; c < 6; ++c) {
     cfg.relax_mask[c] = (stage.relax_cell_mask[c] != 0) ? 1 : 0;
     if (cfg.relax_mask[c]) cfg.any_cell_relax = true;
+  }
+  if (cfg.any_cell_relax && pbc != nullptr) {
+    static constexpr const char* kAxisNames[3] = {"x", "y", "z"};
+    for (int a = 0; a < 3; ++a) {
+      if (cfg.relax_mask[a] && !pbc[a]) {
+        throw std::runtime_error(
+            std::string("Cannot relax non-periodic cell axis '") + kAxisNames[a] +
+            "' (pbc[" + std::to_string(a) + "]=0); set relax_cell mask to false on non-periodic axes.");
+      }
+    }
+    if (cfg.relax_mask[3] && (!pbc[0] || !pbc[1])) {
+      throw std::runtime_error(
+          "Cannot relax triclinic xy shear component when x or y is non-periodic.");
+    }
+    if (cfg.relax_mask[4] && (!pbc[0] || !pbc[2])) {
+      throw std::runtime_error(
+          "Cannot relax triclinic xz shear component when x or z is non-periodic.");
+    }
+    if (cfg.relax_mask[5] && (!pbc[1] || !pbc[2])) {
+      throw std::runtime_error(
+          "Cannot relax triclinic yz shear component when y or z is non-periodic.");
+    }
   }
 
   double p_bar[6] = {stage.press_bar, stage.press_bar, stage.press_bar, 0.0, 0.0, 0.0};
@@ -206,8 +229,10 @@ struct CellDeformState {
       tilt0[a] = tilt[a];
     }
     vol0 = box0[0] * box0[1] * box0[2];
-    const double l_char = std::cbrt(std::max(vol0, 1.0));
-    alpha_cell = std::sqrt(static_cast<double>(std::max<int32_t>(1, n_atoms))) * l_char;
+    // Per-atom length scale keeps cell-vs-atom Hessian conditioning O(1) independent of N.
+    const double n_d = static_cast<double>(std::max<int32_t>(1, n_atoms));
+    const double l_atom = std::cbrt(std::max(vol0 / n_d, 1.0));
+    alpha_cell = std::sqrt(n_d) * l_atom;
   }
 
   void unpack_D(const CellDofMap& dmap, const double* c_dof, double D[6]) const {
@@ -508,6 +533,43 @@ inline void run_general_minimize(
     std::printf("\n");
   }
 
+  double max_target_p_bar = 0.0;
+  for (int c = 0; c < 6; ++c) {
+    if (cfg.relax_mask[c]) {
+      max_target_p_bar =
+          std::max(max_target_p_bar, std::fabs(cfg.target_p_ev_ang3[c]) * kMinEvAng3ToBar);
+    }
+  }
+  auto compute_max_strain = [&](double& min_diag_out, double& max_diag_out) -> double {
+    double D_now[6];
+    cstate.unpack_D(dmap, q.data() + 3 * n_atoms, D_now);
+    min_diag_out = std::min({D_now[0], D_now[1], D_now[2]});
+    max_diag_out = std::max({D_now[0], D_now[1], D_now[2]});
+    double max_d = 0.0;
+    for (int32_t d = 0; d < dmap.n_dof; ++d) {
+      max_d = std::max(max_d, std::fabs(q[3 * n_atoms + d]) / cstate.alpha_cell);
+    }
+    return max_d;
+  };
+  auto should_reanchor = [&]() -> bool {
+    if (!cfg.any_cell_relax) return false;
+    double d_min = 1.0, d_max = 1.0;
+    const double max_d = compute_max_strain(d_min, d_max);
+    // Keep diagonal deformation well away from the clamp_step_scale floor [0.5, 2.0].
+    if (d_min < 0.65 || d_max > 1.60) return true;
+    if (!cfg.use_exact_pv) {
+      if (max_d > 0.02) return true;
+      // Only re-anchor for small strain bias once the actual stress error approaches the
+      // reference-drift bias, so L-BFGS/CG keeps full curvature history while far from equilibrium.
+      const double est_bias_bar = 2.0 * max_d * max_target_p_bar;
+      if (max_d > 1e-7 && est_bias_bar > 0.2 * cfg.pmax_bar &&
+          pmax_bar < 4.0 * (est_bias_bar + cfg.pmax_bar)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   int64_t done_steps = 0;
   bool converged = is_converged(fmax, pmax_bar);
 
@@ -564,15 +626,9 @@ inline void run_general_minimize(
         vel[k] += half_acc * (-g[k]);
       }
 
-      if (cfg.any_cell_relax && !cfg.use_exact_pv) {
-        double max_d = 0.0;
-        for (int32_t d = 0; d < dmap.n_dof; ++d) {
-          max_d = std::max(max_d, std::fabs(q[3 * n_atoms + d]) / cstate.alpha_cell);
-        }
-        if (max_d > 0.02) {
-          reanchor_reference();
-          phi = eval_at_q(q, g, pe, vir6, fmax, pmax_bar);
-        }
+      if (should_reanchor()) {
+        reanchor_reference();
+        phi = eval_at_q(q, g, pe, vir6, fmax, pmax_bar);
       }
 
       done_steps = st;
@@ -596,6 +652,8 @@ inline void run_general_minimize(
     std::vector<double> q_try(n_dof, 0.0);
     std::vector<double> g_try(n_dof, 0.0);
     double cg_step_guess = 1.0;
+    bool cg_restart = true;
+    bool retried_reanchor = false;
 
     for (int64_t st = 1; st <= stage.steps && !converged; ++st) {
       // 1. Compute search direction `dir`
@@ -630,8 +688,9 @@ inline void run_general_minimize(
         }
       } else {
         // Polak-Ribiere+ CG
-        if (st == 1 || ((st - 1) % std::max<int64_t>(1, n_dof) == 0)) {
+        if (cg_restart || ((st - 1) % std::max<int64_t>(1, n_dof) == 0)) {
           for (int32_t k = 0; k < n_dof; ++k) dir[k] = -g[k];
+          cg_restart = false;
         } else {
           double gg_prev = dot_vec(g_prev, g_prev);
           double num = 0.0;
@@ -648,7 +707,22 @@ inline void run_general_minimize(
       if (g_dot_d >= 0.0) {
         for (int32_t k = 0; k < n_dof; ++k) dir[k] = -g[k];
         g_dot_d = dot_vec(g, dir);
-        if (g_dot_d >= 0.0) break;
+        if (g_dot_d >= 0.0) {
+          double d_min = 1.0, d_max = 1.0;
+          if (cfg.any_cell_relax && !retried_reanchor &&
+              compute_max_strain(d_min, d_max) > 1e-7) {
+            reanchor_reference();
+            s_hist.clear();
+            y_hist.clear();
+            rho_hist.clear();
+            cg_restart = true;
+            retried_reanchor = true;
+            phi = eval_at_q(q, g, pe, vir6, fmax, pmax_bar);
+            converged = is_converged(fmax, pmax_bar);
+            continue;
+          }
+          break;
+        }
       }
 
       // 2. Backtracking Armijo line search with step-size cap
@@ -663,22 +737,25 @@ inline void run_general_minimize(
       double phi_try = phi, pe_try = pe, fmax_try = fmax, pmax_try = pmax_bar;
       double vir_try[6] = {};
 
-      for (int ls = 0; ls < 16; ++ls) {
-        for (int32_t k = 0; k < n_dof; ++k) q_try[k] = q[k] + alpha * dir[k];
-        phi_try = eval_at_q(q_try, g_try, pe_try, vir_try, fmax_try, pmax_try);
-        if (std::isfinite(phi_try) && phi_try <= phi + c1 * alpha * g_dot_d + 1e-14 * (1.0 + std::fabs(phi))) {
-          accepted = true;
-          break;
+      if (alpha > 1e-16) {
+        for (int ls = 0; ls < 16; ++ls) {
+          for (int32_t k = 0; k < n_dof; ++k) q_try[k] = q[k] + alpha * dir[k];
+          phi_try = eval_at_q(q_try, g_try, pe_try, vir_try, fmax_try, pmax_try);
+          if (std::isfinite(phi_try) &&
+              phi_try <= phi + c1 * alpha * g_dot_d + 1e-14 * (1.0 + std::fabs(phi))) {
+            accepted = true;
+            break;
+          }
+          // Quadratic interpolation safeguard within [0.1, 0.5]
+          const double denom = 2.0 * (phi_try - phi - alpha * g_dot_d);
+          double next_a = 0.5 * alpha;
+          if (std::isfinite(denom) && denom > 1e-30) {
+            const double q_a = -(g_dot_d * alpha * alpha) / denom;
+            if (std::isfinite(q_a) && q_a >= 0.1 * alpha && q_a <= 0.5 * alpha) next_a = q_a;
+          }
+          alpha = next_a;
+          if (alpha < 1e-14) break;
         }
-        // Quadratic interpolation safeguard within [0.1, 0.5]
-        const double denom = 2.0 * (phi_try - phi - alpha * g_dot_d);
-        double next_a = 0.5 * alpha;
-        if (std::isfinite(denom) && denom > 1e-30) {
-          const double q_a = -(g_dot_d * alpha * alpha) / denom;
-          if (std::isfinite(q_a) && q_a >= 0.1 * alpha && q_a <= 0.5 * alpha) next_a = q_a;
-        }
-        alpha = next_a;
-        if (alpha < 1e-14) break;
       }
 
       // If quasi-Newton / CG line search failed, reset to steepest descent and try once more
@@ -699,24 +776,41 @@ inline void run_general_minimize(
           for (int32_t k = 0; k < n_dof; ++k) dir[k] = -g[k];
           g_dot_d = dot_vec(g, dir);
           alpha = clamp_step_scale(n_atoms, dmap, cstate, cfg, q, dir, 0.05);
-          for (int ls = 0; ls < 12; ++ls) {
-            for (int32_t k = 0; k < n_dof; ++k) q_try[k] = q[k] + alpha * dir[k];
-            phi_try = eval_at_q(q_try, g_try, pe_try, vir_try, fmax_try, pmax_try);
-            if (std::isfinite(phi_try) && phi_try <= phi + c1 * alpha * g_dot_d + 1e-14 * (1.0 + std::fabs(phi))) {
-              accepted = true;
-              break;
+          if (alpha > 1e-16) {
+            for (int ls = 0; ls < 12; ++ls) {
+              for (int32_t k = 0; k < n_dof; ++k) q_try[k] = q[k] + alpha * dir[k];
+              phi_try = eval_at_q(q_try, g_try, pe_try, vir_try, fmax_try, pmax_try);
+              if (std::isfinite(phi_try) &&
+                  phi_try <= phi + c1 * alpha * g_dot_d + 1e-14 * (1.0 + std::fabs(phi))) {
+                accepted = true;
+                break;
+              }
+              alpha *= 0.35;
+              if (alpha < 1e-14) break;
             }
-            alpha *= 0.35;
-            if (alpha < 1e-14) break;
           }
         }
       }
 
       if (!accepted) {
+        double d_min = 1.0, d_max = 1.0;
+        if (cfg.any_cell_relax && !retried_reanchor &&
+            compute_max_strain(d_min, d_max) > 1e-7) {
+          reanchor_reference();
+          s_hist.clear();
+          y_hist.clear();
+          rho_hist.clear();
+          cg_restart = true;
+          retried_reanchor = true;
+          phi = eval_at_q(q, g, pe, vir6, fmax, pmax_bar);
+          converged = is_converged(fmax, pmax_bar);
+          continue;
+        }
         // Restore engine state to best accepted q before exiting
         phi = eval_at_q(q, g, pe, vir6, fmax, pmax_bar);
         break;
       }
+      retried_reanchor = false;
 
       // 3. Update history & state
       if (is_lbfgs) {
@@ -751,21 +845,17 @@ inline void run_general_minimize(
       pmax_bar = pmax_try;
       for (int c = 0; c < 6; ++c) vir6[c] = vir_try[c];
 
-      // Re-anchor reference cell for non-hydrostatic general target stress if strain > 2%
-      if (cfg.any_cell_relax && !cfg.use_exact_pv) {
-        double max_d = 0.0;
-        for (int32_t d = 0; d < dmap.n_dof; ++d) {
-          max_d = std::max(max_d, std::fabs(q[3 * n_atoms + d]) / cstate.alpha_cell);
+      // Re-anchor reference cell when strain grows large or non-hydrostatic bias exceeds tol
+      if (should_reanchor()) {
+        reanchor_reference();
+        if (is_lbfgs) {
+          s_hist.clear();
+          y_hist.clear();
+          rho_hist.clear();
+        } else {
+          cg_restart = true;
         }
-        if (max_d > 0.02) {
-          reanchor_reference();
-          if (is_lbfgs) {
-            s_hist.clear();
-            y_hist.clear();
-            rho_hist.clear();
-          }
-          phi = eval_at_q(q, g, pe, vir6, fmax, pmax_bar);
-        }
+        phi = eval_at_q(q, g, pe, vir6, fmax, pmax_bar);
       }
 
       done_steps = st;

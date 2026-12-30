@@ -504,10 +504,14 @@ def load_and_trace_dftd3(
             return np.stack([f_cn, k_disp, k_atm], axis=-1)
         return np.stack([f_cn, k_disp], axis=-1)
 
+    # When switching=False, extend the Hermite spline domain slightly past `rc` so
+    # `build_pair_hermite_spline`'s outer zero-clamping cannot distort y or dy right below `rc`;
+    # exact step cutoffs `r < rc` and `r < rcn` are enforced via `tr.where` in `energy_fn`.
+    rc_spline = rc if params.switching else rc + max(0.05, 4.0 * float(spline_step))
     rad_spl_np, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
         _d3_radial_curves,
         species=sp,
-        rcut=rc,
+        rcut=rc_spline,
         n_channels=n_spl_ch,
         edge_dtype=edge_dtype,
         spline_step=float(spline_step),
@@ -524,7 +528,7 @@ def load_and_trace_dftd3(
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
         r = tr.sqrt(tr.maximum(r2, 1e-16))
         r_pair = (
-            tr.clip(r, 0.0, rc + 0.01)
+            tr.clip(r, 0.0, rc_spline)
             + tr.take(tr.asarray(off_d_np, dtype=dt), g.dst_type_e, axis=0)
             + tr.take(tr.asarray(off_s_np, dtype=dt), g.src_type_e, axis=0)
         )
