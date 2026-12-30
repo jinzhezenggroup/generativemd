@@ -72,7 +72,7 @@ gmd-py compile <target> \
   [--frontend deepmd|nep|mace|sevennet|orb_v3|ani|nequip|painn|grace|esen|lj|sw|eam|tersoff|reaxff|born_mayer_tt] \
   [--species O,H] \
   [--precision fp64|fp32|tf32|fp16|fp16_fast] \
-  [--target cuda|cpu|auto] \
+  [--target cuda|cpu|both|universal|auto] \
   [--arch 120] \
   [--out-dir ./bundles]
 

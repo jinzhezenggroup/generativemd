@@ -846,17 +846,19 @@ VALID_CUDA_PRECISIONS: tuple[str, ...] = (
     "fp8",
 )
 VALID_CPU_PRECISIONS: tuple[str, ...] = ("fp64", "fp32")
-VALID_COMPILE_TARGETS: tuple[str, ...] = ("cuda", "cpu", "auto")
+VALID_COMPILE_TARGETS: tuple[str, ...] = ("cuda", "cpu", "both", "universal", "auto")
 
 
 def _resolve_compile_target(target: str | None) -> str:
-    """Resolve compilation backend target (``'cuda'`` or ``'cpu'``)."""
+    """Resolve compilation backend target (``'cuda'``, ``'cpu'``, or ``'both'``)."""
     raw = target if target is not None else (os.environ.get("GMD_COMPILE_TARGET") or "cuda")
     t = str(raw).strip().lower()
     if t not in VALID_COMPILE_TARGETS:
         raise ValueError(
             f"Unsupported compilation target {raw!r}; expected one of {VALID_COMPILE_TARGETS}"
         )
+    if t == "universal":
+        return "both"
     if t == "auto":
         return "cuda" if shutil.which("nvcc") is not None else "cpu"
     return t
@@ -1247,7 +1249,7 @@ def potential(
     )
     digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
     root = Path(cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd"))
-    tgt_tag = "_cpu" if compile_target == "cpu" else ""
+    tgt_tag = "_cpu" if compile_target == "cpu" else ("_both" if compile_target == "both" else "")
     out_dir = root / f"{fe}{tgt_tag}_{precision}_{digest}"
     model_id = f"gmd_{fe}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
@@ -1257,6 +1259,39 @@ def potential(
         return PotentialBundle(
             so_paths=(cached_so.resolve(),),
             weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
+            include_topology=include_topology,
+            skin_ang=float(skin),
+        )
+
+    if compile_target == "both":
+        try:
+            from generative_compiler.mlip.universal_export import export_mlip_universal
+        except ImportError as exc:
+            raise ImportError(
+                "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
+                "requires a newer `generative-compiler` with "
+                "`generative_compiler.mlip.universal_export`.\n"
+                "  • Upgrade via: python -m pip install -U generative-compiler"
+            ) from exc
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        univ_kwargs: dict[str, object] = {
+            "frontend": fe,
+            "model_id": model_id,
+            "precision_mode": precision,
+            "weight_storage_dtype": "float64" if precision == "fp64" else "float32",
+            "cuda_archs": archs,
+            "edge_dtype": "float64" if precision == "fp64" else "float32",
+            **frontend_kwargs,
+        }
+        if sp_tuple is not None:
+            univ_kwargs["species"] = sp_tuple
+        art = export_mlip_universal(src_target, str(out_dir), **univ_kwargs)  # type: ignore[arg-type]
+        so_out = Path(art.so_path).resolve()
+        w_cand = so_out.with_suffix(".weights.bin")
+        return PotentialBundle(
+            so_paths=(so_out,),
+            weights_paths=(w_cand if w_cand.is_file() else None,),
             include_topology=include_topology,
             skin_ang=float(skin),
         )
@@ -1362,7 +1397,7 @@ def _compile_or_load_cached_bundle(
     root = Path(
         cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
     )
-    tgt_tag = "_cpu" if compile_target == "cpu" else ""
+    tgt_tag = "_cpu" if compile_target == "cpu" else ("_both" if compile_target == "both" else "")
     out_dir = root / f"{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{precision}_{digest}"
     model_id = f"gmd_{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
@@ -1376,7 +1411,32 @@ def _compile_or_load_cached_bundle(
             skin_ang=float(skin),
         )
 
-    if compile_target == "cpu":
+    if compile_target == "both":
+        try:
+            from generative_compiler.mlip.universal_export import (
+                compile_mlip_universal_bundle,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
+                "requires a newer `generative-compiler` with "
+                "`generative_compiler.mlip.universal_export`. "
+                "Upgrade via `python -m pip install -U generative-compiler`."
+            ) from exc
+
+        traced, spec = trace_fn()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        art = compile_mlip_universal_bundle(
+            traced,
+            spec,
+            str(out_dir),
+            model_id=model_id,
+            species=species,
+            precision_mode=precision,
+            weight_storage_dtype="float64" if precision == "fp64" else "float32",
+            cuda_archs=archs,
+        )
+    elif compile_target == "cpu":
         try:
             from generative_compiler.mlip.cpu_export import compile_mlip_cpu_bundle
         except ImportError as exc:
