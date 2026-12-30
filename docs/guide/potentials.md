@@ -64,7 +64,7 @@ pot_mm     = gmd.potential("topology")
 ### Selecting `precision`
 
 :::{important}
-Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordinates, force reductions, virials, and Velocity-Verlet time integration always run in IEEE-754 `FP64`** so energy conservation and translational invariance remain exact. `precision` controls only internal neural-network TensorCore / GEMM math:
+Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordinates, force reductions, virials, and Velocity-Verlet time integration always run in IEEE-754 `FP64`** so energy conservation and translational invariance remain exact. `precision` controls internal potential evaluation precision (GEMMs, radial splines, activations, and weight storage):
 :::
 
 | Mode | Description | Recommended Use Case |

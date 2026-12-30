@@ -834,7 +834,7 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
     )
 
 
-_VALID_CUDA_PRECISIONS: tuple[str, ...] = (
+VALID_CUDA_PRECISIONS: tuple[str, ...] = (
     "fp64",
     "fp32",
     "fp32_native",
@@ -849,26 +849,28 @@ _VALID_CUDA_PRECISIONS: tuple[str, ...] = (
 def _compiler_supports_fp64_cuda() -> bool | None:
     """Return True/False if ``generative-compiler`` supports ``gemm_precision='fp64'``, or None if not installed."""
     try:
-        from generative_compiler.tensor.cuda_resident_dynamic_emit import (
-            emit_cuda_resident_dynamic_source,
-        )
+        import generative_compiler.tensor.cuda_resident_dynamic_emit as emit_mod
     except ImportError:
         return None
+    supported = getattr(emit_mod, "SUPPORTED_GEMM_PRECISIONS", None)
+    if supported is not None:
+        return "fp64" in supported
     try:
-        src = inspect.getsource(emit_cuda_resident_dynamic_source)
-    except (OSError, TypeError):
+        src_lines = inspect.getsourcelines(emit_mod.emit_cuda_resident_dynamic_source)[0][:40]
+        header_src = "".join(src_lines)
+    except (OSError, TypeError, AttributeError):
         return True
-    # Older generative-compiler versions validate gemm_precision against a tuple
-    # that omits 'fp64'. Check the emitter's accepted-mode guard directly.
-    return '"fp64"' in src or "'fp64'" in src
+    # Older generative-compiler versions validate gemm_precision in the function header
+    # against a tuple that omits 'fp64'.
+    return '"fp64"' in header_src or "'fp64'" in header_src
 
 
 def _validate_precision(precision: str, *, check_compiler_fp64: bool = True) -> str:
     """Normalize and validate ``precision`` before tracing or invoking ``nvcc``."""
     prec = str(precision).strip().lower()
-    if prec not in _VALID_CUDA_PRECISIONS:
+    if prec not in VALID_CUDA_PRECISIONS:
         raise ValueError(
-            f"Unsupported precision {precision!r}; expected one of {_VALID_CUDA_PRECISIONS}"
+            f"Unsupported precision {precision!r}; expected one of {VALID_CUDA_PRECISIONS}"
         )
     if prec == "fp64" and check_compiler_fp64 and _compiler_supports_fp64_cuda() is False:
         raise ValueError(
@@ -1409,9 +1411,10 @@ def custom_potential(
     mode_l = str(mode).strip().lower()
     if mode_l not in ("pair", "pair_species", "graph"):
         raise ValueError(f"Unknown custom_potential mode {mode!r} (expected 'pair', 'pair_species', or 'graph')")
+    prec_norm = _validate_precision(precision, check_compiler_fp64=False)
 
     def _compile_fn(user_fn: Callable[..., Any]) -> PotentialBundle:
-        prec = _validate_precision(precision)
+        prec = _validate_precision(prec_norm)
         archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
         fn_tag = (name or getattr(user_fn, "__name__", "custom")).replace("<", "").replace(">", "")
         fn_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag) or "custom"

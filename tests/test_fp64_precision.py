@@ -83,3 +83,50 @@ def test_compiler_supports_fp64_cuda_probe_runs_cleanly() -> None:
     """Real unmocked capability probe must return bool or None without raising."""
     res = compiler_mod._compiler_supports_fp64_cuda()
     assert res in (True, False, None)
+
+
+def test_custom_potential_validates_precision_eagerly_and_forwards_float64_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decorator-factory form rejects unknown precision eagerly, normalizes case/whitespace, and forwards float64 weights."""
+    with pytest.raises(ValueError, match="Unsupported precision"):
+        gmd.custom_potential(rcut=5.0, species=["Ar"], precision="bogus")
+
+    # When generative-compiler is absent (probe returns None), _validate_precision does not falsely reject fp64.
+    monkeypatch.setattr(compiler_mod, "_compiler_supports_fp64_cuda", lambda: None)
+    assert compiler_mod._validate_precision(" FP64 ") == "fp64"
+
+    captured: dict[str, object] = {}
+    fake_so = tmp_path / "custom_fp64.so"
+    fake_so.write_bytes(b"")
+
+    def _fake_trace(*_args: object, **kwargs: object) -> tuple[object, object]:
+        captured["trace_edge_dtype"] = kwargs.get("edge_dtype")
+        return object(), object()
+
+    def _fake_compile(*_args: object, **kwargs: object) -> SimpleNamespace:
+        captured["compile_precision"] = kwargs.get("precision_mode")
+        captured["compile_weight_dtype"] = kwargs.get("weight_storage_dtype")
+        return SimpleNamespace(so_path=fake_so)
+
+    monkeypatch.setattr(compiler_mod, "_compiler_supports_fp64_cuda", lambda: True)
+    import generative_compiler.mlip.cuda_export as cuda_export_mod
+    import generative_compiler.mlip.spec as spec_mod
+
+    monkeypatch.setattr(spec_mod, "trace_edge_mlip", _fake_trace)
+    monkeypatch.setattr(cuda_export_mod, "compile_mlip_cuda_bundle", _fake_compile)
+
+    @gmd.custom_potential(
+        rcut=5.0,
+        species=["Ar"],
+        precision=" FP64 ",
+        cache_dir=tmp_path,
+        force_recompile=True,
+    )
+    def soft_pair(r, xp):
+        return 0.1 * r * r
+
+    assert soft_pair.so_path == fake_so.resolve()
+    assert captured["trace_edge_dtype"] == "float64"
+    assert captured["compile_precision"] == "fp64"
+    assert captured["compile_weight_dtype"] == "float64"
