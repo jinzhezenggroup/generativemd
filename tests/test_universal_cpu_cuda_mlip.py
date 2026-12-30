@@ -12,7 +12,14 @@ from pathlib import Path
 import generativemd as gmd
 import numpy as np
 import pytest
-from _capabilities import has_core_lib
+from _capabilities import has_core_lib, has_cuda_gpu
+
+
+def _has_universal_export() -> bool:
+    try:
+        return importlib.util.find_spec("generative_compiler.mlip.universal_export") is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def _elf_needed_libs(so_path: Path) -> list[str]:
@@ -111,8 +118,10 @@ def test_target_both_and_universal_routing_mocked(
     assert cli.main(["compile", "dftd3:pbe", "--precision", "fp64", "--target", "universal"]) == 0
     assert captured["target"] == "universal"
 
-    # Mock generative_compiler.mlip.universal_export and verify custom_potential routes cleanly
-    calls: list[dict[str, object]] = []
+    # Mock generative_compiler.mlip.universal_export for both export_mlip_universal (potential)
+    # and compile_mlip_universal_bundle (custom_potential).
+    calls_bundle: list[dict[str, object]] = []
+    calls_export: list[dict[str, object]] = []
     fake_univ = types.ModuleType("generative_compiler.mlip.universal_export")
 
     class _FakeArt:
@@ -125,43 +134,112 @@ def test_target_both_and_universal_routing_mocked(
         out.mkdir(parents=True, exist_ok=True)
         so = out / f"{kwargs['model_id']}.so"
         so.write_bytes(b"ELF_MOCK_UNIVERSAL")
-        calls.append(kwargs)
+        calls_bundle.append(kwargs)
+        return _FakeArt(so)
+
+    def _fake_export_univ(source, out_dir, **kwargs):
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        so = out / f"{kwargs['model_id']}.so"
+        so.write_bytes(b"ELF_MOCK_UNIVERSAL_EXPORT")
+        calls_export.append({"source": source, **kwargs})
         return _FakeArt(so)
 
     fake_univ.compile_mlip_universal_bundle = _fake_compile_univ  # type: ignore[attr-defined]
+    fake_univ.export_mlip_universal = _fake_export_univ  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", fake_univ)
     monkeypatch.setattr(compiler, "_compiler_supports_fp64_cuda", lambda: True)
 
-    def _pair_fn(r, xp):
-        return 0.1 * r * r
+    # 1. Fail-fast when nvcc is missing (before creating cache out_dir)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    empty_cache = tmp_path / "no_nvcc_cache"
+    with pytest.raises(FileNotFoundError, match="nvcc"):
+        gmd.potential(
+            "dftd3:pbe",
+            species=["C", "H"],
+            precision="fp64",
+            target="both",
+            cuda_archs=("80",),
+            cache_dir=empty_cache,
+        )
+    assert not empty_cache.exists()
 
-    pb = gmd.custom_potential(
-        _pair_fn,
-        rcut=4.0,
-        species=["Ar"],
+    # 2. With nvcc available, potential(..., target="both") routes to export_mlip_universal
+    #    and a second call with target="universal" hits the exact same _both_ cache entry!
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvcc" if name == "nvcc" else None)
+    pot_both = gmd.potential(
+        "dftd3:pbe",
+        species=["C", "H"],
+        precision="fp64",
+        target="both",
+        cuda_archs=("80",),
+        cache_dir=tmp_path / "pot_cache",
+    )
+    assert pot_both.so_path is not None and pot_both.so_path.is_file()
+    assert "_both_" in str(pot_both.so_path.parent)
+    assert len(calls_export) == 1
+    assert calls_export[0]["precision_mode"] == "fp64"
+    assert calls_export[0]["weight_storage_dtype"] == "float64"
+    assert calls_export[0]["edge_dtype"] == "float64"
+    assert calls_export[0]["species"] == ("C", "H")
+    assert calls_export[0]["cuda_archs"] == ("80",)
+
+    pot_univ_cached = gmd.potential(
+        "dftd3:pbe",
+        species=["C", "H"],
         precision="fp64",
         target="universal",
-        cuda_archs=("120",),
-        cache_dir=tmp_path / "cache",
+        cuda_archs=("80",),
+        cache_dir=tmp_path / "pot_cache",
     )
-    assert pb.so_path is not None and pb.so_path.is_file()
-    assert "_both_" in str(pb.so_path.parent)
-    assert len(calls) == 1
-    assert calls[0]["precision_mode"] == "fp64"
-    assert calls[0]["cuda_archs"] == ("120",)
+    assert pot_univ_cached.so_path == pot_both.so_path
+    assert len(calls_export) == 1
 
-    # Missing universal_export produces actionable ImportError
+    # 3. Missing universal_export produces actionable ImportError on potential()
     monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", None)
     with pytest.raises(ImportError, match="universal_export"):
-        gmd.custom_potential(
+        gmd.potential(
+            "dftd3:pbe",
+            species=["C", "H"],
+            precision="fp64",
+            target="both",
+            cuda_archs=("80",),
+            cache_dir=tmp_path / "pot_cache_missing",
+        )
+
+    # 4. custom_potential(..., target="universal") routes through _compile_or_load_cached_bundle
+    if importlib.util.find_spec("generative_compiler") is not None:
+        monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", fake_univ)
+
+        def _pair_fn(r, xp):
+            return 0.1 * r * r
+
+        pb = gmd.custom_potential(
             _pair_fn,
             rcut=4.0,
             species=["Ar"],
             precision="fp64",
-            target="both",
-            cuda_archs=("120",),
-            cache_dir=tmp_path / "cache2",
+            target="universal",
+            cuda_archs=("80",),
+            cache_dir=tmp_path / "cache",
         )
+        assert pb.so_path is not None and pb.so_path.is_file()
+        assert "_both_" in str(pb.so_path.parent)
+        assert len(calls_bundle) == 1
+        assert calls_bundle[0]["precision_mode"] == "fp64"
+        assert calls_bundle[0]["cuda_archs"] == ("80",)
+
+        monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", None)
+        with pytest.raises(ImportError, match="universal_export"):
+            gmd.custom_potential(
+                _pair_fn,
+                rcut=4.0,
+                species=["Ar"],
+                precision="fp64",
+                target="both",
+                cuda_archs=("80",),
+                cache_dir=tmp_path / "cache2",
+            )
 
 
 @pytest.mark.core_lib
@@ -204,28 +282,46 @@ def test_cpu_engine_accepts_native_cpu_universal_and_rejects_cuda_only(tmp_path:
         assert e == pytest.approx(-1.25)
         assert f.shape == (2, 3)
 
+    # 3. Mixed bundles under device="auto":
+    #    [universal, cpu_only] -> dispatches to CpuEngine cleanly (-2.50 eV)
+    #    [cuda_only, cpu_only] -> dispatches to CpuEngine and rejects cuda_only
+    cpu_only_so = _compile_cap_mock_so(
+        tmp_path,
+        "mock_cpu_only",
+        "GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_NATIVE_CPU | GQC_MLIP_CUDA_CAP_VIRIAL",
+    )
+    mixed_ok = gmd.PotentialBundle(so_paths=(univ_so, cpu_only_so), include_topology=False)
+    with gmd.Simulation(s.copy(), mixed_ok, device="auto") as sim_mix:
+        e_mix, _, _ = sim_mix.eval()
+        assert e_mix == pytest.approx(-2.50)
+
+    mixed_bad = gmd.PotentialBundle(so_paths=(cuda_only_so, cpu_only_so), include_topology=False)
+    with pytest.raises(RuntimeError, match="compiled for CUDA only"):
+        gmd.Simulation(s.copy(), mixed_bad, device="auto")
+
 
 @pytest.mark.core_lib
 @pytest.mark.skipif(
-    importlib.util.find_spec("generative_compiler.mlip.universal_export") is None
-    or shutil.which("nvcc") is None,
+    not _has_universal_export() or shutil.which("nvcc") is None,
     reason="Requires generative-compiler with universal_export and nvcc",
 )
 def test_end_to_end_universal_dftd3_zero_cuda_deps_and_cpu_eval(tmp_path: Path) -> None:
-    """Compile real target='both' FP64 DFT-D3(0), verify zero CUDA DT_NEEDED, and run on CpuEngine."""
+    """Compile real target='both' FP64 DFT-D3(0), verify zero CUDA DT_NEEDED, and run on CPU (and GPU if available)."""
     assert has_core_lib()
-    pot = gmd.potential(
-        "dftd3:pbe",
-        species=["C", "H"],
-        damping="zero",
-        rcut=8.0,
-        r_cn_cut=6.0,
-        switching=False,
-        precision="fp64",
-        target="both",
-        cuda_archs=("120",),
-        cache_dir=tmp_path / "univ_cache",
-    )
+    gpu_avail = has_cuda_gpu()
+    pot_kwargs: dict[str, object] = {
+        "species": ["C", "H"],
+        "damping": "zero",
+        "rcut": 8.0,
+        "r_cn_cut": 6.0,
+        "switching": False,
+        "precision": "fp64",
+        "target": "both",
+        "cache_dir": tmp_path / "univ_cache",
+    }
+    if not gpu_avail:
+        pot_kwargs["cuda_archs"] = ("80",)
+    pot = gmd.potential("dftd3:pbe", **pot_kwargs)
     assert pot.so_path is not None and pot.so_path.is_file()
     needed = _elf_needed_libs(pot.so_path)
     assert not any("cuda" in lib.lower() or "cublas" in lib.lower() for lib in needed), needed
@@ -240,6 +336,13 @@ def test_end_to_end_universal_dftd3_zero_cuda_deps_and_cpu_eval(tmp_path: Path) 
         box=(30.0, 30.0, 30.0),
         pbc=(False, False, False),
     )
-    with gmd.Simulation(sys_d3, pot, device="cpu") as sim:
+    with gmd.Simulation(sys_d3.copy(), pot, device="cpu") as sim:
         e_cpu, f_cpu, _ = sim.eval()
         assert e_cpu < 0.0 and np.all(np.isfinite(f_cpu))
+
+    if gpu_avail:
+        for dev in ("cuda", "auto"):
+            with gmd.Simulation(sys_d3.copy(), pot, device=dev) as sim_g:
+                e_g, f_g, _ = sim_g.eval()
+                assert e_g == pytest.approx(e_cpu, rel=1e-11, abs=1e-12)
+                np.testing.assert_allclose(f_g, f_cpu, rtol=1e-10, atol=1e-11)

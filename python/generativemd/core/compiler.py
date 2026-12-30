@@ -1274,6 +1274,12 @@ def potential(
                 "  • Upgrade via: python -m pip install -U generative-compiler"
             ) from exc
 
+        nvcc_bin = str(frontend_kwargs.get("nvcc", "nvcc"))
+        if shutil.which(nvcc_bin) is None and not Path(nvcc_bin).is_file():
+            raise FileNotFoundError(
+                f"Compiling a universal CPU+CUDA MLIP bundle (`target='both'`) requires `nvcc` "
+                f"on PATH (got nvcc={nvcc_bin!r}); use `target='cpu'` on CPU-only machines."
+            )
         out_dir.mkdir(parents=True, exist_ok=True)
         univ_kwargs: dict[str, object] = {
             "frontend": fe,
@@ -1424,6 +1430,11 @@ def _compile_or_load_cached_bundle(
                 "Upgrade via `python -m pip install -U generative-compiler`."
             ) from exc
 
+        if shutil.which("nvcc") is None:
+            raise FileNotFoundError(
+                "Compiling a universal CPU+CUDA MLIP bundle (`target='both'`) requires `nvcc` "
+                "on PATH; use `target='cpu'` on CPU-only machines."
+            )
         traced, spec = trace_fn()
         out_dir.mkdir(parents=True, exist_ok=True)
         art = compile_mlip_universal_bundle(

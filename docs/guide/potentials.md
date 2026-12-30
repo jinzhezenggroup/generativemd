@@ -81,7 +81,7 @@ Pass `target="cuda"` (default), `target="cpu"`, `target="both"` (alias `"univers
 
 - `target="cuda"`: Compiles a CUDA GPU `.so` bundle (`nvcc`) for GPU execution.
 - `target="cpu"`: Compiles a zero-CUDA C++17 / OpenMP host `.so` bundle (via `generative_compiler.mlip.cpu_export`, supporting `precision="fp32"` or `"fp64"`) that loads and executes natively inside `CpuEngine` (`gmd.Simulation(sys, pot, device="cpu")` or `device="auto"`), even on CPU-only (`-DGMD_ENABLE_CUDA=OFF`) builds without `nvcc` or an NVIDIA GPU.
-- `target="both"` *(alias `"universal"`)*: Compiles **one single self-contained `.so` + one shared `.weights.bin`** (via `generative_compiler.mlip.universal_export`) with **zero CUDA dynamic library dependencies (`DT_NEEDED`)** — copy it to a bare CPU-only machine with no NVIDIA drivers/CUDA installed and it runs natively via OpenMP CPU, or run the exact same `.so` on an NVIDIA GPU node and it lazily loads the embedded CUDA payload in memory (`memfd_create`) at full GPU speed.
+- `target="both"` *(alias `"universal"`)*: Compiles **one single self-contained `.so` + one shared `.weights.bin`** (via `generative_compiler.mlip.universal_export`; compiling requires `nvcc` + a C++17 compiler) with **zero CUDA dynamic library dependencies (`DT_NEEDED`)** — copy it to a bare CPU-only machine with no NVIDIA drivers/CUDA installed and it runs natively via OpenMP CPU (`fp64` for `precision="fp64"`, `fp32` for `fp32`/`tf32`/`fp16`/`fp16_fast`), or run the exact same `.so` on an NVIDIA GPU node and it lazily loads the embedded CUDA payload in memory (`memfd_create`) at full GPU speed.
 - `target="auto"`: Uses `"cuda"` when `nvcc` is available, and falls back to `"cpu"` on CPU-only hosts.
 
 ### Standalone Grimme DFT-D3 Dispersion Parameters

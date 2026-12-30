@@ -1955,7 +1955,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       if (any_cpu_only_mlip) {
         throw std::runtime_error(
             "MLIP bundle '" + cpu_only_mlip_path +
-            "' was compiled for CPU host execution only; use device='cpu' (or recompile with target='cuda')");
+            "' was compiled for CPU host execution only; use device='cpu' (or recompile with target='cuda' or target='both')");
       }
       use_cpu = false;
     } else if (req_backend == "auto") {
@@ -1964,7 +1964,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
           throw std::runtime_error(
               "MLIP bundle '" + cpu_only_mlip_path +
               "' was compiled for CPU host execution only, which cannot be combined with "
-              "GPU-only QM/MM embedding; recompile the MLIP with target='cuda'.");
+              "GPU-only QM/MM embedding; recompile the MLIP with target='cuda' or target='both'.");
         }
         use_cpu = true;
       } else {
