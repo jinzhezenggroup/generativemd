@@ -5,11 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 import generativemd as gmd
 import generativemd.cli as cli_mod
 import generativemd.core.compiler as compiler_mod
+import pytest
 
 
 def test_validate_precision_rejects_unknown_mode() -> None:
@@ -78,3 +77,9 @@ def test_cli_compile_accepts_fp64(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli_mod, "potential", _fake_potential)
     assert cli_mod.main(["compile", "model.dp", "--precision", "fp64"]) == 0
     assert captured["precision"] == "fp64"
+
+
+def test_compiler_supports_fp64_cuda_probe_runs_cleanly() -> None:
+    """Real unmocked capability probe must return bool or None without raising."""
+    res = compiler_mod._compiler_supports_fp64_cuda()
+    assert res in (True, False, None)
