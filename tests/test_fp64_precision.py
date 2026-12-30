@@ -1,0 +1,80 @@
+"""Tests for precision validation and end-to-end fp64 compilation plumbing (Issue #51)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import generativemd as gmd
+import generativemd.cli as cli_mod
+import generativemd.core.compiler as compiler_mod
+
+
+def test_validate_precision_rejects_unknown_mode() -> None:
+    with pytest.raises(ValueError, match="Unsupported precision"):
+        gmd.potential("si", frontend="sw", precision="int4")
+
+
+def test_validate_precision_fp64_actionable_error_on_old_compiler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(compiler_mod, "_compiler_supports_fp64_cuda", lambda: False)
+    with pytest.raises(ValueError) as exc_info:
+        gmd.potential("si", frontend="sw", precision="fp64")
+    msg = str(exc_info.value)
+    assert "fp64" in msg
+    assert "generative-compiler" in msg
+    assert "fp32" in msg
+
+
+def test_potential_fp64_forwards_float64_edge_and_weight_dtypes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+    fake_so = tmp_path / "fake_fp64.so"
+    fake_so.write_bytes(b"")
+
+    def _fake_export(target: str, out_dir: str, **kwargs: object) -> SimpleNamespace:
+        captured["target"] = target
+        captured["out_dir"] = out_dir
+        captured.update(kwargs)
+        return SimpleNamespace(so_path=fake_so)
+
+    monkeypatch.setattr(compiler_mod, "_compiler_supports_fp64_cuda", lambda: True)
+    import generative_compiler.mlip.cuda_export as cuda_export_mod
+
+    monkeypatch.setattr(cuda_export_mod, "export_mlip_cuda", _fake_export)
+
+    bundle = gmd.potential(
+        "si",
+        frontend="sw",
+        species=["Si"],
+        precision="fp64",
+        cache_dir=tmp_path,
+        force_recompile=True,
+    )
+    assert bundle.so_path == fake_so.resolve()
+    assert captured["precision_mode"] == "fp64"
+    assert captured["edge_dtype"] == "float64"
+    assert captured["weight_storage_dtype"] == "float64"
+
+
+def test_cli_compile_accepts_fp64(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class _FakeBundle:
+        so_path = Path("fake.so")
+        weights_path = None
+        so_paths = (Path("fake.so"),)
+        weights_paths = (None,)
+
+    def _fake_potential(target: str, **kwargs: object) -> _FakeBundle:
+        captured["target"] = target
+        captured.update(kwargs)
+        return _FakeBundle()
+
+    monkeypatch.setattr(cli_mod, "potential", _fake_potential)
+    assert cli_mod.main(["compile", "model.dp", "--precision", "fp64"]) == 0
+    assert captured["precision"] == "fp64"
