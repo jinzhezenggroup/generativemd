@@ -235,8 +235,8 @@ def test_default_precision_is_fp32(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert "fp16" not in deepmd_doc
 
 
-def test_deepmd_pb_error_guard_without_deepmd_runtime(tmp_path: Path) -> None:
-    """Verify .pb guard raises an actionable ValueError without requiring deepmd or torch."""
+def test_deepmd_pb_dispatch_without_deepmd_runtime(tmp_path: Path) -> None:
+    """Verify .pb frontend inference, missing-file handling, and invalid .pb diagnostics without deepmd/torch."""
     from generativemd.core.compiler import _infer_frontend
     from generativemd.potentials.mlip.deepmd import load_and_trace_deepmd
 
@@ -255,12 +255,11 @@ def test_deepmd_pb_error_guard_without_deepmd_runtime(tmp_path: Path) -> None:
         pb_file = subdir / fname
         pb_file.write_bytes(b"not-a-pickle-or-zip")
 
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises((ValueError, RuntimeError)) as exc_info:
             load_and_trace_deepmd(pb_file)
-
         msg = str(exc_info.value)
-        assert f"dp convert-backend {pb_file} {pb_file.with_suffix('.dp')}" in msg
-        assert "se_atten_v2" in msg
-        assert "smooth_type_embedding" in msg
-        assert "dp --pt" in msg
-        assert "dp --jax" in msg
+        assert (
+            "Failed to parse TensorFlow frozen graph" in msg
+            or "does not contain DeePMD output nodes" in msg
+            or "pip install -U generative-compiler" in msg
+        )

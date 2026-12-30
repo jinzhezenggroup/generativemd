@@ -53,12 +53,13 @@ pot_d4     = gmd.potential("dftd4:r2scan", species=["Si", "O"], precision="fp32"
 pot_mm     = gmd.potential("topology")
 ```
 
-:::{warning}
-**DeePMD-kit backend compatibility (use `dp --pt` or `dp --jax`; avoid TensorFlow `se_atten_v2` `.pb`)**:
-`GenerativeMD` traces `deepmd.dpmodel` (`deepmd-kit >= 3.2`), so when training new DeePMD potentials for `GenerativeMD`, always use the **PyTorch (`dp --pt`)** or **JAX (`dp --jax`)** backend (`.pt`, `.pth`, `.pt2`, `.dp`, `.jax`).
+:::{note}
+**DeePMD-kit Checkpoint & Frozen TensorFlow `.pb` Support**:
+`GenerativeMD` loads PyTorch (`.pt`, `.pth`, `.pt2`), JAX (`.jax`), and backend-agnostic `.dp`/`.json`/`.yaml` checkpoints via `deepmd.dpmodel` (`deepmd-kit >= 3.2`), and also loads **frozen TensorFlow `.pb` graphs directly** via `generative_compiler.tf_graphdef` with **zero TensorFlow runtime dependency**:
 
-- **Legacy TensorFlow `.pb` models**: Compatible legacy TensorFlow architectures (`se_e2_a`, `se_e2_r`, `se_e3`, `dpa2`, `dpa3`) must first be converted via `dp convert-backend model.pb model.dp` before calling `gmd.potential("model.dp", frontend="deepmd")`.
-- **TensorFlow `se_atten_v2` cannot be converted or used**: Do **not** train `se_atten_v2` (or `se_atten` with `smooth_type_embedding=True`) on the legacy TensorFlow (`dp --tf`) backend. Upstream `deepmd-kit` permanently blocks `dp convert-backend` for TF `se_atten_v2` (`RuntimeError: The implementation for smooth_type_embedding is inconsistent with other backends`) due to an irreconcilable `smooth_type_embedding` formula difference; retrain with `dp --pt` or `dp --jax` instead.
+- **Supported frozen `.pb` models (v0.12–v3.x)**: `se_atten` / `se_atten_v2` (including models with `smooth_type_embedding=True` that upstream `dp convert-backend` cannot convert), `se_e2_a`, `se_e2_r`, `se_e3`, both uncompressed and `dp --tf compress` tabulated (`TabulateFusion*`), as well as short-range ZBL / `PairTab` hybrids.
+- **Older v0.12 `.pb` models without `model_attr/tmap`**: pass `species=[...]` explicitly to `gmd.potential("model.pb", species=["O", "H"])`.
+- **New models**: for modern graph-native architectures (`DPA-2`, `DPA-3`, `DPA-4` / `DPA-4C`), training with PyTorch (`dp --pt`) or JAX (`dp --jax`) is recommended.
 :::
 
 ### Selecting `precision`

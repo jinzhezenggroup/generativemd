@@ -83,7 +83,7 @@ def soft_sphere(r, xp):
     return 0.08 * (u * u * u)
 ```
 
-> **DeePMD-kit Backend Note**: `GenerativeMD` traces `deepmd.dpmodel` (`deepmd-kit >= 3.2`). Train new DeePMD models with the **PyTorch (`dp --pt`)** or **JAX (`dp --jax`)** backend (`.pt`, `.pth`, `.pt2`, `.dp`, `.jax`). Legacy TensorFlow `.pb` models for `se_e2_a`/`se_e2_r`/`se_e3`/`dpa2`/`dpa3` must be converted first via `dp convert-backend model.pb model.dp`; TensorFlow-trained `se_atten_v2` (or `se_atten` with `smooth_type_embedding=True`) **cannot** be converted across backends due to a permanent upstream `deepmd-kit` incompatibility.
+> **DeePMD-kit Formats**: `GenerativeMD` loads PyTorch (`.pt`, `.pth`, `.pt2`), JAX (`.jax`), backend-agnostic `.dp`/`.json`/`.yaml` checkpoints via `deepmd.dpmodel`, **and frozen TensorFlow `.pb` graphs directly** (v0.12–v3.x: `se_atten` / `se_atten_v2`, `se_e2_a`, `se_e2_r`, `se_e3`, uncompressed or `dp --tf compress` tabulated, and ZBL `PairTab` hybrids) with **zero TensorFlow dependency** via `generative_compiler.tf_graphdef`. For new models, `dp --pt` / `dp --jax` remain recommended for newer graph-native architectures (DPA-2/DPA-3/DPA-4).
 
 ### 2. Concurrent Multi-Window Sampling & Standalone HPC CLI
 
@@ -111,7 +111,7 @@ srun gmd run sim.toml
 | :--- | :--- |
 | **Zero-Array-API PyTorch MLIPs** (`gmd.torch_potential`) | `mace`, `nequip`, `allegro`, `sevennet`, `orb`, `mattersim`, `pet`, `fairchem`, `torchani`, `callable` *(compiles unmodified `torch.nn.Module` via Core ATen FX into zero-PyTorch `.so`)* |
 | **Zero-Array-API JAX / Flax MLIPs** (`gmd.jax_potential`) | `flax`, `grace`, `callable` *(compiles unmodified JAX/Flax/GRACE via `ClosedJaxpr` into zero-JAX `.so`)* |
-| **Native Array-API MLIPs (2)** (`potentials.mlip`) | `deepmd`, `nep` *(unified `deepmd` delegates to upstream `deepmd.dpmodel`: DPA4C, DPA4, DPA-4.5, DPA3 & SeA)* |
+| **Native Array-API MLIPs (2)** (`potentials.mlip`) | `deepmd`, `nep` *(unified `deepmd` supports DPA4C, DPA4, DPA-4.5, DPA3, `se_atten_v2`, `se_e2_a/r`, `se_e3`, incl. zero-TF `.pb`)* |
 | **CSR-Fused Pairwise Potentials (7)** (`potentials.ff`) | `lj`, `mie`, `buckingham`, `morse`, `yukawa`, `zbl`, `born_mayer_tt` |
 | **$O(E)$ Many-Body & Reactive FFs (8)** (`potentials.ff`) | `sw`, `eam`, `eam_fs`, `meam`, `vashishta`, `tersoff`, `rebo`, `reaxff` |
 | **DFT Dispersion Overlays (2)** (`potentials.dispersion`) | `dftd3`, `dftd4` *(composable with any MLIP: `pot_mlip + gmd.potential("dftd3:pbe")`)* |

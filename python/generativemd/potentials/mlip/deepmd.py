@@ -21,28 +21,12 @@ dynamic TensorIR — with **zero** per-architecture math re-implementation:
   - **All checkpoint formats**: live ``deepmd.dpmodel`` instances, serialized
     ``dict``s, ``.dp`` / ``.json`` / ``.yaml`` / ``.jax``, ``pt_expt`` ``.pt2``
     archives (via embedded ``model/extra/model.json``), frozen TorchScript
-    ``.pth``, and PyTorch single-task / multi-task ``.pt`` checkpoints.
-
-.. warning::
-   **DeePMD-kit backend compatibility (TensorFlow ``.pb`` / ``se_atten_v2``):**
-   ``GenerativeMD`` traces ``deepmd.dpmodel`` (``deepmd-kit >= 3.2``). When
-   training new models for ``GenerativeMD``, always use the **PyTorch
-   (``dp --pt``)** or **JAX (``dp --jax``)** backend (producing ``.pt``,
-   ``.pth``, ``.pt2``, ``.dp``, or ``.jax`` checkpoints).
-
-   Legacy TensorFlow frozen graphs (``.pb``) are not loaded directly:
-
-   - Compatible legacy TF architectures (``se_e2_a``, ``se_e2_r``, ``se_e3``,
-     ``dpa2``, ``dpa3``) can be converted first with
-     ``dp convert-backend model.pb model.dp``.
-   - **Do NOT train ``se_atten_v2`` (or ``se_atten`` with
-     ``smooth_type_embedding=True``) on the TensorFlow (``dp --tf``) backend**:
-     upstream ``deepmd-kit`` permanently blocks ``dp convert-backend`` for TF
-     ``se_atten_v2`` (``RuntimeError: The implementation for
-     smooth_type_embedding is inconsistent with other backends``) due to an
-     irreconcilable mathematical discrepancy between TF and
-     ``dpmodel``/PyTorch/JAX, so such ``.pb`` models cannot be converted or
-     used in ``GenerativeMD`` without retraining on ``dp --pt`` or ``dp --jax``.
+    ``.pth``, PyTorch single-task / multi-task ``.pt`` checkpoints, and
+    **frozen TensorFlow ``.pb`` graphs** (v0.12–v3.x, including ``se_atten`` /
+    ``se_atten_v2``, ``se_e2_a``, ``se_e2_r``, ``se_e3``, compressed
+    ``TabulateFusion*`` models, and ZBL ``PairTab`` hybrids — parsed directly
+    via :mod:`generative_compiler.tf_graphdef` with zero TensorFlow runtime
+    dependency).
 """
 
 from __future__ import annotations
@@ -1099,23 +1083,18 @@ def load_and_trace_deepmd(
         raise FileNotFoundError(f"DeePMD checkpoint not found: {path}")
     suf = path.suffix.lower()
 
-    # 1b. Legacy TensorFlow frozen graphs (.pb) cannot be loaded directly via torch.load.
-    # Provide an actionable conversion hint and warn about the upstream TF se_atten_v2 block.
+    # 1b. Frozen TensorFlow GraphDef (.pb, v0.12-v3.x) via zero-TF GraphDef -> TensorIR bridge.
     if suf == ".pb" and not path.is_dir():
-        dp_out = path.with_suffix(".dp")
-        raise ValueError(
-            f"TensorFlow frozen graph {path} (.pb) cannot be loaded directly by "
-            "GenerativeMD's deepmd.dpmodel frontend.\n"
-            "  - For compatible legacy TensorFlow architectures (se_e2_a, se_e2_r, "
-            "se_e3, dpa2, dpa3), first convert to a backend-agnostic .dp checkpoint:\n"
-            f"      dp convert-backend {path} {dp_out}\n"
-            f"    and then pass '{dp_out}' to gmd.potential(..., frontend='deepmd').\n"
-            "  - NOTE: Models trained with TensorFlow (dp --tf) using 'se_atten_v2' "
-            "(or 'se_atten' with smooth_type_embedding=True) CANNOT be converted across "
-            "backends due to a permanent upstream deepmd-kit mathematical incompatibility "
-            "('The implementation for smooth_type_embedding is inconsistent with other "
-            "backends'). Train new models for GenerativeMD with the PyTorch (dp --pt) "
-            "or JAX (dp --jax) backend instead."
+        from ._deepmd_tf_pb import load_and_trace_deepmd_tf_pb
+
+        return load_and_trace_deepmd_tf_pb(
+            path,
+            species=species,
+            edge_dtype=edge_dtype,
+            fparam=fparam,
+            aparam=aparam,
+            trace_n_atoms=trace_n_atoms,
+            trace_n_all=trace_n_all,
         )
 
     # 2. Serialized dpmodel (.dp / .json / .yaml / .jax).
