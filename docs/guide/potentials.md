@@ -64,11 +64,12 @@ pot_mm     = gmd.potential("topology")
 ### Selecting `precision`
 
 :::{important}
-Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordinates, force reductions, virials, and Velocity-Verlet time integration always run in IEEE-754 `FP64`** so energy conservation and translational invariance remain exact. `precision` controls only internal neural-network TensorCore / GEMM math:
+Regardless of `precision`, **edge displacements $\mathbf{r}_{ij}$, atomic coordinates, force reductions, virials, and Velocity-Verlet time integration always run in IEEE-754 `FP64`** so energy conservation and translational invariance remain exact. `precision` controls internal potential evaluation precision (GEMMs, radial splines, activations, and weight storage):
 :::
 
 | Mode | Description | Recommended Use Case |
 | :--- | :--- | :--- |
+| `"fp64"` | Full IEEE-754 double-precision (`double`) radial splines, GEMMs, weights, and reductions | Tight 0 K structural relaxations ($F_{\max} \le 10^{-4}\,\text{eV/\AA}$), small energy differences on large ($10^4\text{--}10^5$ atom) systems, finite-difference Hessians, phonons, and LAMMPS `fp64` parity |
 | `"fp32"` | Strict IEEE-754 FP32 internal activations & GEMMs *(default)* | General production MD (NVT/NPT/NVE), geometry optimization, phonons, elastic constants, NEP, classical force fields |
 | `"tf32"` | TensorFloat-32 TensorCore GEMMs with FP32 exponent range & accumulation | High-speed large equivariant / descriptor MLIPs on Ampere+ GPUs without FP16 overflow risk |
 | `"fp16"` | Mixed-precision TensorCore FP16 GEMMs with FP32 accumulation *(opt-in)* | Optional large-scale (`> 10,000` atom) equilibrated NVT/NPT throughput after verifying energy/force accuracy |

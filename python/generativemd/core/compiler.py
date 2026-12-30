@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import functools
 import hashlib
+import inspect
 import json
 import os
 import site
@@ -833,6 +834,54 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
     )
 
 
+VALID_CUDA_PRECISIONS: tuple[str, ...] = (
+    "fp64",
+    "fp32",
+    "fp32_native",
+    "tf32",
+    "fp16",
+    "fp16_fast",
+    "bf16",
+    "fp8",
+)
+
+
+def _compiler_supports_fp64_cuda() -> bool | None:
+    """Return True/False if ``generative-compiler`` supports ``gemm_precision='fp64'``, or None if not installed."""
+    try:
+        import generative_compiler.tensor.cuda_resident_dynamic_emit as emit_mod
+    except ImportError:
+        return None
+    supported = getattr(emit_mod, "SUPPORTED_GEMM_PRECISIONS", None)
+    if supported is not None:
+        return "fp64" in supported
+    try:
+        src_lines = inspect.getsourcelines(emit_mod.emit_cuda_resident_dynamic_source)[0][:40]
+        header_src = "".join(src_lines)
+    except (OSError, TypeError, AttributeError):
+        return True
+    # Older generative-compiler versions validate gemm_precision in the function header
+    # against a tuple that omits 'fp64'.
+    return '"fp64"' in header_src or "'fp64'" in header_src
+
+
+def _validate_precision(precision: str, *, check_compiler_fp64: bool = True) -> str:
+    """Normalize and validate ``precision`` before tracing or invoking ``nvcc``."""
+    prec = str(precision).strip().lower()
+    if prec not in VALID_CUDA_PRECISIONS:
+        raise ValueError(
+            f"Unsupported precision {precision!r}; expected one of {VALID_CUDA_PRECISIONS}"
+        )
+    if prec == "fp64" and check_compiler_fp64 and _compiler_supports_fp64_cuda() is False:
+        raise ValueError(
+            "precision='fp64' is not supported by the installed `generative-compiler` "
+            "version (cuda_resident_dynamic_emit does not yet accept gemm_precision='fp64'). "
+            "Upgrade `generative-compiler` (`python -m pip install -U generative-compiler`) "
+            "or use precision='fp32'."
+        )
+    return prec
+
+
 def potential(
     spec: Any = None,
     *,
@@ -918,6 +967,7 @@ def potential(
     else:
         fe, target = frontend.lower(), spec_str
 
+    precision = _validate_precision(precision)
     archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
     sp_tuple = tuple(species) if species is not None else None
 
@@ -1182,6 +1232,7 @@ def potential(
         "frontend": fe,
         "model_id": model_id,
         "precision_mode": precision,
+        "weight_storage_dtype": "float64" if precision == "fp64" else "float32",
         "cuda_archs": archs,
         "edge_dtype": "float64" if precision == "fp64" else "float32",
         **frontend_kwargs,
@@ -1255,6 +1306,7 @@ def _compile_or_load_cached_bundle(
         model_id=model_id,
         species=species,
         precision_mode=precision,
+        weight_storage_dtype="float64" if precision == "fp64" else "float32",
         cuda_archs=archs,
     )
     so_out = Path(art.so_path).resolve()
@@ -1359,12 +1411,14 @@ def custom_potential(
     mode_l = str(mode).strip().lower()
     if mode_l not in ("pair", "pair_species", "graph"):
         raise ValueError(f"Unknown custom_potential mode {mode!r} (expected 'pair', 'pair_species', or 'graph')")
+    prec_norm = _validate_precision(precision, check_compiler_fp64=False)
 
     def _compile_fn(user_fn: Callable[..., Any]) -> PotentialBundle:
+        prec = _validate_precision(prec_norm)
         archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
         fn_tag = (name or getattr(user_fn, "__name__", "custom")).replace("<", "").replace(">", "")
         fn_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag) or "custom"
-        edge_dt = "float64" if precision == "fp64" else "float32"
+        edge_dt = "float64" if prec == "fp64" else "float32"
 
         def _trace_custom() -> tuple[Any, Any]:
             from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
@@ -1413,12 +1467,12 @@ def custom_potential(
                 "mode": mode_l,
                 "rcut": rc,
                 "species": sp_tuple,
-                "precision": precision,
+                "precision": prec,
                 "archs": archs,
                 "include_src_idx": bool(include_src_idx),
             },
             species=sp_tuple,
-            precision=precision,
+            precision=prec,
             archs=archs,
             cache_dir=cache_dir,
             skin=skin,
@@ -1497,6 +1551,7 @@ def torch_potential(
       ``(edge_vec, dst_idx, src_idx, dst_type)`` (or 6 args with per-edge types)
       and returning ``total_energy`` or ``(total_energy, atom_energy)``.
     """
+    precision = _validate_precision(precision)
     edge_dt = "float64" if precision == "fp64" else "float32"
     from .torch_adapters import adapt_torch_mlip
 
@@ -1636,6 +1691,7 @@ def jax_potential(
       (or 6 args with per-edge types, or leading ``params`` when ``params=...``
       is provided) and returning ``total_energy`` or ``(total_energy, atom_energy)``.
     """
+    precision = _validate_precision(precision)
     edge_dt = "float64" if precision == "fp64" else "float32"
     from .jax_adapters import adapt_jax_mlip
 

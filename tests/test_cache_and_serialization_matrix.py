@@ -70,6 +70,7 @@ def test_custom_potential_adversarial_cache_matrix(tmp_path: Path) -> None:
 
     with (
         patch("generativemd.core.compiler.detect_cuda_arch", return_value="120"),
+        patch("generativemd.core.compiler._compiler_supports_fp64_cuda", return_value=True),
         patch("generative_compiler.mlip.spec.trace_edge_mlip", side_effect=fake_trace),
         patch("generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle", side_effect=fake_compile),
     ):
