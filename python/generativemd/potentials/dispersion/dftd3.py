@@ -21,8 +21,12 @@ Features:
 
 from __future__ import annotations
 
+import hashlib
+import importlib.resources
 import json
+import struct
 import typing
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -122,6 +126,7 @@ class D3FunctionalParams:
     s9: float = 0.0
     rcut: float = 9.0
     r_cn_cut: float = 7.5
+    switching: bool = True
 
 
 D3_PRESETS: dict[str, D3FunctionalParams] = {
@@ -136,14 +141,119 @@ D3_PRESETS: dict[str, D3FunctionalParams] = {
     "tpss": D3FunctionalParams("tpss", "bj", s6=1.0, s8=1.9435, a1=0.4535, a2=4.4752),
     "bp86": D3FunctionalParams("bp86", "bj", s6=1.0, s8=3.2822, a1=0.3946, a2=4.8516),
     "pbe_zero": D3FunctionalParams("pbe", "zero", s6=1.0, s8=0.7220, a1=1.2170, a2=14.0),
+    "pbe0_zero": D3FunctionalParams("pbe0", "zero", s6=1.0, s8=1.2177, a1=1.2870, a2=14.0),
     "b3lyp_zero": D3FunctionalParams("b3lyp", "zero", s6=1.0, s8=1.7030, a1=1.2610, a2=14.0),
+    "rpbe_zero": D3FunctionalParams("rpbe", "zero", s6=1.0, s8=0.5140, a1=0.8720, a2=14.0),
+    "revpbe_zero": D3FunctionalParams("revpbe", "zero", s6=1.0, s8=1.0100, a1=0.9230, a2=14.0),
+    "tpss_zero": D3FunctionalParams("tpss", "zero", s6=1.0, s8=1.1050, a1=1.1660, a2=14.0),
+    "bp86_zero": D3FunctionalParams("bp86", "zero", s6=1.0, s8=1.6830, a1=1.1390, a2=14.0),
 }
+
+# Verified Grimme D3 86-element binary table container (derived from simple-dftd3, LGPL-3.0).
+_D3_PRODUCTION_SHA256 = (
+    "19aed2b11b39a29f6e1c9a8cb442cb78ef3772488edc0c003e7640a5b198e945"
+)
+_D3_BIN_MAGIC = b"VQD3BIN1"
+_D3_BIN_HEADER = struct.Struct("<8s40s32s32s7I")
+_D3_BIN_ELEMENT = struct.Struct("<IB")
+_D3_BIN_PAIR = struct.Struct("<IBB")
+
+
+def _unpack_d3_production_bytes(
+    raw: bytes, z_list: list[int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Authenticate and unpack exact 86-element Grimme D3 reference tables from ``d3_production.bin``."""
+    if len(raw) < _D3_BIN_HEADER.size:
+        raise ValueError("Truncated d3_production.bin header")
+    magic, _rev, _tbl, _rad, ne, npair, nref, nc6, nr4, nvdw, nrad = (
+        _D3_BIN_HEADER.unpack_from(raw)
+    )
+    if magic != _D3_BIN_MAGIC:
+        raise ValueError("Unsupported d3_production.bin magic header")
+    if (ne, npair, nref, nc6, nr4, nvdw, nrad) != (86, 3741, 237, 28455, 86, 3741, 86):
+        raise ValueError("Unexpected d3_production.bin table dimensions")
+    if hashlib.sha256(raw).hexdigest() != _D3_PRODUCTION_SHA256:
+        raise ValueError("d3_production.bin SHA-256 digest mismatch")
+
+    off = _D3_BIN_HEADER.size
+    elements: list[tuple[int, int]] = []
+    for _ in range(ne):
+        ref_off, ref_cnt = _D3_BIN_ELEMENT.unpack_from(raw, off)
+        off += _D3_BIN_ELEMENT.size
+        elements.append((ref_off, ref_cnt))
+    pairs: list[tuple[int, int, int]] = []
+    for _ in range(npair):
+        c6_off, n1, n2 = _D3_BIN_PAIR.unpack_from(raw, off)
+        off += _D3_BIN_PAIR.size
+        pairs.append((c6_off, n1, n2))
+
+    def _read_f64(count: int) -> tuple[float, ...]:
+        nonlocal off
+        vals = struct.unpack_from(f"<{count}d", raw, off)
+        off += 8 * count
+        return vals
+
+    cn_all = _read_f64(nref)
+    c6_all = _read_f64(nc6)
+    r4r2_all = _read_f64(nr4)
+    vdw_all = _read_f64(nvdw)
+    rcov_all = _read_f64(nrad)
+    if off != len(raw):
+        raise ValueError("d3_production.bin contains unexpected trailing bytes")
+
+    p = len(z_list)
+    counts = [int(elements[z - 1][1]) for z in z_list]
+    m_max = max(counts)
+
+    rcov_ang = np.array([rcov_all[z - 1] * BOHR_TO_ANG for z in z_list], dtype=np.float64)
+    r4r2 = np.array([r4r2_all[z - 1] for z in z_list], dtype=np.float64)
+    cn_ref = np.zeros((p, m_max), dtype=np.float64)
+    ref_mask = np.zeros((p, m_max), dtype=np.float64)
+    for ti, z in enumerate(z_list):
+        ref_off, ref_cnt = elements[z - 1]
+        for m in range(ref_cnt):
+            cn_ref[ti, m] = cn_all[ref_off + m]
+            ref_mask[ti, m] = 1.0
+
+    c6_ref_ev = np.zeros((p, p, m_max, m_max), dtype=np.float64)
+    vdw_r0_ang = np.zeros((p, p), dtype=np.float64)
+    for i, zi in enumerate(z_list):
+        for j, zj in enumerate(z_list):
+            hi, lo = (zi - 1, zj - 1) if zi >= zj else (zj - 1, zi - 1)
+            pair_idx = hi * (hi + 1) // 2 + lo
+            c6_off, ni, nj = pairs[pair_idx]
+            vdw_r0_ang[i, j] = vdw_all[pair_idx] * BOHR_TO_ANG
+            blk = (
+                np.array(c6_all[c6_off : c6_off + ni * nj], dtype=np.float64).reshape(ni, nj)
+                * C6_AU_TO_EV_ANG6
+            )
+            if zi >= zj:
+                c6_ref_ev[i, j, :ni, :nj] = blk
+            else:
+                c6_ref_ev[i, j, :nj, :ni] = blk.T
+
+    return rcov_ang, r4r2, cn_ref, ref_mask, c6_ref_ev, vdw_r0_ang
 
 
 def _try_load_gqc_d3_tables(
     z_list: list[int],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Attempt to load exact 86-element Grimme D3 tables from GenerativeQC's `d3_production.bin`."""
+    """Load exact 86-element Grimme D3 tables from bundled ``data/d3_production.bin`` (or external checkout)."""
+    # 1. Bundled exact 86-element table shipped inside generativemd wheels/sdists.
+    try:
+        res = importlib.resources.files("generativemd.potentials.dispersion").joinpath(
+            "data/d3_production.bin"
+        )
+        if res.is_file():
+            return _unpack_d3_production_bytes(res.read_bytes(), z_list)
+    except (ImportError, ModuleNotFoundError, OSError, TypeError):
+        pass
+
+    local_bin = Path(__file__).resolve().parent / "data" / "d3_production.bin"
+    if local_bin.is_file():
+        return _unpack_d3_production_bytes(local_bin.read_bytes(), z_list)
+
+    # 2. Optional external generative_compiler checkout fallback.
     try:
         import generative_compiler.common.d3_data as d3_mod
     except ImportError:
@@ -153,40 +263,7 @@ def _try_load_gqc_d3_tables(
     bin_path = mod_root / "data" / "parameters" / "d3_production.bin"
     if not bin_path.is_file():
         return None
-
-    prod = d3_mod.load_d3_production_data(bin_path)
-    p = len(z_list)
-    counts = [int(prod.elements[z - 1].reference_count) for z in z_list]
-    m_max = max(counts)
-
-    rcov_ang = np.array([prod.covalent_radii[z - 1] * BOHR_TO_ANG for z in z_list], dtype=np.float64)
-    r4r2 = np.array([prod.r4r2[z - 1] for z in z_list], dtype=np.float64)
-    cn_ref = np.zeros((p, m_max), dtype=np.float64)
-    ref_mask = np.zeros((p, m_max), dtype=np.float64)
-    for ti, z in enumerate(z_list):
-        el = prod.elements[z - 1]
-        for m in range(el.reference_count):
-            cn_ref[ti, m] = prod.coordination_numbers[el.reference_offset + m]
-            ref_mask[ti, m] = 1.0
-
-    c6_ref_ev = np.zeros((p, p, m_max, m_max), dtype=np.float64)
-    vdw_r0_ang = np.zeros((p, p), dtype=np.float64)
-    for i, zi in enumerate(z_list):
-        for j, zj in enumerate(z_list):
-            hi, lo = (zi - 1, zj - 1) if zi >= zj else (zj - 1, zi - 1)
-            pair_idx = hi * (hi + 1) // 2 + lo
-            pd = prod.pairs[pair_idx]
-            vdw_r0_ang[i, j] = prod.vdw_radii[pair_idx] * BOHR_TO_ANG
-            ni, nj = pd.first_reference_count, pd.second_reference_count
-            blk = np.array(
-                prod.c6[pd.c6_offset : pd.c6_offset + ni * nj], dtype=np.float64
-            ).reshape(ni, nj) * C6_AU_TO_EV_ANG6
-            if zi >= zj:
-                c6_ref_ev[i, j, :ni, :nj] = blk
-            else:
-                c6_ref_ev[i, j, :nj, :ni] = blk.T
-
-    return rcov_ang, r4r2, cn_ref, ref_mask, c6_ref_ev, vdw_r0_ang
+    return _unpack_d3_production_bytes(bin_path.read_bytes(), z_list)
 
 
 def _build_d3_species_tables(
@@ -202,6 +279,13 @@ def _build_d3_species_tables(
     if exact is not None:
         return exact
 
+    warnings.warn(
+        "Exact 86-element Grimme D3 reference table (data/d3_production.bin) was not found; "
+        "falling back to approximate _FALLBACK_HOMO_REFS and empirical R0 estimates, which can "
+        "differ significantly from canonical dftd3 / LAMMPS dispersion/d3 parameters.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
     # Standalone self-contained fallback tables
     p = len(z_list)
     refs_per_t: list[tuple[tuple[float, float], ...]] = []
@@ -245,23 +329,53 @@ def load_d3_params(
     *,
     damping: str | None = None,
     rcut: float | None = None,
+    r_cn_cut: float | None = None,
+    switching: bool | None = None,
     include_atm: bool = False,
 ) -> D3FunctionalParams:
     if isinstance(source, D3FunctionalParams):
         base = source
+        is_preset_str = False
     else:
         key = str(source).strip().lower().replace("-", "_")
-        if key in D3_PRESETS:
+        if damping is not None and f"{key}_{damping.strip().lower()}" in D3_PRESETS:
+            base = D3_PRESETS[f"{key}_{damping.strip().lower()}"]
+            is_preset_str = True
+        elif key in D3_PRESETS:
             base = D3_PRESETS[key]
+            is_preset_str = True
         elif Path(source).is_file():
             data = json.loads(Path(source).read_text(encoding="utf-8"))
             base = D3FunctionalParams(**data)
+            is_preset_str = False
         else:
             raise ValueError(f"Unknown DFT-D3 functional preset {source!r}; available: {sorted(D3_PRESETS)}")
 
-    dmp = (damping or base.damping).lower()
+    dmp = (damping or base.damping).strip().lower()
+    if dmp not in ("bj", "zero"):
+        raise ValueError(f"Unsupported DFT-D3 damping mode {dmp!r}; expected 'bj' or 'zero'")
+    if is_preset_str and dmp != base.damping:
+        alt_key = f"{base.xc}_{dmp}" if dmp == "zero" else base.xc
+        if alt_key in D3_PRESETS and D3_PRESETS[alt_key].damping == dmp:
+            base = D3_PRESETS[alt_key]
+        else:
+            raise ValueError(
+                f"No built-in DFT-D3({dmp}) damping parameters for functional {base.xc!r}; "
+                f"pass an explicit D3FunctionalParams or JSON parameter file."
+            )
     s9_val = 1.0 if include_atm and base.s9 == 0.0 else base.s9
     rc_val = float(rcut) if rcut is not None else base.rcut
+    if rc_val <= 0.0:
+        raise ValueError(f"DFT-D3 rcut must be positive, got {rc_val}")
+    if r_cn_cut is not None:
+        rcn_val = float(r_cn_cut)
+        if rcn_val <= 0.0 or rcn_val > rc_val:
+            raise ValueError(
+                f"DFT-D3 r_cn_cut ({rcn_val}) must satisfy 0 < r_cn_cut <= rcut ({rc_val})"
+            )
+    else:
+        rcn_val = min(base.r_cn_cut, rc_val)
+    sw_val = bool(base.switching) if switching is None else bool(switching)
     return D3FunctionalParams(
         xc=base.xc,
         damping=dmp,
@@ -271,7 +385,8 @@ def load_d3_params(
         a2=base.a2,
         s9=s9_val,
         rcut=rc_val,
-        r_cn_cut=min(base.r_cn_cut, rc_val),
+        r_cn_cut=rcn_val,
+        switching=sw_val,
     )
 
 
@@ -282,13 +397,23 @@ def load_and_trace_dftd3(
     damping: str | None = None,
     include_atm: bool = False,
     rcut: float | None = None,
+    r_cn_cut: float | None = None,
+    switching: bool | None = None,
+    spline_step: float = 0.005,
     edge_dtype: str = "float64",
     trace_n_atoms: int = 4,
     trace_n_edges: int = 12,
     **_kwargs: typing.Any,
 ) -> tuple[TracedMlipProgram, MlipModelSpec]:
     """Trace Grimme DFT-D3(BJ / zero + optional O(E) ATM) into dynamic `(N, E)` TensorIR."""
-    params = load_d3_params(source, damping=damping, rcut=rcut, include_atm=include_atm)
+    params = load_d3_params(
+        source,
+        damping=damping,
+        rcut=rcut,
+        r_cn_cut=r_cn_cut,
+        switching=switching,
+        include_atm=include_atm,
+    )
     sp = tuple(species) if species is not None else ("C", "H", "N", "O")
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
 
@@ -334,9 +459,14 @@ def load_and_trace_dftd3(
         r_s = np.maximum(r_pts, 1e-6)
         arg_cn = 16.0 * (rcov_f64[ti, tj] / r_s - 1.0)
         f_cn_raw = 0.5 * (1.0 + np.tanh(0.5 * arg_cn))
-        u_cn = np.clip((r_pts - rcn_on) * inv_cnsw, 0.0, 1.0)
-        sw_cn = np.where(r_pts < rcn, 1.0 - (u_cn * u_cn) * (3.0 - 2.0 * u_cn), 0.0)
-        f_cn = f_cn_raw * sw_cn
+        if params.switching:
+            u_cn = np.clip((r_pts - rcn_on) * inv_cnsw, 0.0, 1.0)
+            sw_cn = np.where(r_pts < rcn, 1.0 - (u_cn * u_cn) * (3.0 - 2.0 * u_cn), 0.0)
+            f_cn = f_cn_raw * sw_cn
+        else:
+            # Keep spline smooth across r_cn_cut; exact step mask applied in energy_fn.
+            sw_cn = np.ones_like(r_pts)
+            f_cn = f_cn_raw
 
         r2 = r_s * r_s
         r4 = r2 * r2
@@ -358,14 +488,17 @@ def load_and_trace_dftd3(
                 params.s6 * fd6 / np.maximum(r6, 1e-6)
                 + params.s8 * qq * fd8 / np.maximum(r8, 1e-8)
             )
-        u_sw = np.clip((r_pts - r_on) * inv_sw, 0.0, 1.0)
-        u_sw2 = u_sw * u_sw
-        sw_cut = np.where(
-            r_pts < rc,
-            1.0 + (u_sw2 * u_sw) * (-10.0 + u_sw * (15.0 - 6.0 * u_sw)),
-            0.0,
-        )
-        k_disp = 0.5 * k_raw * sw_cut
+        if params.switching:
+            u_sw = np.clip((r_pts - r_on) * inv_sw, 0.0, 1.0)
+            u_sw2 = u_sw * u_sw
+            sw_cut = np.where(
+                r_pts < rc,
+                1.0 + (u_sw2 * u_sw) * (-10.0 + u_sw * (15.0 - 6.0 * u_sw)),
+                0.0,
+            )
+            k_disp = 0.5 * k_raw * sw_cut
+        else:
+            k_disp = 0.5 * k_raw
         if params.s9 > 0.0:
             k_atm = sw_cn / (r_s * r2 + r0**3 + 1.0)
             return np.stack([f_cn, k_disp, k_atm], axis=-1)
@@ -377,7 +510,7 @@ def load_and_trace_dftd3(
         rcut=rc,
         n_channels=n_spl_ch,
         edge_dtype=edge_dtype,
-        spline_step=0.005,
+        spline_step=float(spline_step),
         r_core=0.35,
     )
     del rcov_sum_m, qq_ang2_m, r0_bj_m
@@ -402,9 +535,10 @@ def load_and_trace_dftd3(
             inv_step=inv_step_exact,
         )  # (E, 2 or 3): [f_cn, k_disp, (k_atm)]
 
-        # 1. Smoothly switched fractional coordination number CN_A
+        # 1. Fractional coordination number CN_A (smoothly switched or exact unswitched step)
+        f_cn_e = rad_e[:, 0] if params.switching else tr.where(r < rcn, rad_e[:, 0], 0.0)
         cn_atom = tr.scatter_add(
-            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, rad_e[:, 0], axis=0
+            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, f_cn_e, axis=0
         )
 
         # 2. Per-atom normalized Gaussian reference weights w_A in R^{M_max} (k3 = 4.0)
@@ -420,7 +554,8 @@ def load_and_trace_dftd3(
         w_outer = tr.reshape(w_i[:, :, None] * w_j[:, None, :], (g.n_edges, m_max * m_max))
         c6_tbl_e = tr.indexed_select(tr.asarray(c6_flat_t, dtype=dt), pidx)
         c6_e = tr.sum(c6_tbl_e * w_outer, axis=-1)
-        e_edge = c6_e * rad_e[:, 1]
+        k_disp_e = rad_e[:, 1] if params.switching else tr.where(r < rc, rad_e[:, 1], 0.0)
+        e_edge = c6_e * k_disp_e
 
         # 4. Optional O(E) ATM 3-body repulsion packed with e_edge in ONE (N, 8) scatter_add!
         if params.s9 > 0.0:
@@ -428,7 +563,8 @@ def load_and_trace_dftd3(
             ux = g.edge_vec[:, 0] * inv_r
             uy = g.edge_vec[:, 1] * inv_r
             uz = g.edge_vec[:, 2] * inv_r
-            w_atm = tr.sqrt(tr.maximum(c6_e, 0.0)) * rad_e[:, 2]
+            k_atm_e = rad_e[:, 2] if params.switching else tr.where(r < rcn, rad_e[:, 2], 0.0)
+            w_atm = tr.sqrt(tr.maximum(c6_e, 0.0)) * k_atm_e
             sh2 = _real_sph_harm_basis(tr, ux, uy, uz, 2)
             z2 = _stack_channels(tr, sh2[2]) * w_atm[:, None]
             packed = tr.concat(

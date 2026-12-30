@@ -71,7 +71,8 @@ gmd-py setup-compiler [--src /path/to/generativeqc] [--update]
 gmd-py compile <target> \
   [--frontend deepmd|nep|mace|sevennet|orb_v3|ani|nequip|painn|grace|esen|lj|sw|eam|tersoff|reaxff|born_mayer_tt] \
   [--species O,H] \
-  [--precision fp32|tf32|fp16|fp16_fast] \
+  [--precision fp64|fp32|tf32|fp16|fp16_fast] \
+  [--target cuda|cpu|auto] \
   [--arch 120] \
   [--out-dir ./bundles]
 
@@ -155,6 +156,11 @@ tau_p_fs = 1000.0           # Barostat relaxation time [fs]
 compressibility = 4.5e-5    # Isothermal compressibility [1/bar]
 fmax = 0.05                 # For minimize [eV/A]
 max_step = 0.10             # Max per-step atom move in minimize [A]
+min_style = "fire"          # "fire" | "cg" | "lbfgs" (alias: `method`)
+relax_cell = false          # false | true/"iso" | "aniso" | "xy" | "z" | "triclinic" | [xx,yy,zz,xy,xz,yz]
+relax_cell_couple = "none"  # "none"/"aniso" | "iso" | "xy" (alias: `couple`)
+pmax_bar = 1.0              # Cell stress convergence tolerance when relax_cell is active [bar]
+lbfgs_memory = 10           # History depth m for min_style = "lbfgs"
 thermo = 200
 check_every = 5
 virial = true

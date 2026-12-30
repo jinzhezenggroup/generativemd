@@ -7,7 +7,12 @@ import sys
 from pathlib import Path
 
 from .catalog import sync_readme_catalog
-from .core.compiler import VALID_CUDA_PRECISIONS, potential, setup_gqc_compiler
+from .core.compiler import (
+    VALID_COMPILE_TARGETS,
+    VALID_CUDA_PRECISIONS,
+    potential,
+    setup_gqc_compiler,
+)
 from .core.simulation import run_toml
 from .core.system import load
 from .core.toml_io import convert_gpumd_run_in
@@ -45,6 +50,13 @@ def main(argv: list[str] | None = None) -> int:
         "--precision",
         default="fp32",
         choices=VALID_CUDA_PRECISIONS,
+    )
+    p_comp.add_argument(
+        "--target",
+        dest="compile_target",
+        default=None,
+        choices=VALID_COMPILE_TARGETS,
+        help="Compilation target backend: cuda, cpu (OpenMP C++17, no nvcc), or auto",
     )
     p_comp.add_argument("--arch", default=None, help="CUDA SM architecture (e.g. 120, 90, 89)")
     p_comp.add_argument("--out-dir", default=None, help="Output cache directory")
@@ -89,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "compile":
         sp = [s for s in args.species.split(",") if s] if args.species else None
         archs = (args.arch,) if args.arch else None
+        extra_kwargs: dict[str, object] = {}
+        if args.compile_target is not None:
+            extra_kwargs["target"] = args.compile_target
         bnd = potential(
             args.target,
             frontend=args.frontend,
@@ -97,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
             cuda_archs=archs,
             cache_dir=args.out_dir,
             force_recompile=True,
+            **extra_kwargs,
         )
         if len(bnd.so_paths) > 1:
             print("Compiled bundle:", ", ".join(str(p) for p in bnd.so_paths))

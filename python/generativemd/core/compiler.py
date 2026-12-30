@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import json
 import os
+import shutil
 import site
 import struct
 import subprocess
@@ -844,6 +845,21 @@ VALID_CUDA_PRECISIONS: tuple[str, ...] = (
     "bf16",
     "fp8",
 )
+VALID_CPU_PRECISIONS: tuple[str, ...] = ("fp64", "fp32")
+VALID_COMPILE_TARGETS: tuple[str, ...] = ("cuda", "cpu", "auto")
+
+
+def _resolve_compile_target(target: str | None) -> str:
+    """Resolve compilation backend target (``'cuda'`` or ``'cpu'``)."""
+    raw = target if target is not None else os.environ.get("GMD_COMPILE_TARGET", "cuda")
+    t = str(raw).strip().lower()
+    if t not in VALID_COMPILE_TARGETS:
+        raise ValueError(
+            f"Unsupported compilation target {target!r}; expected one of {VALID_COMPILE_TARGETS}"
+        )
+    if t == "auto":
+        return "cuda" if shutil.which("nvcc") is not None else "cpu"
+    return t
 
 
 def _compiler_supports_fp64_cuda() -> bool | None:
@@ -865,9 +881,20 @@ def _compiler_supports_fp64_cuda() -> bool | None:
     return '"fp64"' in header_src or "'fp64'" in header_src
 
 
-def _validate_precision(precision: str, *, check_compiler_fp64: bool = True) -> str:
-    """Normalize and validate ``precision`` before tracing or invoking ``nvcc``."""
+def _validate_precision(
+    precision: str,
+    *,
+    compile_target: str = "cuda",
+    check_compiler_fp64: bool = True,
+) -> str:
+    """Normalize and validate ``precision`` before tracing or invoking ``nvcc`` / C++."""
     prec = str(precision).strip().lower()
+    if compile_target == "cpu":
+        if prec not in VALID_CPU_PRECISIONS:
+            raise ValueError(
+                f"Unsupported precision {precision!r} for target='cpu'; expected one of {VALID_CPU_PRECISIONS}"
+            )
+        return prec
     if prec not in VALID_CUDA_PRECISIONS:
         raise ValueError(
             f"Unsupported precision {precision!r}; expected one of {VALID_CUDA_PRECISIONS}"
@@ -888,6 +915,7 @@ def potential(
     frontend: str | None = None,
     species: list[str] | tuple[str, ...] | None = None,
     precision: str = "fp32",
+    target: str | None = None,
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     weights_path: str | Path | None = None,
@@ -919,6 +947,7 @@ def potential(
                 spec,
                 species=species,
                 precision=precision,
+                target=target,
                 cuda_archs=cuda_archs,
                 cache_dir=cache_dir,
                 skin=skin,
@@ -933,6 +962,7 @@ def potential(
                 spec,
                 species=species,
                 precision=precision,
+                target=target,
                 cuda_archs=cuda_archs,
                 cache_dir=cache_dir,
                 skin=skin,
@@ -963,12 +993,17 @@ def potential(
         )
 
     if frontend is None:
-        fe, target = _infer_frontend(spec_str)
+        fe, src_target = _infer_frontend(spec_str)
     else:
-        fe, target = frontend.lower(), spec_str
+        fe, src_target = frontend.lower(), spec_str
 
-    precision = _validate_precision(precision)
-    archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    compile_target = _resolve_compile_target(target)
+    precision = _validate_precision(precision, compile_target=compile_target)
+    archs = (
+        ("cpu",)
+        if compile_target == "cpu"
+        else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    )
     sp_tuple = tuple(species) if species is not None else None
 
     # Dual-cutoff ReaxFF fast path: split short-range many-body bond-order terms
@@ -983,19 +1018,21 @@ def potential(
             load_and_trace_reaxff_vdw,
         )
 
-        _, resolved_sp, _ = _resolve_reaxff_params(target, sp_tuple)
+        _, resolved_sp, _ = _resolve_reaxff_params(src_target, sp_tuple)
         edge_dt = "float64" if precision == "fp64" else "float32"
-        file_sig = str(target)
+        file_sig = str(src_target)
         tp = Path(file_sig)
         if tp.is_file():
             st = tp.stat()
             file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
         missing_msg = (
-            "AOT-compiling ReaxFF requires `generative-compiler` and `nvcc` on PATH."
+            "AOT-compiling ReaxFF requires `generative-compiler` (and `nvcc` for target='cuda', "
+            "or a C++17 compiler for target='cpu')."
         )
         base_key = {
             "frontend": "reaxff_dual_v1",
             "target": file_sig,
+            "compile_target": compile_target,
             "species": resolved_sp,
             "precision": precision,
             "archs": archs,
@@ -1007,13 +1044,14 @@ def potential(
             key_dict={**base_key, "part": "bo"},
             species=resolved_sp,
             precision=precision,
+            compile_target=compile_target,
             archs=archs,
             cache_dir=cache_dir,
             skin=skin,
             include_topology=include_topology,
             force_recompile=force_recompile,
             trace_fn=lambda: load_and_trace_reaxff_bo(
-                target, species=resolved_sp, edge_dtype=edge_dt, **extra_reax
+                src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_reax
             ),
             missing_compiler_msg=missing_msg,
         )
@@ -1023,13 +1061,14 @@ def potential(
             key_dict={**base_key, "part": "vdw"},
             species=resolved_sp,
             precision=precision,
+            compile_target=compile_target,
             archs=archs,
             cache_dir=cache_dir,
             skin=skin,
             include_topology=False,
             force_recompile=force_recompile,
             trace_fn=lambda: load_and_trace_reaxff_vdw(
-                target, species=resolved_sp, edge_dtype=edge_dt, **extra_reax
+                src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_reax
             ),
             missing_compiler_msg=missing_msg,
         )
@@ -1046,7 +1085,7 @@ def potential(
             load_vashishta_params,
         )
 
-        vparams = load_vashishta_params(target)
+        vparams = load_vashishta_params(src_target)
         resolved_sp = sp_tuple if sp_tuple is not None else vparams.species
         active_rules = [
             rl
@@ -1057,17 +1096,19 @@ def potential(
             rcut_3b = max(max(float(rl.r0_1), float(rl.r0_2)) for rl in active_rules)
             if rcut_3b < float(vparams.rcut) - 0.1:
                 edge_dt = "float64" if precision == "fp64" else "float32"
-                file_sig = str(target)
+                file_sig = str(src_target)
                 tp = Path(file_sig)
                 if tp.is_file():
                     st = tp.stat()
                     file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
                 missing_msg = (
-                    "AOT-compiling Vashishta requires `generative-compiler` and `nvcc` on PATH."
+                    "AOT-compiling Vashishta requires `generative-compiler` (and `nvcc` for target='cuda', "
+                    "or a C++17 compiler for target='cpu')."
                 )
                 base_key = {
                     "frontend": "vashishta_dual_v1",
                     "target": file_sig,
+                    "compile_target": compile_target,
                     "species": resolved_sp,
                     "precision": precision,
                     "archs": archs,
@@ -1079,13 +1120,14 @@ def potential(
                     key_dict={**base_key, "part": "2b"},
                     species=resolved_sp,
                     precision=precision,
+                    compile_target=compile_target,
                     archs=archs,
                     cache_dir=cache_dir,
                     skin=skin,
                     include_topology=include_topology,
                     force_recompile=force_recompile,
                     trace_fn=lambda: load_and_trace_vashishta_2b(
-                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
+                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
                     ),
                     missing_compiler_msg=missing_msg,
                 )
@@ -1095,13 +1137,14 @@ def potential(
                     key_dict={**base_key, "part": "3b"},
                     species=resolved_sp,
                     precision=precision,
+                    compile_target=compile_target,
                     archs=archs,
                     cache_dir=cache_dir,
                     skin=skin,
                     include_topology=False,
                     force_recompile=force_recompile,
                     trace_fn=lambda: load_and_trace_vashishta_3b(
-                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
+                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
                     ),
                     missing_compiler_msg=missing_msg,
                 )
@@ -1117,28 +1160,30 @@ def potential(
             load_rebo_params,
         )
 
-        rparams = load_rebo_params(target)
+        rparams = load_rebo_params(src_target)
         resolved_sp = (
             sp_tuple
             if sp_tuple is not None
-            else (("C",) if str(target).strip().lower() == "c_rebo" else rparams.species)
+            else (("C",) if str(src_target).strip().lower() == "c_rebo" else rparams.species)
         )
         if rparams.include_lj:
             idx_r = [rparams.species.index(s) for s in resolved_sp]
             rcut_cov = float(rparams.dmax[idx_r][:, idx_r].max()) + 0.05
             if rcut_cov < float(rparams.rcut) - 0.1:
                 edge_dt = "float64" if precision == "fp64" else "float32"
-                file_sig = str(target)
+                file_sig = str(src_target)
                 tp = Path(file_sig)
                 if tp.is_file():
                     st = tp.stat()
                     file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
                 missing_msg = (
-                    "AOT-compiling AIREBO requires `generative-compiler` and `nvcc` on PATH."
+                    "AOT-compiling AIREBO requires `generative-compiler` (and `nvcc` for target='cuda', "
+                    "or a C++17 compiler for target='cpu')."
                 )
                 base_key = {
                     "frontend": "airebo_dual_v1",
                     "target": file_sig,
+                    "compile_target": compile_target,
                     "species": resolved_sp,
                     "precision": precision,
                     "archs": archs,
@@ -1150,13 +1195,14 @@ def potential(
                     key_dict={**base_key, "part": "cov"},
                     species=resolved_sp,
                     precision=precision,
+                    compile_target=compile_target,
                     archs=archs,
                     cache_dir=cache_dir,
                     skin=skin,
                     include_topology=include_topology,
                     force_recompile=force_recompile,
                     trace_fn=lambda: load_and_trace_rebo_cov(
-                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
+                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
                     ),
                     missing_compiler_msg=missing_msg,
                 )
@@ -1166,21 +1212,22 @@ def potential(
                     key_dict={**base_key, "part": "lj"},
                     species=resolved_sp,
                     precision=precision,
+                    compile_target=compile_target,
                     archs=archs,
                     cache_dir=cache_dir,
                     skin=skin,
                     include_topology=False,
                     force_recompile=force_recompile,
                     trace_fn=lambda: load_and_trace_airebo_lj(
-                        target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
+                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
                     ),
                     missing_compiler_msg=missing_msg,
                 )
                 return b_cov + b_lj
 
     # Compute deterministic cache key including file digest (when target is an existing file).
-    file_sig = target
-    tp = Path(target)
+    file_sig = src_target
+    tp = Path(src_target)
     if tp.is_file():
         st = tp.stat()
         file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
@@ -1189,6 +1236,7 @@ def potential(
         {
             "frontend": fe,
             "target": file_sig,
+            "compile_target": compile_target,
             "species": sp_tuple,
             "precision": precision,
             "archs": archs,
@@ -1199,8 +1247,9 @@ def potential(
     )
     digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
     root = Path(cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd"))
-    out_dir = root / f"{fe}_{precision}_{digest}"
-    model_id = f"gmd_{fe}_{digest}"
+    tgt_tag = "_cpu" if compile_target == "cpu" else ""
+    out_dir = root / f"{fe}{tgt_tag}_{precision}_{digest}"
+    model_id = f"gmd_{fe}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
     cached_w = out_dir / f"{model_id}.weights.bin"
 
@@ -1212,12 +1261,44 @@ def potential(
             skin_ang=float(skin),
         )
 
+    if compile_target == "cpu":
+        try:
+            from generative_compiler.mlip.cpu_export import export_mlip_cpu
+        except ImportError as exc:
+            raise ImportError(
+                "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
+                "`generative-compiler` with `generative_compiler.mlip.cpu_export`.\n"
+                "  • Upgrade via: python -m pip install -U generative-compiler"
+            ) from exc
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cpu_kwargs: dict[str, object] = {
+            "frontend": fe,
+            "model_id": model_id,
+            "precision_mode": precision,
+            "weight_storage_dtype": "float64" if precision == "fp64" else "float32",
+            "edge_dtype": "float64" if precision == "fp64" else "float32",
+            **frontend_kwargs,
+        }
+        if sp_tuple is not None:
+            cpu_kwargs["species"] = sp_tuple
+        art = export_mlip_cpu(src_target, str(out_dir), **cpu_kwargs)  # type: ignore[arg-type]
+        so_out = Path(art.so_path).resolve()
+        w_cand = so_out.with_suffix(".weights.bin")
+        return PotentialBundle(
+            so_paths=(so_out,),
+            weights_paths=(w_cand if w_cand.is_file() else None,),
+            include_topology=include_topology,
+            skin_ang=float(skin),
+        )
+
     try:
         from generative_compiler.mlip.cuda_export import export_mlip_cuda
     except ImportError as exc:
         raise ImportError(
             "AOT-compiling a potential requires the standalone Generative Compiler "
-            "(`generative-compiler`, Apache-2.0 WITH LLVM-exception) and `nvcc` on PATH.\n"
+            "(`generative-compiler`, Apache-2.0 WITH LLVM-exception) and `nvcc` on PATH "
+            "(or pass `target='cpu'` on CPU-only machines without `nvcc`).\n"
             "  • Recommended one-command install:\n"
             "      python -m pip install -e \".[compiler]\"\n"
             "  • Or install directly from PyPI:\n"
@@ -1240,7 +1321,7 @@ def potential(
     if sp_tuple is not None:
         kwargs["species"] = sp_tuple
 
-    art = export_mlip_cuda(target, str(out_dir), **kwargs)  # type: ignore[arg-type]
+    art = export_mlip_cuda(src_target, str(out_dir), **kwargs)  # type: ignore[arg-type]
     so_out = Path(art.so_path).resolve()
     w_cand = so_out.with_suffix(".weights.bin")
     return PotentialBundle(
@@ -1265,12 +1346,14 @@ def _compile_or_load_cached_bundle(
     force_recompile: bool,
     trace_fn: Callable[[], tuple[Any, Any]],
     missing_compiler_msg: str,
+    compile_target: str = "cuda",
     bypass_cache: bool = False,
 ) -> PotentialBundle:
-    """Shared SHA-256 disk-cache lookup & TensorIR -> CUDA `.so` compilation pipeline."""
+    """Shared SHA-256 disk-cache lookup & TensorIR -> CUDA/CPU `.so` compilation pipeline."""
     full_key = {
         "cache_schema": _BUNDLE_CACHE_SCHEMA_VERSION,
         "compiler_compat": _compiler_compat_version(),
+        "compile_target": compile_target,
         **key_dict,
     }
     if bypass_cache:
@@ -1279,8 +1362,9 @@ def _compile_or_load_cached_bundle(
     root = Path(
         cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
     )
-    out_dir = root / f"{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}_{precision}_{digest}"
-    model_id = f"gmd_{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}_{digest}"
+    tgt_tag = "_cpu" if compile_target == "cpu" else ""
+    out_dir = root / f"{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{precision}_{digest}"
+    model_id = f"gmd_{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
     cached_w = out_dir / f"{model_id}.weights.bin"
 
@@ -1292,23 +1376,45 @@ def _compile_or_load_cached_bundle(
             skin_ang=float(skin),
         )
 
-    try:
-        from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
-    except ImportError as exc:
-        raise ImportError(missing_compiler_msg) from exc
+    if compile_target == "cpu":
+        try:
+            from generative_compiler.mlip.cpu_export import compile_mlip_cpu_bundle
+        except ImportError as exc:
+            raise ImportError(
+                "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
+                "`generative-compiler` with `generative_compiler.mlip.cpu_export`. "
+                "Upgrade via `python -m pip install -U generative-compiler`."
+            ) from exc
 
-    traced, spec = trace_fn()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    art = compile_mlip_cuda_bundle(
-        traced,
-        spec,
-        str(out_dir),
-        model_id=model_id,
-        species=species,
-        precision_mode=precision,
-        weight_storage_dtype="float64" if precision == "fp64" else "float32",
-        cuda_archs=archs,
-    )
+        traced, spec = trace_fn()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        art = compile_mlip_cpu_bundle(
+            traced,
+            spec,
+            str(out_dir),
+            model_id=model_id,
+            species=species,
+            precision_mode=precision,
+            weight_storage_dtype="float64" if precision == "fp64" else "float32",
+        )
+    else:
+        try:
+            from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
+        except ImportError as exc:
+            raise ImportError(missing_compiler_msg) from exc
+
+        traced, spec = trace_fn()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        art = compile_mlip_cuda_bundle(
+            traced,
+            spec,
+            str(out_dir),
+            model_id=model_id,
+            species=species,
+            precision_mode=precision,
+            weight_storage_dtype="float64" if precision == "fp64" else "float32",
+            cuda_archs=archs,
+        )
     so_out = Path(art.so_path).resolve()
     w_cand = so_out.with_suffix(".weights.bin")
     return PotentialBundle(
@@ -1343,6 +1449,7 @@ def custom_potential(
     species: list[str] | tuple[str, ...],
     mode: str = "pair",
     precision: str = "fp32",
+    target: str | None = None,
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     skin: float = 1.0,
@@ -1362,6 +1469,7 @@ def custom_potential(
     species: list[str] | tuple[str, ...],
     mode: str = "pair",
     precision: str = "fp32",
+    target: str | None = None,
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     skin: float = 1.0,
@@ -1380,6 +1488,7 @@ def custom_potential(
     species: list[str] | tuple[str, ...],
     mode: str = "pair",
     precision: str = "fp32",
+    target: str | None = None,
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     skin: float = 1.0,
@@ -1411,11 +1520,16 @@ def custom_potential(
     mode_l = str(mode).strip().lower()
     if mode_l not in ("pair", "pair_species", "graph"):
         raise ValueError(f"Unknown custom_potential mode {mode!r} (expected 'pair', 'pair_species', or 'graph')")
-    prec_norm = _validate_precision(precision, check_compiler_fp64=False)
+    compile_target = _resolve_compile_target(target)
+    prec_norm = _validate_precision(precision, compile_target=compile_target, check_compiler_fp64=False)
 
     def _compile_fn(user_fn: Callable[..., Any]) -> PotentialBundle:
-        prec = _validate_precision(prec_norm)
-        archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+        prec = _validate_precision(prec_norm, compile_target=compile_target)
+        archs = (
+            ("cpu",)
+            if compile_target == "cpu"
+            else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+        )
         fn_tag = (name or getattr(user_fn, "__name__", "custom")).replace("<", "").replace(">", "")
         fn_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag) or "custom"
         edge_dt = "float64" if prec == "fp64" else "float32"
@@ -1473,6 +1587,7 @@ def custom_potential(
             },
             species=sp_tuple,
             precision=prec,
+            compile_target=compile_target,
             archs=archs,
             cache_dir=cache_dir,
             skin=skin,
@@ -1526,6 +1641,7 @@ def torch_potential(
     species: list[str] | tuple[str, ...] | None = None,
     adapter: str = "auto",
     precision: str = "fp32",
+    target: str | None = None,
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     skin: float = 1.0,
@@ -1551,7 +1667,8 @@ def torch_potential(
       ``(edge_vec, dst_idx, src_idx, dst_type)`` (or 6 args with per-edge types)
       and returning ``total_energy`` or ``(total_energy, atom_energy)``.
     """
-    precision = _validate_precision(precision)
+    compile_target = _resolve_compile_target(target)
+    precision = _validate_precision(precision, compile_target=compile_target)
     edge_dt = "float64" if precision == "fp64" else "float32"
     from .torch_adapters import adapt_torch_mlip
 
@@ -1562,7 +1679,11 @@ def torch_potential(
         species=species,
         edge_dtype=edge_dt,
     )
-    archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    archs = (
+        ("cpu",)
+        if compile_target == "cpu"
+        else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    )
     tag_raw = name or inferred_arch
     tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw)) or "torch_mlip"
 
@@ -1605,6 +1726,7 @@ def torch_potential(
         },
         species=sp_tuple,
         precision=precision,
+        compile_target=compile_target,
         archs=archs,
         cache_dir=cache_dir,
         skin=skin,
@@ -1667,6 +1789,7 @@ def jax_potential(
     species: list[str] | tuple[str, ...] | None = None,
     adapter: str = "auto",
     precision: str = "fp32",
+    target: str | None = None,
     cuda_archs: tuple[str, ...] | list[str] | None = None,
     cache_dir: str | Path | None = None,
     skin: float = 1.0,
@@ -1691,7 +1814,8 @@ def jax_potential(
       (or 6 args with per-edge types, or leading ``params`` when ``params=...``
       is provided) and returning ``total_energy`` or ``(total_energy, atom_energy)``.
     """
-    precision = _validate_precision(precision)
+    compile_target = _resolve_compile_target(target)
+    precision = _validate_precision(precision, compile_target=compile_target)
     edge_dt = "float64" if precision == "fp64" else "float32"
     from .jax_adapters import adapt_jax_mlip
 
@@ -1702,7 +1826,11 @@ def jax_potential(
         rcut=rcut,
         species=species,
     )
-    archs = tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    archs = (
+        ("cpu",)
+        if compile_target == "cpu"
+        else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+    )
     tag_raw = name or inferred_arch
     tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw)) or "jax_mlip"
 
@@ -1744,6 +1872,7 @@ def jax_potential(
         },
         species=sp_tuple,
         precision=precision,
+        compile_target=compile_target,
         archs=archs,
         cache_dir=cache_dir,
         skin=skin,

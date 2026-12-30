@@ -10,11 +10,13 @@
 #include "gmd_cpu_engine.hpp"
 #include "gmd_enhanced.hpp"
 #include "gmd_formats.hpp"
+#include "gmd_minimize.hpp"
 #include "gmd_pimd.hpp"
 #include "gmd_qmmm.hpp"
 #include "gmd_toml.hpp"
-#ifdef GMD_HAS_CUDA
 #include <generativeqc/c_api/mlip_cuda.h>
+#include <dlfcn.h>
+#ifdef GMD_HAS_CUDA
 #include "gmd_kernels.cuh"
 #include "gmd_nb_cluster.cuh"
 #include "gmd_nb_water.cuh"
@@ -22,7 +24,6 @@
 
 #include <cub/device/device_scan.cuh>
 #include <cuda_runtime.h>
-#include <dlfcn.h>
 #endif
 
 #include <algorithm>
@@ -1914,19 +1915,52 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       req_dev = opts->device_id;
     }
 
+    // Probe whether any supplied MLIP .so is CPU-only (HOST_EVAL without DEVICE_EVAL)
+    // so `backend="auto"` transparently dispatches CPU-compiled MLIPs to CpuEngine.
+    bool any_cpu_only_mlip = false;
+    std::string cpu_only_mlip_path;
+    for (int32_t m = 0; m < pot->n_models; ++m) {
+      const char* so_p = pot->models[m].so_path;
+      if (!so_p || !so_p[0]) continue;
+      void* probe_dl = dlopen(so_p, RTLD_NOW | RTLD_LOCAL);
+      if (probe_dl) {
+        auto fn_info = reinterpret_cast<gqc_mlip_cuda_get_info_fn>(
+            dlsym(probe_dl, "gqc_mlip_cuda_get_info"));
+        if (fn_info) {
+          const gqc_mlip_cuda_info_t* info = fn_info();
+          if (info && (info->capabilities & GQC_MLIP_CUDA_CAP_HOST_EVAL) != 0u &&
+              (info->capabilities & GQC_MLIP_CUDA_CAP_DEVICE_EVAL) == 0u) {
+            any_cpu_only_mlip = true;
+            cpu_only_mlip_path = so_p;
+          }
+        }
+        dlclose(probe_dl);
+      }
+      if (any_cpu_only_mlip) break;
+    }
+
     bool use_cpu = false;
 #ifdef GMD_HAS_CUDA
     if (req_backend == "cpu" || req_backend == "omp" || req_backend == "openmp") {
       use_cpu = true;
     } else if (req_backend == "cuda" || req_backend == "gpu") {
+      if (any_cpu_only_mlip) {
+        throw std::runtime_error(
+            "MLIP bundle '" + cpu_only_mlip_path +
+            "' was compiled for CPU host execution only; use device='cpu' (or recompile with target='cuda')");
+      }
       use_cpu = false;
     } else if (req_backend == "auto") {
-      int dev_count = 0;
-      const cudaError_t ce = cudaGetDeviceCount(&dev_count);
-      if (ce != cudaSuccess || dev_count <= 0) {
-        cudaGetLastError();
-        if (pot->n_models == 0 && pot->topology != nullptr && pot->qmmm == nullptr) {
-          use_cpu = true;
+      if (any_cpu_only_mlip && pot->qmmm == nullptr) {
+        use_cpu = true;
+      } else {
+        int dev_count = 0;
+        const cudaError_t ce = cudaGetDeviceCount(&dev_count);
+        if (ce != cudaSuccess || dev_count <= 0) {
+          cudaGetLastError();
+          if (pot->qmmm == nullptr) {
+            use_cpu = true;
+          }
         }
       }
     } else {
@@ -1939,9 +1973,6 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       throw std::runtime_error(kNoCudaBuildMsg);
     } else if (req_backend == "auto" || req_backend == "cpu" || req_backend == "omp" ||
                req_backend == "openmp") {
-      if (pot->n_models > 0) {
-        throw std::runtime_error(kNoCudaBuildMsg);
-      }
       use_cpu = true;
     } else {
       throw std::runtime_error("Unknown execution backend '" + req_backend +
@@ -3128,9 +3159,110 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     };
 
     // ========================================================================
-    // Mode A: GPU FIRE Energy Minimization (`ensemble = "minimize"`)
+    // Mode A: GPU Energy Minimization (FIRE / CG / L-BFGS + optional `box/relax`)
     // ========================================================================
-    if (ens == "minimize" || ens == "min" || ens == "fire") {
+    if (ens == "minimize" || ens == "min" || ens == "fire" ||
+        ens == "cg" || ens == "lbfgs" || ens == "l-bfgs" ||
+        ens == "minimize_cg" || ens == "minimize_lbfgs") {
+      const gmd::MinimizeConfig mcfg = gmd::min_detail::parse_minimize_config(*stage, ens);
+      if (mcfg.style != "fire" || mcfg.any_cell_relax) {
+        GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
+                                     static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
+                                     handle->stream));
+        std::vector<double> x_opt(static_cast<size_t>(handle->nlocal) * 3);
+        GMD_CUDA_TRY(cudaMemcpyAsync(x_opt.data(), handle->d_x,
+                                     x_opt.size() * sizeof(double),
+                                     cudaMemcpyDeviceToHost, handle->stream));
+        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        double lo_opt[3] = {handle->lo[0], handle->lo[1], handle->lo[2]};
+        double box_opt[3] = {handle->box[0], handle->box[1], handle->box[2]};
+        double tilt_opt[3] = {handle->tilt[0], handle->tilt[1], handle->tilt[2]};
+        std::vector<double> inv_m(handle->nlocal, 1.0);
+        for (int32_t i = 0; i < handle->nlocal; ++i) {
+          inv_m[i] = (handle->h_mass[i] > 0.0) ? (1.0 / handle->h_mass[i]) : 0.0;
+        }
+        bool have_prev_box = false;
+        double prev_box[3] = {handle->box[0], handle->box[1], handle->box[2]};
+        double prev_tilt[3] = {handle->tilt[0], handle->tilt[1], handle->tilt[2]};
+        std::vector<double> x_hold_host = x_opt;
+        const double half_skin_sq = (0.5 * handle->skin) * (0.5 * handle->skin);
+        int32_t ago_g = 0;
+
+        auto eval_cb = [&](const std::vector<double>& x_in, const double lo_in[3],
+                           const double box_in[3], const double tilt_in[3], bool need_v,
+                           double& pe_out, std::vector<double>& f_out, double vir_out[6],
+                           int64_t& rebuilds_ref) {
+          bool need_rb = !have_prev_box || (handle->skin <= 0.0);
+          for (int a = 0; a < 3; ++a) {
+            handle->lo[a] = lo_in[a];
+            if (std::fabs(box_in[a] - prev_box[a]) > 1e-12 ||
+                std::fabs(tilt_in[a] - prev_tilt[a]) > 1e-12) {
+              need_rb = true;
+            }
+            handle->box[a] = box_in[a];
+            handle->tilt[a] = tilt_in[a];
+            prev_box[a] = box_in[a];
+            prev_tilt[a] = tilt_in[a];
+          }
+          have_prev_box = true;
+          handle->sync_cell();
+          if (!need_rb) {
+            for (int32_t i = 0; i < handle->nlocal; ++i) {
+              const double dx = x_in[3 * i + 0] - x_hold_host[3 * i + 0];
+              const double dy = x_in[3 * i + 1] - x_hold_host[3 * i + 1];
+              const double dz = x_in[3 * i + 2] - x_hold_host[3 * i + 2];
+              if (dx * dx + dy * dy + dz * dz > half_skin_sq) {
+                need_rb = true;
+                break;
+              }
+            }
+          }
+          GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x, x_in.data(),
+                                       x_in.size() * sizeof(double),
+                                       cudaMemcpyHostToDevice, handle->stream));
+          if (need_rb) {
+            handle->rebuild_neighbors();
+            GMD_CUDA_TRY(cudaMemcpyAsync(x_hold_host.data(), handle->d_x,
+                                         x_hold_host.size() * sizeof(double),
+                                         cudaMemcpyDeviceToHost, handle->stream));
+            ago_g = 0;
+            ++rebuilds_ref;
+          } else {
+            handle->sync_vsites_and_ghosts_before_eval();
+            ++ago_g;
+          }
+          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
+                                       static_cast<size_t>(handle->nall) * 3 * sizeof(double),
+                                       handle->stream));
+          handle->evaluate_potential(ago_g, /*need_e=*/true, need_v, &pe_out, vir_out);
+          f_out.resize(static_cast<size_t>(handle->nlocal) * 3);
+          GMD_CUDA_TRY(cudaMemcpyAsync(f_out.data(), handle->d_f,
+                                       f_out.size() * sizeof(double),
+                                       cudaMemcpyDeviceToHost, handle->stream));
+          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        };
+        auto traj_cb = [&](int64_t st_idx, double pe_now) {
+          if (traj) dump_traj_frame(st_idx, 0.0, pe_now);
+        };
+        gmd::run_general_minimize(handle->nlocal, inv_m.data(), x_opt, lo_opt, box_opt, tilt_opt,
+                                  *stage, mcfg, sname, "gpu", eval_cb, traj_cb, res);
+        for (int a = 0; a < 3; ++a) {
+          handle->lo[a] = lo_opt[a];
+          handle->box[a] = box_opt[a];
+          handle->tilt[a] = tilt_opt[a];
+        }
+        handle->sync_cell();
+        GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x, x_opt.data(),
+                                     x_opt.size() * sizeof(double),
+                                     cudaMemcpyHostToDevice, handle->stream));
+        GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
+                                     static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
+                                     handle->stream));
+        handle->rebuild_neighbors();
+        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        if (out_result) *out_result = res;
+        return 0;
+      }
       const double fmax_tol = (stage->fmax_ev_ang > 0.0) ? stage->fmax_ev_ang : 0.05;
       const double max_step = (stage->max_step_ang > 0.0) ? stage->max_step_ang : 0.10;
       double dt_ps = ((stage->dt_fs > 0.0) ? stage->dt_fs : 1.0) * 1e-3;
@@ -4250,8 +4382,11 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
       // Default velocity initialization: first MD stage draws Maxwell-Boltzmann at temp_k
       // if input file had no velocities; subsequent stages preserve live GPU velocities!
       double default_init_t = -1.0;
-      const bool is_min = (gmd::fmt_detail::to_lower(ens) == "minimize" ||
-                           gmd::fmt_detail::to_lower(ens) == "min");
+      const std::string ens_low_min = gmd::fmt_detail::to_lower(ens);
+      const bool is_min = (ens_low_min == "minimize" || ens_low_min == "min" ||
+                           ens_low_min == "fire" || ens_low_min == "cg" ||
+                           ens_low_min == "lbfgs" || ens_low_min == "l-bfgs" ||
+                           ens_low_min == "minimize_cg" || ens_low_min == "minimize_lbfgs");
       if (!is_min && first_md_stage) {
         if (sdata.velocities.empty()) default_init_t = sd.temp_k;
         first_md_stage = false;
@@ -4302,6 +4437,44 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
       sd.compressibility_bar_inv = get_num({"compressibility"}, 4.5e-5);
       sd.fmax_ev_ang = get_num({"fmax", "fmax_ev_ang"}, 0.05);
       sd.max_step_ang = get_num({"max_step"}, 0.10);
+      const std::string min_style_s = get_str(st, {"min_style", "method"}, "");
+      sd.min_style = min_style_s.empty() ? nullptr : min_style_s.c_str();
+      sd.pmax_bar = get_num({"pmax_bar", "pmax"}, 1.0);
+      sd.lbfgs_memory = static_cast<int32_t>(get_i64({"lbfgs_memory", "memory"}, 10));
+      sd.relax_cell_couple = 0;
+      if (auto it = st.find("relax_cell"); it != st.end()) {
+        if (it->second.kind == gmd::TomlValue::kBool && it->second.as_bool(false)) {
+          sd.relax_cell_mask[0] = sd.relax_cell_mask[1] = sd.relax_cell_mask[2] = 1;
+          sd.relax_cell_couple = 1;
+        } else if (it->second.kind == gmd::TomlValue::kString) {
+          const std::string rc = gmd::fmt_detail::to_lower(it->second.as_string(""));
+          if (rc == "iso" || rc == "isotropic") {
+            sd.relax_cell_mask[0] = sd.relax_cell_mask[1] = sd.relax_cell_mask[2] = 1;
+            sd.relax_cell_couple = 1;
+          } else if (rc == "aniso" || rc == "anisotropic") {
+            sd.relax_cell_mask[0] = sd.relax_cell_mask[1] = sd.relax_cell_mask[2] = 1;
+          } else if (rc == "xy") {
+            sd.relax_cell_mask[0] = sd.relax_cell_mask[1] = 1;
+            sd.relax_cell_couple = 2;
+          } else if (rc == "z" || rc == "1d") {
+            sd.relax_cell_mask[2] = 1;
+          } else if (rc == "triclinic" || rc == "full") {
+            for (int c = 0; c < 6; ++c) sd.relax_cell_mask[c] = 1;
+          }
+        } else if (it->second.kind == gmd::TomlValue::kArray) {
+          const auto& arr = it->second.arr;
+          for (size_t c = 0; c < arr.size() && c < 6; ++c) {
+            sd.relax_cell_mask[c] = arr[c].as_bool(false) ? 1 : 0;
+          }
+        }
+      }
+      {
+        const std::string rc_c =
+            gmd::fmt_detail::to_lower(get_str(st, {"relax_cell_couple", "couple"}, ""));
+        if (rc_c == "iso" || rc_c == "isotropic") sd.relax_cell_couple = 1;
+        else if (rc_c == "xy") sd.relax_cell_couple = 2;
+        else if (rc_c == "aniso" || rc_c == "none") sd.relax_cell_couple = 0;
+      }
       sd.seed = static_cast<uint64_t>(get_i64({"seed"}, 12345));
       sd.thermo_every = get_i64({"thermo_every", "thermo"}, 10);
       sd.check_every = get_i64({"check_every"}, 5);

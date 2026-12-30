@@ -2923,6 +2923,25 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       throw std::runtime_error("Unsupported DistDD ensemble '" + ens +
                                "'; expected nve, nvt_csvr, nvt_langevin, npt_crescale, or minimize");
     }
+    if (use_min) {
+      if (stage->min_style && stage->min_style[0]) {
+        const std::string ms = gmd::fmt_detail::to_lower(stage->min_style);
+        if (ms != "fire") {
+          throw std::runtime_error(
+              "Distributed minimization only supports min_style='fire' (got '" + ms +
+              "'); use the single-system Simulation engine for CG or L-BFGS.");
+        }
+      }
+      bool any_cell_relax = (stage->relax_cell_couple != 0);
+      for (int c = 0; c < 6; ++c) {
+        if (stage->relax_cell_mask[c] != 0) any_cell_relax = true;
+      }
+      if (any_cell_relax) {
+        throw std::runtime_error(
+            "Distributed minimization does not support variable-cell relaxation (`relax_cell`); "
+            "use the single-system Simulation engine instead.");
+      }
+    }
     if (use_npt) {
       const int32_t bmode = stage->barostat_mode;
       if (bmode == GMD_BARO_TRICLINIC) {
