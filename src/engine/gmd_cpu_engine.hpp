@@ -1699,7 +1699,14 @@ struct CpuEngine {
       }
       if ((info->capabilities & GQC_MLIP_CUDA_CAP_HOST_EVAL) == 0u) {
         fail_load(std::string("MLIP bundle '") + mb.so_path +
-                  "' does not advertise GQC_MLIP_CUDA_CAP_HOST_EVAL; recompile with target='cpu'");
+                  "' does not advertise GQC_MLIP_CUDA_CAP_HOST_EVAL; recompile with target='cpu' or target='both'");
+      }
+      // Reject CUDA-only bundles whose eval_host copies to GPU rather than executing natively on CPU.
+      if ((info->capabilities & GQC_MLIP_CUDA_CAP_DEVICE_EVAL) != 0u &&
+          (info->capabilities & GQC_MLIP_CUDA_CAP_NATIVE_CPU) == 0u) {
+        fail_load(std::string("MLIP bundle '") + mb.so_path +
+                  "' was compiled for CUDA only (eval_host requires a GPU); "
+                  "recompile with target='cpu' or target='both' for native CPU execution.");
       }
       const int32_t crc = cm.create(mb.weights_path, &cm.handle);
       if (crc != 0 || !cm.handle) {

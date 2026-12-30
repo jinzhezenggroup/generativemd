@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         dest="compile_target",
         default=None,
         choices=VALID_COMPILE_TARGETS,
-        help="Compilation target backend: cuda, cpu (OpenMP C++17, no nvcc), or auto",
+        help="Compilation target backend: cuda, cpu (OpenMP C++17, no nvcc), both/universal (single zero-CUDA-dep .so for both CPU & GPU), or auto",
     )
     p_comp.add_argument("--arch", default=None, help="CUDA SM architecture (e.g. 120, 90, 89)")
     p_comp.add_argument("--out-dir", default=None, help="Output cache directory")
