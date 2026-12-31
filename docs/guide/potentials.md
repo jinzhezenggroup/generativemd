@@ -54,9 +54,12 @@ pot_mm     = gmd.potential("topology")
 ```
 
 :::{note}
-**DeePMD-kit Checkpoint & Frozen TensorFlow `.pb` Support**:
-`GenerativeMD` loads PyTorch (`.pt`, `.pth`, `.pt2`), JAX (`.jax`), and backend-agnostic `.dp`/`.json`/`.yaml` checkpoints via `deepmd.dpmodel` (`deepmd-kit >= 3.2`), and also loads **frozen TensorFlow `.pb` graphs directly** via `generative_compiler.tf_graphdef` with **zero TensorFlow runtime dependency**:
+**DeePMD-kit, PyTorch `.pt2`/`.pte`, & Frozen TensorFlow `.pb` Support**:
+`GenerativeMD` loads PyTorch (`.pt`, `.pth`, `.pt2`, `.pte`), JAX (`.jax`), and backend-agnostic `.dp`/`.json`/`.yaml` checkpoints via `deepmd.dpmodel` (`deepmd-kit >= 3.2`), loads **frozen TensorFlow `.pb` graphs directly** via `generative_compiler.tf_graphdef` with **zero TensorFlow runtime dependency**, and supports **native 3-tier `.pt2`/`.pte` loading**:
 
+- **Tier 1 (`torch.export.save` `.pt2` / `.pte` with `models/model.json`)**: parsed and lowered directly via `generative_compiler.pt2_export` with **zero PyTorch runtime dependency** into a standalone zero-LibTorch CPU/CUDA `.so`.
+- **Tier 2 (DeePMD `pt_expt` `.pt2` with embedded `extra/model.json`)**: compiles via `deepmd.dpmodel` into an optimized zero-LibTorch `.so` by default (`backend="auto"`), or falls back automatically to Tier 3 AOTI execution when `deepmd-kit` is not installed (or when `backend="aoti"` is passed explicitly).
+- **Tier 3 (Pure AOTInductor `.pt2`, e.g. `freeze_pt2.py` without `model.json`)**: runs dense-nlist CPU and CUDA AOTI packages directly via GenerativeMD's lightweight C++17 AOTI adapter, which resolves user-installed `libtorch` lazily via `dlopen` (zero hard link dependency added to `generativemd`; pass `libtorch_dir=...` or set `LIBTORCH_DIR` when `libtorch` lives outside Python's `torch` package). Non-dense `dpa_canonical`, long-range topology, and magnetic spin `.pt2` packages should use Tier 2 (`backend="compiler"`).
 - **Supported frozen `.pb` models (v0.12–v3.x)**: `se_atten` / `se_atten_v2` (including models with `smooth_type_embedding=True` that upstream `dp convert-backend` cannot convert), `se_e2_a`, `se_e2_r`, `se_e3`, both uncompressed and `dp --tf compress` tabulated (`TabulateFusion*`), as well as short-range ZBL / `PairTab` hybrids.
 - **Older v0.12 `.pb` models without `model_attr/tmap`**: pass `species=[...]` explicitly to `gmd.potential("model.pb", species=["O", "H"])`.
 - **New models**: for modern graph-native architectures (`DPA-2`, `DPA-3`, `DPA-4` / `DPA-4C`), training with PyTorch (`dp --pt`) or JAX (`dp --jax`) is recommended.

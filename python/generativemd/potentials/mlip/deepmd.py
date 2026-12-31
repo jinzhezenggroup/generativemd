@@ -996,13 +996,22 @@ def _deserialize_dpmodel_dict(model_dict: dict[str, typing.Any]) -> typing.Any:
 
 
 def _load_pt2_embedded_dpmodel(path: Path) -> dict[str, typing.Any] | None:
-    """Return embedded ``model/extra/model.json`` from a DeePMD ``pt_expt`` ``.pt2`` archive."""
+    """Return embedded ``extra/model.json`` (or ``extra_files/model.json``) from a DeePMD ``.pt2``/``.pte`` archive."""
     if not zipfile.is_zipfile(path):
         return None
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            if "model/extra/model.json" in zf.namelist():
-                return json.loads(zf.read("model/extra/model.json").decode("utf-8"))
+            names = zf.namelist()
+            for cand in ("model/extra/model.json", "extra/model.json", "extra_files/model.json"):
+                if cand in names:
+                    return json.loads(zf.read(cand).decode("utf-8"))
+            matches = [
+                n
+                for n in names
+                if n.endswith(("/extra/model.json", "/extra_files/model.json"))
+            ]
+            if matches:
+                return json.loads(zf.read(min(matches, key=len)).decode("utf-8"))
     except (zipfile.BadZipFile, KeyError, json.JSONDecodeError):
         return None
     return None
@@ -1114,12 +1123,13 @@ def load_and_trace_deepmd(
             ).load_dp_model(str(path))
         return _trace(_deserialize_dpmodel_dict(raw), "DeePMD")
 
-    # 2b. DeePMD pt_expt AOTInductor archive (.pt2) with embedded dpmodel JSON.
-    if suf == ".pt2":
+    # 2b. DeePMD pt_expt AOTInductor archive (.pt2/.pte) with embedded dpmodel JSON.
+    if suf in (".pt2", ".pte"):
         raw_pt2 = _load_pt2_embedded_dpmodel(path)
         if raw_pt2 is None:
             raise ValueError(
-                f"DeePMD .pt2 archive {path} does not contain model/extra/model.json"
+                f"DeePMD {suf} archive {path} does not contain embedded extra/model.json "
+                "(for pure AOTInductor .pt2 archives without model.json, use `gmd.potential(path, backend='aoti')`)."
             )
         return _trace(_deserialize_dpmodel_dict(raw_pt2), "DeePMD pt_expt")
 

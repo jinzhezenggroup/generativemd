@@ -810,7 +810,7 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
 
     p = Path(spec)
     suf = p.suffix.lower()
-    if suf in (".pt", ".pth", ".pt2", ".dp", ".pb", ".jax") or (
+    if suf in (".pt", ".pth", ".pt2", ".pte", ".dp", ".pb", ".jax") or (
         suf == ".json" and "deepmd" in p.name.lower()
     ):
         return "deepmd", spec
@@ -993,6 +993,170 @@ def potential(
             include_topology=include_topology,
             skin_ang=float(skin),
         )
+
+    # Native 3-tier `.pt2` / `.pte` dispatch:
+    #   Tier 1: `torch.export.save` ExportedProgram (`models/model.json`) -> zero-PyTorch
+    #           `generative_compiler.pt2_export` -> standalone zero-LibTorch CPU/CUDA `.so`.
+    #   Tier 2: DeePMD `pt_expt` (`extra/model.json` + optional AOTI) -> compiles via
+    #           `deepmd.dpmodel` when `deepmd-kit` is installed (default `backend='auto'`),
+    #           or runs directly via Tier 3 AOTI adapter when `deepmd-kit` is absent or
+    #           `backend='aoti'` is requested.
+    #   Tier 3: Pure AOTInductor (`data/aotinductor/model/*.wrapper.so`, e.g. `freeze_pt2.py`)
+    #           -> lightweight cached C++17 AOTI adapter loading user `libtorch` via `dlopen`.
+    fe_in = frontend.strip().lower() if frontend is not None else None
+    if p.suffix.lower() in (".pt2", ".pte") and p.is_file() and fe_in in (None, "deepmd", "pt2", "aoti"):
+        pt2_backend = str(frontend_kwargs.pop("backend", "auto")).strip().lower()
+        if pt2_backend not in ("auto", "compiler", "aoti"):
+            raise ValueError(
+                f"Unsupported .pt2/.pte backend {pt2_backend!r}; expected 'auto', 'compiler', or 'aoti'"
+            )
+        libtorch_dir_arg = frontend_kwargs.pop("libtorch_dir", None)
+        from ..potentials.mlip._pt2_aoti import build_aoti_pt2_bundle, inspect_pt2_file
+
+        pt2_info = inspect_pt2_file(p)
+        if fe_in == "aoti":
+            pt2_backend = "aoti"
+
+        # Tier 1: `torch.export.save` ExportedProgram (`models/model.json`) — zero PyTorch!
+        if pt2_info.has_exported_program and not pt2_info.has_deepmd_dpmodel and not (
+            pt2_backend == "aoti" and pt2_info.has_aoti
+        ):
+            if pt2_backend == "aoti":
+                raise ValueError(
+                    f"Archive {p} is a torch.export.save ExportedProgram (models/model.json) "
+                    "without a compiled AOTInductor wrapper .so; use backend='auto' or 'compiler'."
+                )
+            compile_target = _resolve_compile_target(target)
+            precision = _validate_precision(precision, compile_target=compile_target)
+            archs = (
+                ("cpu",)
+                if compile_target == "cpu"
+                else tuple(
+                    str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
+                )
+            )
+            edge_dt = "float64" if precision == "fp64" else "float32"
+            st = p.stat()
+            file_sig = f"{p.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+            rcut_kw = frontend_kwargs.pop("rcut", None)
+            custom_ops_kw = frontend_kwargs.pop("custom_op_handlers", None)
+            if frontend_kwargs:
+                raise TypeError(
+                    f"Unexpected keyword argument(s) for .pt2/.pte ExportedProgram loading: "
+                    f"{sorted(frontend_kwargs)}"
+                )
+            sp_tuple = tuple(species) if species is not None else None
+
+            # Fingerprint custom_op_handlers so different handlers never collide in cache.
+            custom_ops_sig: str | None = ""
+            bypass_cache = False
+            if custom_ops_kw is not None:
+                h_ops = hashlib.sha256()
+                try:
+                    _update_fingerprint(h_ops, ("pt2_custom_ops", custom_ops_kw), {})
+                    custom_ops_sig = h_ops.hexdigest()[:16]
+                except _UnfingerprintableTargetError:
+                    custom_ops_sig = None
+                    bypass_cache = True
+
+            def _trace_pt2_ep() -> tuple[Any, Any]:
+                try:
+                    from generative_compiler.pt2_export import trace_pt2_edge_mlip
+                except ImportError as exc:
+                    raise ImportError(
+                        "Compiling a `torch.export.save` (.pt2/.pte) ExportedProgram requires a "
+                        "newer `generative-compiler` with `generative_compiler.pt2_export` "
+                        "(zero PyTorch required). Upgrade via `pip install -U generative-compiler`."
+                    ) from exc
+                return trace_pt2_edge_mlip(
+                    p,
+                    rcut=float(rcut_kw) if rcut_kw is not None else None,
+                    species=sp_tuple,
+                    edge_dtype=edge_dt,
+                    custom_op_handlers=custom_ops_kw,  # type: ignore[arg-type]
+                )
+
+            resolved_sp: tuple[str, ...]
+            if sp_tuple is not None:
+                resolved_sp = sp_tuple
+            else:
+                resolved_sp = ()
+                if pt2_info.deepmd_metadata_entry is not None:
+                    import zipfile
+
+                    with zipfile.ZipFile(p, "r") as zf:
+                        meta_d = json.loads(zf.read(pt2_info.deepmd_metadata_entry).decode("utf-8"))
+                        raw_sp = meta_d.get("type_map") or meta_d.get("species") or ()
+                        resolved_sp = tuple(str(s) for s in raw_sp)
+
+            safe_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in p.stem) or "pt2"
+            return _compile_or_load_cached_bundle(
+                kind="pt2_export",
+                tag=safe_tag,
+                key_dict={
+                    "frontend": "pt2_export_v1",
+                    "target": file_sig,
+                    "rcut": rcut_kw,
+                    "species": resolved_sp,
+                    "precision": precision,
+                    "archs": archs,
+                    "custom_ops": custom_ops_sig,
+                },
+                species=resolved_sp,
+                precision=precision,
+                compile_target=compile_target,
+                archs=archs,
+                cache_dir=cache_dir,
+                skin=skin,
+                include_topology=include_topology,
+                force_recompile=force_recompile,
+                trace_fn=_trace_pt2_ep,
+                missing_compiler_msg=(
+                    "AOT-compiling a .pt2/.pte ExportedProgram requires `generative-compiler` "
+                    "(and `nvcc` for target='cuda', or a C++17 compiler for target='cpu')."
+                ),
+                bypass_cache=bypass_cache,
+            )
+
+        # Tier 3 (explicit `backend='aoti'`, or pure AOTI without `extra/model.json`,
+        # or Tier 2 automatic fallback when `deepmd-kit` is not installed).
+        use_aoti = False
+        if pt2_backend == "aoti":
+            use_aoti = True
+        elif pt2_info.has_aoti and not pt2_info.has_deepmd_dpmodel:
+            if pt2_backend == "compiler":
+                raise ValueError(
+                    f"Archive {p} is a pure AOTInductor (.pt2) package without embedded "
+                    "`extra/model.json` or `models/model.json`. Pass `backend='auto'` or "
+                    "`backend='aoti'` to execute it via GenerativeMD's AOTI adapter."
+                )
+            use_aoti = True
+        elif pt2_info.has_deepmd_dpmodel and pt2_info.has_aoti and pt2_backend == "auto":
+            import importlib.util as _ilu
+
+            if _ilu.find_spec("deepmd") is None:
+                use_aoti = True
+
+        if use_aoti:
+            if frontend_kwargs:
+                raise TypeError(
+                    f"Unexpected keyword argument(s) for Pure AOTInductor .pt2 loading: "
+                    f"{sorted(frontend_kwargs)}"
+                )
+            return build_aoti_pt2_bundle(
+                p,
+                target=target,
+                species=tuple(species) if species is not None else None,
+                cache_dir=cache_dir,
+                libtorch_dir=libtorch_dir_arg,  # type: ignore[arg-type]
+                skin=skin,
+                include_topology=include_topology,
+                force_recompile=force_recompile,
+            )
+
+        # Tier 2 fallthrough to `deepmd` frontend: map explicit frontend='pt2' -> 'deepmd'.
+        if fe_in == "pt2":
+            frontend = "deepmd"
 
     if frontend is None:
         fe, src_target = _infer_frontend(spec_str)
