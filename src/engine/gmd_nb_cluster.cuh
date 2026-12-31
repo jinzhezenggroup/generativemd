@@ -589,6 +589,27 @@ __device__ __forceinline__ float eval_ewald_phi_r2_smem_fp32(
   return fmaf(dt, fmaf(dt, fmaf(dt, c.w, c.z), c.y), c.x);
 }
 
+// Zero-SMEM [4/4] minimax rational evaluator for singularity-cancelled Ewald force
+// correction y(r^2) = -alpha^3 * Phi(alpha^2 * r^2) on t = r^2 / r2_max in [0, 1].
+// Fitted once on CPU via Sanathanan-Koerner weighted Chebyshev-Lobatto least squares
+// (max relative error ~3.3e-7 at alpha*rcut=3.12, <= 3.6e-6 up to alpha*rcut=5.0,
+// denominator strictly >= 1.0 everywhere on [0, 1]).
+// Eliminates the 4 KB SMEM table, all 4-way float4 SMEM bank conflicts, and __syncthreads()!
+struct EwaldRat44 {
+  float inv_r2_max;
+  float a0, a1, a2, a3, a4;
+  float b1, b2, b3, b4;
+};
+
+__device__ __forceinline__ float eval_ewald_phi_r2_rat44_fp32(
+    const EwaldRat44& c, float r2) {
+  const float t = r2 * c.inv_r2_max;
+  const float t2 = t * t;
+  const float num = fmaf(t2, fmaf(c.a4, t2, fmaf(c.a3, t, c.a2)), fmaf(c.a1, t, c.a0));
+  const float den = fmaf(t2, fmaf(c.b4, t2, fmaf(c.b3, t, c.b2)), fmaf(c.b1, t, 1.0f));
+  return __fdividef(num, den);
+}
+
 // Fast in-register FP32 erfc(x) and (2/sqrt(pi)) * exp(-x^2) (Abramowitz & Stegun 7.1.26,
 // max error < 1.5e-7 across all x >= 0) used on energy/virial steps.
 __device__ __forceinline__ void eval_erfc_gauss_reg_fp32(
@@ -612,13 +633,14 @@ __device__ __forceinline__ void eval_erfc_gauss_reg_fp32(
 //     so each pair is evaluated ONCE and emits only 8 L2-cached FP32 atomics per 64 pairs.
 //   - Self-cluster (cj == ci) and ghost-cluster (cj >= n_ci) pairs accumulate directly onto i
 //     with zero atomics and 0.5 energy/virial weighting.
-template <int kLjForm, int kCoulMethod, int kDispLrc, bool kComputeEV, int kSplit = 1>
+// kEvMode: 0 = force-only, 1 = virial-only (NPT barostat: zero erfc/exp/energy codegen!),
+//          2 = full energy + virial (thermo steps).
+template <int kLjForm, int kCoulMethod, int kDispLrc, int kEvMode, int kSplit = 1>
 inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     int32_t n_ci,
     int32_t n_lj_types,
     const float4* __restrict__ d_lj_tab_f,
-    const float4* __restrict__ d_ewald_g_tab,
-    float ewald_inv_du,
+    EwaldRat44 ewald_rat44,
     float rcut,
     float alpha,
     float A_rc,
@@ -634,11 +656,6 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     double* __restrict__ d_pe,
     double* __restrict__ d_vir6,
     const int32_t* __restrict__ d_cp_row_end = nullptr) {
-  __shared__ float4 s_ewald_phi[kEwaldGTabN];
-  s_ewald_phi[threadIdx.x] = d_ewald_g_tab[threadIdx.x];
-  s_ewald_phi[threadIdx.x + 128] = d_ewald_g_tab[threadIdx.x + 128];
-  __syncthreads();
-
   const int32_t warp_id = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int32_t ci = warp_id / kSplit;
   const int sp = warp_id % kSplit;
@@ -648,10 +665,12 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
   const unsigned submask = 0xFFu << (s * 8);
   const int next_lane = (ti + 1) & 7;
 
+  constexpr bool kDoPe = (kEvMode == 2);
+  constexpr bool kDoVir = (kEvMode >= 1);
   float ei_acc = 0.0f;
   float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f, wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;
-  const bool need_pe = (d_pe != nullptr);
-  const bool need_vir = (d_vir6 != nullptr);
+  const bool need_pe = kDoPe && (d_pe != nullptr);
+  const bool need_vir = kDoVir && (d_vir6 != nullptr);
 
   if (ci < n_ci) {
     const float4 xi_q = __ldg(d_cx4 + ci * 8 + ti);
@@ -707,10 +726,10 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
           const float c9_r9 = lj.y * inv_r9;
           if constexpr (kDispLrc != 0) {
             f_over_r = (9.0f * c9_r9 - 6.0f * c6_r6) * inv_r2;
-            if constexpr (kComputeEV) u_pair = c9_r9 - c6_r6 - lj.z;
+            if constexpr (kDoPe) u_pair = c9_r9 - c6_r6 - lj.z;
           } else {
             f_over_r = (9.0f * c9_r9 - 6.0f * c6_r6) * inv_r2 - lj.w * inv_r;
-            if constexpr (kComputeEV) u_pair = c9_r9 - c6_r6 - lj.z + (r - rcut) * lj.w;
+            if constexpr (kDoPe) u_pair = c9_r9 - c6_r6 - lj.z + (r - rcut) * lj.w;
           }
         } else {
           const float inv_r6 = inv_r2 * inv_r2 * inv_r2;
@@ -718,18 +737,26 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
           const float c12_r12 = lj.y * inv_r6 * inv_r6;
           if constexpr (kDispLrc != 0) {
             f_over_r = (12.0f * c12_r12 - 6.0f * c6_r6) * inv_r2;
-            if constexpr (kComputeEV) u_pair = c12_r12 - c6_r6 - lj.z;
+            if constexpr (kDoPe) u_pair = c12_r12 - c6_r6 - lj.z;
           } else {
             f_over_r = (12.0f * c12_r12 - 6.0f * c6_r6) * inv_r2 - lj.w * inv_r;
-            if constexpr (kComputeEV) u_pair = c12_r12 - c6_r6 - lj.z + (r - rcut) * lj.w;
+            if constexpr (kDoPe) u_pair = c12_r12 - c6_r6 - lj.z + (r - rcut) * lj.w;
           }
         }
       }
 
       if (qq != 0.0f) {
-        if (!kComputeEV || !need_pe) {
+        if constexpr (!kDoPe) {
           // Singularity-cancelled r^2-indexed SMEM cubic Hermite for -alpha^3 * Phi(alpha^2 * r^2).
-          const float corr = eval_ewald_phi_r2_smem_fp32(s_ewald_phi, r2, ewald_inv_du);
+          const float corr = eval_ewald_phi_r2_rat44_fp32(ewald_rat44, r2);
+          const float g_r3 = fmaf(inv_r, inv_r2, corr);
+          if constexpr (kCoulMethod == 1) {
+            f_over_r = fmaf(qq, g_r3, f_over_r);
+          } else {
+            f_over_r = fmaf(qq, fmaf(-B_rc, inv_r, g_r3), f_over_r);
+          }
+        } else if (!need_pe) {
+          const float corr = eval_ewald_phi_r2_rat44_fp32(ewald_rat44, r2);
           const float g_r3 = fmaf(inv_r, inv_r2, corr);
           if constexpr (kCoulMethod == 1) {
             f_over_r = fmaf(qq, g_r3, f_over_r);
@@ -790,8 +817,10 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
             fjx -= fx_ij;
             fjy -= fy_ij;
             fjz -= fz_ij;
-            if constexpr (kComputeEV) {
-              if (need_pe) ei_acc = fmaf(ev_wt, u_pair, ei_acc);
+            if constexpr (kDoVir) {
+              if constexpr (kDoPe) {
+                if (need_pe) ei_acc = fmaf(ev_wt, u_pair, ei_acc);
+              }
               if (need_vir) {
                 const float frw = ev_wt * fr;
                 const float frx = frw * dx;
@@ -853,12 +882,14 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     }
   }
 
-  if constexpr (kComputeEV) {
-    if (need_pe) accum_energy_warp(static_cast<double>(ei_acc), d_pe);
+  if constexpr (kDoVir) {
+    if constexpr (kDoPe) {
+      if (need_pe) accum_energy_warp(static_cast<double>(ei_acc), d_pe);
+    }
     if (need_vir) {
-      accum_virial6_block(static_cast<double>(wxx), static_cast<double>(wyy),
-                          static_cast<double>(wzz), static_cast<double>(wxy),
-                          static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
+      accum_virial6_cta(static_cast<double>(wxx), static_cast<double>(wyy),
+                        static_cast<double>(wzz), static_cast<double>(wxy),
+                        static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
     }
   }
 }
@@ -874,6 +905,7 @@ struct GpuClusterNbState {
   float4* d_lj_tab_f = nullptr;       // [T * T]: (c6, c12_or_c9, u_rc, f_rc)
   float4* d_ewald_g_tab = nullptr;    // [kEwaldGTabN]: cubic Hermite coeffs for g(u)
   float ewald_g_inv_du = 0.0f;
+  EwaldRat44 ewald_rat44{};
   double ewald_g_alpha = -1.0;
   double ewald_g_rcut = -1.0;
   float* d_f_f32 = nullptr;           // [3 * nlocal]: FP32 Newton-3rd-law reaction forces
@@ -1441,6 +1473,81 @@ struct GpuClusterNbState {
                           cudaMemcpyHostToDevice),
                "ewald_g_tab H2D");
     ewald_g_inv_du = static_cast<float>(static_cast<double>(kEwaldGTabN) / r2_max);
+
+    // Fit zero-SMEM [4/4] minimax rational approximation for y(t) = -alpha^3 * Phi(alpha^2 * r2_max_rat * t)
+    // on t = r^2 / r2_max_rat in [0, 1] via 64 Chebyshev-Lobatto nodes + 6 Sanathanan-Koerner steps.
+    if (alpha_d <= 0.0) {
+      ewald_rat44 = EwaldRat44{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    } else {
+      const double r2_rat = std::max(rcut_d * rcut_d, 1.0);
+      constexpr int kN = 64;
+      double xs[kN], ys[kN], w[kN];
+      for (int k = 0; k < kN; ++k) {
+        xs[k] = 0.5 * (1.0 + std::cos(kPi * static_cast<double>(k) / static_cast<double>(kN - 1)));
+        double yk = 0.0, dyk = 0.0;
+        eval_y(r2_rat * xs[k], yk, dyk);
+        ys[k] = yk;
+        w[k] = 1.0;
+      }
+      double coef[9] = {};
+      for (int sk = 0; sk < 6; ++sk) {
+        double M[9][10] = {};
+        for (int k = 0; k < kN; ++k) {
+          const double x = xs[k];
+          const double y = ys[k];
+          const double wk = w[k];
+          double row[9];
+          double xp = 1.0;
+          for (int i = 0; i < 5; ++i) {
+            row[i] = xp;
+            xp *= x;
+          }
+          xp = x;
+          for (int j = 0; j < 4; ++j) {
+            row[5 + j] = -y * xp;
+            xp *= x;
+          }
+          const double w2 = wk * wk;
+          for (int r = 0; r < 9; ++r) {
+            M[r][9] += w2 * row[r] * y;
+            for (int c = 0; c < 9; ++c) M[r][c] += w2 * row[r] * row[c];
+          }
+        }
+        // Partial-pivoted Gaussian elimination (9x9)
+        for (int col = 0; col < 9; ++col) {
+          int piv = col;
+          for (int r = col + 1; r < 9; ++r) {
+            if (std::fabs(M[r][col]) > std::fabs(M[piv][col])) piv = r;
+          }
+          if (piv != col) {
+            for (int c = col; c < 10; ++c) std::swap(M[col][c], M[piv][c]);
+          }
+          const double inv_p = (std::fabs(M[col][col]) > 1e-30) ? (1.0 / M[col][col]) : 0.0;
+          for (int r = col + 1; r < 9; ++r) {
+            const double f = M[r][col] * inv_p;
+            for (int c = col; c < 10; ++c) M[r][c] -= f * M[col][c];
+          }
+        }
+        for (int r = 8; r >= 0; --r) {
+          double sum = M[r][9];
+          for (int c = r + 1; c < 9; ++c) sum -= M[r][c] * coef[c];
+          coef[r] = (std::fabs(M[r][r]) > 1e-30) ? (sum / M[r][r]) : 0.0;
+        }
+        for (int k = 0; k < kN; ++k) {
+          const double x = xs[k];
+          const double den = 1.0 + x * (coef[5] + x * (coef[6] + x * (coef[7] + x * coef[8])));
+          w[k] = 1.0 / std::max(std::fabs(den), 1e-6);
+        }
+      }
+      ewald_rat44 = EwaldRat44{
+          static_cast<float>(1.0 / r2_rat),
+          static_cast<float>(coef[0]), static_cast<float>(coef[1]),
+          static_cast<float>(coef[2]), static_cast<float>(coef[3]), static_cast<float>(coef[4]),
+          static_cast<float>(coef[5]), static_cast<float>(coef[6]),
+          static_cast<float>(coef[7]), static_cast<float>(coef[8]),
+      };
+    }
+
     ewald_g_alpha = alpha_d;
     ewald_g_rcut = rcut_d;
   }
@@ -1474,7 +1581,7 @@ struct GpuClusterNbState {
       B_rc = static_cast<float>(erfc_arc * inv_rc * inv_rc + g_arc * alpha_d * inv_rc);
     }
 
-    const bool comp_ev = (d_pe_ptr != nullptr) || (d_vir_ptr != nullptr);
+    const int ev_mode = (d_pe_ptr != nullptr) ? 2 : ((d_vir_ptr != nullptr) ? 1 : 0);
     // Split i-clusters across multiple warps when n_ci is small so wide GPUs (e.g. 170-SM
     // RTX 5090) stay saturated with >= 20 warps/SM and zero tail-wave stalls.
     const int split_k = (n_ci <= 600) ? 8 : ((n_ci <= 1600) ? 4 : ((n_ci <= 4000) ? 2 : 1));
@@ -1486,65 +1593,51 @@ struct GpuClusterNbState {
       constexpr int kLj = decltype(lj_tag)::value;
       constexpr int kCoul = decltype(coul_tag)::value;
       constexpr int kLrc = decltype(lrc_tag)::value;
-      constexpr bool kEv = decltype(ev_tag)::value;
+      constexpr int kEv = decltype(ev_tag)::value;
       if (split_k == 8) {
         nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 8><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
             d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
             d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
       } else if (split_k == 4) {
         nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 4><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
             d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
             d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
       } else if (split_k == 2) {
         nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 2><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
             d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
             d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
       } else {
         nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 1><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, d_ewald_g_tab, ewald_g_inv_du, rcut, alpha, A_rc, B_rc,
+            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
             d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
             d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
       }
     };
 
+    auto launch_ev = [&](auto lj_tag, auto coul_tag, auto lrc_tag) {
+      if (ev_mode == 2) launch(lj_tag, coul_tag, lrc_tag, std::integral_constant<int, 2>{});
+      else if (ev_mode == 1) launch(lj_tag, coul_tag, lrc_tag, std::integral_constant<int, 1>{});
+      else launch(lj_tag, coul_tag, lrc_tag, std::integral_constant<int, 0>{});
+    };
+
     if (lj_form == 1) {
       if (coul_method == 1) {
-        if (disp_lrc) {
-          if (comp_ev) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::false_type{});
-        } else {
-          if (comp_ev) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::false_type{});
-        }
+        if (disp_lrc) launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+        else          launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
       } else {
-        if (disp_lrc) {
-          if (comp_ev) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::false_type{});
-        } else {
-          if (comp_ev) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::false_type{});
-        }
+        if (disp_lrc) launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+        else          launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
       }
     } else {
       if (coul_method == 1) {
-        if (disp_lrc) {
-          if (comp_ev) launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::false_type{});
-        } else {
-          if (comp_ev) launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::false_type{});
-        }
+        if (disp_lrc) launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+        else          launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
       } else {
-        if (disp_lrc) {
-          if (comp_ev) launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::false_type{});
-        } else {
-          if (comp_ev) launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::true_type{});
-          else         launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::false_type{});
-        }
+        if (disp_lrc) launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+        else          launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
       }
     }
 

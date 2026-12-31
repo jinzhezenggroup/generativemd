@@ -152,9 +152,10 @@ __host__ __device__ __forceinline__ void bspline4_weights_and_derivs_f32(
 
 // SPFP (FP32 mesh + hardware FP32 atomicAdd) B-spline charge spreading:
 // 4 threads per atom (`c = threadIdx.x & 3`, coalesced along k2) with strided atom-to-block
-// mapping (`i = (threadIdx.x >> 2) * gridDim.x + blockIdx.x`) and per-atom staggered (a, b)
-// traversal. This eliminates O/H1/H2 intra-water L2 atomic collisions, cuts block count 4x
-// so W3-W3 overlaps immediately, and runs FP64 cart_to_frac once per 4-lane group.
+// mapping (`i = (threadIdx.x >> 2) * gridDim.x + blockIdx.x`). Striding separates O/H1/H2 of
+// every water molecule across distant blocks (eliminating intra-water L2 atomic contention),
+// cuts block count 4x so W3-W3 overlaps immediately, runs FP64 cart_to_frac once per 4-lane
+// group, and keeps mx[0..3]/my[0..3] compile-time indexed in registers (zero stack/mux overhead).
 inline __global__ void pme_spread_bspline4_spfp_kernel(
     int32_t nlocal,
     int32_t k0, int32_t k1, int32_t k2,
@@ -208,19 +209,15 @@ inline __global__ void pme_spread_bspline4_spfp_kernel(
   int32_t nz = g0z - c;
   if (nz < 0) nz += k2;
   const float q_mz = qi * mz[c];
-  const int32_t a0 = i & 3;
-  const int32_t b0 = (i >> 2) & 3;
 
 #pragma unroll
-  for (int ia = 0; ia < 4; ++ia) {
-    const int a = (ia + a0) & 3;
+  for (int a = 0; a < 4; ++a) {
     int32_t nx = g0x - a;
     if (nx < 0) nx += k0;
     const int32_t x_base = nx * k1;
     const float q_mz_mx = q_mz * mx[a];
 #pragma unroll
-    for (int ib = 0; ib < 4; ++ib) {
-      const int b = (ib + b0) & 3;
+    for (int b = 0; b < 4; ++b) {
       int32_t ny = g0y - b;
       if (ny < 0) ny += k1;
       atomicAdd(d_q_grid_f + ((x_base + ny) * k2 + nz), q_mz_mx * my[b]);
@@ -926,7 +923,84 @@ inline __global__ void pme_excluded_erf_correction_spfp_kernel(
     }
   }
   if (d_pe != nullptr) accum_energy_warp(e, d_pe);
-  if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
+  if (d_vir6 != nullptr) accum_virial6_cta(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
+}
+
+// SPFP PME excluded-pair erf correction writing native FP32 atomics into `d_f_f32` and
+// reducing virial at CTA granularity (4x fewer FP64 virial atomics, zero FP64 force CAS).
+inline __global__ void pme_excluded_erf_correction_spfp_f32_kernel(
+    int32_t n_excl,
+    float beta,
+    GmdBox cell,
+    const int32_t* __restrict__ d_excl_pairs,
+    const double* __restrict__ d_q,
+    const double* __restrict__ d_x,
+    float* __restrict__ d_f_f32,
+    double* __restrict__ d_pe,
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
+  const int32_t e_idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  float e = 0.0f;
+  float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f, wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;
+
+  if (e_idx < n_excl) {
+    const int32_t i = __ldg(d_excl_pairs + 2 * e_idx + 0);
+    const int32_t j = __ldg(d_excl_pairs + 2 * e_idx + 1);
+    const float qq = static_cast<float>(kCoulombEvAng) *
+                     static_cast<float>(__ldg(d_q + i)) *
+                     static_cast<float>(__ldg(d_q + j));
+    if (qq != 0.0f) {
+      float dx, dy, dz;
+      mic_delta_f32(__ldg(d_x + 3 * i + 0), __ldg(d_x + 3 * i + 1), __ldg(d_x + 3 * i + 2),
+                    __ldg(d_x + 3 * j + 0), __ldg(d_x + 3 * j + 1), __ldg(d_x + 3 * j + 2),
+                    cell, dx, dy, dz);
+      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+      const float r = sqrtf(fmaxf(r2, 1e-18f));
+      const float br = beta * r;
+      float f_over_r = 0.0f;
+      if (br >= 0.15f) {
+        const float erf_br = erff(br);
+        const float inv_r = 1.0f / r;
+        if (d_pe != nullptr) e = -qq * erf_br * inv_r;
+        f_over_r = qq * (static_cast<float>(kTwoOverSqrtPi) * br * __expf(-br * br) - erf_br) *
+                   (inv_r * inv_r * inv_r);
+      } else {
+        const float br2 = br * br;
+        if (d_pe != nullptr) {
+          const float poly_e =
+              fmaf(br2, fmaf(br2, fmaf(br2, -1.0f / 42.0f, 0.1f), -1.0f / 3.0f), 1.0f);
+          e = -qq * static_cast<float>(kTwoOverSqrtPi) * beta * poly_e;
+        }
+        const float poly_f =
+            fmaf(br2, fmaf(br2, fmaf(br2, -1.0f / 27.0f, 1.0f / 7.0f), -0.4f), 2.0f / 3.0f);
+        f_over_r = -qq * static_cast<float>(kTwoOverSqrtPi) * (beta * beta * beta) * poly_f;
+      }
+      const float fjx = f_over_r * dx;
+      const float fjy = f_over_r * dy;
+      const float fjz = f_over_r * dz;
+      atomicAdd(d_f_f32 + 3 * i + 0, -fjx);
+      atomicAdd(d_f_f32 + 3 * i + 1, -fjy);
+      atomicAdd(d_f_f32 + 3 * i + 2, -fjz);
+      atomicAdd(d_f_f32 + 3 * j + 0, fjx);
+      atomicAdd(d_f_f32 + 3 * j + 1, fjy);
+      atomicAdd(d_f_f32 + 3 * j + 2, fjz);
+      if (d_vir6 != nullptr) {
+        wxx = dx * fjx;
+        wyy = dy * fjy;
+        wzz = dz * fjz;
+        wxy = dx * fjy;
+        wxz = dx * fjz;
+        wyz = dy * fjz;
+      }
+    }
+  }
+  if (d_pe != nullptr) accum_energy_warp(static_cast<double>(e), d_pe);
+  if (d_vir6 != nullptr) {
+    accum_virial6_cta(static_cast<double>(wxx), static_cast<double>(wyy),
+                      static_cast<double>(wzz), static_cast<double>(wxy),
+                      static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
+  }
 }
 
 // Subtract reciprocal Gaussian interaction -k_e * q_i * q_j * erf(beta * r) / r for excluded pairs.
