@@ -20,6 +20,7 @@ from generativemd.potentials.mlip._pt2_aoti import (
     inspect_pt2_file,
 )
 
+
 def _build_synthetic_aoti_pt2(
     out_path: Path,
     *,
