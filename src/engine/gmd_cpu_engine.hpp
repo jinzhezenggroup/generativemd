@@ -2496,7 +2496,11 @@ struct CpuEngine {
         if (prog.should_report(st, stage.steps)) {
           const double elapsed_s =
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-          prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0);
+          if (prog.emit_no_throw(sname.c_str(), st, stage.steps, elapsed_s, 0.0)) {
+            // Clear fictitious FIRE velocities before aborting so subsequent MD sees zero v.
+            std::fill(v.begin(), v.end(), 0.0);
+            throw ProgressAbortedError();
+          }
         }
       }
 
@@ -2508,7 +2512,7 @@ struct CpuEngine {
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       if (prog.enabled() && done_steps > 0 && done_steps < stage.steps &&
           (done_steps % prog.every_steps != 0)) {
-        prog.emit(sname.c_str(), done_steps, stage.steps, wall_s, 0.0);
+        prog.emit(sname.c_str(), done_steps, stage.steps, wall_s, 0.0, /*is_final=*/true);
       }
       if (verbose) {
         std::printf("[gmd:cpu:%s] FIRE %s in %lld steps (%.4f s, %d threads): PotEng %.10f eV | Fmax %.6f eV/A\n",

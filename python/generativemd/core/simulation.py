@@ -8,6 +8,7 @@ FP64 GPU coordinates, velocities, forces, and box vectors inspectable as NumPy a
 from __future__ import annotations
 
 import ctypes
+import numbers
 import os
 import shutil
 import sysconfig
@@ -839,15 +840,20 @@ def _prepare_progress_binding(
     Returns ``(every_steps, c_callback, exc_box)``. Callers must keep ``c_callback``
     alive across the native call and re-raise ``exc_box[0]`` if populated.
     """
+    if progress_callback is not None and not callable(progress_callback):
+        raise TypeError("progress_callback must be callable or None")
+
     if progress_every_steps is not None:
-        if isinstance(progress_every_steps, bool) or not isinstance(progress_every_steps, int):
+        if isinstance(progress_every_steps, bool) or not isinstance(
+            progress_every_steps, numbers.Integral
+        ):
             raise TypeError(
                 "progress_every_steps must be an int or None, "
                 f"got {type(progress_every_steps).__name__}"
             )
-        if progress_every_steps < 0:
-            raise ValueError(f"progress_every_steps must be >= 0, got {progress_every_steps}")
-        every = progress_every_steps
+        every = int(progress_every_steps)
+        if every < 0:
+            raise ValueError(f"progress_every_steps must be >= 0, got {every}")
     elif progress_callback is not None:
         every = max(1, int(default_steps) // 10) if default_steps > 0 else 1
     else:
@@ -856,9 +862,6 @@ def _prepare_progress_binding(
     exc_box: list[BaseException] = []
     if every == 0 or progress_callback is None:
         return every, _NULL_PROGRESS_CALLBACK, exc_box
-
-    if not callable(progress_callback):
-        raise TypeError("progress_callback must be callable or None")
 
     def _trampoline(ev_ptr: Any, _user_data: Any) -> int:
         try:
@@ -1535,12 +1538,12 @@ class Simulation:
         sd.progress_user_data = None
 
         cr = _CStageResult()
+        # Minimization zeroes (or overwrites with fictitious FIRE) velocities even if aborted.
+        self._has_initialized_vel = False
         rc = self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
         if prog_exc:
             raise prog_exc[0]
         self._check_rc(rc)
-        # Minimization leaves velocities zeroed; allow subsequent NVT/NVE run() to draw thermal velocities if requested.
-        self._has_initialized_vel = False
         return StageResult._from_c(cr)
 
     def run(

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -95,6 +97,17 @@ def test_progress_validation_errors() -> None:
             sim.run(steps=5, progress_every_steps=True)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="progress_callback must be callable"):
             sim.run(steps=5, progress_every_steps=2, progress_callback=123)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="progress_callback must be callable"):
+            sim.run(steps=5, progress_every_steps=0, progress_callback=123)  # type: ignore[arg-type]
+        # NumPy integral scalars must be accepted just like Python int.
+        evs_np: list[gmd.ProgressEvent] = []
+        sim.run(
+            steps=6,
+            init_temp=80.0,
+            progress_every_steps=np.int64(3),  # type: ignore[arg-type]
+            progress_callback=evs_np.append,
+        )
+        assert [e.step for e in evs_np] == [3, 6]
 
 
 def test_progress_callback_and_stdout_cpu(capfd: pytest.CaptureFixture[str]) -> None:
@@ -236,6 +249,84 @@ def test_distributed_simulation_progress_loopback() -> None:
         )
     assert [e.stage for e in events] == ["warmup", "production", "production", "production"]
     assert [e.step for e in events] == [3, 3, 6, 9]
+
+
+def _dist_tcp_rank0_only_worker(rank: int, port: int, out_q: mp.Queue) -> None:
+    """2-rank TCP worker where ONLY rank 0 passes progress_callback (must not deadlock)."""
+    sys_ar = _make_lj_argon(2, 2, 4)
+    events: list[tuple[str, int, int]] = []
+    with (
+        gmd.DistributedContext.init(
+            backend="tcp",
+            rank=rank,
+            world_size=2,
+            master_addr="127.0.0.1",
+            master_port=port,
+        ) as comm,
+        gmd.DistributedSimulation(
+            sys_ar,
+            comm=comm,
+            integrator=gmd.NVE(dt_fs=1.0),
+            device="cpu",
+            threads=1,
+        ) as dsim,
+    ):
+        cb = (lambda ev: events.append((ev.stage, ev.step, ev.total_steps))) if rank == 0 else None
+        dsim.run(
+            steps=6,
+            warmup=2,
+            init_temp=80.0,
+            progress_every_steps=3 if rank == 0 else None,
+            progress_callback=cb,
+        )
+    out_q.put((rank, events))
+
+
+def test_distributed_rank0_only_progress_no_deadlock() -> None:
+    """Passing progress_callback / progress_every_steps only on rank 0 must not deadlock TCP/MPI."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    ctx = mp.get_context("spawn")
+    out_q: mp.Queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=_dist_tcp_rank0_only_worker, args=(r, port, out_q)) for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30.0)
+        assert not p.is_alive(), "Multi-rank DistributedSimulation deadlocked on rank-0-only progress"
+        assert p.exitcode == 0
+
+    results = dict(out_q.get(timeout=5.0) for _ in range(2))
+    assert results[0] == [("warmup", 2, 2), ("production", 3, 6), ("production", 6, 6)]
+    assert results[1] == []
+
+
+def test_minimize_abort_clears_fire_velocities_cpu() -> None:
+    """Aborting FIRE minimization via progress_callback must leave atomic velocities zeroed."""
+    sys_ar = _make_lj_argon(2, 2, 2)
+    pos = sys_ar.positions.copy()
+    pos += np.random.default_rng(11).normal(scale=0.15, size=pos.shape)
+    sys_pert = gmd.System(
+        symbols=sys_ar.symbols,
+        positions=pos,
+        box=sys_ar.box,
+        topology=sys_ar.topology,
+    )
+    with gmd.Simulation(sys_pert, device="cpu", threads=1) as sim:
+        with pytest.raises(RuntimeError, match="abort-fire"):
+            sim.minimize(
+                method="fire",
+                fmax=1e-8,
+                steps=20,
+                progress_every_steps=2,
+                progress_callback=lambda _ev: (_ for _ in ()).throw(RuntimeError("abort-fire")),
+            )
+        assert np.allclose(sim.velocities, 0.0)
 
 
 def test_toml_progress_every_steps_cpu(

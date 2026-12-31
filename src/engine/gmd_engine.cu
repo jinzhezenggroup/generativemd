@@ -1263,7 +1263,7 @@ struct gmd_engine_t {
                 m.info ? m.info->model_id : nullptr,
                 m.info ? m.info->architecture : nullptr,
                 m.info ? m.info->precision_mode : nullptr,
-                nlocal, nall, total_edges));
+                nlocal, nall, m.use_cell_auto ? -1 : total_edges));
           }
           gmd::scale_add_forces_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
               nlocal, m.scale, m.d_tmp_f, d_f);
@@ -1281,7 +1281,7 @@ struct gmd_engine_t {
                 m.info ? m.info->model_id : nullptr,
                 m.info ? m.info->architecture : nullptr,
                 m.info ? m.info->precision_mode : nullptr,
-                nlocal, nall, total_edges));
+                nlocal, nall, m.use_cell_auto ? -1 : total_edges));
           }
           gmd::scale_add_forces_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
               nlocal, m.scale, m.d_tmp_f, d_f);
@@ -1306,7 +1306,7 @@ struct gmd_engine_t {
               m.info ? m.info->model_id : nullptr,
               m.info ? m.info->architecture : nullptr,
               m.info ? m.info->precision_mode : nullptr,
-              nlocal, nall, total_edges));
+              nlocal, nall, m.use_cell_auto ? -1 : total_edges));
         }
       } else {
         const int32_t rc = m.eval_dev(m.handle, &nv, d_f, nullptr,
@@ -1320,7 +1320,7 @@ struct gmd_engine_t {
               m.info ? m.info->model_id : nullptr,
               m.info ? m.info->architecture : nullptr,
               m.info ? m.info->precision_mode : nullptr,
-              nlocal, nall, total_edges));
+              nlocal, nall, m.use_cell_auto ? -1 : total_edges));
         }
         if (need_e) pe_sum += pe_m;
         if (need_v) {
@@ -3515,7 +3515,14 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
           const double elapsed_s =
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-          prog.emit(sname.c_str(), st, stage->steps, elapsed_s, 0.0);
+          if (prog.emit_no_throw(sname.c_str(), st, stage->steps, elapsed_s, 0.0)) {
+            // Clear fictitious FIRE velocities before aborting so subsequent MD sees zero v.
+            GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
+                                         static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
+                                         handle->stream));
+            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            throw gmd::ProgressAbortedError();
+          }
         }
       }
 
@@ -3537,7 +3544,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       if (prog.enabled() && done_steps > 0 && done_steps < stage->steps &&
           (done_steps % prog.every_steps != 0)) {
-        prog.emit(sname.c_str(), done_steps, stage->steps, wall_s, 0.0);
+        prog.emit(sname.c_str(), done_steps, stage->steps, wall_s, 0.0, /*is_final=*/true);
       }
       if (verbose) {
         std::printf("[gmd:%s] FIRE minimize %s in %lld steps (%.4f s): PotEng %.10f eV | Fmax %.6f eV/A\n",
@@ -3744,6 +3751,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const int64_t st_tot = in_prod_now ? stage->steps : stage->warmup;
       if (!prog.should_report(st_cur, st_tot)) return;
       GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      drain_thermo_ready();
       const auto now = std::chrono::steady_clock::now();
       const double elapsed_s = std::chrono::duration<double>(
           now - (in_prod_now ? t_prod_start : t_warmup_start)).count();
@@ -4880,6 +4888,7 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
   if (!handle || !desc || !out_bin_centers_ang || !out_bin_temp_k || !out_bin_counts) return 1;
 #ifdef GMD_HAS_CUDA
   try {
+    GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
     const int32_t ax = std::clamp(desc->axis, 0, 2);
     const int32_t geom = (desc->geometry == GMD_NEMD_FIXED_ENDS)
                              ? GMD_NEMD_FIXED_ENDS

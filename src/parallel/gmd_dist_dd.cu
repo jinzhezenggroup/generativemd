@@ -2917,7 +2917,13 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     const bool verbose = (stage->verbose != 0) && is_root;
     const std::string prod_stage_name =
         (stage->name && stage->name[0]) ? std::string(stage->name) : std::string("production");
-    const gmd::ProgressReporter prog = gmd::ProgressReporter::from_stage(*stage, is_root);
+    // Synchronize progress reporting cadence from rank 0 so all ranks participate in the
+    // exact same barrier/abort collectives even if callers only pass progress options on rank 0.
+    int64_t root_progress_every =
+        (is_root && stage->progress_every_steps > 0) ? stage->progress_every_steps : 0;
+    handle->comm->bcast_raw(&root_progress_every, sizeof(int64_t), /*root=*/0);
+    gmd::ProgressReporter prog = gmd::ProgressReporter::from_stage(*stage, is_root);
+    prog.every_steps = root_progress_every;
     const std::string ens =
         gmd::fmt_detail::to_lower(stage->ensemble ? stage->ensemble : "nve");
     const bool use_min = (ens == "minimize" || ens == "min" || ens == "fire");
@@ -3052,10 +3058,9 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       double fmax_now = compute_global_fmax();
       int32_t converged = (fmax_now <= fmax_target) ? 1 : 0;
       auto t_start = std::chrono::steady_clock::now();
-      int64_t steps_done = 0, rebuilds = 0;
+      int64_t steps_done = 0, rebuilds = 0, last_reported_step = 0;
 
       for (int64_t step = 1; step <= stage->steps && !converged; ++step) {
-        steps_done = step;
         // Pull forces to host on GPU for clean exact global FIRE dot-products & step clamp
         std::vector<double> hf_loc;
 #ifdef GMD_HAS_CUDA
@@ -3159,6 +3164,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
         ++rebuilds;
         handle->evaluate_distributed(/*ago=*/0, /*need_e=*/true,
                                      /*need_v=*/(stage->compute_virial != 0), &pe, vir6);
+        steps_done = step;
         if (prog.should_report(step, stage->steps)) {
           int32_t abort_flag = 0;
           if (is_root) {
@@ -3169,6 +3175,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           }
           handle->comm->bcast_raw(&abort_flag, sizeof(int32_t), /*root=*/0);
           if (abort_flag != 0) throw gmd::ProgressAbortedError();
+          last_reported_step = step;
         }
       }
 
@@ -3176,6 +3183,18 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       if (fmax_now <= fmax_target) converged = 1;
       const double wall_s =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+      if (prog.enabled() && steps_done > 0 && steps_done != last_reported_step) {
+        int32_t abort_flag = 0;
+        if (is_root) {
+          const char* min_lbl = (stage->name && stage->name[0]) ? stage->name : "minimize";
+          abort_flag =
+              prog.emit_no_throw(min_lbl, steps_done, stage->steps, wall_s, 0.0, /*is_final=*/true)
+                  ? 1
+                  : 0;
+        }
+        handle->comm->bcast_raw(&abort_flag, sizeof(int32_t), /*root=*/0);
+        if (abort_flag != 0) throw gmd::ProgressAbortedError();
+      }
       res.steps_completed = steps_done;
       res.rebuilds = rebuilds;
       res.wall_seconds = wall_s;
@@ -3233,6 +3252,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           handle->base_rcut, handle->halo_layers, handle->skin);
       std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                   0LL, temp0, pe0, ke0, pe0 + ke0);
+      std::fflush(stdout);
     }
 
     if (stage->steps == 0 && stage->warmup == 0) {
@@ -3678,6 +3698,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           "rebuilds=%lld | NVE_drift=%.6f meV/atom\n",
           handle->comm->size(), ns_day, ms_step, wall_s,
           static_cast<long long>(stage->steps), static_cast<long long>(rebuild_count), drift_mev);
+      std::fflush(stdout);
     }
 
     res.steps_completed = stage->steps;

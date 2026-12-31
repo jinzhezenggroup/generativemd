@@ -574,6 +574,7 @@ inline void run_general_minimize(
   };
 
   int64_t done_steps = 0;
+  int64_t last_reported_step = 0;
   bool converged = is_converged(fmax, pmax_bar);
 
   if (cfg.style == "fire") {
@@ -646,7 +647,8 @@ inline void run_general_minimize(
       if (prog.should_report(st, stage.steps, converged)) {
         const double elapsed_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0);
+        prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0, converged);
+        last_reported_step = st;
       }
     }
   } else {
@@ -880,7 +882,8 @@ inline void run_general_minimize(
       if (prog.should_report(st, stage.steps, converged)) {
         const double elapsed_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0);
+        prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0, converged);
+        last_reported_step = st;
       }
     }
   }
@@ -899,6 +902,9 @@ inline void run_general_minimize(
 
   const double wall_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (prog.enabled() && done_steps > 0 && done_steps != last_reported_step) {
+    prog.emit(sname.c_str(), done_steps, stage.steps, wall_s, 0.0, /*is_final=*/true);
+  }
   if (verbose) {
     std::printf("[gmd:%s:%s] %s minimize %s in %lld steps (%.4f s): PotEng %.10f eV | Fmax %.6f eV/A",
                 backend_tag, sname.c_str(), cfg.style.c_str(),

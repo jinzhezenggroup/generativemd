@@ -66,13 +66,14 @@ struct ProgressReporter {
                      int64_t step,
                      int64_t total_steps,
                      double elapsed_seconds,
-                     double dt_fs) const {
+                     double dt_fs,
+                     bool is_final = false) const {
     if (!active_rank || every_steps <= 0) return false;
     const double elapsed = std::max(0.0, elapsed_seconds);
     const double rate = (elapsed > 1e-12 && step > 0) ? (static_cast<double>(step) / elapsed) : 0.0;
     const double ns_day =
         (dt_fs > 0.0 && rate > 0.0) ? (rate * dt_fs * 1e-6 * 86400.0) : 0.0;
-    const int64_t rem = (total_steps > step) ? (total_steps - step) : 0;
+    const int64_t rem = (!is_final && total_steps > step) ? (total_steps - step) : 0;
     const double eta = (rem > 0 && rate > 0.0) ? (static_cast<double>(rem) / rate) : 0.0;
 
     gmd_progress_event_t ev{};
@@ -113,8 +114,9 @@ struct ProgressReporter {
             int64_t step,
             int64_t total_steps,
             double elapsed_seconds,
-            double dt_fs) const {
-    if (emit_no_throw(stage_label, step, total_steps, elapsed_seconds, dt_fs)) {
+            double dt_fs,
+            bool is_final = false) const {
+    if (emit_no_throw(stage_label, step, total_steps, elapsed_seconds, dt_fs, is_final)) {
       throw ProgressAbortedError();
     }
   }
