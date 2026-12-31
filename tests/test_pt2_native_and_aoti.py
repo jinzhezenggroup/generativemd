@@ -20,9 +20,6 @@ from generativemd.potentials.mlip._pt2_aoti import (
     inspect_pt2_file,
 )
 
-torch = pytest.importorskip("torch")
-
-
 def _build_synthetic_aoti_pt2(
     out_path: Path,
     *,
@@ -33,6 +30,7 @@ def _build_synthetic_aoti_pt2(
     embed_dpmodel_stub: bool = False,
 ) -> Path:
     """Export a tiny dense-nlist DeePMD-schema model via PyTorch AOTInductor into ``out_path``."""
+    torch = pytest.importorskip("torch")
     resolved_sel = sel if sel is not None else ([16] if mixed_types else [8, 8])
     nnei = sum(resolved_sel)
 
@@ -333,6 +331,8 @@ def test_pt2_classification_security_and_error_guards(tmp_path: Path) -> None:
 def test_tier1_exported_program_pt2_pte_and_custom_op_cache_separation(
     tmp_path: Path,
 ) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("generative_compiler.pt2_export")
     torch.manual_seed(11)
 
     class PairMLIP(torch.nn.Module):
@@ -624,6 +624,7 @@ def test_tier3_real_deepmd_pt2_stripped_pure_aoti(
     tmp_path: Path, fixture_name: str
 ) -> None:
     """Verify real DeePMD DPA1 (non-MP) and DPA2 (message-passing) pure AOTI .pt2 files."""
+    torch = pytest.importorskip("torch")
     fixture_dir_env = os.environ.get("GMD_DEEPMD_FIXTURE_DIR")
     if fixture_dir_env:
         src = Path(fixture_dir_env) / fixture_name
