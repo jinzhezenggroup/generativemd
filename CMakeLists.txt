@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(GMD_ENABLE_CUDA "Build CUDA GPU backend when CUDA toolkit is available" ON)
 option(GMD_ENABLE_MPI "Enable native MPI multi-node distributed backend when MPI is available" ON)
+set(GMD_REGEN_AMBER_KERNELS "AUTO" CACHE STRING
+  "Regenerate Mode A AMBER/GROMACS CUDA headers from generative-compiler at build time (AUTO|ON|OFF)")
+set_property(CACHE GMD_REGEN_AMBER_KERNELS PROPERTY STRINGS AUTO ON OFF)
 
 find_program(GMD_CCACHE_PROGRAM ccache)
 if(GMD_CCACHE_PROGRAM)
@@ -64,6 +67,56 @@ if(GMD_ENABLE_MPI)
   find_package(MPI QUIET COMPONENTS CXX)
 endif()
 
+# Mode A build-time AOT CUDA codegen via `generative-compiler` (zero runtime JIT latency).
+# When `generative_compiler.mlip.amber_codegen` is available and CUDA is enabled,
+# regenerate `generated/gmd_gen_{bonded,ewald_rat44,water_nb}.cuh` into the build tree
+# and prepend `${CMAKE_CURRENT_BINARY_DIR}` ahead of `src/engine` so `<generated/...>`
+# resolves to freshly generated headers; otherwise fall back cleanly to the checked-in
+# compiler-generated headers in `src/engine/generated/`.
+set(GMD_AMBER_CODEGEN_ACTIVE OFF)
+set(GMD_AMBER_GEN_INCLUDE_DIR "")
+if(GMD_HAS_CUDA AND NOT GMD_REGEN_AMBER_KERNELS STREQUAL "OFF")
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  set(_GMD_AMBER_CODEGEN_OK FALSE)
+  if(Python3_Interpreter_FOUND)
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c "import generative_compiler.mlip.amber_codegen"
+      RESULT_VARIABLE _GMD_AMBER_CODEGEN_RC
+      OUTPUT_QUIET
+      ERROR_QUIET
+    )
+    if(_GMD_AMBER_CODEGEN_RC EQUAL 0)
+      set(_GMD_AMBER_CODEGEN_OK TRUE)
+    endif()
+  endif()
+  if(_GMD_AMBER_CODEGEN_OK)
+    set(GMD_AMBER_GEN_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/regenerate_amber_kernels.py"
+              --out-dir "${GMD_AMBER_GEN_OUT_DIR}"
+      RESULT_VARIABLE _GMD_AMBER_GEN_RC
+    )
+    if(NOT _GMD_AMBER_GEN_RC EQUAL 0)
+      message(FATAL_ERROR "GenerativeMD: Mode A AMBER CUDA header generation failed (rc=${_GMD_AMBER_GEN_RC})")
+    endif()
+    add_custom_target(gmd_regen_amber_kernels
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/regenerate_amber_kernels.py"
+              --out-dir "${GMD_AMBER_GEN_OUT_DIR}"
+      COMMENT "Refreshing Mode A AMBER/GROMACS CUDA headers via generative-compiler"
+      VERBATIM
+    )
+    set(GMD_AMBER_CODEGEN_ACTIVE ON)
+    set(GMD_AMBER_GEN_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+    message(STATUS "GenerativeMD: Mode A AMBER CUDA codegen ENABLED via generative-compiler -> ${GMD_AMBER_GEN_OUT_DIR}")
+  elseif(GMD_REGEN_AMBER_KERNELS STREQUAL "ON")
+    message(FATAL_ERROR
+      "GenerativeMD: GMD_REGEN_AMBER_KERNELS=ON requested, but Python3 could not import "
+      "`generative_compiler.mlip.amber_codegen`. Install a matching generative-compiler or pass -DGMD_REGEN_AMBER_KERNELS=OFF.")
+  else()
+    message(STATUS "GenerativeMD: generative_compiler.mlip.amber_codegen not found; using checked-in headers in src/engine/generated/")
+  endif()
+endif()
+
 set(GMD_INTERNAL_INCLUDE_DIRS
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/engine"
@@ -72,6 +125,9 @@ set(GMD_INTERNAL_INCLUDE_DIRS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/io"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli"
 )
+if(GMD_AMBER_CODEGEN_ACTIVE)
+  list(PREPEND GMD_INTERNAL_INCLUDE_DIRS "${GMD_AMBER_GEN_INCLUDE_DIR}")
+endif()
 
 set(GMD_CORE_SOURCES
   src/engine/gmd_engine.cu
@@ -97,6 +153,10 @@ set_target_properties(gmd_core PROPERTIES
 )
 
 target_include_directories(gmd_core PUBLIC ${GMD_INTERNAL_INCLUDE_DIRS})
+if(GMD_AMBER_CODEGEN_ACTIVE)
+  add_dependencies(gmd_core gmd_regen_amber_kernels)
+  target_compile_definitions(gmd_core PRIVATE GMD_AMBER_CODEGEN_BUILD_TIME=1)
+endif()
 
 # Keep strict IEEE-754 FP64 arithmetic in the MD integrator (no --use_fast_math)
 # so NVE energy conservation matches analytical mechanics to machine precision.
