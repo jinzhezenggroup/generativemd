@@ -621,14 +621,9 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     double* __restrict__ d_pe,
     double* __restrict__ d_vir6) {
   __shared__ float4 s_ewald_phi[kEwaldGTabN];
-  if constexpr (!kComputeEV) {
-    s_ewald_phi[threadIdx.x] = d_ewald_g_tab[threadIdx.x];
-    s_ewald_phi[threadIdx.x + 128] = d_ewald_g_tab[threadIdx.x + 128];
-    __syncthreads();
-  } else {
-    (void)d_ewald_g_tab;
-    (void)ewald_inv_du;
-  }
+  s_ewald_phi[threadIdx.x] = d_ewald_g_tab[threadIdx.x];
+  s_ewald_phi[threadIdx.x + 128] = d_ewald_g_tab[threadIdx.x + 128];
+  __syncthreads();
 
   const int32_t warp_id = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int32_t ci = warp_id / kSplit;
@@ -639,8 +634,10 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
   const unsigned submask = 0xFFu << (s * 8);
   const int next_lane = (ti + 1) & 7;
 
-  double ei_acc = 0.0;
-  double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
+  float ei_acc = 0.0f;
+  float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f, wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;
+  const bool need_pe = (d_pe != nullptr);
+  const bool need_vir = (d_vir6 != nullptr);
 
   if (ci < n_ci) {
     const float4 xi_q = __ldg(d_cx4 + ci * 8 + ti);
@@ -715,7 +712,7 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
       }
 
       if (qq != 0.0f) {
-        if constexpr (!kComputeEV) {
+        if (!kComputeEV || !need_pe) {
           // Singularity-cancelled r^2-indexed SMEM cubic Hermite for -alpha^3 * Phi(alpha^2 * r^2).
           const float corr = eval_ewald_phi_r2_smem_fp32(s_ewald_phi, r2, ewald_inv_du);
           const float g_r3 = fmaf(inv_r, inv_r2, corr);
@@ -757,7 +754,7 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
       const float4 xj_q = __ldg(d_cx4 + cj * 8 + ti);
       const int32_t tj_lane = __ldg(d_ctype + cj * 8 + ti);
       const bool is_half_sym = (cj < n_ci) && (cj != ci);
-      const double ev_wt = is_half_sym ? 1.0 : 0.5;
+      const float ev_wt = is_half_sym ? 1.0f : 0.5f;
 
       float xj = xj_q.x;
       float yj = xj_q.y;
@@ -779,18 +776,18 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
             fjy -= fy_ij;
             fjz -= fz_ij;
             if constexpr (kComputeEV) {
-              ei_acc += ev_wt * static_cast<double>(u_pair);
-              if (d_vir6 != nullptr) {
-                const double dxd = static_cast<double>(dx);
-                const double dyd = static_cast<double>(dy);
-                const double dzd = static_cast<double>(dz);
-                const double frd = ev_wt * static_cast<double>(fr);
-                wxx += frd * dxd * dxd;
-                wyy += frd * dyd * dyd;
-                wzz += frd * dzd * dzd;
-                wxy += frd * dxd * dyd;
-                wxz += frd * dxd * dzd;
-                wyz += frd * dyd * dzd;
+              if (need_pe) ei_acc = fmaf(ev_wt, u_pair, ei_acc);
+              if (need_vir) {
+                const float frw = ev_wt * fr;
+                const float frx = frw * dx;
+                const float fry = frw * dy;
+                const float frz = frw * dz;
+                wxx = fmaf(frx, dx, wxx);
+                wyy = fmaf(fry, dy, wyy);
+                wzz = fmaf(frz, dz, wzz);
+                wxy = fmaf(frx, dy, wxy);
+                wxz = fmaf(frx, dz, wxz);
+                wyz = fmaf(fry, dz, wyz);
               }
             }
           }
@@ -842,8 +839,12 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
   }
 
   if constexpr (kComputeEV) {
-    if (d_pe != nullptr) accum_energy_warp(ei_acc, d_pe);
-    if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
+    if (need_pe) accum_energy_warp(static_cast<double>(ei_acc), d_pe);
+    if (need_vir) {
+      accum_virial6_block(static_cast<double>(wxx), static_cast<double>(wyy),
+                          static_cast<double>(wzz), static_cast<double>(wxy),
+                          static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
+    }
   }
 }
 

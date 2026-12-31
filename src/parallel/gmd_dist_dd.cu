@@ -3259,6 +3259,38 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     }
 
     const int64_t total_steps = stage->warmup + stage->steps;
+    const int64_t baro_every =
+        use_npt ? gmd::compute_crescale_baro_every(stage->check_every, check_every, dt_fs, tau_p_fs,
+                                                   total_steps)
+                : check_every;
+    double box_hold[3] = {handle->box[0], handle->box[1], handle->box[2]};
+    int32_t n_img_hold[3] = {0, 0, 0};
+    int32_t n_need_hold[3] = {0, 0, 0};
+    auto snapshot_dd_hold = [&]() {
+      const double halo_need =
+          handle->base_rcut * static_cast<double>(handle->halo_layers) + handle->skin;
+      for (int a = 0; a < 3; ++a) {
+        box_hold[a] = handle->box[a];
+        if (handle->pbc[a] && halo_need > 0.0) {
+          n_img_hold[a] = std::max<int32_t>(
+              1, static_cast<int32_t>(std::ceil((halo_need + 1e-6) / handle->box[a])));
+        } else {
+          n_img_hold[a] = 0;
+        }
+        if ((handle->pbc[a] || handle->grid[a] > 1) && halo_need > 0.0) {
+          const double sub_a = handle->box[a] / static_cast<double>(handle->grid[a]);
+          n_need_hold[a] = std::max<int32_t>(
+              1, static_cast<int32_t>(std::ceil((halo_need + 1e-6) / sub_a)));
+        } else {
+          n_need_hold[a] = 0;
+        }
+      }
+    };
+    snapshot_dd_hold();
+    double eff_half_skin_sq = half_skin_sq;
+    bool force_rebuild_next = false;
+    bool check_skin_next = false;
+
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
 #ifdef GMD_HAS_CUDA
@@ -3279,20 +3311,23 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           (in_prod && prod_step == stage->steps);
       const bool need_traj =
           !traj_gx.empty() && in_prod && (prod_step % stage->traj_every == 0);
+      const bool need_baro = use_npt && (step % baro_every == 0);
       const bool need_e = need_thermo || need_traj;
-      const bool need_v = (need_thermo && (stage->compute_virial != 0)) || use_npt;
+      const bool need_v = (need_thermo && (stage->compute_virial != 0)) || need_baro;
 
       // A. First half-step velocity kick + full position drift + local skin displacement check.
-      int32_t local_rebuild = (handle->skin <= 0.0) ? 1 : 0;
+      const bool do_skin_check = (step % check_every == 0) || need_baro || check_skin_next;
+      check_skin_next = false;
+      int32_t local_rebuild = (handle->skin <= 0.0 || force_rebuild_next) ? 1 : 0;
 #ifdef GMD_HAS_CUDA
       if (handle->use_cuda) {
         if (handle->nlocal > 0) {
           GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
           gmd::verlet_half1_kernel<<<(handle->nlocal + 255) / 256, 256, 0, handle->stream>>>(
-              handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq,
+              handle->nlocal, dt_ps, half_dt_ftm2v, eff_half_skin_sq,
               handle->d_inv_mass, handle->d_f, handle->d_x_hold,
               handle->d_x, handle->d_v, handle->d_need_rebuild);
-          if (step % check_every == 0) {
+          if (!local_rebuild && do_skin_check) {
             GMD_DIST_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                               sizeof(int32_t), cudaMemcpyDeviceToHost,
                                               handle->stream));
@@ -3314,23 +3349,26 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           handle->h_x_all[3 * i + 0] += dt_ps * handle->h_v_loc[3 * i + 0];
           handle->h_x_all[3 * i + 1] += dt_ps * handle->h_v_loc[3 * i + 1];
           handle->h_x_all[3 * i + 2] += dt_ps * handle->h_v_loc[3 * i + 2];
-          if (step % check_every == 0) {
+          if (!local_rebuild && do_skin_check) {
             const double dx = handle->h_x_all[3 * i + 0] - handle->h_x_hold_cpu[3 * i + 0];
             const double dy = handle->h_x_all[3 * i + 1] - handle->h_x_hold_cpu[3 * i + 1];
             const double dz = handle->h_x_all[3 * i + 2] - handle->h_x_hold_cpu[3 * i + 2];
-            if (dx * dx + dy * dy + dz * dz > half_skin_sq) local_rebuild = 1;
+            if (dx * dx + dy * dy + dz * dz > eff_half_skin_sq) local_rebuild = 1;
           }
         }
       }
 
       int32_t any_rebuild = local_rebuild;
-      if ((handle->skin <= 0.0) || (step % check_every == 0)) {
+      if ((handle->skin <= 0.0) || force_rebuild_next || do_skin_check) {
         handle->comm->allreduce_max_i32(&local_rebuild, &any_rebuild, 1);
       }
 
       // B. Dynamic 3-axis atom migration + border rebuild OR fast 6-way forward ghost exchange.
       if (any_rebuild) {
         handle->migrate_and_rebuild();
+        snapshot_dd_hold();
+        eff_half_skin_sq = half_skin_sq;
+        force_rebuild_next = false;
         ago = 0;
         ++rebuild_count;
       } else {
@@ -3391,7 +3429,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       if (use_csvr || use_npt) {
         double ke6_now[6] = {};
         double ke_now = 0.0;
-        if (use_npt) {
+        if (need_baro) {
           handle->compute_global_ke_tensor6(ke6_now);
           ke_now = 0.5 * (ke6_now[0] + ke6_now[1] + ke6_now[2]);
         } else {
@@ -3415,7 +3453,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           for (int32_t k = 0; k < 3 * handle->nlocal; ++k) handle->h_v_loc[k] *= alpha;
         }
 
-        if (use_npt) {
+        if (need_baro) {
           const double alpha2 = alpha * alpha;
           for (int c = 0; c < 6; ++c) ke6_now[c] *= alpha2;
 
@@ -3425,8 +3463,9 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           if (is_root) {
             const double zero_tilt[3] = {0.0, 0.0, 0.0};
             gmd::GmdBox cell = gmd::GmdBox::make(handle->lo, handle->box, zero_tilt, handle->pbc);
+            const double dt_baro_fs = dt_fs * static_cast<double>(baro_every);
             const gmd::CRescaleStep bstep = gmd::compute_crescale_step(
-                cell, ke6_now, vir6, *stage, temp_k, dt_fs, tau_p_fs, beta_t, rng);
+                cell, ke6_now, vir6, *stage, temp_k, dt_baro_fs, tau_p_fs, beta_t, rng);
             mu3[0] = bstep.m00;
             mu3[1] = bstep.m11;
             mu3[2] = bstep.m22;
@@ -3435,19 +3474,78 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           }
           handle->comm->bcast_raw(mu3, 3 * sizeof(double), /*root=*/0);
 
-          handle->pull_local_state_into_owned(/*sync_v=*/true);
+          // Uniform orthorhombic affine scaling preserves fractional coordinates (r - lo) / box,
+          // so atoms stay inside their owning 3D brick without per-step GPU->CPU migration!
           for (int a = 0; a < 3; ++a) handle->box[a] *= mu3[a];
-          for (auto& rec : handle->owned) {
-            for (int a = 0; a < 3; ++a) {
-              rec.x[a] = handle->lo[a] + (rec.x[a] - handle->lo[a]) * mu3[a];
-              rec.v[a] /= mu3[a];
+          handle->update_subbox_geometry();
+          for (auto& sw : handle->swaps) {
+            for (int a = 0; a < 3; ++a) sw.shift[a] *= mu3[a];
+          }
+          const double im0 = 1.0 / mu3[0], im1 = 1.0 / mu3[1], im2 = 1.0 / mu3[2];
+#ifdef GMD_HAS_CUDA
+          if (handle->use_cuda) {
+            if (handle->nlocal > 0) {
+              GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
+              gmd::affine_scale_cell_kernel<<<(handle->nlocal + 255) / 256, 256, 0,
+                                              handle->stream>>>(
+                  handle->nlocal, handle->lo[0], handle->lo[1], handle->lo[2],
+                  mu3[0], mu3[1], mu3[2], 0.0, 0.0, 0.0,
+                  im0, im1, im2, 0.0, 0.0, 0.0,
+                  handle->d_x, handle->d_v);
+            }
+          } else
+#endif
+          {
+            #pragma omp parallel for num_threads(handle->num_threads) schedule(static)
+            for (int32_t i = 0; i < handle->nlocal; ++i) {
+              handle->h_x_all[3 * i + 0] =
+                  handle->lo[0] + (handle->h_x_all[3 * i + 0] - handle->lo[0]) * mu3[0];
+              handle->h_x_all[3 * i + 1] =
+                  handle->lo[1] + (handle->h_x_all[3 * i + 1] - handle->lo[1]) * mu3[1];
+              handle->h_x_all[3 * i + 2] =
+                  handle->lo[2] + (handle->h_x_all[3 * i + 2] - handle->lo[2]) * mu3[2];
+              handle->h_v_loc[3 * i + 0] *= im0;
+              handle->h_v_loc[3 * i + 1] *= im1;
+              handle->h_v_loc[3 * i + 2] *= im2;
             }
           }
-          // `owned` already holds the affine-rescaled coordinates and velocities; do not
-          // overwrite them with the pre-rescale device/host buffers during migration.
-          handle->migrate_and_rebuild(/*pull_first=*/false);
-          ago = 0;
-          ++rebuild_count;
+
+          double cell_delta_sq = 0.0;
+          bool dom_too_narrow = false;
+          const double halo_need =
+              handle->base_rcut * static_cast<double>(handle->halo_layers) + handle->skin;
+          for (int a = 0; a < 3; ++a) {
+            if (handle->pbc[a]) {
+              const double da = static_cast<double>(n_img_hold[a]) *
+                                std::fabs(handle->box[a] - box_hold[a]);
+              cell_delta_sq += da * da;
+            }
+            if ((handle->pbc[a] || handle->grid[a] > 1) && halo_need > 0.0) {
+              const double sub_a = handle->box[a] / static_cast<double>(handle->grid[a]);
+              const int32_t req_need = std::max<int32_t>(
+                  1, static_cast<int32_t>(std::ceil((halo_need + 1e-6) / sub_a)));
+              if (req_need > n_need_hold[a]) {
+                dom_too_narrow = true;
+              }
+            }
+          }
+          const double cell_delta = std::sqrt(cell_delta_sq);
+          const double max_strain = std::max({
+              std::fabs(mu3[0] - 1.0),
+              std::fabs(mu3[1] - 1.0),
+              std::fabs(mu3[2] - 1.0),
+          });
+          const double l_max = std::max({handle->box[0], handle->box[1], handle->box[2]});
+          const double eff_hs = std::max(0.0, 0.5 * (handle->skin - cell_delta));
+          eff_half_skin_sq = eff_hs * eff_hs;
+          if (handle->skin <= 0.0 || dom_too_narrow || cell_delta >= 0.55 * handle->skin ||
+              (max_strain * l_max) >= 0.25 * handle->skin) {
+            force_rebuild_next = true;
+          } else {
+            // Flag the immediately following step to check skin displacement against the
+            // tightened `eff_half_skin_sq` before force evaluation on every rank.
+            check_skin_next = true;
+          }
         }
       }
 

@@ -338,7 +338,32 @@ struct gmd_engine_t {
   double topo_whole_step_p1 = 0.0;
   double topo_whole_step_p2 = 0.0;
   uint64_t topo_whole_step_seed = 0;
-  gmd::GmdBox topo_whole_step_cell{};
+  // Device-resident cell & effective half-skin^2 updated via a 200-byte async H2D copy on
+  // NPT barostat steps so `topo_whole_step_graph_exec` NEVER re-captures or re-instantiates
+  // when the simulation box rescales between neighbor rebuilds.
+  struct GmdStepCellDev {
+    gmd::GmdBox cell;
+    double eff_half_skin_sq;
+  };
+  GmdStepCellDev* d_step_cell = nullptr;
+  // Reference cell & periodic image bounds captured at the last full neighbor rebuild,
+  // enabling skin-aware NPT stepping without forced rebuilds on small barostat strains.
+  gmd::GmdBox cell_hold{};
+  int32_t n_img_hold[3] = {0, 0, 0};
+  bool has_cell_hold = false;
+  bool grid_dirty = true;
+
+  void upload_step_cell(double eff_hs_sq) {
+    if (!d_step_cell) return;
+    // Stage through a stack-local pageable struct: for ~176 bytes CUDA copies into its
+    // host command buffer synchronously before returning, preventing pinned-buffer races
+    // across consecutive async updates with zero GPU stream stall.
+    GmdStepCellDev tmp{};
+    tmp.cell = cell;
+    tmp.eff_half_skin_sq = eff_hs_sq;
+    GMD_CUDA_TRY(cudaMemcpyAsync(d_step_cell, &tmp, sizeof(GmdStepCellDev),
+                                 cudaMemcpyHostToDevice, stream));
+  }
   uint64_t* d_thermo_rng_step = nullptr;
   double* d_csvr_alpha = nullptr;
   std::vector<double> h_q;  // Host copy of atomic charges for QM/MM embedding
@@ -465,6 +490,43 @@ struct gmd_engine_t {
     } else {
       ensure_cub_cap(nlocal + 1);
     }
+    grid_dirty = false;
+  }
+
+  void snapshot_cell_hold() {
+    cell_hold = cell;
+    const double r_list = ghost_rcut + skin;
+    const double r_list_w = water_nb.active ? (nb_rcut + 2.0 * water_nb.r_oh + skin) : 0.0;
+    const double r_max = std::max(r_list, r_list_w);
+    for (int a = 0; a < 3; ++a) {
+      if (pbc[a] && r_max > 0.0) {
+        const int32_t req =
+            std::max<int32_t>(1, static_cast<int32_t>(std::ceil((r_max + 1e-6) / cell.h_perp[a])));
+        n_img_hold[a] = std::max(n_img[a], req);
+      } else {
+        n_img_hold[a] = 0;
+      }
+    }
+    has_cell_hold = true;
+  }
+
+  double compute_cell_shift_delta(bool& image_count_grew) const {
+    image_count_grew = false;
+    if (!has_cell_hold) {
+      image_count_grew = true;
+      return 1e30;
+    }
+    const double r_list = ghost_rcut + skin;
+    const double r_list_w = water_nb.active ? (nb_rcut + 2.0 * water_nb.r_oh + skin) : 0.0;
+    const double r_max = std::max(r_list, r_list_w);
+    for (int a = 0; a < 3; ++a) {
+      if (pbc[a] && r_max > 0.0) {
+        const int32_t req =
+            std::max<int32_t>(1, static_cast<int32_t>(std::ceil((r_max + 1e-6) / cell.h_perp[a])));
+        if (req > n_img_hold[a]) image_count_grew = true;
+      }
+    }
+    return gmd::compute_box_shift_delta(cell, cell_hold, n_img_hold);
   }
 
   void ensure_cub_cap(int32_t max_items) {
@@ -582,7 +644,11 @@ struct gmd_engine_t {
 
   void rebuild_neighbors(bool solute_only = false) {
     invalidate_topo_graph();
-    sync_cell();
+    if (!solute_only && grid_dirty) {
+      update_box_grid();
+    } else {
+      sync_cell();
+    }
     const double r_list = ghost_rcut + skin;
     const int blk_n = (nlocal + 255) / 256;
 
@@ -609,6 +675,7 @@ struct gmd_engine_t {
                        d_excl_row_ptr, d_excl_col_idx, h_scalar_i32, stream);
       total_edges = -1;
       neighbors_valid = true;
+      snapshot_cell_hold();
       return;
     }
 
@@ -667,6 +734,7 @@ struct gmd_engine_t {
     if (!need_engine_csr) {
       total_edges = -1;
       neighbors_valid = true;
+      snapshot_cell_hold();
       return;
     }
 
@@ -725,6 +793,7 @@ struct gmd_engine_t {
       }
     }
     neighbors_valid = true;
+    snapshot_cell_hold();
   }
 
   gqc_mlip_cuda_nlist_view_t make_view(const LoadedBundle& m, int32_t ago,
@@ -767,20 +836,21 @@ struct gmd_engine_t {
     return nv;
   }
 
-  void sync_vsites_and_ghosts_before_eval() {
+  void sync_vsites_and_ghosts_before_eval(const gmd::GmdBox* d_cell = nullptr) {
     if (water_nb.active) {
       GMD_CUDA_TRY(cudaMemsetAsync(d_f, 0, static_cast<size_t>(nlocal) * 3 * sizeof(double),
                                    stream));
       return;
     }
+    const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
     if (n_vsites > 0) {
       gmd::place_vsites_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, /*update_hold=*/0, cell,
-          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr);
+          n_vsites, /*update_hold=*/0, cell_arg,
+          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr, d_cell);
     }
     const int blk_all = (nall + 255) / 256;
     gmd::update_ghosts_and_zero_f_kernel<<<blk_all, 256, 0, stream>>>(
-        nlocal, nall, cell, d_ghost_owner, d_ghost_shift, d_x, d_f);
+        nlocal, nall, cell_arg, d_ghost_owner, d_ghost_shift, d_x, d_f, d_cell);
   }
 
   double compute_dispersion_lrc(double& vir_diag_add) const {
@@ -814,13 +884,17 @@ struct gmd_engine_t {
     return std::max<int64_t>(1, 3LL * n_real - 3LL - c_dof);
   }
 
-  void apply_position_constraints(bool update_vel, double dt_ps, bool need_v) {
+  void apply_position_constraints(bool update_vel,
+                                  double dt_ps,
+                                  bool need_v,
+                                  const gmd::GmdBox* d_cell = nullptr) {
     if (!has_constraints()) return;
     double* d_cvir = nullptr;
     if (need_v && update_vel && dt_ps > 0.0) {
       GMD_CUDA_TRY(cudaMemsetAsync(d_cons_vir6, 0, 6 * sizeof(double), stream));
       d_cvir = d_cons_vir6;
     }
+    const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
     // SETTLE (rigid waters) and RATTLE (solute H-bonds) operate on disjoint atom sets:
     // overlap them on bonded_stream whenever virial reduction is not needed!
     const bool overlap_rattle =
@@ -832,27 +906,27 @@ struct gmd_engine_t {
     if (n_settle > 0) {
       if (nb_mixed_precision) {
         gmd::settle_positions_spfp_kernel<<<(n_settle + 127) / 128, 128, 0, stream>>>(
-            n_settle, update_vel ? 1 : 0, dt_ps, cell,
-            d_settle_atoms, d_settle_params, d_mass, d_x_prev, d_x, d_v, d_cvir);
+            n_settle, update_vel ? 1 : 0, dt_ps, cell_arg,
+            d_settle_atoms, d_settle_params, d_mass, d_x_prev, d_x, d_v, d_cvir, d_cell);
       } else {
         gmd::settle_positions_kernel<<<(n_settle + 127) / 128, 128, 0, stream>>>(
-            n_settle, update_vel ? 1 : 0, dt_ps, cell,
-            d_settle_atoms, d_settle_params, d_mass, d_x_prev, d_x, d_v, d_cvir);
+            n_settle, update_vel ? 1 : 0, dt_ps, cell_arg,
+            d_settle_atoms, d_settle_params, d_mass, d_x_prev, d_x, d_v, d_cvir, d_cell);
       }
     }
     if (n_clusters > 0) {
       cudaStream_t r_stream = overlap_rattle ? bonded_stream : stream;
       if (nb_mixed_precision) {
         gmd::rattle_positions_spfp_kernel<<<(n_clusters + 31) / 32, 32, 0, r_stream>>>(
-            n_clusters, update_vel ? 1 : 0, dt_ps, 1e-5f, 128, cell,
+            n_clusters, update_vel ? 1 : 0, dt_ps, 1e-5f, 128, cell_arg,
             d_cluster_ptr, d_cluster_atoms, d_cluster_dists,
-            d_inv_mass, d_x_prev, d_x, d_v, d_cvir);
+            d_inv_mass, d_x_prev, d_x, d_v, d_cvir, d_cell);
       } else {
         // 32 threads/block spreads sparse protein H-bond clusters across 4x more SMs.
         gmd::rattle_positions_kernel<<<(n_clusters + 31) / 32, 32, 0, r_stream>>>(
-            n_clusters, update_vel ? 1 : 0, dt_ps, 1e-11, 128, cell,
+            n_clusters, update_vel ? 1 : 0, dt_ps, 1e-11, 128, cell_arg,
             d_cluster_ptr, d_cluster_atoms, d_cluster_dists,
-            d_inv_mass, d_x_prev, d_x, d_v, d_cvir);
+            d_inv_mass, d_x_prev, d_x, d_v, d_cvir, d_cell);
       }
     }
     if (overlap_rattle) {
@@ -861,8 +935,9 @@ struct gmd_engine_t {
     }
   }
 
-  void apply_velocity_constraints() {
+  void apply_velocity_constraints(const gmd::GmdBox* d_cell = nullptr) {
     if (!has_constraints()) return;
+    const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
     const bool overlap_rattle =
         (n_settle > 0 && n_clusters > 0 && bonded_stream != nullptr);
     if (overlap_rattle) {
@@ -872,22 +947,22 @@ struct gmd_engine_t {
     if (n_settle > 0) {
       if (nb_mixed_precision) {
         gmd::settle_velocities_spfp_kernel<<<(n_settle + 127) / 128, 128, 0, stream>>>(
-            n_settle, cell, d_settle_atoms, d_inv_mass, d_x, d_v);
+            n_settle, cell_arg, d_settle_atoms, d_inv_mass, d_x, d_v, d_cell);
       } else {
         gmd::settle_velocities_kernel<<<(n_settle + 127) / 128, 128, 0, stream>>>(
-            n_settle, cell, d_settle_atoms, d_inv_mass, d_x, d_v);
+            n_settle, cell_arg, d_settle_atoms, d_inv_mass, d_x, d_v, d_cell);
       }
     }
     if (n_clusters > 0) {
       cudaStream_t r_stream = overlap_rattle ? bonded_stream : stream;
       if (nb_mixed_precision) {
         gmd::rattle_velocities_spfp_kernel<<<(n_clusters + 31) / 32, 32, 0, r_stream>>>(
-            n_clusters, 1e-5f, 128, cell,
-            d_cluster_ptr, d_cluster_atoms, d_cluster_dists, d_inv_mass, d_x, d_v);
+            n_clusters, 1e-5f, 128, cell_arg,
+            d_cluster_ptr, d_cluster_atoms, d_cluster_dists, d_inv_mass, d_x, d_v, d_cell);
       } else {
         gmd::rattle_velocities_kernel<<<(n_clusters + 31) / 32, 32, 0, r_stream>>>(
-            n_clusters, 1e-11, 128, cell,
-            d_cluster_ptr, d_cluster_atoms, d_cluster_dists, d_inv_mass, d_x, d_v);
+            n_clusters, 1e-11, 128, cell_arg,
+            d_cluster_ptr, d_cluster_atoms, d_cluster_dists, d_inv_mass, d_x, d_v, d_cell);
       }
     }
     if (overlap_rattle) {
@@ -1023,7 +1098,8 @@ struct gmd_engine_t {
   // First half of potential evaluation: MLIPs/DPRc + classical topology/PME + GPU APCE QM/MM pre-stage.
   void evaluate_potential_pre_qmmm(int32_t ago, bool need_e, bool need_v,
                                    double& pe_sum, double vir_sum[6], double& out_img_alpha,
-                                   double* d_ev7_accum = nullptr) {
+                                   double* d_ev7_accum = nullptr,
+                                   const gmd::GmdBox* d_cell = nullptr) {
     pe_sum = 0.0;
     for (int c = 0; c < 6; ++c) vir_sum[c] = 0.0;
     out_img_alpha = 0.0;
@@ -1255,6 +1331,7 @@ struct gmd_engine_t {
       const bool overlap_pme =
           enable_nonbonded && nlocal > 0 && (coul_method == GMD_COUL_PME) &&
           (pme_stream != nullptr) && !qmmm.active;
+      const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
       cudaStream_t b_stream = overlap_bonded ? bonded_stream : stream;
       if (overlap_bonded || overlap_pme) {
         GMD_CUDA_TRY(cudaEventRecord(ev_pme_start, stream));
@@ -1263,62 +1340,69 @@ struct gmd_engine_t {
         }
         if (overlap_pme) {
           GMD_CUDA_TRY(cudaStreamWaitEvent(pme_stream, ev_pme_start, 0));
-          pme.eval_reciprocal_grid_phase(nlocal, cell, d_x, d_q, d_pe_ptr, d_vir_ptr, pme_stream);
+          pme.eval_reciprocal_grid_phase(nlocal, cell_arg, d_x, d_q, d_pe_ptr, d_vir_ptr,
+                                         pme_stream, d_cell);
         }
       }
 
       if (n_bonds > 0) {
         gmd::harmonic_bonds_kernel<<<(n_bonds + 127) / 128, 128, 0, b_stream>>>(
-            n_bonds, cell, d_bond_atoms, d_bond_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_bonds, cell_arg, d_bond_atoms, d_bond_params, d_x, d_f, d_pe_ptr, d_vir_ptr, d_cell);
       }
       if (n_angles > 0) {
         gmd::harmonic_angles_kernel<<<(n_angles + 127) / 128, 128, 0, b_stream>>>(
-            n_angles, cell, d_angle_atoms, d_angle_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_angles, cell_arg, d_angle_atoms, d_angle_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+            d_cell);
       }
       if (n_dihedrals > 0) {
         gmd::periodic_dihedrals_kernel<<<(n_dihedrals + 127) / 128, 128, 0, b_stream>>>(
-            n_dihedrals, cell, d_dih_atoms, d_dih_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_dihedrals, cell_arg, d_dih_atoms, d_dih_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+            d_cell);
       }
       if (n_urey_bradley > 0) {
         gmd::harmonic_bonds_kernel<<<(n_urey_bradley + 127) / 128, 128, 0, b_stream>>>(
-            n_urey_bradley, cell, d_ub_atoms, d_ub_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_urey_bradley, cell_arg, d_ub_atoms, d_ub_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+            d_cell);
       }
       if (n_impropers > 0) {
         gmd::harmonic_impropers_kernel<<<(n_impropers + 127) / 128, 128, 0, b_stream>>>(
-            n_impropers, cell, d_imp_atoms, d_imp_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_impropers, cell_arg, d_imp_atoms, d_imp_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+            d_cell);
       }
       if (n_cmaps > 0 && cmap_grid_dim >= 4) {
         gmd::cmap_torsions_kernel<<<(n_cmaps + 127) / 128, 128, 0, b_stream>>>(
-            n_cmaps, cmap_grid_dim, cell, d_cmap_atoms, d_cmap_tables, d_x, d_f, d_pe_ptr,
-            d_vir_ptr);
+            n_cmaps, cmap_grid_dim, cell_arg, d_cmap_atoms, d_cmap_tables, d_x, d_f, d_pe_ptr,
+            d_vir_ptr, d_cell);
       }
       if (n_quartic_bonds > 0) {
         gmd::quartic_bonds_kernel<<<(n_quartic_bonds + 127) / 128, 128, 0, b_stream>>>(
-            n_quartic_bonds, cell, d_qbond_atoms, d_qbond_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_quartic_bonds, cell_arg, d_qbond_atoms, d_qbond_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+            d_cell);
       }
       if (n_bond_angle_cross > 0) {
         gmd::bond_angle_cross_kernel<<<(n_bond_angle_cross + 127) / 128, 128, 0, b_stream>>>(
-            n_bond_angle_cross, cell, d_ba_atoms, d_ba_params, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_bond_angle_cross, cell_arg, d_ba_atoms, d_ba_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+            d_cell);
       }
       if (n_pairs14 > 0) {
         if (lj_form == GMD_LJ_9_6) {
           gmd::pairs14_kernel<1><<<(n_pairs14 + 127) / 128, 128, 0, b_stream>>>(
               n_pairs14, comb_rule, n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              cell, d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
-              d_x, d_f, d_pe_ptr, d_vir_ptr);
+              cell_arg, d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
+              d_x, d_f, d_pe_ptr, d_vir_ptr, d_cell);
         } else {
           gmd::pairs14_kernel<0><<<(n_pairs14 + 127) / 128, 128, 0, b_stream>>>(
               n_pairs14, comb_rule, n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              cell, d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
-              d_x, d_f, d_pe_ptr, d_vir_ptr);
+              cell_arg, d_p14_atoms, d_p14_scales, d_q, d_sigma, d_epsilon,
+              d_x, d_f, d_pe_ptr, d_vir_ptr, d_cell);
         }
       }
       if (overlap_bonded && overlap_pme && coul_method == GMD_COUL_PME &&
           n_excl_pairs_pme > 0 && d_excl_pairs_pme != nullptr) {
         gmd::pme_excluded_erf_correction_spfp_kernel<<<(n_excl_pairs_pme + 127) / 128, 128, 0,
                                                        b_stream>>>(
-            n_excl_pairs_pme, static_cast<float>(pme.beta), cell, d_excl_pairs_pme,
-            d_q, d_x, d_f, d_pe_ptr, d_vir_ptr);
+            n_excl_pairs_pme, static_cast<float>(pme.beta), cell_arg, d_excl_pairs_pme,
+            d_q, d_x, d_f, d_pe_ptr, d_vir_ptr, d_cell);
       }
       if (overlap_bonded) {
         GMD_CUDA_TRY(cudaEventRecord(ev_bonded_done, bonded_stream));
@@ -1327,8 +1411,9 @@ struct gmd_engine_t {
         const double alpha_eff = (coul_method == GMD_COUL_PME) ? pme.beta : coul_alpha;
         const int nb_blocks = (nlocal * 8 + 127) / 128;
         if (nb_mixed_precision && water_nb.active) {
-          water_nb.evaluate(cluster_nb, coul_method, disp_lrc, nb_rcut, alpha_eff, cell, d_x, d_f,
-                            d_pe_ptr, d_vir_ptr, ago, stream, /*defer_add_f32=*/overlap_bonded);
+          water_nb.evaluate(cluster_nb, coul_method, disp_lrc, nb_rcut, alpha_eff, cell_arg, d_x,
+                            d_f, d_pe_ptr, d_vir_ptr, ago, stream,
+                            /*defer_add_f32=*/overlap_bonded, d_cell);
         } else if (nb_mixed_precision && cluster_nb.active) {
           cluster_nb.evaluate(lj_form, coul_method, disp_lrc, nb_rcut, alpha_eff, cell, d_x, d_f,
                               d_pe_ptr, d_vir_ptr, ago, stream);
@@ -1337,31 +1422,31 @@ struct gmd_engine_t {
             gmd::nonbonded_csr_dsf_spfp_kernel<1, 8><<<nb_blocks, 128, 0, stream>>>(
                 nlocal, comb_rule, coul_method, disp_lrc,
                 n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-                cell, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
+                cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
                 d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-                d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab_f);
+                d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab_f, d_cell);
           } else {
             gmd::nonbonded_csr_dsf_spfp_kernel<0, 8><<<nb_blocks, 128, 0, stream>>>(
                 nlocal, comb_rule, coul_method, disp_lrc,
                 n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-                cell, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
+                cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
                 d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-                d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab_f);
+                d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab_f, d_cell);
           }
         } else if (lj_form == GMD_LJ_9_6) {
           gmd::nonbonded_csr_dsf_kernel<1, 8><<<nb_blocks, 128, 0, stream>>>(
               nlocal, comb_rule, coul_method, disp_lrc,
               n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              cell, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
+              cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
               d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-              d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab);
+              d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab, d_cell);
         } else {
           gmd::nonbonded_csr_dsf_kernel<0, 8><<<nb_blocks, 128, 0, stream>>>(
               nlocal, comb_rule, coul_method, disp_lrc,
               n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              cell, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
+              cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
               d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-              d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab);
+              d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab, d_cell);
         }
         if (overlap_bonded) {
           GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
@@ -1382,12 +1467,12 @@ struct gmd_engine_t {
                 overlap_bonded ? 0 : n_excl_pairs_pme,
                 overlap_bonded ? nullptr : d_excl_pairs_pme,
                 d_f, d_pe_ptr, d_vir_ptr,
-                pme_const_pe, pme_const_vir, stream);
+                pme_const_pe, pme_const_vir, stream, d_cell);
           } else {
             pme.eval_reciprocal(nlocal, cell, d_x, d_q,
                                 n_excl_pairs_pme, d_excl_pairs_pme,
                                 d_f, d_pe_ptr, d_vir_ptr,
-                                pme_const_pe, pme_const_vir, stream);
+                                pme_const_pe, pme_const_vir, stream, d_cell);
           }
           if (need_e) pe_sum += pme_const_pe;
           if (need_v) {
@@ -1420,15 +1505,18 @@ struct gmd_engine_t {
   void evaluate_potential_post_qmmm(bool need_e, bool need_v,
                                     const gmd::qmmm::QmEvalOutput* qout, double img_alpha,
                                     double& pe_sum, double vir_sum[6],
-                                    double* d_ev7_accum = nullptr) {
+                                    double* d_ev7_accum = nullptr,
+                                    const gmd::GmdBox* d_cell = nullptr) {
     if (qmmm.active && qout != nullptr) {
       qmmm_apply_gpu(*qout, img_alpha, pe_sum);
     }
     if (n_vsites > 0) {
       double* ev7_target = (d_ev7_accum != nullptr) ? d_ev7_accum : d_topo_ev7;
       double* d_vir_ptr = (has_topology && need_v) ? (ev7_target + 1) : nullptr;
+      const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
       gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, cell, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr);
+          n_vsites, cell_arg, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr,
+          d_cell);
     }
     if (has_topology && (need_e || need_v) && d_ev7_accum == nullptr) {
       GMD_CUDA_TRY(cudaMemcpyAsync(h_topo_ev7, d_topo_ev7, 7 * sizeof(double),
@@ -1799,6 +1887,7 @@ struct gmd_engine_t {
     free_dev(d_fire4);
     free_dev(d_thermo_ev13);
     free_dev(d_mlip_ev7_tmp);
+    free_dev(d_step_cell);
     free_dev(d_qmmm_atoms);
     free_dev(d_qmmm_is_qm_or_link);
     free_dev(d_qmmm_link_qm_local);
@@ -2770,6 +2859,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     GMD_CUDA_TRY(cudaMalloc(&eng->d_fire4, 4 * sizeof(double)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_thermo_ev13, 13 * sizeof(double)));
     GMD_CUDA_TRY(cudaMalloc(&eng->d_mlip_ev7_tmp, 7 * sizeof(double)));
+    GMD_CUDA_TRY(cudaMalloc(&eng->d_step_cell, sizeof(gmd_engine_t::GmdStepCellDev)));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_need_rebuild, sizeof(int32_t), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_ke, sizeof(double), cudaHostAllocDefault));
     GMD_CUDA_TRY(cudaHostAlloc(&eng->h_ke6, 6 * sizeof(double), cudaHostAllocDefault));
@@ -3055,6 +3145,8 @@ int32_t gmd_engine_set_box(gmd_engine_handle_t handle, const double lo[3], const
       handle->box[a] = box[a];
     }
     handle->update_box_grid();
+    handle->invalidate_topo_graph();
+    handle->has_cell_hold = false;
     handle->neighbors_valid = false;
     return 0;
 #else
@@ -3113,6 +3205,8 @@ int32_t gmd_engine_set_cell(gmd_engine_handle_t handle,
       if (tilt) handle->tilt[a] = tilt[a];
     }
     handle->update_box_grid();
+    handle->invalidate_topo_graph();
+    handle->has_cell_hold = false;
     handle->neighbors_valid = false;
     return 0;
 #else
@@ -3604,6 +3698,19 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     auto t_prod_start = std::chrono::steady_clock::now();
 
     const int64_t total_steps = stage->warmup + stage->steps;
+    const int64_t eff_check_every =
+        (stage->check_every > 0)
+            ? check_every
+            : ((handle->water_nb.active && handle->skin >= 1.8 && dt_fs <= 2.5) ? 10 : check_every);
+    const int64_t baro_every =
+        use_npt ? gmd::compute_crescale_baro_every(stage->check_every, eff_check_every, dt_fs,
+                                                   tau_p_fs, total_steps)
+                : check_every;
+    double eff_half_skin_sq = half_skin_sq;
+    bool force_rebuild_next = false;
+    bool check_skin_next = false;
+    handle->upload_step_cell(eff_half_skin_sq);
+
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
         GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
@@ -3621,43 +3728,45 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           (in_prod && prod_step == stage->steps);
       const bool need_traj =
           (traj != nullptr) && in_prod && (prod_step % stage->traj_every == 0);
-      const bool need_baro = use_npt && (step % check_every == 0);
+      const bool need_baro = use_npt && (step % baro_every == 0);
       const bool need_e = need_thermo || need_traj;
       const bool need_v = (need_thermo && stage->compute_virial != 0) || need_baro;
       const bool async_thermo = need_thermo && !need_traj && !need_baro;
       const bool has_cons = handle->has_constraints();
 
       // Check skin rebuild flag BEFORE choosing whole-step CUDA Graph vs rebuild path:
-      // when *h_need_rebuild == 0 on a check_every step, this step STILL runs inside the
-      // whole-step CUDA Graph (zero non-graph fallback steps except actual rebuilds!).
-      // Never widen eff_check_every under NPT (barostat rescales box every check_every)
-      // or when caller explicitly requests check_every == 1 (strict zero-lag rebuilds).
-      const int64_t eff_check_every =
-          (stage->check_every > 0 || use_npt)
-              ? check_every
-              : ((handle->water_nb.active && handle->skin >= 1.8 && dt_fs <= 2.5) ? 10 : check_every);
-      bool pre_need_rebuild = false;
+      // when *h_need_rebuild == 0 on a check_every step (or immediately after a barostat
+      // rescale via `check_skin_next`), this step STILL runs inside the whole-step CUDA
+      // Graph with zero stale neighbor steps!
+      bool pre_need_rebuild = force_rebuild_next;
       bool pre_solute_only = false;
-      if (handle->skin > 0.0 && eff_check_every > 1 && (step % eff_check_every == 0) && !need_baro) {
+      const bool do_pre_skin_read =
+          !pre_need_rebuild && handle->skin > 0.0 && eff_check_every > 1 &&
+          ((step % eff_check_every == 0) || check_skin_next);
+      check_skin_next = false;
+      if (do_pre_skin_read) {
         GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                      sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
         GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
         const int32_t rb_mask = *handle->h_need_rebuild;
         pre_need_rebuild = (rb_mask != 0);
         pre_solute_only = (rb_mask == 2) && handle->water_nb.active &&
-                          handle->water_nb.has_water_grid;
+                          handle->water_nb.has_water_grid &&
+                          gmd_engine_t::boxes_equal(handle->water_nb.cached_w_cell, handle->cell);
       }
 
-      // Whole-step CUDA Graph fast path for pure classical topology NVE / NVT-Langevin / NVT-CSVR
+      // Whole-step CUDA Graph fast path for pure classical topology NVE / NVT / non-barostat NPT
       // steady-state steps: collapses all ~22 kernels (Verlet1 + SETTLE/RATTLE + skin check +
       // ghosts + NBNxM + overlapped cuFFT PME + bonded + Verlet2 + thermostat + velocity cons)
       // into ONE single cudaGraphLaunch per step with ZERO host synchronizations!
+      // On NPT barostat steps, `upload_step_cell` updates device-resident `d_step_cell` via a
+      // tiny async H2D copy so the captured graph stays hot without re-capture or instantiation.
       const int graph_mode = use_langevin ? 1 : (use_csvr ? 2 : 0);
       const double graph_p1 = use_langevin ? lang_c1 : (use_csvr ? target_ke : 0.0);
       const double graph_p2 = use_langevin ? lang_c2_base : (use_csvr ? dt_over_tau : 0.0);
       const bool can_whole_step_graph =
           handle->models.empty() && handle->has_topology && !handle->qmmm.active &&
-          !use_npt && handle->skin > 0.0 && eff_check_every > 1 && !pre_need_rebuild &&
+          handle->skin > 0.0 && eff_check_every > 1 && !pre_need_rebuild &&
           !need_thermo && !need_traj && !need_baro &&
           !handle->topo_whole_step_disabled;
       if (can_whole_step_graph) {
@@ -3666,8 +3775,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             handle->topo_whole_step_dt == dt_ps &&
             handle->topo_whole_step_p1 == graph_p1 &&
             handle->topo_whole_step_p2 == graph_p2 &&
-            handle->topo_whole_step_seed == seed &&
-            gmd_engine_t::boxes_equal(handle->topo_whole_step_cell, handle->cell)) {
+            handle->topo_whole_step_seed == seed) {
           GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
           ++ago;
           continue;
@@ -3676,6 +3784,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         if (env_tg && (std::string(env_tg) == "0" || std::string(env_tg) == "false")) {
           handle->topo_whole_step_disabled = true;
         } else {
+          const gmd::GmdBox* d_cell_ptr = &handle->d_step_cell->cell;
+          const double* d_hs2_ptr = &handle->d_step_cell->eff_half_skin_sq;
           double pe_cap = 0.0;
           double vir_cap[6] = {};
           double img_cap = 0.0;
@@ -3684,31 +3794,33 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           if (cap_err == cudaSuccess) {
             try {
               gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                  handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq,
+                  handle->nlocal, dt_ps, half_dt_ftm2v, 0.0,
                   handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
                   has_cons ? nullptr : handle->d_need_rebuild,
-                  has_cons ? handle->d_x_prev : nullptr);
+                  has_cons ? handle->d_x_prev : nullptr, d_hs2_ptr);
               if (has_cons) {
-                handle->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
+                handle->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false,
+                                                   d_cell_ptr);
                 gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                    handle->nlocal, half_skin_sq, handle->d_inv_mass,
+                    handle->nlocal, 0.0, handle->d_inv_mass,
                     handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
-                    handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr);
+                    handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr, d_hs2_ptr);
               }
-              handle->sync_vsites_and_ghosts_before_eval();
+              handle->sync_vsites_and_ghosts_before_eval(d_cell_ptr);
               handle->evaluate_potential_pre_qmmm(/*ago=*/1, false, false, pe_cap, vir_cap,
-                                                  img_cap);
-              handle->evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap);
+                                                  img_cap, nullptr, d_cell_ptr);
+              handle->evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap,
+                                                   nullptr, d_cell_ptr);
               if (use_langevin) {
                 gmd::verlet_half2_langevin_dev_kernel<<<blk_n, 256, 0, handle->stream>>>(
                     handle->nlocal, half_dt_ftm2v, seed, handle->d_thermo_rng_step,
                     lang_c1, lang_c2_base, handle->d_inv_mass, handle->d_f, handle->d_v);
                 gmd::bump_u64_kernel<<<1, 1, 0, handle->stream>>>(handle->d_thermo_rng_step);
-                if (has_cons) handle->apply_velocity_constraints();
+                if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
               } else {
                 gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
                     handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
-                if (has_cons) handle->apply_velocity_constraints();
+                if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
                 if (use_csvr) {
                   GMD_CUDA_TRY(
                       cudaMemsetAsync(handle->d_ke, 0, sizeof(double), handle->stream));
@@ -3759,7 +3871,6 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                 handle->topo_whole_step_p1 = graph_p1;
                 handle->topo_whole_step_p2 = graph_p2;
                 handle->topo_whole_step_seed = seed;
-                handle->topo_whole_step_cell = handle->cell;
                 handle->topo_whole_step_dirty = false;
                 GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
                 ++ago;
@@ -3777,14 +3888,14 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
 
       // A. Velocity Verlet first half-step (+ optional SETTLE / RATTLE position constraints).
       gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
-          handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq,
+          handle->nlocal, dt_ps, half_dt_ftm2v, eff_half_skin_sq,
           handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
           has_cons ? nullptr : handle->d_need_rebuild,
           has_cons ? handle->d_x_prev : nullptr);
       if (has_cons) {
         handle->apply_position_constraints(/*update_vel=*/true, dt_ps, need_v);
         gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, half_skin_sq, handle->d_inv_mass,
+            handle->nlocal, eff_half_skin_sq, handle->d_inv_mass,
             handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
             handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr);
       }
@@ -3796,22 +3907,23 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         do_rebuild = true;
       } else if (pre_need_rebuild) {
         do_rebuild = true;
-      } else if (eff_check_every == 1 || need_baro) {
+      } else if (eff_check_every == 1) {
         GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                      sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
         GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
         const int32_t rb_mask = *handle->h_need_rebuild;
         do_rebuild = (rb_mask != 0);
         post_solute_only = (rb_mask == 2) && handle->water_nb.active &&
-                           handle->water_nb.has_water_grid && !need_baro;
+                           handle->water_nb.has_water_grid &&
+                           gmd_engine_t::boxes_equal(handle->water_nb.cached_w_cell, handle->cell);
       }
 
       if (do_rebuild) {
         // Re-check d_need_rebuild after this step's skin check when attempting solute-only
         // rebuild from a pre-step check so a water O crossing half_skin on THIS step upgrades
         // cleanly to a full rebuild!
-        bool do_sol_only = post_solute_only;
-        if (!do_sol_only && pre_solute_only && !need_baro) {
+        bool do_sol_only = post_solute_only && !force_rebuild_next;
+        if (!do_sol_only && pre_solute_only && !force_rebuild_next) {
           GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                        sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
           GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
@@ -3821,6 +3933,11 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
                                      static_cast<size_t>(handle->nall) * 3 * sizeof(double),
                                      handle->stream));
+        if (!do_sol_only) {
+          eff_half_skin_sq = half_skin_sq;
+          force_rebuild_next = false;
+          handle->upload_step_cell(eff_half_skin_sq);
+        }
         ago = 0;
         ++rebuild_count;
       } else {
@@ -3829,11 +3946,15 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       }
 
       // C. Potential evaluation (single CUDA Graph launch on ago > 0; zero host sync on
-      //    both non-thermo steps and async thermo steps!).
+      //    non-thermo steps, async thermo steps, AND fused barostat evaluation!).
       double pe = 0.0;
       double async_host_pe = 0.0;
       double async_host_vir6[6] = {};
-      if (async_thermo) {
+      const bool fused_baro_ev13 = need_baro && !async_thermo;
+      if (async_thermo || fused_baro_ev13) {
+        if (fused_baro_ev13) {
+          flush_thermo_all();
+        }
         GMD_CUDA_TRY(
             cudaMemsetAsync(handle->d_thermo_ev13, 0, 13 * sizeof(double), handle->stream));
         handle->evaluate_potential_async_ev(ago, need_e, need_v, handle->d_thermo_ev13,
@@ -3843,7 +3964,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                                                              handle->d_thermo_ev13 + 1);
         }
       } else {
-        if (need_thermo || need_baro) {
+        if (need_thermo) {
           flush_thermo_all();
         }
         handle->evaluate_potential(ago, need_e, need_v, need_e ? &pe : nullptr,
@@ -3880,9 +4001,27 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       }
 
       if (need_baro) {
+        // Fuse PE + virial + constraint virial + KE tensor (+ skin rebuild flag) into ONE
+        // single device-to-host readback and stream synchronization for the barostat step.
+        gmd::kinetic_tensor6_kernel<<<blk_n, 256, 0, handle->stream>>>(
+            handle->nlocal, handle->d_mass, handle->d_v, handle->d_thermo_ev13 + 7);
+        double* h_baro_ev13 = handle->thermo_ring[0].h_ev13;
+        GMD_CUDA_TRY(cudaMemcpyAsync(h_baro_ev13, handle->d_thermo_ev13, 13 * sizeof(double),
+                                     cudaMemcpyDeviceToHost, handle->stream));
+        const bool check_skin_here =
+            (handle->skin > 0.0 && eff_check_every > 1 && !do_rebuild);
+        if (check_skin_here) {
+          GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
+                                       sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
+        }
+        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        if (need_e) pe = async_host_pe + h_baro_ev13[0];
+        for (int c = 0; c < 6; ++c) vir6[c] = async_host_vir6[c] + h_baro_ev13[1 + c];
         double ke6_now[6] = {};
-        handle->compute_ke_tensor6_sync(ke6_now);
-        const double dt_baro_fs = dt_fs * static_cast<double>(check_every);
+        for (int c = 0; c < 6; ++c) ke6_now[c] = h_baro_ev13[7 + c];
+        const bool baro_skin_triggered = check_skin_here && (*handle->h_need_rebuild != 0);
+
+        const double dt_baro_fs = dt_fs * static_cast<double>(baro_every);
         const gmd::CRescaleStep bstep = gmd::compute_crescale_step(
             handle->cell, ke6_now, vir6, *stage, temp_k, dt_baro_fs, tau_p_fs, beta_t, rng);
         handle->sync_arrays_from_cell();
@@ -3897,8 +4036,36 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           handle->project_initial_positions();
           handle->apply_velocity_constraints();
         }
-        handle->update_box_grid();
-        GMD_CUDA_TRY(cudaMemsetAsync(handle->d_need_rebuild, 1, sizeof(int32_t), handle->stream));
+        handle->grid_dirty = true;
+
+        bool img_grew = false;
+        const double cell_delta = handle->compute_cell_shift_delta(img_grew);
+        const double max_strain = std::max({
+            std::fabs(bstep.m00 - 1.0),
+            std::fabs(bstep.m11 - 1.0),
+            std::fabs(bstep.m22 - 1.0),
+            std::fabs(bstep.m01),
+            std::fabs(bstep.m02),
+            std::fabs(bstep.m12),
+        });
+        const double l_max = std::max({handle->cell.lx, handle->cell.ly, handle->cell.lz});
+        const double step_affine_max = max_strain * l_max;
+        const double eff_hs = std::max(0.0, 0.5 * (handle->skin - cell_delta));
+        eff_half_skin_sq = eff_hs * eff_hs;
+        handle->upload_step_cell(eff_half_skin_sq);
+
+        if (handle->skin <= 0.0 || bstep.tilt_flipped || img_grew || baro_skin_triggered ||
+            cell_delta >= 0.55 * handle->skin || step_affine_max >= 0.25 * handle->skin) {
+          force_rebuild_next = true;
+        } else {
+          // Check asynchronously whether affine coordinate scaling pushed any atom past
+          // the tightened effective half-skin and verify on the very next step before forces.
+          gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
+              handle->nlocal, eff_half_skin_sq, handle->d_inv_mass,
+              handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
+              handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr);
+          check_skin_next = true;
+        }
       }
 
       if (need_traj) {

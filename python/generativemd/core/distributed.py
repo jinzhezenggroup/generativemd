@@ -640,7 +640,7 @@ class DistributedSimulation:
         integrator: Integrator | None = None,
         init_temp: float | None = None,
         thermo: int = 0,
-        check_every: int = 5,
+        check_every: int | None = None,
         virial: bool = False,
         traj: str | Path | None = None,
         traj_every: int = 100,
@@ -691,7 +691,7 @@ class DistributedSimulation:
         sd.max_step_ang = float(getattr(integ, "max_step_ang", 0.10))
         sd.seed = int(seed if seed is not None else self.seed)
         sd.thermo_every = int(thermo)
-        sd.check_every = int(check_every)
+        sd.check_every = 0 if check_every is None else int(check_every)
         sd.compute_virial = 1 if virial else 0
         sd.traj_path = traj_b
         sd.traj_every = int(traj_every) if traj is not None else 0
