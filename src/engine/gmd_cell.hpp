@@ -449,6 +449,7 @@ struct CRescaleStep {
   double im10 = 0.0, im20 = 0.0, im21 = 0.0;
   double press6_bar[6] = {};
   double press_iso_bar = 0.0;
+  bool tilt_flipped = false;
 };
 
 inline CRescaleStep compute_crescale_step(
@@ -591,19 +592,71 @@ inline CRescaleStep compute_crescale_step(
       const double k = std::nearbyint(cell.yz / cell.ly);
       cell.yz -= k * cell.ly;
       cell.xz -= k * cell.xy;
+      out.tilt_flipped = true;
     }
     if (cell.pbc[0] && cell.pbc[2] && std::fabs(cell.xz) > 0.55 * cell.lx) {
       const double k = std::nearbyint(cell.xz / cell.lx);
       cell.xz -= k * cell.lx;
+      out.tilt_flipped = true;
     }
     if (cell.pbc[0] && cell.pbc[1] && std::fabs(cell.xy) > 0.55 * cell.lx) {
       const double k = std::nearbyint(cell.xy / cell.lx);
       cell.xy -= k * cell.lx;
+      out.tilt_flipped = true;
     }
   }
 
   cell.refresh();
   return out;
+}
+
+// Exact upper bound on periodic image shift change ||(H - H_ref) * s||_2 over all
+// |s_a| <= n_img_ref[a]. Combined with unscaled x_hold coordinates, a neighbor list
+// built at H_ref with cutoff (rcut + skin) remains strictly valid as long as every
+// atom satisfies ||x_i - x_hold_i|| <= 0.5 * (skin - delta_cell) and no new image
+// layer is required by a shrunk box.
+inline double compute_box_shift_delta(const GmdBox& cur,
+                                      const GmdBox& ref,
+                                      const int32_t n_img_ref[3]) {
+  const double n0 = static_cast<double>(std::max<int32_t>(0, n_img_ref[0]));
+  const double n1 = static_cast<double>(std::max<int32_t>(0, n_img_ref[1]));
+  const double n2 = static_cast<double>(std::max<int32_t>(0, n_img_ref[2]));
+  const double d0 = std::fabs(cur.lx - ref.lx);
+  if (!cur.is_triclinic && !ref.is_triclinic) {
+    // Exact orthorhombic Euclidean bound: max_{|s_a|<=n_a} ||(H - H_ref) s||_2.
+    const double sx = n0 * d0;
+    const double sy = n1 * std::fabs(cur.ly - ref.ly);
+    const double sz = n2 * std::fabs(cur.lz - ref.lz);
+    return std::sqrt(sx * sx + sy * sy + sz * sz);
+  }
+  const double d1x = cur.xy - ref.xy;
+  const double d1y = cur.ly - ref.ly;
+  const double d1 = std::sqrt(d1x * d1x + d1y * d1y);
+  const double d2x = cur.xz - ref.xz;
+  const double d2y = cur.yz - ref.yz;
+  const double d2z = cur.lz - ref.lz;
+  const double d2 = std::sqrt(d2x * d2x + d2y * d2y + d2z * d2z);
+  return n0 * d0 + n1 * d1 + n2 * d2;
+}
+
+// Choose C-rescale barostat coupling stride: strictly honor explicit user `check_every > 0`,
+// otherwise amortize up to `max(eff_check_every, 10)` steps while guaranteeing
+// `dt_baro <= tau_p / 25` and ensuring short stages (`total_steps < 10`) still couple.
+inline int64_t compute_crescale_baro_every(int64_t user_check_every,
+                                           int64_t eff_check_every,
+                                           double dt_fs,
+                                           double tau_p_fs,
+                                           int64_t total_steps = 0) {
+  if (user_check_every > 0) return user_check_every;
+  int64_t target = std::max<int64_t>(eff_check_every, 10);
+  if (total_steps > 0 && total_steps < target) {
+    target = std::max<int64_t>(1, total_steps);
+  }
+  if (dt_fs <= 0.0 || tau_p_fs <= 0.0) return target;
+  const double ratio = tau_p_fs / (25.0 * dt_fs);
+  if (!std::isfinite(ratio) || ratio >= static_cast<double>(target)) return target;
+  const int64_t max_safe = std::max<int64_t>(1, static_cast<int64_t>(std::floor(ratio)));
+  return std::min<int64_t>(target, max_safe);
 }
 
 }  // namespace gmd

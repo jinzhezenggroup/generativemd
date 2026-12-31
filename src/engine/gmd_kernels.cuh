@@ -466,9 +466,11 @@ inline __global__ void verlet_half1_kernel(
     double* __restrict__ d_x,
     double* __restrict__ d_v,
     int32_t* __restrict__ d_need_rebuild,
-    double* __restrict__ d_x_prev = nullptr) {
+    double* __restrict__ d_x_prev = nullptr,
+    const double* __restrict__ d_half_skin_sq = nullptr) {
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal) return;
+  if (d_half_skin_sq != nullptr) half_skin_sq = *d_half_skin_sq;
 
   const double x0 = d_x[3 * i + 0];
   const double y0 = d_x[3 * i + 1];
@@ -518,9 +520,11 @@ inline __global__ void check_skin_rebuild_kernel(
     const double* __restrict__ d_x_hold,
     const double* __restrict__ d_x,
     int32_t* __restrict__ d_need_rebuild,
-    const uint8_t* __restrict__ d_skin_role = nullptr) {
+    const uint8_t* __restrict__ d_skin_role = nullptr,
+    const double* __restrict__ d_half_skin_sq = nullptr) {
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal || d_inv_mass[i] <= 0.0) return;
+  if (d_half_skin_sq != nullptr) half_skin_sq = *d_half_skin_sq;
   uint8_t role = 3u;
   if (d_skin_role != nullptr) {
     role = __ldg(d_skin_role + i);
@@ -545,7 +549,9 @@ inline __global__ void update_ghosts_and_zero_f_kernel(
     const int32_t* __restrict__ d_ghost_owner,
     const int4* __restrict__ d_ghost_shift,
     double* __restrict__ d_x,
-    double* __restrict__ d_f) {
+    double* __restrict__ d_f,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t a = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (a >= nall) return;
 
@@ -971,7 +977,9 @@ inline __global__ void harmonic_bonds_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t b = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1026,7 +1034,9 @@ inline __global__ void harmonic_angles_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t a = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1100,7 +1110,9 @@ inline __global__ void periodic_dihedrals_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t d = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1263,7 +1275,9 @@ inline __global__ void harmonic_impropers_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t d = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1329,7 +1343,9 @@ inline __global__ void cmap_torsions_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1435,7 +1451,9 @@ inline __global__ void quartic_bonds_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t b = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1489,7 +1507,9 @@ inline __global__ void bond_angle_cross_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t a = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1606,7 +1626,9 @@ inline __global__ void place_vsites_kernel(
     const int32_t* __restrict__ d_vsite_atoms,
     const double* __restrict__ d_vsite_params,
     double* __restrict__ d_x,
-    double* __restrict__ d_x_hold) {
+    double* __restrict__ d_x_hold,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (s >= n_vsites) return;
 
@@ -1674,7 +1696,9 @@ inline __global__ void redistribute_vsite_forces_kernel(
     const double* __restrict__ d_vsite_params,
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
 
@@ -1828,7 +1852,9 @@ inline __global__ void pairs14_kernel(
     const double* __restrict__ d_x,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t p = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double e = 0.0;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
@@ -1970,7 +1996,9 @@ inline __global__ void nonbonded_csr_dsf_kernel(
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
     double* __restrict__ d_vir6,
-    const double2* __restrict__ d_erfc_tab = nullptr) {
+    const double2* __restrict__ d_erfc_tab = nullptr,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   static_assert(kSubWarp == 1 || kSubWarp == 4 || kSubWarp == 8 || kSubWarp == 16,
                 "kSubWarp must divide 32");
   const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2214,7 +2242,9 @@ inline __global__ void nonbonded_csr_dsf_spfp_kernel(
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
     double* __restrict__ d_vir6,
-    const float2* __restrict__ d_erfc_tab_f = nullptr) {
+    const float2* __restrict__ d_erfc_tab_f = nullptr,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   static_assert(kSubWarp == 1 || kSubWarp == 4 || kSubWarp == 8 || kSubWarp == 16,
                 "kSubWarp must divide 32");
   const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2439,7 +2469,9 @@ inline __global__ void settle_positions_kernel(
     const double* __restrict__ d_x_prev,
     double* __restrict__ d_x,
     double* __restrict__ d_v,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
 
@@ -2632,7 +2664,9 @@ inline __global__ void settle_velocities_kernel(
     const int32_t* __restrict__ d_settle_atoms,
     const double* __restrict__ d_inv_mass,
     const double* __restrict__ d_x,
-    double* __restrict__ d_v) {
+    double* __restrict__ d_v,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (s >= n_settle) return;
 
@@ -2716,7 +2750,9 @@ inline __global__ void settle_positions_spfp_kernel(
     const double* __restrict__ d_x_prev,
     double* __restrict__ d_x,
     double* __restrict__ d_v,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
 
@@ -2885,7 +2921,9 @@ inline __global__ void settle_velocities_spfp_kernel(
     const int32_t* __restrict__ d_settle_atoms,
     const double* __restrict__ d_inv_mass,
     const double* __restrict__ d_x,
-    double* __restrict__ d_v) {
+    double* __restrict__ d_v,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (s >= n_settle) return;
 
@@ -2970,7 +3008,9 @@ inline __global__ void rattle_positions_kernel(
     const double* __restrict__ d_x_prev,
     double* __restrict__ d_x,
     double* __restrict__ d_v,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t cl = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
 
@@ -3191,7 +3231,9 @@ inline __global__ void rattle_velocities_kernel(
     const double* __restrict__ d_cluster_dists,
     const double* __restrict__ d_inv_mass,
     const double* __restrict__ d_x,
-    double* __restrict__ d_v) {
+    double* __restrict__ d_v,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t cl = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (cl >= n_clusters) return;
 
@@ -3321,7 +3363,9 @@ inline __global__ void rattle_positions_spfp_kernel(
     const double* __restrict__ d_x_prev,
     double* __restrict__ d_x,
     double* __restrict__ d_v,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t cl = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
 
@@ -3673,7 +3717,9 @@ inline __global__ void rattle_velocities_spfp_kernel(
     const double* __restrict__ d_cluster_dists,
     const double* __restrict__ d_inv_mass,
     const double* __restrict__ d_x,
-    double* __restrict__ d_v) {
+    double* __restrict__ d_v,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
   const int32_t cl = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (cl >= n_clusters) return;
 

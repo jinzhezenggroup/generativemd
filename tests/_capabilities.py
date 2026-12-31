@@ -37,12 +37,20 @@ def has_cuda_gpu() -> bool:
     try:
         import generativemd as gmd
 
+        probe_topo = gmd.Topology(
+            charges=np.zeros(1, dtype=np.float64),
+            sigma=np.array([3.4], dtype=np.float64),
+            epsilon=np.array([0.01], dtype=np.float64),
+            enable_nonbonded=True,
+            nb_rcut_ang=2.5,
+        )
         probe = gmd.System(
             symbols=["Ar"],
             positions=np.array([[1.0, 1.0, 1.0]], dtype=np.float64),
             box=(10.0, 10.0, 10.0),
+            topology=probe_topo,
         )
-        with gmd.Simulation(probe, device="cuda"):
+        with gmd.Simulation(probe, "topology", device="cuda"):
             return True
     except (OSError, RuntimeError):
         return False

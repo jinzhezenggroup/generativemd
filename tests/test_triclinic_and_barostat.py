@@ -692,3 +692,43 @@ def test_partial_pbc_translates_whole_lattice_vectors() -> None:
     )
     np.testing.assert_allclose(gmd.CV.distance(0, 1).evaluate(s), 1.0)
     np.testing.assert_allclose(gmd.compute_rdf([s], r_max=2.0).coordination_number[-1], 1.0)
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_npt_skin_aware_rebuild_avoidance_and_exact_force_parity(backend: str) -> None:
+    """Verify skin-aware NPT avoids forced per-barostat-step rebuilds with zero missed pairs."""
+    sys_base = _build_lj_fluid_system(nx=4, ny=4, nz=4, spacing=3.85)
+    with gmd.Simulation(sys_base, "topology", skin=2.0, device=backend, seed=77) as sim:
+        # Use steps=201 (total_steps=221, not divisible by check_every=5) so the final step
+        # evaluates PE on the post-barostat (step 220) coordinates/box without another rescale.
+        res = sim.run(
+            201,
+            warmup=20,
+            integrator=gmd.NPT(
+                temp=90.0,
+                pressure=1.0,
+                coupling="isotropic",
+                dt_fs=1.0,
+                tau_fs=100.0,
+                tau_p_fs=1000.0,
+            ),
+            init_temp=90.0,
+            check_every=5,
+            thermo=201,
+            virial=True,
+        )
+        # Previously NPT forced a rebuild every `check_every` (40 rebuilds in 200 steps).
+        # With skin-aware box-strain tracking on 90 K Ar (skin=2.0 A), rebuilds drop dramatically.
+        assert res.rebuilds < 15, f"Expected skin-aware NPT to avoid forced rebuilds, got {res.rebuilds}"
+        pos_end = sim.positions.copy()
+        box_end = sim.box.copy()
+        pe_end = res.final_pe_ev
+
+    # Re-evaluate final NPT frame with a brand-new exact (skin=0) neighbor list to prove
+    # zero missed neighbor pairs across all non-rebuild barostat steps.
+    sys_end = sys_base.copy()
+    sys_end.positions = pos_end
+    sys_end.box = box_end
+    with gmd.Simulation(sys_end, "topology", skin=0.0, device=backend) as ref:
+        pe_ref, _, _ = ref.eval()
+    np.testing.assert_allclose(pe_end, pe_ref, rtol=1e-10, atol=1e-10)

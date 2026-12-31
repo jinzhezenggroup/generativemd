@@ -133,6 +133,9 @@ struct CpuEngine {
   std::vector<double> inv_mass;
   std::vector<double> x;
   std::vector<double> x_hold;
+  GmdBox cell_hold{};
+  int32_t n_img_hold[3] = {0, 0, 0};
+  bool has_cell_hold = false;
   std::vector<double> v;
   std::vector<double> f;
 
@@ -624,6 +627,9 @@ struct CpuEngine {
     if (!enable_nonbonded) {
       nlist_row_ptr.assign(n_atoms + 1, 0);
       nlist_edges.clear();
+      cell_hold = cell;
+      n_img_hold[0] = n_img_hold[1] = n_img_hold[2] = 0;
+      has_cell_hold = true;
       return;
     }
 
@@ -637,6 +643,9 @@ struct CpuEngine {
       }
       nc[a] = std::max(1, static_cast<int32_t>(std::floor(cell.h_perp[a] / std::max(r_list, 1.0))));
     }
+    cell_hold = cell;
+    for (int a = 0; a < 3; ++a) n_img_hold[a] = n_img[a];
+    has_cell_hold = true;
 
     const int32_t ncells = nc[0] * nc[1] * nc[2];
     std::vector<int32_t> head(ncells, -1), next(n_atoms, -1), atom_cid(n_atoms, 0);
@@ -1900,9 +1909,29 @@ struct CpuEngine {
     ke6[3] = k3; ke6[4] = k4; ke6[5] = k5;
   }
 
-  bool check_need_rebuild() const {
+  double compute_cell_shift_delta(bool& image_count_grew) const {
+    image_count_grew = false;
+    if (!has_cell_hold) {
+      image_count_grew = true;
+      return 1e30;
+    }
+    if (enable_nonbonded) {
+      const double r_list = nb_rcut + skin;
+      for (int a = 0; a < 3; ++a) {
+        if (pbc[a] && r_list > 0.0) {
+          const int32_t req =
+              std::max(1, static_cast<int32_t>(std::ceil((r_list + 1e-6) / cell.h_perp[a])));
+          if (req > n_img_hold[a]) image_count_grew = true;
+        }
+      }
+    }
+    return compute_box_shift_delta(cell, cell_hold, n_img_hold);
+  }
+
+  bool check_need_rebuild(double eff_half_skin = -1.0) const {
     if (skin <= 0.0) return true;
-    const double half_skin_sq = (0.5 * skin) * (0.5 * skin);
+    const double hs = (eff_half_skin >= 0.0) ? eff_half_skin : (0.5 * skin);
+    const double half_skin_sq = hs * hs;
     int32_t flag = 0;
     #pragma omp parallel for num_threads(num_threads) reduction(| : flag) schedule(static)
     for (int32_t i = 0; i < n_atoms; ++i) {
@@ -2557,6 +2586,13 @@ struct CpuEngine {
     auto t_prod_start = std::chrono::steady_clock::now();
 
     const int64_t total_steps = stage.warmup + stage.steps;
+    const int64_t baro_every =
+        use_npt ? compute_crescale_baro_every(stage.check_every, check_every, dt_fs, tau_p_fs,
+                                              total_steps)
+                : check_every;
+    double eff_half_skin = 0.5 * skin;
+    bool force_rebuild_next = false;
+
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage.warmup + 1) {
         rebuild_count = 0;
@@ -2570,7 +2606,7 @@ struct CpuEngine {
             (!in_prod && step == stage.warmup))) ||
           (in_prod && prod_step == stage.steps);
       const bool need_traj = (traj != nullptr) && in_prod && (prod_step % stage.traj_every == 0);
-      const bool need_baro = use_npt && (step % check_every == 0);
+      const bool need_baro = use_npt && (step % baro_every == 0);
       const bool need_e = need_thermo || need_traj;
       const bool need_v = (need_thermo && stage.compute_virial != 0) || need_baro;
 
@@ -2595,8 +2631,11 @@ struct CpuEngine {
         apply_position_constraints(/*update_vel=*/true, dt_ps, need_v);
       }
 
-      if ((skin <= 0.0) || (step % check_every == 0 && check_need_rebuild())) {
+      if ((skin <= 0.0) || force_rebuild_next ||
+          (step % check_every == 0 && check_need_rebuild(eff_half_skin))) {
         rebuild_neighbors();
+        eff_half_skin = 0.5 * skin;
+        force_rebuild_next = false;
         ++rebuild_count;
       }
 
@@ -2647,7 +2686,7 @@ struct CpuEngine {
       if (need_baro) {
         double ke6_now[6] = {};
         compute_ke_tensor6(ke6_now);
-        const double dt_baro_fs = dt_fs * static_cast<double>(check_every);
+        const double dt_baro_fs = dt_fs * static_cast<double>(baro_every);
         const CRescaleStep bstep = compute_crescale_step(
             cell, ke6_now, vir6, stage, temp_k, dt_baro_fs, tau_p_fs, beta_t, rng);
         sync_arrays_from_cell();
@@ -2670,8 +2709,13 @@ struct CpuEngine {
           project_initial_positions();
           apply_velocity_constraints();
         }
-        rebuild_neighbors();
-        ++rebuild_count;
+        bool img_grew = false;
+        const double cell_delta = compute_cell_shift_delta(img_grew);
+        eff_half_skin = std::max(0.0, 0.5 * (skin - cell_delta));
+        if (skin <= 0.0 || bstep.tilt_flipped || img_grew || cell_delta >= 0.55 * skin ||
+            check_need_rebuild(eff_half_skin)) {
+          force_rebuild_next = true;
+        }
       }
 
       if (need_traj) {
