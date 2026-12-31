@@ -337,3 +337,210 @@ def test_water_solute_decomposed_parity_split_horizon_and_nvt_graphs(
             r_hmr = sim_hmr.run(steps=40, warmup=10, init_temp=300.0, thermo=20, verbose=False)
             assert r_hmr.steps_completed == 40
             assert np.isfinite(r_hmr.final_pe_ev) and 50.0 < r_hmr.final_temp_k < 800.0
+
+
+@pytest.mark.skipif(not _has_gpu(), reason="Requires CUDA GPU and compiled libgmd_core.so")
+@pytest.mark.parametrize("triclinic", [False, True])
+def test_canon_water_pbc_and_live_prune_parity_ortho_and_triclinic(
+    triclinic: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify single-GPU canonical 13-direction periodic water-water deduplication,
+    compact column-Z gap-split clustering, fused pack+live all-atom AABB pruning,
+    strided 4t/atom PME spread, and concurrent FP32 PME gather match FP64 and ghost-PBC
+    references for PE, forces, and 6-component virial on both orthorhombic and triclinic
+    cells, and run stably under zero-recapture NPT C-rescale CUDA Graphs."""
+    # n_side=12 (1,728 waters, L=37.25 A) with rcut=6.0 A & skin=1.2 A ensures
+    # h_perp / (r_list_W + max_span) >= 2.0 so `canon_water_pbc = true` activates!
+    sys_w = _build_spce_box(n_side=12, coul_method="pme", rcut=6.0)
+    if triclinic:
+        box_l = float(sys_w.cell[0, 0])
+        cell_tri = np.array(
+            [
+                [box_l, 0.0, 0.0],
+                [4.2, box_l, 0.0],
+                [-3.1, 2.6, box_l],
+            ],
+            dtype=np.float64,
+        )
+        # Map orthorhombic fractional coordinates cleanly into the sheared triclinic cell
+        frac = sys_w.positions / box_l
+        pos_tri = frac @ cell_tri
+        # Keep each rigid water molecule's internal O-H geometry exact after shearing
+        o_pos = pos_tri[0::3]
+        h1_rel = sys_w.positions[1::3] - sys_w.positions[0::3]
+        h2_rel = sys_w.positions[2::3] - sys_w.positions[0::3]
+        pos_tri[1::3] = o_pos + h1_rel
+        pos_tri[2::3] = o_pos + h2_rel
+        sys_w = gmd.System(
+            symbols=sys_w.symbols,
+            positions=pos_tri,
+            cell=cell_tri,
+            topology=sys_w.topology,
+        )
+
+    monkeypatch.setenv("GMD_NONBONDED_PRECISION", "fp64")
+    with gmd.Simulation(
+        sys_w, integrator=gmd.NVE(dt_fs=2.0), constraints="water", device="cuda", skin=1.2
+    ) as s64:
+        e64, f64, v64 = s64.eval(compute_virial=True)
+
+    # Canonical PBC + live all-atom AABB pruning (default fast path)
+    monkeypatch.setenv("GMD_NONBONDED_PRECISION", "spfp")
+    monkeypatch.setenv("GMD_WATER_CANON_PBC", "1")
+    monkeypatch.setenv("GMD_LIVE_PRUNE", "1")
+    monkeypatch.setenv("GMD_TOPO_GRAPH", "1")
+    with gmd.Simulation(
+        sys_w,
+        integrator=gmd.CRescale(
+            dt_fs=2.0,
+            temp=300.0,
+            tau_fs=100.0,
+            press_bar=1.0,
+            tau_p_fs=1000.0,
+            compressibility=5e-5,
+            coupling="isotropic",
+        ),
+        constraints="water",
+        device="cuda",
+        skin=1.2,
+    ) as s_canon:
+        ec, fc, vc = s_canon.eval(compute_virial=True)
+        r_npt = s_canon.run(steps=40, warmup=10, init_temp=300.0, thermo=10, verbose=False)
+
+    # Ghost-PBC without live pruning (control path)
+    monkeypatch.setenv("GMD_WATER_CANON_PBC", "0")
+    monkeypatch.setenv("GMD_LIVE_PRUNE", "0")
+    with gmd.Simulation(
+        sys_w, integrator=gmd.NVE(dt_fs=2.0), constraints="water", device="cuda", skin=1.2
+    ) as s_ghost:
+        eg, fg, vg = s_ghost.eval(compute_virial=True)
+
+    assert abs(ec - e64) / sys_w.n_atoms < 1e-5
+    assert float(np.sqrt(np.mean((fc - f64) ** 2))) < 3e-5
+    assert float(np.max(np.abs(vc - v64))) / sys_w.n_atoms < 5e-5
+    assert abs(ec - eg) / sys_w.n_atoms < 1e-5
+    assert float(np.sqrt(np.mean((fc - fg) ** 2))) < 2e-5
+    assert float(np.max(np.abs(vc - vg))) / sys_w.n_atoms < 5e-5
+    assert r_npt.steps_completed == 40
+    assert np.isfinite(r_npt.final_pe_ev) and 50.0 < r_npt.final_temp_k < 800.0
+
+
+@pytest.mark.skipif(not _has_gpu(), reason="Requires CUDA GPU and compiled libgmd_core.so")
+def test_solvated_spfp_bonded_canon_sw_and_live_prune_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SPFP harmonic_bonds/angles + periodic_dihedrals sharing d_f_f32 alongside
+    canonical S-W/W3-W3 PBC and live AABB pruning match FP64 for PE, forces, and virial,
+    and run stably under NPT C-rescale with Split-Horizon rebuilds."""
+    # Large water box (L=37.25 A, rcut=6.0 A) + embedded 4-atom dihedral chain so
+    # canon_water_pbc, live_prune, SPFP bonded kernels, and concurrent PME gather ALL run!
+    sys_w = _build_spce_box(n_side=12, coul_method="pme", rcut=6.0)
+    box_l = float(sys_w.cell[0, 0])
+    sol_pos = np.array(
+        [
+            [18.00, 18.00, 18.00],
+            [19.52, 18.10, 18.05],
+            [20.20, 19.40, 18.45],
+            [21.65, 19.55, 18.95],
+        ],
+        dtype=np.float64,
+    )
+    # Remove any waters clashing with the embedded solute chain
+    w_pos = sys_w.positions.reshape(-1, 3, 3)
+    o_pos = w_pos[:, 0, :]
+    d2 = np.sum((o_pos[:, None, :] - sol_pos[None, :, :]) ** 2, axis=2)
+    keep_w = np.all(d2 > 2.9**2, axis=1)
+    kept_w = w_pos[keep_w]
+    n_wat = len(kept_w)
+    n_wat_atoms = 3 * n_wat
+    pos = np.vstack([kept_w.reshape(-1, 3), sol_pos])
+    syms = ["O", "H", "H"] * n_wat + ["C", "C", "C", "C"]
+
+    q = np.empty(n_wat_atoms + 4, dtype=np.float64)
+    q[:n_wat_atoms:3] = -0.8476
+    q[1:n_wat_atoms:3] = +0.4238
+    q[2:n_wat_atoms:3] = +0.4238
+    q[n_wat_atoms:] = [0.25, -0.25, 0.18, -0.18]
+    sig = np.zeros(n_wat_atoms + 4, dtype=np.float64)
+    eps = np.zeros(n_wat_atoms + 4, dtype=np.float64)
+    sig[:n_wat_atoms:3] = 3.16557
+    eps[:n_wat_atoms:3] = 0.00673879
+    sig[n_wat_atoms:] = 3.40
+    eps[n_wat_atoms:] = 0.0045
+
+    m = np.arange(n_wat, dtype=np.int32)
+    o_idx, h1_idx, h2_idx = 3 * m, 3 * m + 1, 3 * m + 2
+    w_bonds = np.empty((2 * n_wat, 2), dtype=np.int32)
+    w_bonds[0::2, 0], w_bonds[0::2, 1] = o_idx, h1_idx
+    w_bonds[1::2, 0], w_bonds[1::2, 1] = o_idx, h2_idx
+    w_bparams = np.column_stack([np.full(2 * n_wat, 20.0), np.full(2 * n_wat, 1.0)])
+    w_angles = np.stack([h1_idx, o_idx, h2_idx], axis=1)
+    w_aparams = np.column_stack([np.full(n_wat, 3.0), np.full(n_wat, np.deg2rad(109.47))])
+    w_excl = np.vstack([w_bonds, np.stack([h1_idx, h2_idx], axis=1)])
+
+    b = n_wat_atoms
+    s_bonds = np.array([[b, b + 1], [b + 1, b + 2], [b + 2, b + 3]], dtype=np.int32)
+    s_bparams = np.array([[14.0, 1.52], [14.0, 1.52], [14.0, 1.52]], dtype=np.float64)
+    s_angles = np.array([[b, b + 1, b + 2], [b + 1, b + 2, b + 3]], dtype=np.int32)
+    s_aparams = np.array([[3.5, 1.92], [3.5, 1.92]], dtype=np.float64)
+    s_dihs = np.array([[b, b + 1, b + 2, b + 3]], dtype=np.int32)
+    s_dparams = np.array([[0.20, 3.0, 0.35]], dtype=np.float64)
+    s_p14 = np.array([[b, b + 3]], dtype=np.int32)
+    s_p14s = np.array([[0.5, 1.0 / 1.2]], dtype=np.float64)
+    s_excl = np.vstack([s_bonds, [[b, b + 2], [b + 1, b + 3], [b, b + 3]]]).astype(np.int32)
+
+    topo = gmd.Topology(
+        bond_atoms=np.vstack([w_bonds, s_bonds]),
+        bond_params=np.vstack([w_bparams, s_bparams]),
+        angle_atoms=np.vstack([w_angles, s_angles]),
+        angle_params=np.vstack([w_aparams, s_aparams]),
+        dihedral_atoms=s_dihs,
+        dihedral_params=s_dparams,
+        pairs14_atoms=s_p14,
+        pairs14_scales=s_p14s,
+        enable_nonbonded=True,
+        nb_rcut_ang=6.0,
+        coul_method="pme",
+        coul_alpha=0.35,
+        pme_grid_spacing=1.2,
+        disp_lrc=False,
+        charges=q,
+        sigma=sig,
+        epsilon=eps,
+        excl_pairs=np.vstack([w_excl, s_excl]),
+    )
+    sys_s = gmd.System(symbols=syms, positions=pos, box=(box_l, box_l, box_l), topology=topo)
+
+    monkeypatch.setenv("GMD_NONBONDED_PRECISION", "fp64")
+    with gmd.Simulation(
+        sys_s, integrator=gmd.NVE(dt_fs=2.0), constraints="water", device="cuda", skin=1.2
+    ) as s64:
+        e64, f64, v64 = s64.eval(compute_virial=True)
+
+    monkeypatch.setenv("GMD_NONBONDED_PRECISION", "spfp")
+    monkeypatch.setenv("GMD_WATER_CANON_PBC", "1")
+    monkeypatch.setenv("GMD_LIVE_PRUNE", "1")
+    monkeypatch.setenv("GMD_TOPO_GRAPH", "1")
+    with gmd.Simulation(
+        sys_s,
+        integrator=gmd.CRescale(
+            dt_fs=2.0,
+            temp=300.0,
+            tau_fs=100.0,
+            press_bar=1.0,
+            tau_p_fs=1000.0,
+            compressibility=5e-5,
+            coupling="isotropic",
+        ),
+        constraints="water",
+        device="cuda",
+        skin=0.8,
+    ) as s32:
+        e32, f32, v32 = s32.eval(compute_virial=True)
+        r_npt = s32.run(steps=40, warmup=10, init_temp=300.0, thermo=10, verbose=False)
+
+    assert abs(e32 - e64) / sys_s.n_atoms < 1e-5
+    assert float(np.sqrt(np.mean((f32 - f64) ** 2))) < 3e-5
+    assert float(np.max(np.abs(v32 - v64))) / sys_s.n_atoms < 5e-5
+    assert r_npt.steps_completed == 40
+    assert np.isfinite(r_npt.final_pe_ev) and 50.0 < r_npt.final_temp_k < 800.0
