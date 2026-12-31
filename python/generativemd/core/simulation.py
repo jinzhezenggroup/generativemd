@@ -8,10 +8,11 @@ FP64 GPU coordinates, velocities, forces, and box vectors inspectable as NumPy a
 from __future__ import annotations
 
 import ctypes
+import numbers
 import os
 import shutil
 import sysconfig
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from ctypes import (
     POINTER,
     c_char_p,
@@ -222,6 +223,22 @@ class _CPotentialDesc(ctypes.Structure):
     ]
 
 
+class _CProgressEvent(ctypes.Structure):
+    _fields_ = [
+        ("stage", c_char_p),
+        ("step", c_int64),
+        ("total_steps", c_int64),
+        ("elapsed_seconds", c_double),
+        ("steps_per_second", c_double),
+        ("ns_per_day", c_double),
+        ("eta_seconds", c_double),
+    ]
+
+
+_C_PROGRESS_CALLBACK = ctypes.CFUNCTYPE(c_int32, POINTER(_CProgressEvent), c_void_p)
+_NULL_PROGRESS_CALLBACK = _C_PROGRESS_CALLBACK()
+
+
 class _CStageDesc(ctypes.Structure):
     _fields_ = [
         ("name", c_char_p),
@@ -255,6 +272,9 @@ class _CStageDesc(ctypes.Structure):
         ("relax_cell_couple", c_int32),
         ("pmax_bar", c_double),
         ("lbfgs_memory", c_int32),
+        ("progress_every_steps", c_int64),
+        ("progress_callback", _C_PROGRESS_CALLBACK),
+        ("progress_user_data", c_void_p),
     ]
 
 
@@ -298,6 +318,9 @@ class _CNemdDesc(ctypes.Structure):
         ("check_every", c_int64),
         ("seed", c_uint64),
         ("verbose", c_int32),
+        ("progress_every_steps", c_int64),
+        ("progress_callback", _C_PROGRESS_CALLBACK),
+        ("progress_user_data", c_void_p),
     ]
 
 
@@ -735,6 +758,135 @@ def CRescale(
 
 
 NPT = CRescale
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    """Structured step-level progress event emitted during MD, minimization, or NEMD runs.
+
+    Attributes
+    ----------
+    stage : str
+        Name of the active execution stage (e.g. ``"equilibration"``, ``"warmup"``,
+        ``"production"``, or ``"minimize"``).
+    step : int
+        Number of completed steps within ``stage``.
+    total_steps : int
+        Total planned steps for ``stage``.
+    elapsed_seconds : float
+        Wall-clock seconds elapsed since the start of ``stage``.
+    steps_per_second : float
+        Measured throughput in completed steps per second.
+    ns_per_day : float
+        Measured throughput in simulated nanoseconds per day (``0.0`` for minimization).
+    eta_seconds : float
+        Estimated remaining wall-clock seconds for ``stage``.
+    """
+
+    stage: str
+    step: int
+    total_steps: int
+    elapsed_seconds: float
+    steps_per_second: float
+    ns_per_day: float
+    eta_seconds: float
+
+    @property
+    def fraction(self) -> float:
+        """Completed fraction of the current stage in ``[0.0, 1.0]``."""
+        if self.total_steps <= 0:
+            return 1.0
+        return min(1.0, max(0.0, self.step / self.total_steps))
+
+    @property
+    def percent(self) -> float:
+        """Completed percentage of the current stage in ``[0.0, 100.0]``."""
+        return 100.0 * self.fraction
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize into a JSON-friendly dictionary for status files or structured loggers."""
+        return {
+            "stage": self.stage,
+            "step": self.step,
+            "total_steps": self.total_steps,
+            "fraction": self.fraction,
+            "percent": self.percent,
+            "elapsed_seconds": self.elapsed_seconds,
+            "steps_per_second": self.steps_per_second,
+            "ns_per_day": self.ns_per_day,
+            "eta_seconds": self.eta_seconds,
+        }
+
+    def format_line(self) -> str:
+        """Return a single human-readable progress status line."""
+        base = (
+            f"[gmd:progress] stage={self.stage} step={self.step}/{self.total_steps} "
+            f"({self.percent:.1f}%) elapsed={self.elapsed_seconds:.2f}s "
+            f"rate={self.steps_per_second:.2f} steps/s"
+        )
+        if self.ns_per_day > 0.0:
+            base += f" ({self.ns_per_day:.3f} ns/day)"
+        return f"{base} eta={self.eta_seconds:.2f}s"
+
+
+def _prepare_progress_binding(
+    progress_every_steps: int | None,
+    progress_callback: Callable[[ProgressEvent], Any] | None,
+    *,
+    default_steps: int,
+) -> tuple[int, Any, list[BaseException]]:
+    """Validate and bind progress reporting arguments to C ABI fields.
+
+    Returns ``(every_steps, c_callback, exc_box)``. Callers must keep ``c_callback``
+    alive across the native call and re-raise ``exc_box[0]`` if populated.
+    """
+    if progress_callback is not None and not callable(progress_callback):
+        raise TypeError("progress_callback must be callable or None")
+
+    if progress_every_steps is not None:
+        if isinstance(progress_every_steps, bool) or not isinstance(
+            progress_every_steps, numbers.Integral
+        ):
+            raise TypeError(
+                "progress_every_steps must be an int or None, "
+                f"got {type(progress_every_steps).__name__}"
+            )
+        every = int(progress_every_steps)
+        if every < 0:
+            raise ValueError(f"progress_every_steps must be >= 0, got {every}")
+    elif progress_callback is not None:
+        every = max(1, int(default_steps) // 10) if default_steps > 0 else 1
+    else:
+        every = 0
+
+    exc_box: list[BaseException] = []
+    if every == 0 or progress_callback is None:
+        return every, _NULL_PROGRESS_CALLBACK, exc_box
+
+    def _trampoline(ev_ptr: Any, _user_data: Any) -> int:
+        try:
+            c_ev = ev_ptr.contents
+            stage_s = (
+                c_ev.stage.decode("utf-8", errors="replace")
+                if c_ev.stage
+                else "production"
+            )
+            py_ev = ProgressEvent(
+                stage=stage_s,
+                step=int(c_ev.step),
+                total_steps=int(c_ev.total_steps),
+                elapsed_seconds=float(c_ev.elapsed_seconds),
+                steps_per_second=float(c_ev.steps_per_second),
+                ns_per_day=float(c_ev.ns_per_day),
+                eta_seconds=float(c_ev.eta_seconds),
+            )
+            ret = progress_callback(py_ev)
+            return 1 if ret is False else 0
+        except BaseException as exc:  # noqa: BLE001 - ctypes FFI boundary must capture & re-raise
+            exc_box.append(exc)
+            return 1
+
+    return every, _C_PROGRESS_CALLBACK(_trampoline), exc_box
 
 
 @dataclass(frozen=True)
@@ -1218,6 +1370,9 @@ class Simulation:
         traj: str | Path | None = None,
         traj_every: int = 10,
         verbose: bool = False,
+        stage_name: str | None = None,
+        progress_every_steps: int | None = None,
+        progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> StageResult:
         """Relax atomic coordinates (and optionally cell parameters) on GPU or CPU.
 
@@ -1334,7 +1489,8 @@ class Simulation:
                         f"system.pbc={pbc_flags} is non-periodic along that plane."
                     )
         sd = _CStageDesc()
-        sd.name = b"minimize"
+        min_name_b = (stage_name if stage_name is not None else "minimize").encode("utf-8")
+        sd.name = min_name_b
         sd.ensemble = b"minimize"
         sd.steps = int(steps)
         sd.warmup = 0
@@ -1374,11 +1530,20 @@ class Simulation:
         sd.traj_path = traj_b
         sd.traj_every = int(traj_every) if traj is not None else 0
         sd.verbose = 1 if verbose else 0
+        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
+            progress_every_steps, progress_callback, default_steps=int(steps)
+        )
+        sd.progress_every_steps = prog_every
+        sd.progress_callback = prog_cb
+        sd.progress_user_data = None
 
         cr = _CStageResult()
-        self._check_rc(self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr)))
-        # Minimization leaves velocities zeroed; allow subsequent NVT/NVE run() to draw thermal velocities if requested.
+        # Minimization zeroes (or overwrites with fictitious FIRE) velocities even if aborted.
         self._has_initialized_vel = False
+        rc = self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        if prog_exc:
+            raise prog_exc[0]
+        self._check_rc(rc)
         return StageResult._from_c(cr)
 
     def run(
@@ -1397,6 +1562,9 @@ class Simulation:
         dump_forces: str | Path | None = None,
         seed: int | None = None,
         verbose: bool = False,
+        stage_name: str | None = None,
+        progress_every_steps: int | None = None,
+        progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> StageResult:
         """Execute ``steps`` GPU-resident MD steps without Python per-step overhead."""
         integ = integrator if integrator is not None else self.integrator
@@ -1413,11 +1581,12 @@ class Simulation:
             self._has_initialized_vel = True
 
         ens_b = integ.ensemble.encode("utf-8")
+        name_b = (stage_name if stage_name is not None else "production").encode("utf-8")
         traj_b = str(traj).encode("utf-8") if traj is not None else None
         dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
 
         sd = _CStageDesc()
-        sd.name = ens_b
+        sd.name = name_b
         sd.ensemble = ens_b
         sd.steps = int(steps)
         sd.warmup = int(warmup)
@@ -1446,9 +1615,18 @@ class Simulation:
         sd.traj_append = 1 if traj_append else 0
         sd.dump_forces_path = dump_b
         sd.verbose = 1 if verbose else 0
+        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
+            progress_every_steps, progress_callback, default_steps=max(int(steps), int(warmup))
+        )
+        sd.progress_every_steps = prog_every
+        sd.progress_callback = prog_cb
+        sd.progress_user_data = None
 
         cr = _CStageResult()
-        self._check_rc(self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr)))
+        rc = self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        if prog_exc:
+            raise prog_exc[0]
+        self._check_rc(rc)
         self.seed = (self.seed + 1) & 0xFFFFFFFFFFFFFFFF
         return StageResult._from_c(cr)
 
@@ -1471,6 +1649,8 @@ class Simulation:
         check_every: int = 5,
         seed: int | None = None,
         verbose: bool = False,
+        progress_every_steps: int | None = None,
+        progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> tuple[_CNemdResult, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Low-level GPU Dual-Bath NEMD driver returning raw C summary and profile arrays."""
         nd = _CNemdDesc()
@@ -1490,6 +1670,14 @@ class Simulation:
         nd.check_every = max(1, int(check_every))
         nd.seed = int(seed if seed is not None else self.seed)
         nd.verbose = 1 if verbose else 0
+        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
+            progress_every_steps,
+            progress_callback,
+            default_steps=max(int(production_steps), int(warmup_steps)),
+        )
+        nd.progress_every_steps = prog_every
+        nd.progress_callback = prog_cb
+        nd.progress_user_data = None
 
         max_s = max(1, int(production_steps) // nd.sample_every + 2)
         b_z = np.zeros(nd.n_bins, dtype=np.float64)
@@ -1512,6 +1700,8 @@ class Simulation:
             max_s,
             ctypes.byref(nr),
         )
+        if prog_exc:
+            raise prog_exc[0]
         self._check_rc(rc)
         self.seed = (self.seed + 1) & 0xFFFFFFFFFFFFFFFF
         n_rec = min(int(nr.n_samples_recorded), max_s)

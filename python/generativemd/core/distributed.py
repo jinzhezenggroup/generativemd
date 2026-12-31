@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import ctypes
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from ctypes import POINTER, c_char_p, c_double, c_int32, c_int64, c_void_p
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import numpy as np
 
@@ -31,6 +31,7 @@ from .simulation import (
     NVE,
     Integrator,
     Langevin,
+    ProgressEvent,
     Simulation,
     StageResult,
     _CModelBundle,
@@ -42,6 +43,7 @@ from .simulation import (
     _load_core_lib,
     _normalize_barostat_mode,
     _populate_c_topology,
+    _prepare_progress_binding,
     _ptr_f64,
     _ptr_i32,
 )
@@ -611,10 +613,14 @@ class DistributedSimulation:
         dt_fs: float = 1.0,
         thermo: int = 0,
         verbose: bool = False,
+        stage_name: str | None = None,
+        progress_every_steps: int | None = None,
+        progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> StageResult:
         """Distributed global FIRE 2.0 energy minimization across 3D bricks."""
         sd = _CStageDesc()
-        sd.name = b"minimize"
+        min_name_b = (stage_name if stage_name is not None else "minimize").encode("utf-8")
+        sd.name = min_name_b
         sd.ensemble = b"minimize"
         sd.steps = int(steps)
         sd.warmup = 0
@@ -624,11 +630,18 @@ class DistributedSimulation:
         sd.thermo_every = int(thermo)
         sd.check_every = 1
         sd.verbose = 1 if verbose else 0
+        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
+            progress_every_steps, progress_callback, default_steps=int(steps)
+        )
+        sd.progress_every_steps = prog_every
+        sd.progress_callback = prog_cb
+        sd.progress_user_data = None
 
         cr = _CStageResult()
-        self._check_rc(
-            self._lib.gmd_dist_dd_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
-        )
+        rc = self._lib.gmd_dist_dd_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        if prog_exc:
+            raise prog_exc[0]
+        self._check_rc(rc)
         self._has_initialized_vel = False
         return StageResult._from_c(cr)
 
@@ -648,6 +661,9 @@ class DistributedSimulation:
         dump_forces: str | Path | None = None,
         seed: int | None = None,
         verbose: bool = False,
+        stage_name: str | None = None,
+        progress_every_steps: int | None = None,
+        progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> StageResult:
         """Run `steps` multi-node 3D brick domain-decomposed MD steps."""
         integ = integrator if integrator is not None else self.integrator
@@ -660,11 +676,12 @@ class DistributedSimulation:
             init_t = -1.0
 
         ens_b = integ.ensemble.encode("utf-8")
+        name_b = (stage_name if stage_name is not None else "production").encode("utf-8")
         traj_b = str(traj).encode("utf-8") if traj is not None else None
         dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
 
         sd = _CStageDesc()
-        sd.name = ens_b
+        sd.name = name_b
         sd.ensemble = ens_b
         sd.steps = int(steps)
         sd.warmup = int(warmup)
@@ -698,11 +715,18 @@ class DistributedSimulation:
         sd.traj_append = 1 if traj_append else 0
         sd.dump_forces_path = dump_b
         sd.verbose = 1 if verbose else 0
+        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
+            progress_every_steps, progress_callback, default_steps=max(int(steps), int(warmup))
+        )
+        sd.progress_every_steps = prog_every
+        sd.progress_callback = prog_cb
+        sd.progress_user_data = None
 
         cr = _CStageResult()
-        self._check_rc(
-            self._lib.gmd_dist_dd_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
-        )
+        rc = self._lib.gmd_dist_dd_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        if prog_exc:
+            raise prog_exc[0]
+        self._check_rc(rc)
         # Only commit Python wrapper state after the native stage succeeds so rejected calls
         # leave both native engine state and wrapper bookkeeping unchanged.
         self.integrator = integ

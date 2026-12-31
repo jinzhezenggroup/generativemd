@@ -250,6 +250,22 @@ typedef struct gmd_potential_desc_t {
   const gmd_qmmm_desc_t* qmmm;          // nullable; optional native QM/MM electrostatic embedding
 } gmd_potential_desc_t;
 
+// Structured step-level progress event emitted periodically during long MD,
+// minimization, or NEMD runs when `progress_every_steps > 0`.
+typedef struct gmd_progress_event_t {
+  const char* stage;        // Stage label (e.g. "equilibration", "warmup", "production", "minimize")
+  int64_t step;             // Completed steps within the current stage (1..total_steps)
+  int64_t total_steps;      // Total planned steps for the current stage
+  double elapsed_seconds;   // Wall-clock seconds elapsed since the start of the current stage
+  double steps_per_second;  // Throughput in completed steps per second
+  double ns_per_day;        // Throughput in simulated ns/day (0.0 for adaptive-dt minimization)
+  double eta_seconds;       // Estimated remaining wall-clock seconds for the current stage
+} gmd_progress_event_t;
+
+// Optional progress callback invoked every `progress_every_steps` steps and on stage completion.
+// Return 0 to continue execution, or any non-zero value to abort the stage cleanly.
+typedef int32_t (*gmd_progress_callback_fn)(const gmd_progress_event_t* event, void* user_data);
+
 typedef struct gmd_stage_desc_t {
   const char* name;      // stage label (e.g. "equil_nvt")
   const char* ensemble;  // "minimize" | "nve" | "nvt_csvr" | "nvt_langevin" | "npt_crescale"
@@ -282,6 +298,9 @@ typedef struct gmd_stage_desc_t {
   int32_t relax_cell_couple;        // 0=aniso/none, 1=iso, 2=xy
   double pmax_bar;                  // cell stress convergence tolerance in bar (<=0 defaults to 1.0)
   int32_t lbfgs_memory;             // L-BFGS history depth m (<=0 defaults to 10)
+  int64_t progress_every_steps;     // >0: emit progress every K steps and at stage end (0 = quiet)
+  gmd_progress_callback_fn progress_callback;  // nullable; if NULL, flushes progress line to stdout
+  void* progress_user_data;         // nullable opaque pointer forwarded to progress_callback
 } gmd_stage_desc_t;
 
 typedef struct gmd_stage_result_t {
@@ -378,6 +397,9 @@ typedef struct gmd_nemd_desc_t {
   int64_t check_every;       // Neighbor-list skin check stride
   uint64_t seed;
   int32_t verbose;
+  int64_t progress_every_steps;     // >0: emit progress every K steps in warmup & production (0 = quiet)
+  gmd_progress_callback_fn progress_callback;  // nullable; if NULL, flushes progress line to stdout
+  void* progress_user_data;         // nullable opaque pointer forwarded to progress_callback
 } gmd_nemd_desc_t;
 
 typedef struct gmd_nemd_result_t {

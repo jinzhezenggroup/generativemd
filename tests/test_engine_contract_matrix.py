@@ -169,6 +169,9 @@ _STAGE_FIELDS_CONTRACT: dict[str, tuple[str, str]] = {
     "relax_cell_couple": ("rejected_nonzero", "rejected_with_min"),
     "pmax_bar": ("rejected_with_relax_cell", "rejected_with_min"),
     "lbfgs_memory": ("rejected_with_lbfgs", "rejected_with_min"),
+    "progress_every_steps": ("supported", "supported"),
+    "progress_callback": ("supported", "supported"),
+    "progress_user_data": ("supported", "supported"),
 }
 
 

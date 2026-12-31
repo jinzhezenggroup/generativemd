@@ -47,6 +47,7 @@ void print_usage(const char* prog) {
       "  --fmax <eV/A>            FIRE minimization convergence threshold (default: 0.05)\n"
       "  --seed <S>               RNG seed (default: 12345)\n"
       "  --thermo <K>             Print thermo every K steps; 0 disables (default: 10)\n"
+      "  --progress-every <K>     Print flushed progress/ETA every K steps; 0 disables (default: 0)\n"
       "  --check-every <K>        Check skin displacement every K steps (default: 5)\n"
       "  --traj <file>            Trajectory output (.extxyz, .xyz, or binary .dcd)\n"
       "  --traj-every <K>         Trajectory output stride in steps (default: 100)\n"
@@ -142,7 +143,7 @@ int main(int argc, char** argv) {
   int32_t dd_grid[3] = {0, 0, 0};
   int32_t halo_layers = 1;
   int32_t num_threads = 0;
-  int64_t steps = 100, warmup = 0, thermo = 10, check_every = 5, traj_every = 100;
+  int64_t steps = 100, warmup = 0, thermo = 10, progress_every = 0, check_every = 5, traj_every = 100;
   double dt_fs = 0.5, skin = 1.0, temp_k = 300.0, press_bar = 1.0, tau_fs = 100.0, fmax = 0.05;
   double pme_spacing = 1.0;
   uint64_t seed = 12345;
@@ -174,6 +175,7 @@ int main(int argc, char** argv) {
     else if (a == "--fmax") fmax = std::stod(need_val("--fmax"));
     else if (a == "--seed") seed = std::stoull(need_val("--seed"));
     else if (a == "--thermo") thermo = std::stoll(need_val("--thermo"));
+    else if (a == "--progress-every" || a == "--progress-every-steps") progress_every = std::stoll(need_val(a.c_str()));
     else if (a == "--check-every") check_every = std::stoll(need_val("--check-every"));
     else if (a == "--traj") traj_path = need_val("--traj");
     else if (a == "--traj-every") traj_every = std::stoll(need_val("--traj-every"));
@@ -328,6 +330,7 @@ int main(int argc, char** argv) {
     sd.max_step_ang = 0.10;
     sd.seed = seed;
     sd.thermo_every = thermo;
+    sd.progress_every_steps = progress_every;
     sd.check_every = check_every;
     sd.compute_virial = compute_virial ? 1 : 0;
     sd.traj_path = traj_path.empty() ? nullptr : traj_path.c_str();

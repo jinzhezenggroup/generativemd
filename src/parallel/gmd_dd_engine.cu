@@ -21,6 +21,7 @@
 #include "gmd_cell.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_kernels.cuh"
+#include "gmd_progress.hpp"
 
 #include <cub/device/device_scan.cuh>
 #include <cuda_runtime.h>
@@ -939,8 +940,12 @@ struct gmd_dd_engine_t {
                                         need_v ? vir_m : nullptr, dom.stream);
           if (rc != 0) {
             const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-            throw std::runtime_error(std::string("DD gqc_mlip_cuda_eval_device failed: ") +
-                                     (msg ? msg : "unknown"));
+            throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
+                "DD gqc_mlip_cuda_eval_device", msg,
+                m.info ? m.info->model_id : nullptr,
+                m.info ? m.info->architecture : nullptr,
+                m.info ? m.info->precision_mode : nullptr,
+                dom.nlocal, dom.nall, dom.total_edges));
           }
           if (need_e) pe_total += pe_m;
           if (need_v) {
@@ -1643,6 +1648,9 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
           "Use gmd.Simulation or gmd.DistributedSimulation for barostats or minimization.");
     }
     const bool verbose = (stage->verbose != 0);
+    const std::string prod_stage_name =
+        (stage->name && stage->name[0]) ? std::string(stage->name) : std::string("production");
+    const gmd::ProgressReporter prog = gmd::ProgressReporter::from_stage(*stage);
     const int64_t check_every = std::max<int64_t>(1, stage->check_every > 0 ? stage->check_every : 5);
     const uint64_t seed = (stage->seed != 0) ? stage->seed : 12345ULL;
 
@@ -1689,6 +1697,7 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
                   handle->ghost_rcut, handle->skin);
       std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                   0LL, temp0, pe0, ke0, pe0 + ke0);
+      std::fflush(stdout);
     }
 
     if (stage->steps == 0 && stage->warmup == 0) {
@@ -1722,7 +1731,8 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
     int64_t rebuild_count = 0, prod_thermo_samples = 0;
     double prod_etot_min = 1e300, prod_etot_max = -1e300;
     double last_pe = pe0, last_ke = ke0, last_temp = temp0;
-    auto t_prod_start = std::chrono::steady_clock::now();
+    auto t_warmup_start = std::chrono::steady_clock::now();
+    auto t_prod_start = t_warmup_start;
 
     const int64_t total_steps = stage->warmup + stage->steps;
     for (int64_t step = 1; step <= total_steps; ++step) {
@@ -1841,6 +1851,22 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
              (!in_prod && step == stage->warmup))) {
           std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                       static_cast<long long>(step), temp, pe, ke, etot);
+          std::fflush(stdout);
+        }
+      }
+      if (prog.enabled()) {
+        const char* st_lbl = in_prod ? prod_stage_name.c_str() : "warmup";
+        const int64_t st_cur = in_prod ? prod_step : step;
+        const int64_t st_tot = in_prod ? stage->steps : stage->warmup;
+        if (prog.should_report(st_cur, st_tot)) {
+          for (int32_t d = 0; d < handle->n_domains; ++d) {
+            GMD_DD_CUDA_TRY(cudaSetDevice(handle->doms[d]->device_id));
+            GMD_DD_CUDA_TRY(cudaStreamSynchronize(handle->doms[d]->stream));
+          }
+          const auto now = std::chrono::steady_clock::now();
+          const double elapsed_s = std::chrono::duration<double>(
+              now - (in_prod ? t_prod_start : t_warmup_start)).count();
+          prog.emit(st_lbl, st_cur, st_tot, elapsed_s, dt_fs);
         }
       }
     }
@@ -1879,6 +1905,7 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
           "rebuilds=%lld | NVE_drift=%.6f meV/atom\n",
           handle->n_domains, ns_day, ms_step, wall_s, static_cast<long long>(stage->steps),
           static_cast<long long>(rebuild_count), drift_mev);
+      std::fflush(stdout);
     }
 
     res.steps_completed = stage->steps;

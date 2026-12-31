@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_progress.hpp"
 
 namespace gmd {
 
@@ -468,6 +469,7 @@ inline void run_general_minimize(
     gmd_stage_result_t& res) {
   using namespace min_detail;
   const bool verbose = (stage.verbose != 0);
+  const ProgressReporter prog = ProgressReporter::from_stage(stage);
   const auto t0 = std::chrono::steady_clock::now();
 
   const CellDofMap dmap = CellDofMap::build(cfg);
@@ -531,6 +533,7 @@ inline void run_general_minimize(
       std::printf(" | PmaxErr %.3f bar (tol %.3f)", pmax_bar, cfg.pmax_bar);
     }
     std::printf("\n");
+    std::fflush(stdout);
   }
 
   double max_target_p_bar = 0.0;
@@ -571,6 +574,7 @@ inline void run_general_minimize(
   };
 
   int64_t done_steps = 0;
+  int64_t last_reported_step = 0;
   bool converged = is_converged(fmax, pmax_bar);
 
   if (cfg.style == "fire") {
@@ -638,6 +642,13 @@ inline void run_general_minimize(
         std::printf("MinStep %lld PotEng %.10f Fmax %.6f", static_cast<long long>(st), pe, fmax);
         if (cfg.any_cell_relax) std::printf(" PmaxErr %.3f", pmax_bar);
         std::printf("\n");
+        std::fflush(stdout);
+      }
+      if (prog.should_report(st, stage.steps, converged)) {
+        const double elapsed_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0, converged);
+        last_reported_step = st;
       }
     }
   } else {
@@ -866,6 +877,13 @@ inline void run_general_minimize(
                     static_cast<long long>(st), pe, fmax, alpha);
         if (cfg.any_cell_relax) std::printf(" PmaxErr %.3f", pmax_bar);
         std::printf("\n");
+        std::fflush(stdout);
+      }
+      if (prog.should_report(st, stage.steps, converged)) {
+        const double elapsed_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0, converged);
+        last_reported_step = st;
       }
     }
   }
@@ -884,6 +902,9 @@ inline void run_general_minimize(
 
   const double wall_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (prog.enabled() && done_steps > 0 && done_steps != last_reported_step) {
+    prog.emit(sname.c_str(), done_steps, stage.steps, wall_s, 0.0, /*is_final=*/true);
+  }
   if (verbose) {
     std::printf("[gmd:%s:%s] %s minimize %s in %lld steps (%.4f s): PotEng %.10f eV | Fmax %.6f eV/A",
                 backend_tag, sname.c_str(), cfg.style.c_str(),
@@ -891,6 +912,7 @@ inline void run_general_minimize(
                 static_cast<long long>(done_steps), wall_s, pe, fmax);
     if (cfg.any_cell_relax) std::printf(" | PmaxErr %.3f bar", pmax_bar);
     std::printf("\n");
+    std::fflush(stdout);
   }
 
   const double vol_fin = box_cur[0] * box_cur[1] * box_cur[2];

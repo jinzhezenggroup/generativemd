@@ -42,6 +42,7 @@ gmd [--model <model.so>] --data <structure> [options]
 | `--fmax <eV/A>` | float | `0.05` | Maximum per-atom force norm convergence threshold $\max_i \|\mathbf{F}_i\|$ (`eV/Å`) for `minimize`. |
 | `--seed <S>` | uint64 | `12345` | Deterministic RNG seed for velocity initialization and stochastic thermostats/barostats. |
 | `--thermo <K>` | int | `10` | Print thermodynamic summary every `K` steps (`0` disables periodic stdout logging). |
+| `--progress-every <K>` | int | `0` | Emit flushed step-level progress & ETA line every `K` steps (`0` disables; alias `--progress-every-steps`). |
 | `--check-every <K>` | int | `5` | Check maximum atomic skin displacement every `K` steps to trigger neighbor-list rebuilds. |
 | `--traj <path>` | string | none | Output trajectory path; automatically writes Extended XYZ (`.extxyz`/`.xyz`) or binary CHARMM `.dcd` (`.dcd`). |
 | `--traj-every <K>` | int | `100` | Save trajectory frame every `K` production steps. |
@@ -162,6 +163,7 @@ relax_cell_couple = "none"  # "none"/"aniso" | "iso" | "xy" (alias: `couple`)
 pmax_bar = 1.0              # Cell stress convergence tolerance when relax_cell is active [bar]
 lbfgs_memory = 10           # History depth m for min_style = "lbfgs"
 thermo = 200
+progress_every_steps = 0    # >0 prints flushed stage/step/rate/ETA line every K steps (alias: `progress_every`)
 check_every = 5
 virial = true
 seed = 12345
@@ -189,6 +191,7 @@ dt_fs = 1.0
 warmup = 50_000
 steps = 200_000
 sample_every = 10
+progress_every_steps = 0          # >0 prints flushed warmup/production progress & ETA every K steps
 ```
 
 #### C. Ring-Polymer Quantum Dynamics Stages (`pimd`, `rpmd`, `trpmd`, `cmd`)

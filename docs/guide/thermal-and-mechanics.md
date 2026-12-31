@@ -35,10 +35,35 @@ res = gmd.compute_thermal_conductivity_nemd(
     tau_fs=50.0,
     n_bins=24,
     n_jackknife_blocks=5,
+    progress_every_steps=10_000,    # optional: flushed stdout progress/ETA every 10k steps
 )
 
 print(f"kappa = {res.kappa_w_mk:.2f} +- {res.kappa_stderr_w_mk:.2f} W/(m*K)")
 print(f"Heat flux = {res.heat_flux_w_m2:.3e} W/m^2 | Bath imbalance = {res.energy_imbalance_ratio:.4f}")
+```
+
+For long HPC/Slurm runs, pass `progress_every_steps` (and optionally `progress_callback`) to either `Simulation.run(...)` or `compute_thermal_conductivity_nemd(...)`. Quiet execution remains the default (`progress_every_steps=None`). When enabled, GenerativeMD synchronizes the GPU stream at each reporting interval and emits structured :class:`~generativemd.ProgressEvent` records across `"equilibration"`, `"warmup"`, and `"production"` stages with completed/total steps, elapsed wall time, throughput (`steps_per_second`, `ns_per_day`), and `eta_seconds`:
+
+```python
+import json
+from pathlib import Path
+
+status_path = Path("nemd_status.json")
+
+def on_progress(ev: gmd.ProgressEvent) -> None:
+    print(ev.format_line(), flush=True)
+    status_path.write_text(json.dumps(ev.to_dict(), indent=2), encoding="utf-8")
+
+res = gmd.compute_thermal_conductivity_nemd(
+    sys,
+    pot,
+    geometry="fixed_ends",
+    equil_steps=20_000,
+    warmup_steps=100_000,
+    production_steps=1_000_000,
+    progress_every_steps=20_000,
+    progress_callback=on_progress,
+)
 ```
 
 ### B. Interfacial Kapitza Thermal Conductance ($G_K$)
