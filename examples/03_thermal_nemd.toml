@@ -39,3 +39,4 @@ n_bins = 40
 warmup = 50_000
 steps = 200_000
 thermo_every = 2_000
+progress_every_steps = 10_000

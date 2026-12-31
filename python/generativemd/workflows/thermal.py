@@ -14,13 +14,15 @@ AMBER/GROMACS/LAMMPS topology:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from ..core.compiler import PotentialBundle
-from ..core.simulation import CSVR, Simulation
+from ..core.simulation import CSVR, ProgressEvent, Simulation
 from ..core.system import System
 
 # 1 eV / (ps * Angstrom * K) = 1602.176634 W / (m * K)
@@ -97,6 +99,8 @@ def compute_thermal_conductivity_nemd(
     n_jackknife_blocks: int = 4,
     seed: int = 12345,
     verbose: bool = False,
+    progress_every_steps: int | None = None,
+    progress_callback: Callable[[ProgressEvent], Any] | None = None,
 ) -> NEMDThermalResult:
     """Compute thermal conductivity ``kappa`` [W/(m*K)] via GPU-resident Dual-Bath Langevin NEMD.
 
@@ -113,6 +117,13 @@ def compute_thermal_conductivity_nemd(
         Coordinate along ``axis`` of a hetero-interface; when set, extrapolates left/right linear
         temperature profiles to extract the Kapitza temperature jump ``Delta T`` and interfacial
         thermal conductance ``G_K = J_q / |Delta T|`` in ``MW/(m^2*K)``.
+    progress_every_steps : int, optional
+        Emit step-level progress events every ``K`` steps (and at stage completion) across the
+        ``"equilibration"``, ``"warmup"``, and ``"production"`` stages. Defaults to quiet (``None``).
+        When set without ``progress_callback``, writes flushed progress lines to ``stdout``.
+    progress_callback : callable, optional
+        Callback invoked with a :class:`~generativemd.ProgressEvent` on each progress interval so
+        callers can log or persist structured status files during long runs.
     """
     ax_map = {"x": 0, "y": 1, "z": 2, "0": 0, "1": 1, "2": 2}
     ax_idx = ax_map[str(axis).lower()] if not isinstance(axis, int) else int(axis)
@@ -130,7 +141,14 @@ def compute_thermal_conductivity_nemd(
         seed=seed,
     ) as sim:
         if equil_steps > 0:
-            sim.run(steps=equil_steps, init_temp=temp, verbose=verbose)
+            sim.run(
+                steps=equil_steps,
+                init_temp=temp,
+                verbose=verbose,
+                stage_name="equilibration",
+                progress_every_steps=progress_every_steps,
+                progress_callback=progress_callback,
+            )
 
         nr, b_z, b_t, b_c, f_t, e_h, e_c = sim.run_nemd_raw(
             axis=ax_idx,
@@ -148,6 +166,8 @@ def compute_thermal_conductivity_nemd(
             sample_every=sample_every,
             seed=seed + 17,
             verbose=verbose,
+            progress_every_steps=progress_every_steps,
+            progress_callback=progress_callback,
         )
 
     # Block-jackknife uncertainty estimate on heat rate dQ/dt across time blocks.

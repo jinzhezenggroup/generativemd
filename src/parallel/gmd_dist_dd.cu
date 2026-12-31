@@ -23,6 +23,7 @@
 #include "gmd_comm.hpp"
 #include "gmd_cpu_engine.hpp"
 #include "gmd_formats.hpp"
+#include "gmd_progress.hpp"
 #ifdef GMD_HAS_CUDA
 #include <generativeqc/c_api/mlip_cuda.h>
 #include "gmd_kernels.cuh"
@@ -1671,8 +1672,12 @@ struct gmd_dist_dd_t {
                                         need_v ? vir_m : nullptr, stream);
           if (rc != 0) {
             const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-            throw std::runtime_error(std::string("DistDD gqc_mlip_cuda_eval_device failed: ") +
-                                     (msg ? msg : "unknown"));
+            throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
+                "DistDD gqc_mlip_cuda_eval_device", msg,
+                m.info ? m.info->model_id : nullptr,
+                m.info ? m.info->architecture : nullptr,
+                m.info ? m.info->precision_mode : nullptr,
+                nlocal, nall, total_edges));
           }
           if (need_e) pe_local += pe_m;
           if (need_v) {
@@ -2910,6 +2915,9 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     gmd_stage_result_t res{};
     const bool is_root = (handle->comm->rank() == 0);
     const bool verbose = (stage->verbose != 0) && is_root;
+    const std::string prod_stage_name =
+        (stage->name && stage->name[0]) ? std::string(stage->name) : std::string("production");
+    const gmd::ProgressReporter prog = gmd::ProgressReporter::from_stage(*stage, is_root);
     const std::string ens =
         gmd::fmt_detail::to_lower(stage->ensemble ? stage->ensemble : "nve");
     const bool use_min = (ens == "minimize" || ens == "min" || ens == "fire");
@@ -3151,6 +3159,17 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
         ++rebuilds;
         handle->evaluate_distributed(/*ago=*/0, /*need_e=*/true,
                                      /*need_v=*/(stage->compute_virial != 0), &pe, vir6);
+        if (prog.should_report(step, stage->steps)) {
+          int32_t abort_flag = 0;
+          if (is_root) {
+            const double elapsed_s =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            const char* min_lbl = (stage->name && stage->name[0]) ? stage->name : "minimize";
+            abort_flag = prog.emit_no_throw(min_lbl, step, stage->steps, elapsed_s, 0.0) ? 1 : 0;
+          }
+          handle->comm->bcast_raw(&abort_flag, sizeof(int32_t), /*root=*/0);
+          if (abort_flag != 0) throw gmd::ProgressAbortedError();
+        }
       }
 
       fmax_now = compute_global_fmax();
@@ -3290,6 +3309,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
     double eff_half_skin_sq = half_skin_sq;
     bool force_rebuild_next = false;
     bool check_skin_next = false;
+    auto t_warmup_start = std::chrono::steady_clock::now();
 
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
@@ -3590,6 +3610,30 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
              (!in_prod && step == stage->warmup))) {
           std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                       static_cast<long long>(step), temp, pe, ke, etot);
+          std::fflush(stdout);
+        }
+      }
+      if (prog.enabled()) {
+        const char* st_lbl = in_prod ? prod_stage_name.c_str() : "warmup";
+        const int64_t st_cur = in_prod ? prod_step : step;
+        const int64_t st_tot = in_prod ? stage->steps : stage->warmup;
+        if (prog.should_report(st_cur, st_tot)) {
+#ifdef GMD_HAS_CUDA
+          if (handle->use_cuda) {
+            GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
+            GMD_DIST_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          }
+#endif
+          handle->comm->barrier();
+          int32_t abort_flag = 0;
+          if (is_root) {
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed_s = std::chrono::duration<double>(
+                now - (in_prod ? t_prod_start : t_warmup_start)).count();
+            abort_flag = prog.emit_no_throw(st_lbl, st_cur, st_tot, elapsed_s, dt_fs) ? 1 : 0;
+          }
+          handle->comm->bcast_raw(&abort_flag, sizeof(int32_t), /*root=*/0);
+          if (abort_flag != 0) throw gmd::ProgressAbortedError();
         }
       }
     }

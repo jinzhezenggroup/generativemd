@@ -12,6 +12,7 @@
 #include "gmd_formats.hpp"
 #include "gmd_minimize.hpp"
 #include "gmd_pimd.hpp"
+#include "gmd_progress.hpp"
 #include "gmd_qmmm.hpp"
 #include "gmd_toml.hpp"
 #include <generativeqc/c_api/mlip_cuda.h>
@@ -1192,8 +1193,12 @@ struct gmd_engine_t {
                                       nullptr);
         if (rc != 0) {
           const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-          throw std::runtime_error(std::string("DPRc gqc_mlip_cuda_eval_device failed: ") +
-                                   (msg ? msg : "unknown"));
+          throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
+              "DPRc gqc_mlip_cuda_eval_device", msg,
+              m.info ? m.info->model_id : nullptr,
+              m.info ? m.info->architecture : nullptr,
+              m.info ? m.info->precision_mode : nullptr,
+              nhalo, nhalo, -1));
         }
         GMD_CUDA_TRY(cudaStreamSynchronize(nullptr));
         gmd::scatter_add_subset_forces_kernel<<<blk_h, 128, 0, stream>>>(
@@ -1253,8 +1258,12 @@ struct gmd_engine_t {
                                               d_mlip_ev7_tmp, /*ev7_accumulate=*/0, nullptr, stream);
           if (rc != 0) {
             const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-            throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device_async failed: ") +
-                                     (msg ? msg : "unknown"));
+            throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
+                "gqc_mlip_cuda_eval_device_async", msg,
+                m.info ? m.info->model_id : nullptr,
+                m.info ? m.info->architecture : nullptr,
+                m.info ? m.info->precision_mode : nullptr,
+                nlocal, nall, total_edges));
           }
           gmd::scale_add_forces_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
               nlocal, m.scale, m.d_tmp_f, d_f);
@@ -1267,8 +1276,12 @@ struct gmd_engine_t {
                                         stream);
           if (rc != 0) {
             const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-            throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device failed: ") +
-                                     (msg ? msg : "unknown"));
+            throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
+                "gqc_mlip_cuda_eval_device", msg,
+                m.info ? m.info->model_id : nullptr,
+                m.info ? m.info->architecture : nullptr,
+                m.info ? m.info->precision_mode : nullptr,
+                nlocal, nall, total_edges));
           }
           gmd::scale_add_forces_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
               nlocal, m.scale, m.d_tmp_f, d_f);
@@ -1288,8 +1301,12 @@ struct gmd_engine_t {
                                             d_ev7_accum, /*ev7_accumulate=*/1, nullptr, stream);
         if (rc != 0) {
           const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-          throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device_async failed: ") +
-                                   (msg ? msg : "unknown"));
+          throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
+              "gqc_mlip_cuda_eval_device_async", msg,
+              m.info ? m.info->model_id : nullptr,
+              m.info ? m.info->architecture : nullptr,
+              m.info ? m.info->precision_mode : nullptr,
+              nlocal, nall, total_edges));
         }
       } else {
         const int32_t rc = m.eval_dev(m.handle, &nv, d_f, nullptr,
@@ -1298,8 +1315,12 @@ struct gmd_engine_t {
                                       stream);
         if (rc != 0) {
           const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-          throw std::runtime_error(std::string("gqc_mlip_cuda_eval_device failed: ") +
-                                   (msg ? msg : "unknown"));
+          throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
+              "gqc_mlip_cuda_eval_device", msg,
+              m.info ? m.info->model_id : nullptr,
+              m.info ? m.info->architecture : nullptr,
+              m.info ? m.info->precision_mode : nullptr,
+              nlocal, nall, total_edges));
         }
         if (need_e) pe_sum += pe_m;
         if (need_v) {
@@ -3234,7 +3255,10 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     const std::string ens =
         gmd::fmt_detail::to_lower(stage->ensemble ? stage->ensemble : "nve");
     const std::string sname = (stage->name && stage->name[0]) ? stage->name : ens;
+    const std::string prod_stage_name =
+        (stage->name && stage->name[0]) ? std::string(stage->name) : std::string("production");
     const bool verbose = (stage->verbose != 0);
+    const gmd::ProgressReporter prog = gmd::ProgressReporter::from_stage(*stage);
     const int64_t check_every = std::max<int64_t>(1, stage->check_every > 0 ? stage->check_every : 5);
     const uint64_t seed = (stage->seed != 0) ? stage->seed : 12345ULL;
     const int32_t n_real = std::max<int32_t>(1, handle->nlocal - handle->n_vsites);
@@ -3413,6 +3437,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       if (verbose) {
         std::printf("[gmd:%s] FIRE minimize start: PotEng %.10f eV | Fmax %.6f eV/A (target %.6f)\n",
                     sname.c_str(), pe, fmax, fmax_tol);
+        std::fflush(stdout);
       }
 
       const auto t0 = std::chrono::steady_clock::now();
@@ -3484,6 +3509,13 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         if (verbose && stage->thermo_every > 0 && (st % stage->thermo_every == 0)) {
           std::printf("MinStep %lld PotEng %.10f Fmax %.6f dt_fs %.3f\n",
                       static_cast<long long>(st), pe, fmax, dt_ps * 1e3);
+          std::fflush(stdout);
+        }
+        if (prog.should_report(st, stage->steps)) {
+          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          const double elapsed_s =
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          prog.emit(sname.c_str(), st, stage->steps, elapsed_s, 0.0);
         }
       }
 
@@ -3503,10 +3535,15 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
 
       const double wall_s =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (prog.enabled() && done_steps > 0 && done_steps < stage->steps &&
+          (done_steps % prog.every_steps != 0)) {
+        prog.emit(sname.c_str(), done_steps, stage->steps, wall_s, 0.0);
+      }
       if (verbose) {
         std::printf("[gmd:%s] FIRE minimize %s in %lld steps (%.4f s): PotEng %.10f eV | Fmax %.6f eV/A\n",
                     sname.c_str(), converged ? "CONVERGED" : "finished",
                     static_cast<long long>(done_steps), wall_s, pe, fmax);
+        std::fflush(stdout);
       }
 
       res.steps_completed = done_steps;
@@ -3591,6 +3628,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                   handle->nc[0], handle->nc[1], handle->nc[2]);
       std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                   0LL, temp0, pe0, ke0, pe0 + ke0);
+      std::fflush(stdout);
     }
 
     if (stage->dump_forces_path && stage->dump_forces_path[0] &&
@@ -3674,6 +3712,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       if (sl.print_line) {
         std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                     static_cast<long long>(sl.step), temp_s, pe_s, ke_s, etot_s);
+        std::fflush(stdout);
       }
     };
     auto drain_thermo_ready = [&]() {
@@ -3695,7 +3734,21 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       }
     };
 
-    auto t_prod_start = std::chrono::steady_clock::now();
+    auto t_warmup_start = std::chrono::steady_clock::now();
+    auto t_prod_start = t_warmup_start;
+
+    auto maybe_report_md_progress = [&](int64_t step_now, bool in_prod_now, int64_t prod_step_now) {
+      if (!prog.enabled()) return;
+      const char* st_lbl = in_prod_now ? prod_stage_name.c_str() : "warmup";
+      const int64_t st_cur = in_prod_now ? prod_step_now : step_now;
+      const int64_t st_tot = in_prod_now ? stage->steps : stage->warmup;
+      if (!prog.should_report(st_cur, st_tot)) return;
+      GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      const auto now = std::chrono::steady_clock::now();
+      const double elapsed_s = std::chrono::duration<double>(
+          now - (in_prod_now ? t_prod_start : t_warmup_start)).count();
+      prog.emit(st_lbl, st_cur, st_tot, elapsed_s, dt_fs);
+    };
 
     const int64_t total_steps = stage->warmup + stage->steps;
     const int64_t eff_check_every =
@@ -3778,6 +3831,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             handle->topo_whole_step_seed == seed) {
           GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
           ++ago;
+          maybe_report_md_progress(step, in_prod, prod_step);
           continue;
         }
         const char* env_tg = std::getenv("GMD_TOPO_GRAPH");
@@ -3874,6 +3928,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                 handle->topo_whole_step_dirty = false;
                 GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
                 ++ago;
+                maybe_report_md_progress(step, in_prod, prod_step);
                 continue;
               }
             } else if (g != nullptr) {
@@ -4125,10 +4180,12 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
              (!in_prod && step == stage->warmup))) {
           std::printf("Step %lld Temp %.6f PotEng %.10f KinEng %.10f TotEng %.10f\n",
                       static_cast<long long>(step), temp, pe, ke, etot);
+          std::fflush(stdout);
         }
       } else if (thermo_tail < thermo_head) {
         drain_thermo_ready();
       }
+      maybe_report_md_progress(step, in_prod, prod_step);
     }
 
     if (stage->dump_forces_path && stage->dump_forces_path[0]) {
@@ -4165,6 +4222,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           "NVE_drift=%.6f meV/atom\n",
           ns_day, ms_step, wall_s, static_cast<long long>(stage->steps),
           static_cast<long long>(rebuild_count), drift_mev);
+      std::fflush(stdout);
     }
 
     res.steps_completed = stage->steps;
@@ -4697,6 +4755,7 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
       sd.traj_append = 0;
       sd.dump_forces_path = dump_f.empty() ? nullptr : dump_f.c_str();
       sd.verbose = verbose;
+      sd.progress_every_steps = get_i64({"progress_every_steps", "progress_every"}, 0);
 
       if (gmd::fmt_detail::to_lower(ens) == "thermal_nemd" ||
           gmd::fmt_detail::to_lower(ens) == "nemd") {
@@ -4724,6 +4783,7 @@ int32_t gmd_run_toml_file_dist(const char* toml_path, gmd_comm_handle_t ext_comm
         nd.check_every = get_i64({"check_every"}, 5);
         nd.seed = static_cast<uint64_t>(get_i64({"seed"}, 12345));
         nd.verbose = verbose;
+        nd.progress_every_steps = get_i64({"progress_every_steps", "progress_every"}, 0);
         first_md_stage = false;
 
         std::vector<double> b_z(nd.n_bins), b_t(nd.n_bins), b_c(nd.n_bins);
@@ -4937,7 +4997,9 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
       int64_t n_bin_frames = 0;
       std::vector<double> ts_t, ts_eh, ts_ec;
 
-      auto t_prod_start = std::chrono::steady_clock::now();
+      const gmd::ProgressReporter prog = gmd::ProgressReporter::from_nemd(*desc);
+      auto t_warmup_start = std::chrono::steady_clock::now();
+      auto t_prod_start = t_warmup_start;
       const int64_t total_steps = desc->warmup_steps + desc->production_steps;
 
       for (int64_t step = 1; step <= total_steps; ++step) {
@@ -5014,6 +5076,19 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
               if (out_e_cold_ev) out_e_cold_ev[n_rec] = h_work2[1];
               ++n_rec;
             }
+          }
+        }
+
+        if (prog.enabled()) {
+          const bool in_prod = (step > desc->warmup_steps);
+          const int64_t st_cur = in_prod ? (step - desc->warmup_steps) : step;
+          const int64_t st_tot = in_prod ? desc->production_steps : desc->warmup_steps;
+          if (prog.should_report(st_cur, st_tot)) {
+            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed_s = std::chrono::duration<double>(
+                now - (in_prod ? t_prod_start : t_warmup_start)).count();
+            prog.emit(in_prod ? "production" : "warmup", st_cur, st_tot, elapsed_s, dt_fs);
           }
         }
       }
@@ -5127,6 +5202,7 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
             "[gmd:thermal_nemd] kappa = %.4f W/(m*K) | J_q = %.4e W/m^2 | |dT/dz| = %.5f K/A | "
             "imbalance = %.3f | %.3f ns/day\n",
             kappa_w_mk, jq_w_m2, grad_t, imbalance, ns_day);
+        std::fflush(stdout);
       }
 
       if (out_result) {

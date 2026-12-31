@@ -28,6 +28,8 @@
 #include <iomanip>
 #include <random>
 #include <stdexcept>
+
+#include "gmd_progress.hpp"
 #include <string>
 #include <vector>
 
@@ -2330,7 +2332,10 @@ struct CpuEngine {
     res = gmd_stage_result_t{};
     const std::string ens = fmt_detail::to_lower(stage.ensemble ? stage.ensemble : "nve");
     const std::string sname = (stage.name && stage.name[0]) ? stage.name : ens;
+    const std::string prod_stage_name =
+        (stage.name && stage.name[0]) ? std::string(stage.name) : std::string("production");
     const bool verbose = (stage.verbose != 0);
+    const ProgressReporter prog = ProgressReporter::from_stage(stage);
     const int64_t check_every = std::max<int64_t>(1, stage.check_every > 0 ? stage.check_every : 5);
     const uint64_t seed = (stage.seed != 0) ? stage.seed : 12345ULL;
     const int32_t n_real = std::max<int32_t>(1, n_atoms - n_vsites);
@@ -2488,6 +2493,11 @@ struct CpuEngine {
           traj->write_frame(st, 0.0, pe, lo, box, pbc, species_names, atom_species, x.data(),
                             nullptr, tilt);
         }
+        if (prog.should_report(st, stage.steps)) {
+          const double elapsed_s =
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          prog.emit(sname.c_str(), st, stage.steps, elapsed_s, 0.0);
+        }
       }
 
       evaluate(true, stage.compute_virial != 0, pe, vir6);
@@ -2496,10 +2506,15 @@ struct CpuEngine {
       std::fill(v.begin(), v.end(), 0.0);
       const double wall_s =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (prog.enabled() && done_steps > 0 && done_steps < stage.steps &&
+          (done_steps % prog.every_steps != 0)) {
+        prog.emit(sname.c_str(), done_steps, stage.steps, wall_s, 0.0);
+      }
       if (verbose) {
         std::printf("[gmd:cpu:%s] FIRE %s in %lld steps (%.4f s, %d threads): PotEng %.10f eV | Fmax %.6f eV/A\n",
                     sname.c_str(), converged ? "CONVERGED" : "finished",
                     static_cast<long long>(done_steps), wall_s, num_threads, pe, fmax);
+        std::fflush(stdout);
       }
       res.steps_completed = done_steps;
       res.rebuilds = rebuilds;
@@ -2583,7 +2598,8 @@ struct CpuEngine {
     int64_t rebuild_count = 0, prod_thermo_samples = 0;
     double prod_etot_min = 1e300, prod_etot_max = -1e300;
     double last_pe = pe0, last_ke = ke0, last_temp = temp0;
-    auto t_prod_start = std::chrono::steady_clock::now();
+    auto t_warmup_start = std::chrono::steady_clock::now();
+    auto t_prod_start = t_warmup_start;
 
     const int64_t total_steps = stage.warmup + stage.steps;
     const int64_t baro_every =
@@ -2743,6 +2759,17 @@ struct CpuEngine {
           ++prod_thermo_samples;
         }
       }
+      if (prog.enabled()) {
+        const char* st_lbl = in_prod ? prod_stage_name.c_str() : "warmup";
+        const int64_t st_cur = in_prod ? prod_step : step;
+        const int64_t st_tot = in_prod ? stage.steps : stage.warmup;
+        if (prog.should_report(st_cur, st_tot)) {
+          const auto now = std::chrono::steady_clock::now();
+          const double elapsed_s = std::chrono::duration<double>(
+              now - (in_prod ? t_prod_start : t_warmup_start)).count();
+          prog.emit(st_lbl, st_cur, st_tot, elapsed_s, dt_fs);
+        }
+      }
     }
 
     if (stage.dump_forces_path && stage.dump_forces_path[0]) {
@@ -2770,6 +2797,7 @@ struct CpuEngine {
           "rebuilds=%lld | NVE_drift=%.6f meV/atom\n",
           num_threads, ns_day, ms_step, wall_s, static_cast<long long>(stage.steps),
           static_cast<long long>(rebuild_count), drift_mev);
+      std::fflush(stdout);
     }
 
     res.steps_completed = stage.steps;

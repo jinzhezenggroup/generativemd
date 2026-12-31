@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import c_char_p, c_double, c_void_p
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Self, TypeVar
 
 import numpy as np
 
@@ -38,6 +38,7 @@ from .simulation import (
     NVE,
     Integrator,
     Langevin,
+    ProgressEvent,
     Simulation,
     StageResult,
     _CModelBundle,
@@ -49,6 +50,7 @@ from .simulation import (
     _load_core_lib,
     _normalize_barostat_mode,
     _populate_c_topology,
+    _prepare_progress_binding,
     _ptr_f64,
     _ptr_i32,
 )
@@ -229,6 +231,9 @@ class DomainDecomposedSimulation:
         dump_forces: str | Path | None = None,
         seed: int | None = None,
         verbose: bool = False,
+        stage_name: str | None = None,
+        progress_every_steps: int | None = None,
+        progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> StageResult:
         """Run `steps` domain-decomposed MD steps concurrently across `n_domains` GPUs."""
         integ = integrator if integrator is not None else self.integrator
@@ -241,11 +246,12 @@ class DomainDecomposedSimulation:
             init_t = -1.0
 
         ens_b = integ.ensemble.encode("utf-8")
+        name_b = (stage_name if stage_name is not None else "production").encode("utf-8")
         traj_b = str(traj).encode("utf-8") if traj is not None else None
         dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
 
         sd = _CStageDesc()
-        sd.name = ens_b
+        sd.name = name_b
         sd.ensemble = ens_b
         sd.steps = int(steps)
         sd.warmup = int(warmup)
@@ -276,11 +282,18 @@ class DomainDecomposedSimulation:
         sd.traj_append = 1 if traj_append else 0
         sd.dump_forces_path = dump_b
         sd.verbose = 1 if verbose else 0
+        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
+            progress_every_steps, progress_callback, default_steps=max(int(steps), int(warmup))
+        )
+        sd.progress_every_steps = prog_every
+        sd.progress_callback = prog_cb
+        sd.progress_user_data = None
 
         cr = _CStageResult()
-        self._check_rc(
-            self._lib.gmd_dd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
-        )
+        rc = self._lib.gmd_dd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        if prog_exc:
+            raise prog_exc[0]
+        self._check_rc(rc)
         self.integrator = integ
         self._has_initialized_vel = True
         self.seed = (self.seed + 1) & 0xFFFFFFFFFFFFFFFF
