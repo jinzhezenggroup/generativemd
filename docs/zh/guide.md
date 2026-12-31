@@ -253,9 +253,12 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 ```
 
 :::{note}
-**DeePMD-kit 检查点与 TensorFlow `.pb` 冻结图支持**：
-`GenerativeMD` 的统一 `deepmd` 前端既支持通过 `deepmd.dpmodel`（`deepmd-kit >= 3.2`）加载 PyTorch（`.pt`、`.pth`、`.pt2`）、JAX（`.jax`）及跨后端 `.dp`/`.json`/`.yaml` 模型，也支持通过 `generative_compiler.tf_graphdef` **零 TensorFlow 依赖直接加载冻结 TensorFlow `.pb` 图**：
+**DeePMD-kit 检查点、原生 `.pt2`/`.pte` 与 TensorFlow `.pb` 冻结图支持**：
+`GenerativeMD` 的统一势函数接口既支持通过 `deepmd.dpmodel`（`deepmd-kit >= 3.2`）加载 PyTorch（`.pt`、`.pth`、`.pt2`）、JAX（`.jax`）及跨后端 `.dp`/`.json`/`.yaml` 模型，也支持通过 `generative_compiler.tf_graphdef` **零 TensorFlow 依赖直接加载冻结 TensorFlow `.pb` 图**，并内置**三级原生 `.pt2`/`.pte` 加载通道**：
 
+- **Tier 1（`torch.export.save` 导出的 `.pt2`/`.pte`，含 `models/model.json`）**：通过 `generative_compiler.pt2_export` **零 PyTorch 依赖**直接解析并编译为独立、无 LibTorch 依赖的高性能 CPU/CUDA `.so`。
+- **Tier 2（DeePMD `pt_expt` `.pt2`，内嵌 `extra/model.json`）**：默认（`backend="auto"`）在安装 `deepmd-kit` 时编译为无 LibTorch 优化 `.so`；未安装 `deepmd-kit` 或显式传入 `backend="aoti"` 时自动切换至 Tier 3 纯 AOTI 通道即刻运行。
+- **Tier 3（纯 AOTInductor `.pt2`，如 `freeze_pt2.py` 产物，无 `model.json`）**：通过轻量级 C++17 AOTI 适配器直接运行稠密邻居表（dense-nlist）CPU/CUDA AOTI 包，运行时按需 `dlopen` 用户环境中的 `libtorch`（不给 `generativemd` 增加任何硬依赖；若 `libtorch` 不在 Python `torch` 目录内，可通过 `libtorch_dir=...` 或环境变量 `LIBTORCH_DIR` 指定）。非稠密 `dpa_canonical`、长程拓扑或自旋 `.pt2` 包请使用 Tier 2（`backend="compiler"`）。
 - **直接支持的 `.pb` 模型（v0.12–v3.x）**：`se_atten` / `se_atten_v2`（包括上游 `dp convert-backend` 无法转换的 `smooth_type_embedding=True` 模型）、`se_e2_a`、`se_e2_r`、`se_e3`（未压缩及 `dp --tf compress` 压缩的 `TabulateFusion*` 模型），以及短程 ZBL / `PairTab` 混合势。
 - **不含 `model_attr/tmap` 的早期 v0.12 `.pb` 模型**：调用 `gmd.potential("model.pb", species=["O", "H"])` 显式传入元素顺序即可。
 - **新训练模型建议**：对于新一代图原生架构（`DPA-2`、`DPA-3`、`DPA-4` / `DPA-4C`），仍建议使用 PyTorch（`dp --pt`）或 JAX（`dp --jax`）后端训练。
