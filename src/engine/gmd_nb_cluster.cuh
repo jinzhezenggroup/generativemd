@@ -323,6 +323,19 @@ inline __global__ void add_f32_to_f64_kernel(
   }
 }
 
+// Fused coalesced accumulation of two disjoint FP32 force buffers (direct NB + reciprocal PME)
+// into FP64 d_f in a single memory pass.
+inline __global__ void add_two_f32_to_f64_kernel(
+    int32_t n3,
+    const float* __restrict__ d_f_nb,
+    const float* __restrict__ d_f_pme,
+    double* __restrict__ d_f) {
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k < n3) {
+    d_f[k] += static_cast<double>(d_f_nb[k]) + static_cast<double>(d_f_pme[k]);
+  }
+}
+
 // 4 warps (128 threads = 1 block) per local i-cluster: split the 27 neighbor
 // cells across 4 warps to saturate all SMs even on small solute/water cluster counts.
 inline __global__ void __launch_bounds__(128) count_cluster_pairs_kernel(
@@ -619,7 +632,8 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     float* __restrict__ d_f_f32,
     double* __restrict__ d_f,
     double* __restrict__ d_pe,
-    double* __restrict__ d_vir6) {
+    double* __restrict__ d_vir6,
+    const int32_t* __restrict__ d_cp_row_end = nullptr) {
   __shared__ float4 s_ewald_phi[kEwaldGTabN];
   s_ewald_phi[threadIdx.x] = d_ewald_g_tab[threadIdx.x];
   s_ewald_phi[threadIdx.x + 128] = d_ewald_g_tab[threadIdx.x + 128];
@@ -652,7 +666,8 @@ inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
     float fx = 0.0f, fy = 0.0f, fz = 0.0f;
 
     const int32_t beg = __ldg(d_cp_row_ptr + ci);
-    const int32_t end = __ldg(d_cp_row_ptr + ci + 1);
+    const int32_t end = (d_cp_row_end != nullptr) ? __ldg(d_cp_row_end + ci)
+                                                  : __ldg(d_cp_row_ptr + ci + 1);
 
     auto eval_pair = [&](float xj, float yj, float zj, float qj, int32_t tj,
                          float& out_fx, float& out_fy, float& out_fz,

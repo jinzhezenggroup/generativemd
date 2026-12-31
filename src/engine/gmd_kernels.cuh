@@ -34,6 +34,36 @@ __device__ __forceinline__ void mic_delta(
   cell.mic_delta(ax, ay, az, bx, by, bz, dx, dy, dz);
 }
 
+// Minimum-image displacement dr = r_b - r_a in FP32 for SPFP bonded kernels.
+// Preserves exact FP64 coordinate subtraction (so short ~1-4 A bonded vectors keep full
+// 24-bit mantissa precision even at large coordinates) while bypassing FP64 multiplies
+// and nearbyint for the 98%+ of covalent terms that do not straddle a periodic face.
+__device__ __forceinline__ void mic_delta_f32(
+    double ax, double ay, double az,
+    double bx, double by, double bz,
+    const GmdBox& cell,
+    float& dx, float& dy, float& dz) {
+  double ddx = bx - ax;
+  double ddy = by - ay;
+  double ddz = bz - az;
+  if (!cell.is_triclinic) {
+    if (cell.pbc[0] && fabsf(static_cast<float>(ddx)) > 0.5f * static_cast<float>(cell.lx)) {
+      ddx -= cell.lx * nearbyint(ddx * cell.inv_lx);
+    }
+    if (cell.pbc[1] && fabsf(static_cast<float>(ddy)) > 0.5f * static_cast<float>(cell.ly)) {
+      ddy -= cell.ly * nearbyint(ddy * cell.inv_ly);
+    }
+    if (cell.pbc[2] && fabsf(static_cast<float>(ddz)) > 0.5f * static_cast<float>(cell.lz)) {
+      ddz -= cell.lz * nearbyint(ddz * cell.inv_lz);
+    }
+  } else {
+    cell.mic_delta(ax, ay, az, bx, by, bz, ddx, ddy, ddz);
+  }
+  dx = static_cast<float>(ddx);
+  dy = static_cast<float>(ddy);
+  dz = static_cast<float>(ddz);
+}
+
 // Legacy orthogonal overload kept for callers with axis-aligned bounds.
 __device__ __forceinline__ void mic_delta(
     double ax, double ay, double az,
@@ -794,12 +824,14 @@ inline __global__ void compute_csvr_alpha_kernel(
     return u01(splitmix64(state));
   };
   auto next_norm = [&]() -> double {
-    const double a = next_u01();
-    const double b = next_u01();
-    return sqrt(-2.0 * log(a)) * cos(6.28318530717958647692 * b);
+    // Fast FP32 Box-Muller avoids 1:64 FP64 transcendental stalls on single-thread CSVR kernel
+    // while keeping exact canonical Gamma/alpha scaling arithmetic in FP64 below.
+    const float a = fmaxf(static_cast<float>(next_u01()), 1e-30f);
+    const float b = static_cast<float>(next_u01());
+    return static_cast<double>(sqrtf(-2.0f * logf(a)) * cosf(6.28318530717958647692f * b));
   };
 
-  const double c = exp(-dt_over_tau);
+  const double c = static_cast<double>(expf(static_cast<float>(-dt_over_tau)));
   const double r1 = next_norm();
   double r_sum_sq = 0.0;
   if (ndof == 2) {
@@ -1208,6 +1240,264 @@ inline __global__ void periodic_dihedrals_kernel(
   }
   if (d_pe != nullptr) accum_energy_warp(e, d_pe);
   if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
+}
+
+// SPFP (FP32 internal math + native hardware FP32 atomicAdd into d_f_f32) harmonic bonds.
+// Avoids 1:64 FP64 pipe stalls and FP64 CAS-loop atomics on Ada/Blackwell GPUs while
+// accumulating optional energy/virial in FP64 at warp/block granularity.
+inline __global__ void harmonic_bonds_spfp_kernel(
+    int32_t n_bonds,
+    GmdBox cell,
+    const int32_t* __restrict__ d_bond_atoms,
+    const double* __restrict__ d_bond_params,
+    const double* __restrict__ d_x,
+    float* __restrict__ d_f_f32,
+    double* __restrict__ d_pe,
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
+  const int32_t b = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  float e = 0.0f;
+  float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f, wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;
+
+  if (b < n_bonds) {
+    const int32_t i = __ldg(d_bond_atoms + 2 * b + 0);
+    const int32_t j = __ldg(d_bond_atoms + 2 * b + 1);
+    const float k = static_cast<float>(__ldg(d_bond_params + 2 * b + 0));
+    const float r0 = static_cast<float>(__ldg(d_bond_params + 2 * b + 1));
+
+    float dx, dy, dz;
+    mic_delta_f32(__ldg(d_x + 3 * i + 0), __ldg(d_x + 3 * i + 1), __ldg(d_x + 3 * i + 2),
+                  __ldg(d_x + 3 * j + 0), __ldg(d_x + 3 * j + 1), __ldg(d_x + 3 * j + 2),
+                  cell, dx, dy, dz);
+    const float r2 = fmaxf(fmaf(dx, dx, fmaf(dy, dy, dz * dz)), 1e-24f);
+    const float inv_r = rsqrtf(r2);
+    const float r = r2 * inv_r;
+    const float dr = r - r0;
+    e = 0.5f * k * dr * dr;
+
+    const float f_over_r = -k * dr * inv_r;
+    const float fjx = f_over_r * dx;
+    const float fjy = f_over_r * dy;
+    const float fjz = f_over_r * dz;
+
+    atomicAdd(d_f_f32 + 3 * i + 0, -fjx);
+    atomicAdd(d_f_f32 + 3 * i + 1, -fjy);
+    atomicAdd(d_f_f32 + 3 * i + 2, -fjz);
+    atomicAdd(d_f_f32 + 3 * j + 0, fjx);
+    atomicAdd(d_f_f32 + 3 * j + 1, fjy);
+    atomicAdd(d_f_f32 + 3 * j + 2, fjz);
+
+    if (d_vir6 != nullptr) {
+      wxx = dx * fjx;
+      wyy = dy * fjy;
+      wzz = dz * fjz;
+      wxy = dx * fjy;
+      wxz = dx * fjz;
+      wyz = dy * fjz;
+    }
+  }
+  if (d_pe != nullptr) accum_energy_warp(static_cast<double>(e), d_pe);
+  if (d_vir6 != nullptr) {
+    accum_virial6_block(static_cast<double>(wxx), static_cast<double>(wyy),
+                        static_cast<double>(wzz), static_cast<double>(wxy),
+                        static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
+  }
+}
+
+// SPFP harmonic angles writing native FP32 forces into d_f_f32.
+inline __global__ void harmonic_angles_spfp_kernel(
+    int32_t n_angles,
+    GmdBox cell,
+    const int32_t* __restrict__ d_angle_atoms,
+    const double* __restrict__ d_angle_params,
+    const double* __restrict__ d_x,
+    float* __restrict__ d_f_f32,
+    double* __restrict__ d_pe,
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
+  const int32_t a = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  float e = 0.0f;
+  float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f, wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;
+
+  if (a < n_angles) {
+    const int32_t i = __ldg(d_angle_atoms + 3 * a + 0);
+    const int32_t j = __ldg(d_angle_atoms + 3 * a + 1);
+    const int32_t k = __ldg(d_angle_atoms + 3 * a + 2);
+    const float kt = static_cast<float>(__ldg(d_angle_params + 2 * a + 0));
+    const float theta0 = static_cast<float>(__ldg(d_angle_params + 2 * a + 1));
+
+    const double xj = __ldg(d_x + 3 * j + 0);
+    const double yj = __ldg(d_x + 3 * j + 1);
+    const double zj = __ldg(d_x + 3 * j + 2);
+    float ux, uy, uz, wx, wy, wz;
+    mic_delta_f32(xj, yj, zj,
+                  __ldg(d_x + 3 * i + 0), __ldg(d_x + 3 * i + 1), __ldg(d_x + 3 * i + 2),
+                  cell, ux, uy, uz);
+    mic_delta_f32(xj, yj, zj,
+                  __ldg(d_x + 3 * k + 0), __ldg(d_x + 3 * k + 1), __ldg(d_x + 3 * k + 2),
+                  cell, wx, wy, wz);
+
+    const float inv_ru = rsqrtf(fmaxf(fmaf(ux, ux, fmaf(uy, uy, uz * uz)), 1e-24f));
+    const float inv_rw = rsqrtf(fmaxf(fmaf(wx, wx, fmaf(wy, wy, wz * wz)), 1e-24f));
+    const float uhat_x = ux * inv_ru, uhat_y = uy * inv_ru, uhat_z = uz * inv_ru;
+    const float what_x = wx * inv_rw, what_y = wy * inv_rw, what_z = wz * inv_rw;
+    const float c = fminf(1.0f, fmaxf(-1.0f, fmaf(uhat_x, what_x, fmaf(uhat_y, what_y, uhat_z * what_z))));
+    const float theta = acosf(c);
+    const float dtheta = theta - theta0;
+    e = 0.5f * kt * dtheta * dtheta;
+
+    const float sin_t = fmaxf(sqrtf(fmaxf(0.0f, 1.0f - c * c)), 1e-6f);
+    const float pre = kt * dtheta / sin_t;
+    const float pre_u = pre * inv_ru;
+    const float pre_w = pre * inv_rw;
+
+    const float fix = pre_u * fmaf(-c, uhat_x, what_x);
+    const float fiy = pre_u * fmaf(-c, uhat_y, what_y);
+    const float fiz = pre_u * fmaf(-c, uhat_z, what_z);
+
+    const float fkx = pre_w * fmaf(-c, what_x, uhat_x);
+    const float fky = pre_w * fmaf(-c, what_y, uhat_y);
+    const float fkz = pre_w * fmaf(-c, what_z, uhat_z);
+
+    atomicAdd(d_f_f32 + 3 * i + 0, fix);
+    atomicAdd(d_f_f32 + 3 * i + 1, fiy);
+    atomicAdd(d_f_f32 + 3 * i + 2, fiz);
+    atomicAdd(d_f_f32 + 3 * k + 0, fkx);
+    atomicAdd(d_f_f32 + 3 * k + 1, fky);
+    atomicAdd(d_f_f32 + 3 * k + 2, fkz);
+    atomicAdd(d_f_f32 + 3 * j + 0, -(fix + fkx));
+    atomicAdd(d_f_f32 + 3 * j + 1, -(fiy + fky));
+    atomicAdd(d_f_f32 + 3 * j + 2, -(fiz + fkz));
+
+    if (d_vir6 != nullptr) {
+      wxx = fmaf(ux, fix, wx * fkx);
+      wyy = fmaf(uy, fiy, wy * fky);
+      wzz = fmaf(uz, fiz, wz * fkz);
+      wxy = fmaf(ux, fiy, wx * fky);
+      wxz = fmaf(ux, fiz, wx * fkz);
+      wyz = fmaf(uy, fiz, wy * fkz);
+    }
+  }
+  if (d_pe != nullptr) accum_energy_warp(static_cast<double>(e), d_pe);
+  if (d_vir6 != nullptr) {
+    accum_virial6_block(static_cast<double>(wxx), static_cast<double>(wyy),
+                        static_cast<double>(wzz), static_cast<double>(wxy),
+                        static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
+  }
+}
+
+// SPFP singularity-free Blondel-Karplus periodic dihedrals writing native FP32 forces
+// into d_f_f32 (eliminates ~43 us FP64 + CAS-atomic bottleneck on protein trajectories).
+inline __global__ void periodic_dihedrals_spfp_kernel(
+    int32_t n_dihedrals,
+    GmdBox cell,
+    const int32_t* __restrict__ d_dih_atoms,
+    const double* __restrict__ d_dih_params,
+    const double* __restrict__ d_x,
+    float* __restrict__ d_f_f32,
+    double* __restrict__ d_pe,
+    double* __restrict__ d_vir6,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
+  const int32_t d = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  float e = 0.0f;
+  float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f, wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;
+
+  if (d < n_dihedrals) {
+    const int32_t i = __ldg(d_dih_atoms + 4 * d + 0);
+    const int32_t j = __ldg(d_dih_atoms + 4 * d + 1);
+    const int32_t k = __ldg(d_dih_atoms + 4 * d + 2);
+    const int32_t l = __ldg(d_dih_atoms + 4 * d + 3);
+    const float kp = static_cast<float>(__ldg(d_dih_params + 3 * d + 0));
+    const float mult = static_cast<float>(__ldg(d_dih_params + 3 * d + 1));
+    const float phase = static_cast<float>(__ldg(d_dih_params + 3 * d + 2));
+
+    const double xi = __ldg(d_x + 3 * i + 0), yi = __ldg(d_x + 3 * i + 1), zi = __ldg(d_x + 3 * i + 2);
+    const double xj = __ldg(d_x + 3 * j + 0), yj = __ldg(d_x + 3 * j + 1), zj = __ldg(d_x + 3 * j + 2);
+    const double xk = __ldg(d_x + 3 * k + 0), yk = __ldg(d_x + 3 * k + 1), zk = __ldg(d_x + 3 * k + 2);
+    const double xl = __ldg(d_x + 3 * l + 0), yl = __ldg(d_x + 3 * l + 1), zl = __ldg(d_x + 3 * l + 2);
+
+    float b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z;
+    mic_delta_f32(xi, yi, zi, xj, yj, zj, cell, b1x, b1y, b1z);
+    mic_delta_f32(xj, yj, zj, xk, yk, zk, cell, b2x, b2y, b2z);
+    mic_delta_f32(xk, yk, zk, xl, yl, zl, cell, b3x, b3y, b3z);
+
+    const float mx = fmaf(b1y, b2z, -b1z * b2y);
+    const float my = fmaf(b1z, b2x, -b1x * b2z);
+    const float mz = fmaf(b1x, b2y, -b1y * b2x);
+
+    const float nx = fmaf(b2y, b3z, -b2z * b3y);
+    const float ny = fmaf(b2z, b3x, -b2x * b3z);
+    const float nz = fmaf(b2x, b3y, -b2y * b3x);
+
+    const float b2_sq = fmaxf(fmaf(b2x, b2x, fmaf(b2y, b2y, b2z * b2z)), 1e-24f);
+    const float inv_b2_sq = 1.0f / b2_sq;
+    const float b2_norm = sqrtf(b2_sq);
+    const float m_sq = fmaxf(fmaf(mx, mx, fmaf(my, my, mz * mz)), 1e-24f);
+    const float n_sq = fmaxf(fmaf(nx, nx, fmaf(ny, ny, nz * nz)), 1e-24f);
+
+    const float y_phi = b2_norm * fmaf(b1x, nx, fmaf(b1y, ny, b1z * nz));
+    const float x_phi = fmaf(mx, nx, fmaf(my, ny, mz * nz));
+    const float phi = atan2f(y_phi, x_phi);
+
+    const float arg = fmaf(mult, phi, -phase);
+    float sin_a, cos_a;
+    sincosf(arg, &sin_a, &cos_a);
+    e = kp * (1.0f + cos_a);
+    const float neg_dedphi = kp * mult * sin_a;
+
+    const float sm = -b2_norm / m_sq;
+    const float sn = b2_norm / n_sq;
+    const float gix = sm * mx, giy = sm * my, giz = sm * mz;
+    const float glx = sn * nx, gly = sn * ny, glz = sn * nz;
+
+    const float c12 = fmaf(b1x, b2x, fmaf(b1y, b2y, b1z * b2z)) * inv_b2_sq;
+    const float c32 = fmaf(b3x, b2x, fmaf(b3y, b2y, b3z * b2z)) * inv_b2_sq;
+
+    const float gjx = fmaf(-(1.0f + c12), gix, c32 * glx);
+    const float gjy = fmaf(-(1.0f + c12), giy, c32 * gly);
+    const float gjz = fmaf(-(1.0f + c12), giz, c32 * glz);
+
+    const float gkx = -(gix + gjx + glx);
+    const float gky = -(giy + gjy + gly);
+    const float gkz = -(giz + gjz + glz);
+
+    const float fix = neg_dedphi * gix, fiy = neg_dedphi * giy, fiz = neg_dedphi * giz;
+    const float fjx = neg_dedphi * gjx, fjy = neg_dedphi * gjy, fjz = neg_dedphi * gjz;
+    const float fkx = neg_dedphi * gkx, fky = neg_dedphi * gky, fkz = neg_dedphi * gkz;
+    const float flx = neg_dedphi * glx, fly = neg_dedphi * gly, flz = neg_dedphi * glz;
+
+    atomicAdd(d_f_f32 + 3 * i + 0, fix);
+    atomicAdd(d_f_f32 + 3 * i + 1, fiy);
+    atomicAdd(d_f_f32 + 3 * i + 2, fiz);
+    atomicAdd(d_f_f32 + 3 * j + 0, fjx);
+    atomicAdd(d_f_f32 + 3 * j + 1, fjy);
+    atomicAdd(d_f_f32 + 3 * j + 2, fjz);
+    atomicAdd(d_f_f32 + 3 * k + 0, fkx);
+    atomicAdd(d_f_f32 + 3 * k + 1, fky);
+    atomicAdd(d_f_f32 + 3 * k + 2, fkz);
+    atomicAdd(d_f_f32 + 3 * l + 0, flx);
+    atomicAdd(d_f_f32 + 3 * l + 1, fly);
+    atomicAdd(d_f_f32 + 3 * l + 2, flz);
+
+    if (d_vir6 != nullptr) {
+      const float rlx = b2x + b3x, rly = b2y + b3y, rlz = b2z + b3z;
+      wxx = fmaf(-b1x, fix, fmaf(b2x, fkx, rlx * flx));
+      wyy = fmaf(-b1y, fiy, fmaf(b2y, fky, rly * fly));
+      wzz = fmaf(-b1z, fiz, fmaf(b2z, fkz, rlz * flz));
+      wxy = fmaf(-b1x, fiy, fmaf(b2x, fky, rlx * fly));
+      wxz = fmaf(-b1x, fiz, fmaf(b2x, fkz, rlx * flz));
+      wyz = fmaf(-b1y, fiz, fmaf(b2y, fkz, rly * flz));
+    }
+  }
+  if (d_pe != nullptr) accum_energy_warp(static_cast<double>(e), d_pe);
+  if (d_vir6 != nullptr) {
+    accum_virial6_block(static_cast<double>(wxx), static_cast<double>(wyy),
+                        static_cast<double>(wzz), static_cast<double>(wxy),
+                        static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
+  }
 }
 
 // Shared singularity-free Blondel-Karplus dihedral angle phi in [-pi, pi] and exact +grad(phi).

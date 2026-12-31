@@ -355,15 +355,19 @@ struct gmd_engine_t {
   bool grid_dirty = true;
 
   void upload_step_cell(double eff_hs_sq) {
-    if (!d_step_cell) return;
-    // Stage through a stack-local pageable struct: for ~176 bytes CUDA copies into its
-    // host command buffer synchronously before returning, preventing pinned-buffer races
-    // across consecutive async updates with zero GPU stream stall.
-    GmdStepCellDev tmp{};
-    tmp.cell = cell;
-    tmp.eff_half_skin_sq = eff_hs_sq;
-    GMD_CUDA_TRY(cudaMemcpyAsync(d_step_cell, &tmp, sizeof(GmdStepCellDev),
-                                 cudaMemcpyHostToDevice, stream));
+    if (d_step_cell) {
+      // Stage through a stack-local pageable struct: for ~176 bytes CUDA copies into its
+      // host command buffer synchronously before returning, preventing pinned-buffer races
+      // across consecutive async updates with zero GPU stream stall.
+      GmdStepCellDev tmp{};
+      tmp.cell = cell;
+      tmp.eff_half_skin_sq = eff_hs_sq;
+      GMD_CUDA_TRY(cudaMemcpyAsync(d_step_cell, &tmp, sizeof(GmdStepCellDev),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+    if (coul_method == GMD_COUL_PME && pme.plans_ready && pme.mixed_precision) {
+      pme.refresh_g_cache(cell, stream);
+    }
   }
   uint64_t* d_thermo_rng_step = nullptr;
   double* d_csvr_alpha = nullptr;
@@ -1342,18 +1346,27 @@ struct gmd_engine_t {
       }
 
       // 3-way concurrent stream overlap in SPFP water-decomposed mode:
-      //   - `stream`        : W3-W3 + S-S + S-W nonbonded (writes ONLY to d_f_f32!)
-      //   - `pme_stream`    : PME spread + R2C + conv + C2R (writes ONLY to PME grids!)
-      //   - `bonded_stream` : bonds/angles/dihedrals/pairs14 + PME excl_erf (writes ONLY to d_f!)
-      // All three are 100% disjoint on memory writes and capture cleanly into CUDA Graph!
+      //   - `stream`        : W3-W3 + S-S + S-W nonbonded (atomicAdd into d_f_f32)
+      //   - `pme_stream`    : PME spread + R2C + conv + C2R + gather into d_f_pme_f32
+      //   - `bonded_stream` : SPFP bonds/angles/dihedrals (atomicAdd into d_f_f32) +
+      //                       other bonded terms/pairs14/PME excl_erf (atomicAdd into d_f)
+      // Zeroing d_f_f32 BEFORE ev_pme_start guarantees bonded_stream & nonbonded streams
+      // safely share d_f_f32 via hardware FP32 atomicAdd with zero data race!
       const bool overlap_bonded =
           enable_nonbonded && nlocal > 0 && nb_mixed_precision && water_nb.active &&
           (bonded_stream != nullptr) && !qmmm.active;
       const bool overlap_pme =
           enable_nonbonded && nlocal > 0 && (coul_method == GMD_COUL_PME) &&
           (pme_stream != nullptr) && !qmmm.active;
+      const bool overlap_pme_gather_f32 =
+          overlap_pme && overlap_bonded && pme.mixed_precision &&
+          (pme.d_f_pme_f32 != nullptr) && (pme.cap_f_pme >= nlocal);
       const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
       cudaStream_t b_stream = overlap_bonded ? bonded_stream : stream;
+      if (overlap_bonded) {
+        GMD_CUDA_TRY(cudaMemsetAsync(cluster_nb.d_f_f32, 0,
+                                     static_cast<size_t>(nlocal) * 3 * sizeof(float), stream));
+      }
       if (overlap_bonded || overlap_pme) {
         GMD_CUDA_TRY(cudaEventRecord(ev_pme_start, stream));
         if (overlap_bonded) {
@@ -1361,29 +1374,58 @@ struct gmd_engine_t {
         }
         if (overlap_pme) {
           GMD_CUDA_TRY(cudaStreamWaitEvent(pme_stream, ev_pme_start, 0));
-          pme.eval_reciprocal_grid_phase(nlocal, cell_arg, d_x, d_q, d_pe_ptr, d_vir_ptr,
-                                         pme_stream, d_cell);
+          if (overlap_pme_gather_f32) {
+            pme.eval_reciprocal_grid_and_gather_f32_phase(nlocal, cell_arg, d_x, d_q, d_pe_ptr,
+                                                          d_vir_ptr, pme_stream, d_cell);
+          } else {
+            pme.eval_reciprocal_grid_phase(nlocal, cell_arg, d_x, d_q, d_pe_ptr, d_vir_ptr,
+                                           pme_stream, d_cell);
+          }
         }
       }
 
       if (n_bonds > 0) {
-        gmd::harmonic_bonds_kernel<<<(n_bonds + 127) / 128, 128, 0, b_stream>>>(
-            n_bonds, cell_arg, d_bond_atoms, d_bond_params, d_x, d_f, d_pe_ptr, d_vir_ptr, d_cell);
+        if (overlap_bonded) {
+          gmd::harmonic_bonds_spfp_kernel<<<(n_bonds + 127) / 128, 128, 0, b_stream>>>(
+              n_bonds, cell_arg, d_bond_atoms, d_bond_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
+              d_vir_ptr, d_cell);
+        } else {
+          gmd::harmonic_bonds_kernel<<<(n_bonds + 127) / 128, 128, 0, b_stream>>>(
+              n_bonds, cell_arg, d_bond_atoms, d_bond_params, d_x, d_f, d_pe_ptr, d_vir_ptr, d_cell);
+        }
       }
       if (n_angles > 0) {
-        gmd::harmonic_angles_kernel<<<(n_angles + 127) / 128, 128, 0, b_stream>>>(
-            n_angles, cell_arg, d_angle_atoms, d_angle_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-            d_cell);
+        if (overlap_bonded) {
+          gmd::harmonic_angles_spfp_kernel<<<(n_angles + 127) / 128, 128, 0, b_stream>>>(
+              n_angles, cell_arg, d_angle_atoms, d_angle_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
+              d_vir_ptr, d_cell);
+        } else {
+          gmd::harmonic_angles_kernel<<<(n_angles + 127) / 128, 128, 0, b_stream>>>(
+              n_angles, cell_arg, d_angle_atoms, d_angle_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+              d_cell);
+        }
       }
       if (n_dihedrals > 0) {
-        gmd::periodic_dihedrals_kernel<<<(n_dihedrals + 127) / 128, 128, 0, b_stream>>>(
-            n_dihedrals, cell_arg, d_dih_atoms, d_dih_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-            d_cell);
+        if (overlap_bonded) {
+          gmd::periodic_dihedrals_spfp_kernel<<<(n_dihedrals + 127) / 128, 128, 0, b_stream>>>(
+              n_dihedrals, cell_arg, d_dih_atoms, d_dih_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
+              d_vir_ptr, d_cell);
+        } else {
+          gmd::periodic_dihedrals_kernel<<<(n_dihedrals + 127) / 128, 128, 0, b_stream>>>(
+              n_dihedrals, cell_arg, d_dih_atoms, d_dih_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+              d_cell);
+        }
       }
       if (n_urey_bradley > 0) {
-        gmd::harmonic_bonds_kernel<<<(n_urey_bradley + 127) / 128, 128, 0, b_stream>>>(
-            n_urey_bradley, cell_arg, d_ub_atoms, d_ub_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-            d_cell);
+        if (overlap_bonded) {
+          gmd::harmonic_bonds_spfp_kernel<<<(n_urey_bradley + 127) / 128, 128, 0, b_stream>>>(
+              n_urey_bradley, cell_arg, d_ub_atoms, d_ub_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
+              d_vir_ptr, d_cell);
+        } else {
+          gmd::harmonic_bonds_kernel<<<(n_urey_bradley + 127) / 128, 128, 0, b_stream>>>(
+              n_urey_bradley, cell_arg, d_ub_atoms, d_ub_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
+              d_cell);
+        }
       }
       if (n_impropers > 0) {
         gmd::harmonic_impropers_kernel<<<(n_impropers + 127) / 128, 128, 0, b_stream>>>(
@@ -1434,7 +1476,8 @@ struct gmd_engine_t {
         if (nb_mixed_precision && water_nb.active) {
           water_nb.evaluate(cluster_nb, coul_method, disp_lrc, nb_rcut, alpha_eff, cell_arg, d_x,
                             d_f, d_pe_ptr, d_vir_ptr, ago, stream,
-                            /*defer_add_f32=*/overlap_bonded, d_cell);
+                            /*defer_add_f32=*/overlap_bonded, d_cell,
+                            /*skip_memset_f32=*/overlap_bonded);
         } else if (nb_mixed_precision && cluster_nb.active) {
           cluster_nb.evaluate(lj_form, coul_method, disp_lrc, nb_rcut, alpha_eff, cell, d_x, d_f,
                               d_pe_ptr, d_vir_ptr, ago, stream);
@@ -1469,7 +1512,7 @@ struct gmd_engine_t {
               d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
               d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab, d_cell);
         }
-        if (overlap_bonded) {
+        if (overlap_bonded && !overlap_pme_gather_f32) {
           GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
           const int32_t n3 = nlocal * 3;
           if (n3 > 0) {
@@ -1480,7 +1523,19 @@ struct gmd_engine_t {
         if (coul_method == GMD_COUL_PME) {
           double pme_const_pe = 0.0;
           double pme_const_vir[6] = {};
-          if (overlap_pme) {
+          if (overlap_pme_gather_f32) {
+            // Wait for bonded_stream (d_f) and pme_stream (d_f_pme_f32), then merge BOTH
+            // direct NB and reciprocal PME FP32 force buffers into FP64 d_f in ONE pass!
+            GMD_CUDA_TRY(cudaEventRecord(ev_pme_done, pme_stream));
+            GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
+            GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_pme_done, 0));
+            const int32_t n3 = nlocal * 3;
+            if (n3 > 0) {
+              gmd::add_two_f32_to_f64_kernel<<<(n3 + 255) / 256, 256, 0, stream>>>(
+                  n3, cluster_nb.d_f_f32, pme.d_f_pme_f32, d_f);
+            }
+            pme.compute_const_offsets(cell, pme_const_pe, pme_const_vir);
+          } else if (overlap_pme) {
             GMD_CUDA_TRY(cudaEventRecord(ev_pme_done, pme_stream));
             GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_pme_done, 0));
             pme.eval_reciprocal_gather_phase(
@@ -2639,7 +2694,10 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
           const bool use_spfp_pme = eng->nb_mixed_precision && (pot->qmmm == nullptr);
           cudaStream_t pme_s = eng->stream;
           if (use_spfp_pme) {
-            GMD_CUDA_TRY(cudaStreamCreateWithFlags(&eng->pme_stream, cudaStreamNonBlocking));
+            int lo_prio = 0, hi_prio = 0;
+            GMD_CUDA_TRY(cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio));
+            GMD_CUDA_TRY(cudaStreamCreateWithPriority(&eng->pme_stream, cudaStreamNonBlocking,
+                                                      hi_prio));
             GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_start, cudaEventDisableTiming));
             GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_done, cudaEventDisableTiming));
             pme_s = eng->pme_stream;
@@ -2760,7 +2818,10 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
             if (!eng->ev_pme_start) {
               GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_start, cudaEventDisableTiming));
             }
-            GMD_CUDA_TRY(cudaStreamCreateWithFlags(&eng->bonded_stream, cudaStreamNonBlocking));
+            int lo_prio = 0, hi_prio = 0;
+            GMD_CUDA_TRY(cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio));
+            GMD_CUDA_TRY(cudaStreamCreateWithPriority(&eng->bonded_stream, cudaStreamNonBlocking,
+                                                      hi_prio));
             GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_bonded_done, cudaEventDisableTiming));
           }
         }

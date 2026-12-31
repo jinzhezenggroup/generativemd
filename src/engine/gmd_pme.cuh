@@ -121,6 +121,18 @@ __host__ __device__ __forceinline__ void bspline4_weights_and_derivs(
   dm[3] = -0.5 * omw * omw;
 }
 
+__host__ __device__ __forceinline__ void bspline4_weights_only_f32(
+    float w, float m[4]) {
+  const float w2 = w * w;
+  const float w3 = w2 * w;
+  const float omw = 1.0f - w;
+  constexpr float kInv6 = 1.0f / 6.0f;
+  m[0] = kInv6 * w3;
+  m[1] = kInv6 * (1.0f + 3.0f * w + 3.0f * w2 - 3.0f * w3);
+  m[2] = kInv6 * (4.0f - 6.0f * w2 + 3.0f * w3);
+  m[3] = kInv6 * omw * omw * omw;
+}
+
 __host__ __device__ __forceinline__ void bspline4_weights_and_derivs_f32(
     float w, float m[4], float dm[4]) {
   const float w2 = w * w;
@@ -139,8 +151,10 @@ __host__ __device__ __forceinline__ void bspline4_weights_and_derivs_f32(
 }
 
 // SPFP (FP32 mesh + hardware FP32 atomicAdd) B-spline charge spreading:
-// 16 threads (half-warp) per atom, where `c = lane & 3` maps to 4 contiguous
-// z-grid floats (`nz`) for coalesced cache-line access and 4x fewer serial atomics/thread.
+// 4 threads per atom (`c = threadIdx.x & 3`, coalesced along k2) with strided atom-to-block
+// mapping (`i = (threadIdx.x >> 2) * gridDim.x + blockIdx.x`) and per-atom staggered (a, b)
+// traversal. This eliminates O/H1/H2 intra-water L2 atomic collisions, cuts block count 4x
+// so W3-W3 overlaps immediately, and runs FP64 cart_to_frac once per 4-lane group.
 inline __global__ void pme_spread_bspline4_spfp_kernel(
     int32_t nlocal,
     int32_t k0, int32_t k1, int32_t k2,
@@ -150,27 +164,33 @@ inline __global__ void pme_spread_bspline4_spfp_kernel(
     float* __restrict__ d_q_grid_f,
     const GmdBox* __restrict__ d_cell = nullptr) {
   if (d_cell != nullptr) cell = *d_cell;
-  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int32_t i = tid >> 4;
+  const int32_t c = static_cast<int32_t>(threadIdx.x & 3);
+  const int32_t i = static_cast<int32_t>(threadIdx.x >> 2) * static_cast<int32_t>(gridDim.x) +
+                    static_cast<int32_t>(blockIdx.x);
   if (i >= nlocal) return;
   const float qi = static_cast<float>(__ldg(d_q + i));
   if (qi == 0.0f) return;
 
-  const int32_t t = tid & 15;
-  const int32_t b = t >> 2;
-  const int32_t c = t & 3;
-
-  double fx_d, fy_d, fz_d;
-  cell.cart_to_frac(__ldg(d_x + 3 * i + 0) - cell.lo[0],
-                    __ldg(d_x + 3 * i + 1) - cell.lo[1],
-                    __ldg(d_x + 3 * i + 2) - cell.lo[2],
-                    fx_d, fy_d, fz_d);
-  float fx = static_cast<float>(fx_d - floor(fx_d));
-  float fy = static_cast<float>(fy_d - floor(fy_d));
-  float fz = static_cast<float>(fz_d - floor(fz_d));
-  if (fx >= 1.0f) fx -= 1.0f;
-  if (fy >= 1.0f) fy -= 1.0f;
-  if (fz >= 1.0f) fz -= 1.0f;
+  // All 4 lanes in `qmask` share the exact same atom `i` and `qi != 0`:
+  // run FP64 cart_to_frac + floor on lane c==0 only and broadcast via 4-lane shuffle.
+  const unsigned qmask = 0xFu << (threadIdx.x & 28);
+  float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+  if (c == 0) {
+    double fx_d, fy_d, fz_d;
+    cell.cart_to_frac(__ldg(d_x + 3 * i + 0) - cell.lo[0],
+                      __ldg(d_x + 3 * i + 1) - cell.lo[1],
+                      __ldg(d_x + 3 * i + 2) - cell.lo[2],
+                      fx_d, fy_d, fz_d);
+    fx = static_cast<float>(fx_d - floor(fx_d));
+    fy = static_cast<float>(fy_d - floor(fy_d));
+    fz = static_cast<float>(fz_d - floor(fz_d));
+    if (fx >= 1.0f) fx -= 1.0f;
+    if (fy >= 1.0f) fy -= 1.0f;
+    if (fz >= 1.0f) fz -= 1.0f;
+  }
+  fx = __shfl_sync(qmask, fx, 0, 4);
+  fy = __shfl_sync(qmask, fy, 0, 4);
+  fz = __shfl_sync(qmask, fz, 0, 4);
 
   const float ux = fx * static_cast<float>(k0);
   const float uy = fy * static_cast<float>(k1);
@@ -180,25 +200,89 @@ inline __global__ void pme_spread_bspline4_spfp_kernel(
   const int32_t g0y = min(k1 - 1, max(0, static_cast<int32_t>(floorf(uy))));
   const int32_t g0z = min(k2 - 1, max(0, static_cast<int32_t>(floorf(uz))));
 
-  float mx[4], my[4], mz[4], dmx[4], dmy[4], dmz[4];
-  bspline4_weights_and_derivs_f32(ux - static_cast<float>(g0x), mx, dmx);
-  bspline4_weights_and_derivs_f32(uy - static_cast<float>(g0y), my, dmy);
-  bspline4_weights_and_derivs_f32(uz - static_cast<float>(g0z), mz, dmz);
+  float mx[4], my[4], mz[4];
+  bspline4_weights_only_f32(ux - static_cast<float>(g0x), mx);
+  bspline4_weights_only_f32(uy - static_cast<float>(g0y), my);
+  bspline4_weights_only_f32(uz - static_cast<float>(g0z), mz);
 
-  int32_t ny = g0y - b;
-  if (ny < 0) ny += k1;
   int32_t nz = g0z - c;
   if (nz < 0) nz += k2;
-  const float q_my_mz = qi * my[b] * mz[c];
-  const int32_t yz_off = ny * k2 + nz;
-  const int32_t stride_x = k1 * k2;
+  const float q_mz = qi * mz[c];
+  const int32_t a0 = i & 3;
+  const int32_t b0 = (i >> 2) & 3;
 
 #pragma unroll
-  for (int a = 0; a < 4; ++a) {
+  for (int ia = 0; ia < 4; ++ia) {
+    const int a = (ia + a0) & 3;
     int32_t nx = g0x - a;
     if (nx < 0) nx += k0;
-    atomicAdd(d_q_grid_f + (nx * stride_x + yz_off), q_my_mz * mx[a]);
+    const int32_t x_base = nx * k1;
+    const float q_mz_mx = q_mz * mx[a];
+#pragma unroll
+    for (int ib = 0; ib < 4; ++ib) {
+      const int b = (ib + b0) & 3;
+      int32_t ny = g0y - b;
+      if (ny < 0) ny += k1;
+      atomicAdd(d_q_grid_f + ((x_base + ny) * k2 + nz), q_mz_mx * my[b]);
+    }
   }
+}
+
+// Precompute FP32 reciprocal-space influence function G(k) = (4*pi*k_e / (V*k^2)) * B^2(k) * exp(-k^2 / 4*beta^2)
+// into a compact cached table (~363 KiB for 60x50x60) refreshed only when cell/beta changes.
+inline __global__ void pme_build_influence_cache_spfp_kernel(
+    int32_t k0, int32_t k1, int32_t k2,
+    GmdBox cell,
+    float beta,
+    const float* __restrict__ d_bm0_f,
+    const float* __restrict__ d_bm1_f,
+    const float* __restrict__ d_bm2_f,
+    float* __restrict__ d_g_cache_f) {
+  const int32_t k2h = k2 / 2 + 1;
+  const int32_t total = k0 * k1 * k2h;
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+
+  const int32_t m2 = idx % k2h;
+  const int32_t tmp = idx / k2h;
+  const int32_t m1 = tmp % k1;
+  const int32_t m0 = tmp / k1;
+  if (m0 == 0 && m1 == 0 && m2 == 0) {
+    d_g_cache_f[idx] = 0.0f;
+    return;
+  }
+  const int32_t mp0 = (m0 <= k0 / 2) ? m0 : (m0 - k0);
+  const int32_t mp1 = (m1 <= k1 / 2) ? m1 : (m1 - k1);
+  const int32_t mp2 = m2;
+  const float fm0 = static_cast<float>(mp0);
+  const float fm1 = static_cast<float>(mp1);
+  const float fm2 = static_cast<float>(mp2);
+  const float two_pi = static_cast<float>(2.0 * kPi);
+  const float kx = two_pi * (static_cast<float>(cell.inv_lx) * fm0);
+  const float ky = two_pi * (static_cast<float>(cell.hinv_xy) * fm0 +
+                             static_cast<float>(cell.inv_ly) * fm1);
+  const float kz = two_pi * (static_cast<float>(cell.hinv_xz) * fm0 +
+                             static_cast<float>(cell.hinv_yz) * fm1 +
+                             static_cast<float>(cell.inv_lz) * fm2);
+  const float k2_sq = fmaf(kx, kx, fmaf(ky, ky, kz * kz));
+  const float vol = static_cast<float>(cell.volume());
+  const float b2_prod = __ldg(d_bm0_f + m0) * __ldg(d_bm1_f + m1) * __ldg(d_bm2_f + m2);
+  const float inv_4beta2 = 0.25f / (beta * beta);
+  d_g_cache_f[idx] =
+      (static_cast<float>(4.0 * kPi * kCoulombEvAng) / (vol * k2_sq)) *
+      b2_prod * __expf(-k2_sq * inv_4beta2);
+}
+
+// Fast cached force-only SPFP reciprocal convolution: single coalesced multiply per mode!
+inline __global__ void pme_reciprocal_convolution_cached_spfp_kernel(
+    int32_t total,
+    const float* __restrict__ d_g_cache_f,
+    cufftComplex* __restrict__ d_q_hat_f) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const float g_val = __ldg(d_g_cache_f + idx);
+  const cufftComplex qh = d_q_hat_f[idx];
+  d_q_hat_f[idx] = make_cuComplex(qh.x * g_val, qh.y * g_val);
 }
 
 // SPFP reciprocal-space influence convolution (FP32 spectrum, FP64 energy/virial).
@@ -299,17 +383,26 @@ inline __global__ void pme_gather_forces_bspline4_spfp_kernel(
 
   const int32_t c = tid & 3;
 
-  double fx_d, fy_d, fz_d;
-  cell.cart_to_frac(__ldg(d_x + 3 * i + 0) - cell.lo[0],
-                    __ldg(d_x + 3 * i + 1) - cell.lo[1],
-                    __ldg(d_x + 3 * i + 2) - cell.lo[2],
-                    fx_d, fy_d, fz_d);
-  float fx = static_cast<float>(fx_d - floor(fx_d));
-  float fy = static_cast<float>(fy_d - floor(fy_d));
-  float fz = static_cast<float>(fz_d - floor(fz_d));
-  if (fx >= 1.0f) fx -= 1.0f;
-  if (fy >= 1.0f) fy -= 1.0f;
-  if (fz >= 1.0f) fz -= 1.0f;
+  // All 4 lanes in `qmask` share atom `i` and `qi != 0`: compute FP64 cart_to_frac
+  // once on lane c==0 and broadcast via 4-lane shuffle (4x less FP64 pipe traffic).
+  const unsigned qmask_f = 0xFu << (threadIdx.x & 28);
+  float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+  if (c == 0) {
+    double fx_d, fy_d, fz_d;
+    cell.cart_to_frac(__ldg(d_x + 3 * i + 0) - cell.lo[0],
+                      __ldg(d_x + 3 * i + 1) - cell.lo[1],
+                      __ldg(d_x + 3 * i + 2) - cell.lo[2],
+                      fx_d, fy_d, fz_d);
+    fx = static_cast<float>(fx_d - floor(fx_d));
+    fy = static_cast<float>(fy_d - floor(fy_d));
+    fz = static_cast<float>(fz_d - floor(fz_d));
+    if (fx >= 1.0f) fx -= 1.0f;
+    if (fy >= 1.0f) fy -= 1.0f;
+    if (fz >= 1.0f) fz -= 1.0f;
+  }
+  fx = __shfl_sync(qmask_f, fx, 0, 4);
+  fy = __shfl_sync(qmask_f, fy, 0, 4);
+  fz = __shfl_sync(qmask_f, fz, 0, 4);
 
   const float ux = fx * static_cast<float>(k0);
   const float uy = fy * static_cast<float>(k1);
@@ -366,6 +459,114 @@ inline __global__ void pme_gather_forces_bspline4_spfp_kernel(
     d_f[3 * i + 2] -= qid * (cell.hinv_xz * static_cast<double>(dphi_ds0) +
                              cell.hinv_yz * static_cast<double>(dphi_ds1) +
                              cell.inv_lz * static_cast<double>(dphi_ds2));
+  }
+}
+
+// Concurrent SPFP reciprocal B-spline force gather writing into a dedicated FP32 buffer
+// `d_f_pme_f32` so it can run on `pme_stream` completely overlapped with direct nonbonded
+// & bonded kernels, then merge into `d_f` alongside `d_f_f32` in one coalesced pass.
+inline __global__ void pme_gather_forces_bspline4_spfp_f32_kernel(
+    int32_t nlocal,
+    int32_t k0, int32_t k1, int32_t k2,
+    GmdBox cell,
+    const double* __restrict__ d_x,
+    const double* __restrict__ d_q,
+    const float* __restrict__ d_phi_grid_f,
+    float* __restrict__ d_f_pme_f32,
+    const GmdBox* __restrict__ d_cell = nullptr) {
+  if (d_cell != nullptr) cell = *d_cell;
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t i = tid >> 2;
+  if (i >= nlocal) return;
+  const int32_t c = tid & 3;
+  const float qi = static_cast<float>(__ldg(d_q + i));
+  if (qi == 0.0f) {
+    if (c == 0) {
+      d_f_pme_f32[3 * i + 0] = 0.0f;
+      d_f_pme_f32[3 * i + 1] = 0.0f;
+      d_f_pme_f32[3 * i + 2] = 0.0f;
+    }
+    return;
+  }
+
+  // All 4 lanes in `qmask` share atom `i` and `qi != 0`: compute FP64 cart_to_frac
+  // once on lane c==0 and broadcast via 4-lane shuffle (4x less FP64 pipe traffic).
+  const unsigned qmask_f = 0xFu << (threadIdx.x & 28);
+  float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+  if (c == 0) {
+    double fx_d, fy_d, fz_d;
+    cell.cart_to_frac(__ldg(d_x + 3 * i + 0) - cell.lo[0],
+                      __ldg(d_x + 3 * i + 1) - cell.lo[1],
+                      __ldg(d_x + 3 * i + 2) - cell.lo[2],
+                      fx_d, fy_d, fz_d);
+    fx = static_cast<float>(fx_d - floor(fx_d));
+    fy = static_cast<float>(fy_d - floor(fy_d));
+    fz = static_cast<float>(fz_d - floor(fz_d));
+    if (fx >= 1.0f) fx -= 1.0f;
+    if (fy >= 1.0f) fy -= 1.0f;
+    if (fz >= 1.0f) fz -= 1.0f;
+  }
+  fx = __shfl_sync(qmask_f, fx, 0, 4);
+  fy = __shfl_sync(qmask_f, fy, 0, 4);
+  fz = __shfl_sync(qmask_f, fz, 0, 4);
+
+  const float ux = fx * static_cast<float>(k0);
+  const float uy = fy * static_cast<float>(k1);
+  const float uz = fz * static_cast<float>(k2);
+
+  const int32_t g0x = min(k0 - 1, max(0, static_cast<int32_t>(floorf(ux))));
+  const int32_t g0y = min(k1 - 1, max(0, static_cast<int32_t>(floorf(uy))));
+  const int32_t g0z = min(k2 - 1, max(0, static_cast<int32_t>(floorf(uz))));
+
+  float mx[4], my[4], mz[4], dmx[4], dmy[4], dmz[4];
+  bspline4_weights_and_derivs_f32(ux - static_cast<float>(g0x), mx, dmx);
+  bspline4_weights_and_derivs_f32(uy - static_cast<float>(g0y), my, dmy);
+  bspline4_weights_and_derivs_f32(uz - static_cast<float>(g0z), mz, dmz);
+
+  int32_t nz = g0z - c;
+  if (nz < 0) nz += k2;
+  const float mzc = mz[c];
+  const float dmzc = dmz[c];
+
+  float dphi_dux = 0.0f, dphi_duy = 0.0f, dphi_duz = 0.0f;
+#pragma unroll
+  for (int a = 0; a < 4; ++a) {
+    int32_t nx = g0x - a;
+    if (nx < 0) nx += k0;
+    const int32_t x_base = nx * k1;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      int32_t ny = g0y - b;
+      if (ny < 0) ny += k1;
+      const float phi = __ldg(d_phi_grid_f + ((x_base + ny) * k2 + nz));
+      const float phi_mzc = phi * mzc;
+      dphi_dux = fmaf(phi_mzc, dmx[a] * my[b], dphi_dux);
+      dphi_duy = fmaf(phi_mzc, mx[a] * dmy[b], dphi_duy);
+      dphi_duz = fmaf(phi * dmzc, mx[a] * my[b], dphi_duz);
+    }
+  }
+
+  const unsigned qmask = 0xFu << (threadIdx.x & 28);
+  dphi_dux += __shfl_xor_sync(qmask, dphi_dux, 2, 4);
+  dphi_dux += __shfl_xor_sync(qmask, dphi_dux, 1, 4);
+  dphi_duy += __shfl_xor_sync(qmask, dphi_duy, 2, 4);
+  dphi_duy += __shfl_xor_sync(qmask, dphi_duy, 1, 4);
+  dphi_duz += __shfl_xor_sync(qmask, dphi_duz, 2, 4);
+  dphi_duz += __shfl_xor_sync(qmask, dphi_duz, 1, 4);
+
+  if (c == 0) {
+    const float dphi_ds0 = static_cast<float>(k0) * dphi_dux;
+    const float dphi_ds1 = static_cast<float>(k1) * dphi_duy;
+    const float dphi_ds2 = static_cast<float>(k2) * dphi_duz;
+    const float f0 = -qi * (static_cast<float>(cell.inv_lx) * dphi_ds0);
+    const float f1 = -qi * (static_cast<float>(cell.hinv_xy) * dphi_ds0 +
+                            static_cast<float>(cell.inv_ly) * dphi_ds1);
+    const float f2 = -qi * (static_cast<float>(cell.hinv_xz) * dphi_ds0 +
+                            static_cast<float>(cell.hinv_yz) * dphi_ds1 +
+                            static_cast<float>(cell.inv_lz) * dphi_ds2);
+    d_f_pme_f32[3 * i + 0] = f0;
+    d_f_pme_f32[3 * i + 1] = f1;
+    d_f_pme_f32[3 * i + 2] = f2;
   }
 }
 
@@ -814,6 +1015,26 @@ struct GpuPmeState {
   float* d_bm0_f = nullptr;
   float* d_bm1_f = nullptr;
   float* d_bm2_f = nullptr;
+  float* d_g_cache_f = nullptr;
+  float* d_f_pme_f32 = nullptr;
+  int32_t cap_f_pme = 0;
+  GmdBox cached_g_cell{};
+  bool g_cache_valid = false;
+
+  static bool boxes_match_pme(const GmdBox& a, const GmdBox& b) {
+    return a.lx == b.lx && a.ly == b.ly && a.lz == b.lz &&
+           a.xy == b.xy && a.xz == b.xz && a.yz == b.yz;
+  }
+
+  void refresh_g_cache(const GmdBox& cell, cudaStream_t stream) {
+    if (!mixed_precision || !plans_ready || d_g_cache_f == nullptr) return;
+    if (g_cache_valid && boxes_match_pme(cached_g_cell, cell)) return;
+    const int32_t n_cplx = k0 * k1 * (k2 / 2 + 1);
+    pme_build_influence_cache_spfp_kernel<<<(n_cplx + 127) / 128, 128, 0, stream>>>(
+        k0, k1, k2, cell, static_cast<float>(beta), d_bm0_f, d_bm1_f, d_bm2_f, d_g_cache_f);
+    cached_g_cell = cell;
+    g_cache_valid = true;
+  }
 
   static int32_t choose_fft_dim(double L, double spacing) {
     int32_t n = std::max<int32_t>(8, static_cast<int32_t>(std::ceil(L / std::max(spacing, 0.25))));
@@ -845,6 +1066,9 @@ struct GpuPmeState {
     double abc[3];
     cell.lattice_lengths(abc);
     init(abc, rcut, ewald_beta, grid_spacing, h_q, stream, use_mixed_precision);
+    if (mixed_precision) {
+      refresh_g_cache(cell, stream);
+    }
   }
 
   void init(const double box[3], double rcut, double ewald_beta, double grid_spacing,
@@ -872,14 +1096,19 @@ struct GpuPmeState {
     auto b0 = compute_bm2(k0), b1 = compute_bm2(k1), b2 = compute_bm2(k2);
 
     if (mixed_precision) {
+      const int32_t n_loc = static_cast<int32_t>(h_q.size());
       if (cudaMalloc(&d_q_grid_f, n_real * sizeof(float)) != cudaSuccess ||
           cudaMalloc(&d_phi_grid_f, n_real * sizeof(float)) != cudaSuccess ||
           cudaMalloc(&d_q_hat_f, n_cplx * sizeof(cufftComplex)) != cudaSuccess ||
           cudaMalloc(&d_bm0_f, k0 * sizeof(float)) != cudaSuccess ||
           cudaMalloc(&d_bm1_f, k1 * sizeof(float)) != cudaSuccess ||
-          cudaMalloc(&d_bm2_f, k2 * sizeof(float)) != cudaSuccess) {
+          cudaMalloc(&d_bm2_f, k2 * sizeof(float)) != cudaSuccess ||
+          cudaMalloc(&d_g_cache_f, n_cplx * sizeof(float)) != cudaSuccess ||
+          (n_loc > 0 && cudaMalloc(&d_f_pme_f32, static_cast<size_t>(n_loc) * 3 * sizeof(float)) != cudaSuccess)) {
         throw std::runtime_error("CUDA allocation failed in GpuPmeState::init (SPFP)");
       }
+      cap_f_pme = n_loc;
+      g_cache_valid = false;
       std::vector<float> b0f(b0.begin(), b0.end()), b1f(b1.begin(), b1.end()),
           b2f(b2.begin(), b2.end());
       cudaMemcpy(d_bm0_f, b0f.data(), k0 * sizeof(float), cudaMemcpyHostToDevice);
@@ -928,15 +1157,23 @@ struct GpuPmeState {
     const GmdBox cell_arg = (d_cell != nullptr) ? GmdBox{} : cell;
 
     if (mixed_precision) {
+      if (d_cell == nullptr) {
+        refresh_g_cache(cell, pme_stream);
+      }
       cudaMemsetAsync(d_q_grid_f, 0, n_real * sizeof(float), pme_stream);
-      pme_spread_bspline4_spfp_kernel<<<(nlocal + 7) / 8, 128, 0, pme_stream>>>(
+      pme_spread_bspline4_spfp_kernel<<<(nlocal + 31) / 32, 128, 0, pme_stream>>>(
           nlocal, k0, k1, k2, cell_arg, d_x, d_q, d_q_grid_f, d_cell);
       if (cufft.exec_r2c(plan_fwd, d_q_grid_f, d_q_hat_f) != CUFFT_SUCCESS) {
         throw std::runtime_error("cufftExecR2C failed in PME");
       }
-      pme_reciprocal_convolution_spfp_kernel<<<(n_cplx + 127) / 128, 128, 0, pme_stream>>>(
-          k0, k1, k2, cell_arg, static_cast<float>(beta), d_bm0_f, d_bm1_f, d_bm2_f, d_q_hat_f,
-          d_pe_ptr, d_vir_ptr, d_cell);
+      if (d_pe_ptr == nullptr && d_vir_ptr == nullptr && g_cache_valid && d_g_cache_f != nullptr) {
+        pme_reciprocal_convolution_cached_spfp_kernel<<<(n_cplx + 127) / 128, 128, 0, pme_stream>>>(
+            n_cplx, d_g_cache_f, d_q_hat_f);
+      } else {
+        pme_reciprocal_convolution_spfp_kernel<<<(n_cplx + 127) / 128, 128, 0, pme_stream>>>(
+            k0, k1, k2, cell_arg, static_cast<float>(beta), d_bm0_f, d_bm1_f, d_bm2_f, d_q_hat_f,
+            d_pe_ptr, d_vir_ptr, d_cell);
+      }
       if (cufft.exec_c2r(plan_inv, d_q_hat_f, d_phi_grid_f) != CUFFT_SUCCESS) {
         throw std::runtime_error("cufftExecC2R failed in PME");
       }
@@ -952,6 +1189,39 @@ struct GpuPmeState {
       if (cufft.exec_z2d(plan_inv, d_q_hat, d_phi_grid) != CUFFT_SUCCESS) {
         throw std::runtime_error("cufftExecZ2D failed in PME");
       }
+    }
+  }
+
+  // Fully concurrent SPFP reciprocal PME: spread + R2C + cached conv + C2R + gather into
+  // independent `d_f_pme_f32` ALL on `pme_stream`, completely hiding gather behind direct NB!
+  void eval_reciprocal_grid_and_gather_f32_phase(int32_t nlocal,
+                                                 const GmdBox& cell,
+                                                 const double* d_x,
+                                                 const double* d_q,
+                                                 double* d_pe_ptr,
+                                                 double* d_vir_ptr,
+                                                 cudaStream_t pme_stream,
+                                                 const GmdBox* d_cell = nullptr) {
+    eval_reciprocal_grid_phase(nlocal, cell, d_x, d_q, d_pe_ptr, d_vir_ptr, pme_stream, d_cell);
+    const GmdBox cell_arg = (d_cell != nullptr) ? GmdBox{} : cell;
+    pme_gather_forces_bspline4_spfp_f32_kernel<<<(nlocal + 31) / 32, 128, 0, pme_stream>>>(
+        nlocal, k0, k1, k2, cell_arg, d_x, d_q, d_phi_grid_f, d_f_pme_f32, d_cell);
+  }
+
+  void compute_const_offsets(const GmdBox& cell,
+                             double& host_const_pe,
+                             double host_const_vir6[6]) const {
+    const double vol = cell.volume();
+    const double e_bg =
+        (std::fabs(total_q) > 1e-12)
+            ? (-(kPi * kCoulombEvAng / (2.0 * beta * beta * vol)) * (total_q * total_q))
+            : 0.0;
+    host_const_pe = self_energy_ev + e_bg;
+    for (int c = 0; c < 6; ++c) host_const_vir6[c] = 0.0;
+    if (std::fabs(e_bg) > 0.0) {
+      host_const_vir6[0] = e_bg;
+      host_const_vir6[1] = e_bg;
+      host_const_vir6[2] = e_bg;
     }
   }
 
@@ -1113,6 +1383,10 @@ struct GpuPmeState {
     fr(d_bm0_f);
     fr(d_bm1_f);
     fr(d_bm2_f);
+    fr(d_g_cache_f);
+    fr(d_f_pme_f32);
+    cap_f_pme = 0;
+    g_cache_valid = false;
     mixed_precision = false;
   }
 };
