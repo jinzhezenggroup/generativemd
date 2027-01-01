@@ -341,9 +341,7 @@ def _spec_fire_kick_unit_mass() -> FusedLoopSpec:
 def _spec_scale_add_forces() -> FusedLoopSpec:
     """Accumulate scaled force array: ``dst_f += scale * src_f``."""
     outs = {
-        f"dst_f_{c}": add(
-            _in(f"dst_f_{c}"), multiply(_in("scale"), _in(f"src_f_{c}"))
-        )
+        f"dst_f_{c}": add(_in(f"dst_f_{c}"), multiply(_in("scale"), _in(f"src_f_{c}")))
         for c in range(3)
     }
     stage = LoopStageSpec(

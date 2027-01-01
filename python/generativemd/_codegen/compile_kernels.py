@@ -67,9 +67,7 @@ def generate_all_headers(out_dir: Path) -> dict[str, int]:
     _write_if_changed(out_dir / "gmd_particle_mesh.cuh", pm_hdr)
 
     cons_hdr = emit_constraint_header(
-        ConstraintSuiteSpec(
-            precisions=("fp64", "fp32_local_frame"), block_threads=128
-        ),
+        ConstraintSuiteSpec(precisions=("fp64", "fp32_local_frame"), block_threads=128),
         namespace="gmd::compiled_constraints",
         symbol_prefix="gmd_cons",
     )
