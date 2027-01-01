@@ -99,6 +99,7 @@ def test_adapt_torch_mlip_generic_module_and_trace_parity() -> None:
 def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
     """An unmodified mace-torch MACE module auto-adapts with zero Array-API code."""
     e3nn = pytest.importorskip("e3nn")
+    e3nn_o3 = pytest.importorskip("e3nn.o3")
     mace_modules = pytest.importorskip("mace.modules")
     mace_blocks = pytest.importorskip("mace.modules.blocks")
 
@@ -108,6 +109,10 @@ def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
 
     e3nn.set_optimization_defaults(jit_script_fx=False)
     torch.manual_seed(0)
+    hidden_irreps = e3nn_o3.Irreps("8x0e + 8x1o")
+    mlp_irreps = e3nn_o3.Irreps("8x0e")
+    assert isinstance(hidden_irreps, e3nn_o3.Irreps)
+    assert isinstance(mlp_irreps, e3nn_o3.Irreps)
     model = (
         mace_modules.MACE(
             r_max=4.5,
@@ -118,9 +123,9 @@ def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
             interaction_cls_first=mace_blocks.RealAgnosticInteractionBlock,
             num_interactions=2,
             num_elements=2,
-            hidden_irreps=e3nn.o3.Irreps("8x0e + 8x1o"),
-            MLP_irreps=e3nn.o3.Irreps("8x0e"),
-            atomic_energies=torch.tensor([-1.0, -2.0]),
+            hidden_irreps=hidden_irreps,
+            MLP_irreps=mlp_irreps,
+            atomic_energies=np.array([-1.0, -2.0], dtype=np.float32),
             avg_num_neighbors=4.0,
             atomic_numbers=[1, 8],
             correlation=2,

@@ -1346,7 +1346,11 @@ def _parse_extxyz_frames(path: Path, max_frames: int | None = None) -> list[Syst
             if "pbc" in attrs:
                 pt = attrs["pbc"].split()
                 if len(pt) >= 3:
-                    pbc = tuple(t.upper().startswith(("T", "1")) for t in pt[:3])  # type: ignore[assignment]
+                    pbc = (
+                        pt[0].upper().startswith(("T", "1")),
+                        pt[1].upper().startswith(("T", "1")),
+                        pt[2].upper().startswith(("T", "1")),
+                    )
 
             col_species, col_pos, col_vel, col_mass = 0, 1, -1, -1
             if "properties" in attrs:

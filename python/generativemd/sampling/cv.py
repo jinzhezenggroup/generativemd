@@ -13,7 +13,7 @@ from __future__ import annotations
 import base64
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -65,13 +65,13 @@ class CVPrimitiveSpec:
         return out
 
     @classmethod
-    def from_dict(cls, data: dict[str, object]) -> CVPrimitiveSpec:
+    def from_dict(cls, data: dict[str, Any]) -> CVPrimitiveSpec:
         """Reconstruct a `CVPrimitiveSpec` from a dictionary created by `to_dict()`."""
         ref_raw = data.get("ref_positions")
         ref_arr: np.ndarray | None = None
         if isinstance(ref_raw, dict):
             buf = base64.b64decode(str(ref_raw["data_b64"]).encode("ascii"))
-            shape = tuple(int(s) for s in ref_raw["shape"])  # type: ignore[union-attr]
+            shape = tuple(int(s) for s in ref_raw["shape"])
             ref_arr = (
                 np.frombuffer(buf, dtype="<f8")
                 .astype(np.float64, copy=True)
@@ -80,12 +80,12 @@ class CVPrimitiveSpec:
         elif ref_raw is not None:
             ref_arr = np.ascontiguousarray(ref_raw, dtype=np.float64)
         return cls(
-            kind=int(data["kind"]),  # type: ignore[arg-type]
-            group_a=tuple(int(i) for i in data.get("group_a", ())),  # type: ignore[union-attr]
-            group_b=tuple(int(i) for i in data.get("group_b", ())),  # type: ignore[union-attr]
-            r0_ang=float(data.get("r0_ang", 2.5)),  # type: ignore[arg-type]
-            nn_power=int(data.get("nn_power", 6)),  # type: ignore[arg-type]
-            mm_power=int(data.get("mm_power", 12)),  # type: ignore[arg-type]
+            kind=int(data["kind"]),
+            group_a=tuple(int(i) for i in data.get("group_a", ())),
+            group_b=tuple(int(i) for i in data.get("group_b", ())),
+            r0_ang=float(data.get("r0_ang", 2.5)),
+            nn_power=int(data.get("nn_power", 6)),
+            mm_power=int(data.get("mm_power", 12)),
             ref_positions=ref_arr,
         )
 
@@ -285,18 +285,17 @@ class CV:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, object]) -> CV:
+    def from_dict(cls, data: dict[str, Any]) -> CV:
         """Reconstruct a `CV` from a dictionary created by `to_dict()`."""
         raw_terms = data.get("terms", ())
         terms = [
-            (float(item[0]), CVPrimitiveSpec.from_dict(item[1]))  # type: ignore[index]
-            for item in raw_terms  # type: ignore[union-attr]
+            (float(item[0]), CVPrimitiveSpec.from_dict(item[1])) for item in raw_terms
         ]
         return cls(
             terms=terms,
-            offset=float(data.get("offset", 0.0)),  # type: ignore[arg-type]
+            offset=float(data.get("offset", 0.0)),
             is_periodic=bool(data.get("is_periodic", False)),
-            period=float(data.get("period", 2.0 * math.pi)),  # type: ignore[arg-type]
+            period=float(data.get("period", 2.0 * math.pi)),
             name=str(data.get("name", "cv")),
         )
 

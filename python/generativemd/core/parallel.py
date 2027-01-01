@@ -500,6 +500,7 @@ def _normalize_remd_inputs(
     """Validate and align `(temperatures_k, biases, exchange_mode)` for PT, REUS, and biased REMD."""
     from ..sampling.bias import BiasPotential as _BiasBase
 
+    bias_list: list[BiasPotential | None]
     if biases is None:
         if isinstance(temperatures_k, (int, float)):
             raise ValueError(
@@ -507,7 +508,7 @@ def _normalize_remd_inputs(
             )
         temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
         m_rep = int(temps.size)
-        bias_list: list[BiasPotential | None] = [None] * m_rep
+        bias_list = [None] * m_rep
     elif isinstance(biases, _BiasBase):
         if isinstance(temperatures_k, (int, float)):
             raise ValueError(
@@ -638,7 +639,8 @@ def run_replica_exchange_remd(
         def _equil_one(r: int) -> None:
             if equil_steps <= 0:
                 return
-            if bias_list[r] is None:
+            rep_bias = bias_list[r]
+            if rep_bias is None:
                 sims[r].run(equil_steps, init_temp=float(temps[r]))
                 cur_systems[r].positions = sims[r].positions
                 cur_systems[r].velocities = sims[r].velocities
@@ -646,7 +648,7 @@ def run_replica_exchange_remd(
                 _propagate_biased_steps(
                     sims[r],
                     cur_systems[r],
-                    bias_list[r],  # type: ignore[arg-type]
+                    rep_bias,
                     steps=0,
                     warmup_steps=equil_steps,
                     temp=float(temps[r]),
@@ -660,7 +662,8 @@ def run_replica_exchange_remd(
                 )
 
         def _step_one(r: int, ex_idx: int) -> tuple[float, float, float]:
-            if bias_list[r] is None:
+            rep_bias = bias_list[r]
+            if rep_bias is None:
                 sr = sims[r].run(steps_per_exchange, thermo=steps_per_exchange)
                 cur_systems[r].positions = sims[r].positions
                 cur_systems[r].velocities = sims[r].velocities
@@ -668,7 +671,7 @@ def run_replica_exchange_remd(
             pe_f, vb_f, kt_f, _ = _propagate_biased_steps(
                 sims[r],
                 cur_systems[r],
-                bias_list[r],  # type: ignore[arg-type]
+                rep_bias,
                 steps=steps_per_exchange,
                 warmup_steps=0,
                 temp=float(temps[r]),

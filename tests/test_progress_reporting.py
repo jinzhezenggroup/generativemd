@@ -8,11 +8,15 @@ import shutil
 import socket
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import generativemd as gmd
 import numpy as np
 import pytest
 from _capabilities import has_core_lib, has_cuda_gpu
+
+if TYPE_CHECKING:
+    from typing import Any
 
 pytestmark = pytest.mark.skipif(not has_core_lib(), reason="libgmd_core.so not built")
 
@@ -96,17 +100,17 @@ def test_progress_validation_errors() -> None:
         with pytest.raises(
             TypeError, match="progress_every_steps must be an int or None"
         ):
-            sim.run(steps=5, progress_every_steps=True)  # type: ignore[arg-type]
+            sim.run(steps=5, progress_every_steps=True)
         with pytest.raises(TypeError, match="progress_callback must be callable"):
-            sim.run(steps=5, progress_every_steps=2, progress_callback=123)  # type: ignore[arg-type]
+            sim.run(steps=5, progress_every_steps=2, progress_callback=cast("Any", 123))
         with pytest.raises(TypeError, match="progress_callback must be callable"):
-            sim.run(steps=5, progress_every_steps=0, progress_callback=123)  # type: ignore[arg-type]
+            sim.run(steps=5, progress_every_steps=0, progress_callback=cast("Any", 123))
         # NumPy integral scalars must be accepted just like Python int.
         evs_np: list[gmd.ProgressEvent] = []
         sim.run(
             steps=6,
             init_temp=80.0,
-            progress_every_steps=np.int64(3),  # type: ignore[arg-type]
+            progress_every_steps=cast("Any", np.int64(3)),
             progress_callback=evs_np.append,
         )
         assert [e.step for e in evs_np] == [3, 6]

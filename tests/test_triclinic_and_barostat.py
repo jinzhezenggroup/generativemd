@@ -270,6 +270,7 @@ def test_triclinic_io_roundtrip_all_formats(
         symbols=["Mo", "S", "S"], positions=pos, cell=cell, velocities=vel
     )
     assert sys0.is_triclinic
+    assert sys0.velocities is not None
 
     # 1. Extended XYZ (9-float Lattice)
     xyz_p = tmp_path / f"{name}.extxyz"

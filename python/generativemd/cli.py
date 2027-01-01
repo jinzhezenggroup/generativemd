@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 from .catalog import sync_readme_catalog
 from .core.compiler import (
@@ -123,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             update=args.update,
         )
-        from generative_compiler.mlip import list_mlip_frontends
+        from generative_compiler.mlip.spec import list_mlip_frontends
 
         fes = list_mlip_frontends()
         print(f"Linked GenerativeQC TensorIR compiler via: {pth}")
@@ -133,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "compile":
         sp = [s for s in args.species.split(",") if s] if args.species else None
         archs = (args.arch,) if args.arch else None
-        extra_kwargs: dict[str, object] = {}
+        extra_kwargs: dict[str, Any] = {}
         if args.compile_target is not None:
             extra_kwargs["target"] = args.compile_target
         bnd = potential(

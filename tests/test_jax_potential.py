@@ -141,6 +141,7 @@ def test_jax_potential_cache_hit_and_hash_sensitivity(tmp_path: Path) -> None:
         assert b1.so_path != b_other.so_path
         assert trace_calls == 2
         # Verify stale v1 namespace is invalidated by the v2 schema prefix.
+        assert b1.so_path is not None
         assert "_v2_" in b1.so_path.parent.name
 
 

@@ -298,6 +298,7 @@ def _dist_parity_worker(
         res = dd.run(
             15, integrator=gmd.NVE(dt_fs=0.15), init_temp=200.0, thermo=3, seed=77
         )
+        assert res.final_box_ang is not None
         out_q.put(
             (
                 rank,
@@ -331,6 +332,7 @@ def test_dist_dd_supported_features_exact_parity_with_simulation(
         r1 = dd1.run(
             15, integrator=gmd.NVE(dt_fs=0.15), init_temp=200.0, thermo=3, seed=77
         )
+        assert r1.final_box_ang is not None
         np.testing.assert_allclose(r1.final_box_ang, [11.0, 11.0, 11.0], atol=1e-12)
         np.testing.assert_allclose(dd1.positions, pos_ref, rtol=1e-8, atol=1e-8)
 

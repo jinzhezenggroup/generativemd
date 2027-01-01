@@ -18,6 +18,7 @@ from ..core.compiler import potential as make_potential
 from ..core.simulation import Simulation
 
 if TYPE_CHECKING:
+    from ..core.distributed import DistributedContext
     from ..core.system import System
 
 EV_TO_KCAL_MOL = 23.06054783061903
@@ -100,7 +101,7 @@ def run_cineb(
     relax_endpoints: bool = False,
     device: str = "auto",
     threads: int = 0,
-    comm: object | None = None,
+    comm: DistributedContext | None = None,
 ) -> NEBResult:
     """Find the minimum-energy path and transition-state barrier via GPU/Multi-Node CI-NEB.
 

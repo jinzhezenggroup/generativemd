@@ -26,7 +26,7 @@ def test_extxyz_and_poscar_and_pdb_io(tmp_path: Path) -> None:
     assert sys1.symbols == ["O", "H", "H"]
     np.testing.assert_allclose(sys1.box, [12.0, 13.0, 14.0])
     np.testing.assert_allclose(sys1.positions, sys0.positions, atol=1e-8)
-    assert sys1.velocities is not None
+    assert sys0.velocities is not None and sys1.velocities is not None
     np.testing.assert_allclose(sys1.velocities, sys0.velocities, atol=1e-8)
 
     # 2. VASP5 POSCAR (Direct fractional coordinates)
@@ -295,6 +295,8 @@ def test_cpp_header_parsers_match_python_importers(tmp_path: Path) -> None:
         text=True,
     ).split()
     vals = [float(x) for x in out]
+    assert py_gmx.topology is not None
+    assert py_amb.topology is not None
     assert int(vals[0]) == py_gmx.n_atoms
     assert int(vals[1]) == py_gmx.topology.n_bonds
     assert int(vals[2]) == py_gmx.topology.n_pairs14

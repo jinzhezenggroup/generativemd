@@ -111,12 +111,12 @@ def load_born_mayer_tt_params(
 
 
 def _eval_tt_numpy(
-    r: float,
-    a: np.ndarray,
-    b: np.ndarray,
-    c6: np.ndarray,
-    c8: np.ndarray,
-    c10: np.ndarray,
+    r: float | np.ndarray,
+    a: float | np.ndarray,
+    b: float | np.ndarray,
+    c6: float | np.ndarray,
+    c8: float | np.ndarray,
+    c10: float | np.ndarray,
 ) -> np.ndarray:
     x = b * r
     ex = np.exp(-x)
@@ -136,7 +136,10 @@ def _eval_tt_numpy(
     r6 = r2 * r2 * r2
     r8 = r6 * r2
     r10 = r8 * r2
-    return a * ex - f6 * (c6 / r6) - f8 * (c8 / r8) - f10 * (c10 / r10)
+    return np.asarray(
+        a * ex - f6 * (c6 / r6) - f8 * (c8 / r8) - f10 * (c10 / r10),
+        dtype=np.float64,
+    )
 
 
 def load_and_trace_born_mayer_tt(

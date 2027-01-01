@@ -976,6 +976,7 @@ def _worker_tcp_2proc_crescale(
             traj_every=10,
             seed=42,
         )
+        assert res.final_box_ang is not None
         out_q.put(
             (
                 rank,
@@ -1011,6 +1012,7 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(
         r_nve = dd_nve.run(
             4, integrator=gmd.NVE(dt_fs=0.2), traj=traj_nve, traj_every=4
         )
+        assert r_nve.final_box_ang is not None
         np.testing.assert_allclose(r_nve.final_box_ang, [10.0, 10.0, 10.0], atol=1e-12)
         np.testing.assert_allclose(
             r_nve.final_box_ang,
@@ -1030,6 +1032,7 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(
         traj_p = tmp_path / f"npt_{idx}.extxyz"
         with gmd.DistributedSimulation(s, device="cpu", threads=1, seed=42) as dd:
             r = dd.run(10, integrator=integ, traj=traj_p, traj_every=10, seed=42)
+            assert r.final_box_ang is not None
             frame = gmd.read_trajectory_extxyz(traj_p)[-1]
             np.testing.assert_allclose(r.final_box_ang, frame.box, atol=1e-10)
             assert np.all(r.final_box_ang > 0.0)
@@ -1121,6 +1124,7 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(
         if has_usable_gpu:
             with gmd.DomainDecomposedSimulation(s, devices=[0]) as slab:
                 r_slab = slab.run(3, integrator=gmd.NVE(dt_fs=0.2))
+                assert r_slab.final_box_ang is not None
                 np.testing.assert_allclose(
                     r_slab.final_box_ang, [10.0, 10.0, 10.0], atol=1e-12
                 )

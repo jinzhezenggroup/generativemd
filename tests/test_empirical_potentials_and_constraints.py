@@ -1524,7 +1524,9 @@ def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(
     )
     t1 = np.zeros(4, dtype=np.int64)
     t2 = np.array([0, 1, 1, 0], dtype=np.int64)
-    checks = [
+    checks: list[
+        tuple[str, Callable[..., Any], str, np.ndarray, np.ndarray, dict[str, Any]]
+    ] = [
         ("LJ(ar)", load_and_trace_lj, "ar", pos_pair * 1.45, t1, {}),
         ("Mie(co2_saft)", load_and_trace_mie, "co2_saft", pos_pair * 1.50, t1, {}),
         (
@@ -1751,7 +1753,9 @@ def test_concurrent_multi_window_umbrella_and_run_windows() -> None:
             return float(res.final_pe_ev)
 
     pes = gmd.run_windows(temps, _run_one_t, max_workers=4)
-    assert len(pes) == 4 and all(math.isfinite(float(x)) for x in pes)
+    assert len(pes) == 4 and all(
+        isinstance(x, (int, float)) and math.isfinite(x) for x in pes
+    )
 
     # 2. Concurrent multi-window Umbrella Sampling + WHAM (`max_workers=4`)
     wham = gmd.run_umbrella_pmf(

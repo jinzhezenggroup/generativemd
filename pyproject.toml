@@ -34,7 +34,7 @@ mace = ["torch>=2.4", "mace-torch"]
 sevennet = ["torch>=2.4", "sevenn"]
 orb = ["torch>=2.4", "orb-models"]
 deepmd = ["torch>=2.4", "deepmd-kit>=3.2"]
-dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.15"]
+dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.15", "ty>=1.5.0"]
 docs = ["sphinx>=7.0,<9.0", "myst-parser>=3.0", "sphinx-book-theme>=1.1.0"]
 
 [project.scripts]
@@ -190,3 +190,16 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "python/generativemd/forcefields/dmff.py" = ["S314"]
 # Standard test allowances for temp paths, PRNG, XML fixtures, and hashes.
 "tests/**" = ["S108", "S311", "S314", "S324"]
+
+# Enforce 100% static type-checking (errors and warnings) across every Python
+# source, test, tool, docs, example, and script module in the repository.
+[tool.ty.environment]
+root = ["python", "tests"]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["python", "tests", "tools", "docs", "examples", "scripts"]
+
+[tool.ty.terminal]
+error-on-warning = true
+output-format = "github"

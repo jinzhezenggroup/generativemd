@@ -31,7 +31,7 @@ import zipfile
 from ctypes import POINTER, c_char_p, c_double, c_int32, c_int64, c_uint64, c_void_p
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
 
 import numpy as np
 
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
     from ..core.compiler import PotentialBundle
+    from ..core.distributed import DistributedContext
     from ..core.system import System
 
 BOLTZ_EV = 8.617333262145179e-5
@@ -240,11 +241,11 @@ def _encode_ndarray(arr: np.ndarray) -> dict[str, object]:
     }
 
 
-def _decode_ndarray(obj: object, *, dtype: object = np.float64) -> np.ndarray:
+def _decode_ndarray(obj: Any, *, dtype: Any = np.float64) -> np.ndarray:
     """Decode an array encoded by `_encode_ndarray` (or a plain JSON list)."""
     if isinstance(obj, dict) and obj.get("__ndarray__"):
         buf = base64.b64decode(str(obj["data_b64"]).encode("ascii"))
-        shape = tuple(int(s) for s in obj["shape"])  # type: ignore[union-attr]
+        shape = tuple(int(s) for s in obj["shape"])
         arr = np.frombuffer(buf, dtype=np.dtype(str(obj["dtype"]))).reshape(shape)
         return np.ascontiguousarray(arr, dtype=dtype).copy()
     return np.ascontiguousarray(obj, dtype=dtype)
@@ -335,7 +336,10 @@ class BiasEvaluation:
 _BIAS_REGISTRY: dict[str, type[BiasPotential]] = {}
 
 
-def _register_bias_type(cls: type[BiasPotential]) -> type[BiasPotential]:
+_BiasT = TypeVar("_BiasT", bound="BiasPotential")
+
+
+def _register_bias_type(cls: type[_BiasT]) -> type[_BiasT]:
     _BIAS_REGISTRY[cls.__name__] = cls
     return cls
 
@@ -411,7 +415,7 @@ class BiasPotential:
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         """Evaluate bias energy, additive forces, and `dV/dU` force scaling for one step."""
         raise NotImplementedError(
@@ -516,7 +520,7 @@ class BiasPotential:
 
     def clone(self) -> Self:
         """Return an independent deep copy of this bias (including accumulated state)."""
-        return self.from_dict(self.to_dict())  # type: ignore[return-value]
+        return cast("Self", self.from_dict(self.to_dict()))
 
 
 @_register_bias_type
@@ -600,7 +604,7 @@ class CompositeBias(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         cache = (
             cv_cache
@@ -652,14 +656,16 @@ class CompositeBias(BiasPotential):
         # Share identical CV objects across sibling components so CompositeBias.cvs stays deduplicated
         cv_dedup: dict[str, CV] = {}
         for comp in comps:
-            if hasattr(comp, "_cvs") and comp._cvs:
+            raw_cvs = getattr(comp, "_cvs", None)
+            if isinstance(raw_cvs, tuple) and raw_cvs:
                 new_cvs: list[CV] = []
-                for c_obj in comp._cvs:
+                for c_obj in raw_cvs:
                     key = json.dumps(c_obj.to_dict(), sort_keys=True)
                     if key not in cv_dedup:
                         cv_dedup[key] = c_obj
                     new_cvs.append(cv_dedup[key])
-                comp._cvs = tuple(new_cvs)
+                comp_mut: Any = comp
+                comp_mut._cvs = tuple(new_cvs)
         return cls(comps)
 
     def clone(self) -> CompositeBias:
@@ -706,7 +712,7 @@ class HarmonicRestraint(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         cache = (
             cv_cache
@@ -785,7 +791,7 @@ class MovingRestraint(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         cache = (
             cv_cache
@@ -891,7 +897,7 @@ class FlatBottomWall(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         cache = (
             cv_cache
@@ -996,7 +1002,7 @@ class Metadynamics(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         self.temp_k = float(temp_k)
         cache = (
@@ -1038,7 +1044,7 @@ class Metadynamics(BiasPotential):
                 h_now *= math.exp(-v_meta / (kbt * (self.bias_factor - 1.0)))
             if comm is not None and int(getattr(comm, "size", 1)) > 1:
                 pkt = np.concatenate([xi_vec, [h_now]])
-                all_pkts = comm.allgather(pkt)  # type: ignore[attr-defined]
+                all_pkts = comm.allgather(pkt)
                 self._deposit_hills(
                     [all_pkts[w, :d] for w in range(all_pkts.shape[0])],
                     [float(all_pkts[w, d]) for w in range(all_pkts.shape[0])],
@@ -1176,7 +1182,7 @@ class OPES(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         self.temp_k = float(temp_k)
         cache = (
@@ -1232,7 +1238,7 @@ class OPES(BiasPotential):
             w_k = math.exp(min(v_opes / kbt, 50.0))
             if comm is not None and int(getattr(comm, "size", 1)) > 1:
                 pkt = np.concatenate([xi_vec, [w_k]])
-                all_pkts = comm.allgather(pkt)  # type: ignore[attr-defined]
+                all_pkts = comm.allgather(pkt)
                 new_c = all_pkts[:, :d]
                 new_w = all_pkts[:, d]
             else:
@@ -1345,7 +1351,10 @@ class OPESExpanded(BiasPotential):
         self._u_ref: float | None = None
 
         if callable(expansions):
-            self._custom_expansion_fn = expansions
+            self._custom_expansion_fn = cast(
+                "Callable[[System, np.ndarray, float], tuple[np.ndarray, np.ndarray, np.ndarray]]",
+                expansions,
+            )
             if initial_delta_f is None:
                 raise ValueError(
                     "Callable `expansions` requires `initial_delta_f` (or length-K zeros) to specify n_states"
@@ -1602,7 +1611,7 @@ class OPESExpanded(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         cache = (
             cv_cache
@@ -1648,7 +1657,7 @@ class OPESExpanded(BiasPotential):
             log_w = self.beta_ref * v_bias
             if comm is not None and int(getattr(comm, "size", 1)) > 1:
                 pkt = np.concatenate([[log_w], du_cur])
-                all_pkts = comm.allgather(pkt)  # type: ignore[attr-defined]
+                all_pkts = comm.allgather(pkt)
                 for w_i in range(all_pkts.shape[0]):
                     lw_i = float(all_pkts[w_i, 0])
                     du_i = all_pkts[w_i, 1:]
@@ -1983,7 +1992,7 @@ class ABF(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         self.temp_k = float(temp_k)
         cache = (
@@ -2033,8 +2042,8 @@ class ABF(BiasPotential):
                 ):
                     self.abf_counts -= self._pending_counts
                     self.abf_force_sum -= self._pending_force_sum
-                    self.abf_counts += comm.allreduce_sum(self._pending_counts)  # type: ignore[attr-defined]
-                    self.abf_force_sum += comm.allreduce_sum(self._pending_force_sum)  # type: ignore[attr-defined]
+                    self.abf_counts += comm.allreduce_sum(self._pending_counts)
+                    self.abf_force_sum += comm.allreduce_sum(self._pending_force_sum)
                     self._pending_counts.fill(0)
                     self._pending_force_sum.fill(0.0)
 
@@ -2130,7 +2139,7 @@ class GaMD(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         self.temp_k = float(temp_k)
         f_bias = np.zeros_like(system.positions, dtype=np.float64)
@@ -2146,15 +2155,15 @@ class GaMD(BiasPotential):
             self.gamd_u_sq_sum += u_ev * u_ev
             if self.gamd_n >= self.search_steps:
                 if comm is not None and int(getattr(comm, "size", 1)) > 1:
-                    self.gamd_n = int(comm.allreduce_sum(self.gamd_n))  # type: ignore[attr-defined]
+                    self.gamd_n = int(comm.allreduce_sum(self.gamd_n).item())
                     sums_g = comm.allreduce_sum(
                         np.array([self.gamd_u_sum, self.gamd_u_sq_sum])
-                    )  # type: ignore[attr-defined]
+                    )
                     self.gamd_u_sum = float(sums_g[0])
                     self.gamd_u_sq_sum = float(sums_g[1])
                     ext_g = comm.allreduce_max(
                         np.array([-self.gamd_u_min, self.gamd_u_max])
-                    )  # type: ignore[attr-defined]
+                    )
                     self.gamd_u_min = float(-ext_g[0])
                     self.gamd_u_max = float(ext_g[1])
                 if self.gamd_n >= 2 and self.gamd_u_max > self.gamd_u_min + 1e-9:
@@ -2255,7 +2264,7 @@ class CustomBias(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         cache = (
             cv_cache
@@ -2445,7 +2454,7 @@ def run_enhanced_md(
     device: str = "auto",
     threads: int = 0,
     device_id: int = 0,
-    comm: object | None = None,
+    comm: DistributedContext | None = None,
     seed: int = 12345,
     verbose: bool = False,
 ) -> EnhancedSamplingResult:
@@ -2781,7 +2790,7 @@ def _propagate_biased_steps(
     step_offset: int = 0,
     total_prod_steps: int | None = None,
     record_samples: bool = True,
-    comm: object | None = None,
+    comm: DistributedContext | None = None,
 ) -> tuple[float, float, float, dict[str, Any]]:
     """Shared Python biased-MD propagator used by `run_enhanced_md` and biased REMD.
 
@@ -2914,7 +2923,7 @@ def _run_enhanced_python_hook(
     device: str,
     threads: int,
     device_id: int,
-    comm: object | None = None,
+    comm: DistributedContext | None = None,
     seed: int,
 ) -> EnhancedSamplingResult:
     """Unified Python enhanced-sampling driver supporting all `BiasPotential` and `CV` types."""
@@ -3059,10 +3068,11 @@ def solve_wham_1d(
     if m_win < 2:
         raise ValueError("WHAM requires at least 2 umbrella windows")
     centers = np.asarray(window_centers, dtype=np.float64).reshape(m_win)
+    ks_arr = np.asarray(window_ks, dtype=np.float64)
     ks = (
-        np.full(m_win, float(window_ks), dtype=np.float64)
-        if np.ndim(window_ks) == 0
-        else np.asarray(window_ks, dtype=np.float64).reshape(m_win)
+        np.full(m_win, float(ks_arr.item()), dtype=np.float64)
+        if ks_arr.ndim == 0
+        else ks_arr.reshape(m_win)
     )
     kbt = BOLTZ_EV * float(temp_k)
     beta = 1.0 / kbt
@@ -3205,7 +3215,7 @@ def run_umbrella_pmf(
     devices: Sequence[int] | None = None,
     threads_per_window: int = 1,
     max_workers: int | None = None,
-    comm: object | None = None,
+    comm: DistributedContext | None = None,
     seed: int = 12345,
 ) -> WHAMResult:
     """Run multi-window Umbrella Sampling concurrently across GPUs/streams/nodes + WHAM."""
@@ -3217,13 +3227,12 @@ def run_umbrella_pmf(
         raise ValueError("Umbrella Sampling WHAM requires at least 2 windows")
 
     dev_ids = tuple(int(d) for d in devices) if devices else (0,)
-    use_dist = comm is not None and int(getattr(comm, "size", 1)) > 1
-    if use_dist:
+    if comm is not None and int(comm.size) > 1:
         rank = int(comm.rank)
         size = int(comm.size)
         local_indices = [i for i in range(n_win) if (i % size) == rank]
         if devices is None:
-            dev_ids = (int(getattr(comm, "local_rank", 0)),)
+            dev_ids = (int(comm.local_rank),)
     else:
         local_indices = list(range(n_win))
 
@@ -3259,7 +3268,7 @@ def run_umbrella_pmf(
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             local_pairs = list(pool.map(_run_window, range(len(local_indices))))
 
-    if use_dist:
+    if comm is not None and int(comm.size) > 1:
         # Allgather fixed-length window sample arrays across ranks via allreduce_sum on a dense matrix
         n_samp = max(1, int(production_steps) // max(1, int(sample_every)))
         local_mat = np.zeros((n_win, n_samp), dtype=np.float64)

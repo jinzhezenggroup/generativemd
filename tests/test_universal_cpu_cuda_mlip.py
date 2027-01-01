@@ -147,7 +147,7 @@ def test_target_both_and_universal_routing_mocked(
     # and compile_mlip_universal_bundle (custom_potential).
     calls_bundle: list[dict[str, object]] = []
     calls_export: list[dict[str, object]] = []
-    fake_univ = types.ModuleType("generative_compiler.mlip.universal_export")
+    fake_univ: Any = types.ModuleType("generative_compiler.mlip.universal_export")
 
     class _FakeArt:
         def __init__(self, so_path: Path) -> None:
@@ -172,8 +172,8 @@ def test_target_both_and_universal_routing_mocked(
         calls_export.append({"source": source, **kwargs})
         return _FakeArt(so)
 
-    fake_univ.compile_mlip_universal_bundle = _fake_compile_univ  # type: ignore[attr-defined]
-    fake_univ.export_mlip_universal = _fake_export_univ  # type: ignore[attr-defined]
+    fake_univ.compile_mlip_universal_bundle = _fake_compile_univ
+    fake_univ.export_mlip_universal = _fake_export_univ
     monkeypatch.setitem(
         sys.modules, "generative_compiler.mlip.universal_export", fake_univ
     )
@@ -350,7 +350,7 @@ def test_end_to_end_universal_dftd3_zero_cuda_deps_and_cpu_eval(tmp_path: Path) 
     """Compile real target='both' FP64 DFT-D3(0), verify zero CUDA DT_NEEDED, and run on CPU (and GPU if available)."""
     assert has_core_lib()
     gpu_avail = has_cuda_gpu()
-    pot_kwargs: dict[str, object] = {
+    pot_kwargs: dict[str, Any] = {
         "species": ["C", "H"],
         "damping": "zero",
         "rcut": 8.0,

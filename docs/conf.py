@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from docutils import nodes
 from docutils.parsers.rst import directives
@@ -108,7 +108,7 @@ class GmdCatalogDirective(SphinxDirective):
 
     required_arguments = 0
     optional_arguments = 1
-    option_spec: ClassVar[dict[str, object]] = {
+    option_spec = {
         "lang": directives.unchanged,
     }
 

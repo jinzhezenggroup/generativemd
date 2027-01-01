@@ -22,6 +22,7 @@ Features:
 from __future__ import annotations
 
 import hashlib
+import importlib
 import importlib.resources
 import json
 import struct
@@ -437,11 +438,14 @@ def _try_load_gqc_d3_tables(
 
     # 2. Optional external generative_compiler checkout fallback.
     try:
-        import generative_compiler.common.d3_data as d3_mod
+        d3_mod = importlib.import_module("generative_compiler.common.d3_data")
     except ImportError:
         return None
 
-    mod_root = Path(d3_mod.__file__).resolve().parents[3]
+    d3_file = getattr(d3_mod, "__file__", None)
+    if d3_file is None:
+        return None
+    mod_root = Path(d3_file).resolve().parents[3]
     bin_path = mod_root / "data" / "parameters" / "d3_production.bin"
     if not bin_path.is_file():
         return None

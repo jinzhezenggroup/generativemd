@@ -771,7 +771,14 @@ def CRescale(
             p_scalar = (px + py + pz) / 3.0
             inferred_mode = "anisotropic"
         elif p_arr.size == 6:
-            p_tensor = tuple(float(v) for v in p_arr)  # type: ignore[assignment]
+            p_tensor = (
+                float(p_arr[0]),
+                float(p_arr[1]),
+                float(p_arr[2]),
+                float(p_arr[3]),
+                float(p_arr[4]),
+                float(p_arr[5]),
+            )
             p_scalar = float((p_arr[0] + p_arr[1] + p_arr[2]) / 3.0)
             inferred_mode = "triclinic"
         else:
@@ -1143,10 +1150,12 @@ class Simulation:
             else:
                 c_models[m].dprc_atom_types = None
             idx_list: list[int] | None = None
-            if act_at[m] is not None:
-                idx_list = list(act_at[m])  # type: ignore[arg-type]
-            elif act_sp[m] is not None:
-                sp_set = set(act_sp[m])  # type: ignore[arg-type]
+            act_at_m = act_at[m]
+            act_sp_m = act_sp[m]
+            if act_at_m is not None:
+                idx_list = list(act_at_m)
+            elif act_sp_m is not None:
+                sp_set = set(act_sp_m)
                 idx_list = [
                     i for i, sym in enumerate(self.system.symbols) if sym in sp_set
                 ]
@@ -1592,9 +1601,11 @@ class Simulation:
         sd.relax_cell_couple = int(couple_id)
         sd.pmax_bar = float(pmax_bar)
         sd.lbfgs_memory = int(lbfgs_memory)
-        if isinstance(target_pressure, (int, float, np.number)) and not isinstance(
-            target_pressure, bool
-        ):
+        if isinstance(target_pressure, bool):
+            raise TypeError(
+                "target_pressure must be a float or sequence of floats, not bool"
+            )
+        if isinstance(target_pressure, (int, float, np.number)):
             sd.press_bar = float(target_pressure)
             sd.has_press_tensor = 0
         else:
@@ -1877,13 +1888,14 @@ def run_toml(
     """Run a declarative ``gmd.toml`` workflow directly inside the C++/CUDA/MPI/TCP engine."""
     lib = _load_core_lib()
     p_bytes = str(Path(toml_path)).encode("utf-8")
-    if comm is not None and getattr(comm, "_handle", None) is not None:
+    comm_handle = getattr(comm, "_handle", None) if comm is not None else None
+    if comm_handle is not None:
         from .distributed import _get_dist_lib
 
         dlib = _get_dist_lib()
         is_root = int(getattr(comm, "rank", 0)) == 0
         rc = dlib.gmd_run_toml_file_dist(
-            p_bytes, comm._handle, 1 if (verbose and is_root) else 0
+            p_bytes, comm_handle, 1 if (verbose and is_root) else 0
         )
     else:
         rc = lib.gmd_run_toml_file(p_bytes, 1 if verbose else 0)

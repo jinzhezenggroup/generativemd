@@ -43,7 +43,9 @@ def test_missing_tf_graphdef_raises_upgrade_hint(
         load_and_trace_deepmd(pb)
 
 
-def _const(name: str, arr: np.ndarray | list | float | bool) -> typing.Any:
+def _const(
+    name: str, arr: np.ndarray | np.generic | list[typing.Any] | float | bool
+) -> typing.Any:
     return TfNodeDef(
         name=name,
         op="Const",
@@ -706,17 +708,17 @@ def test_se_atten_padded_type_embed_and_davg_numerical_parity(
     std_ref = t_std.reshape(ntypes, nsel, 4)
     ae_ref = np.zeros(3, dtype=np.float64)
     for i in range(3):
-        ti = atype[i]
+        ti = int(atype[i])
         acc = np.zeros(2, dtype=np.float64)
         for k in range(nsel):
             if mask[i, k]:
-                j = nlist[i, k]
+                j = int(nlist[i, k])
                 dr = coords[j] - coords[i]
                 r = float(np.linalg.norm(dr))
                 u = np.clip((r - rs) / (rc - rs), 0.0, 1.0)
                 sw = u**3 * (-6.0 * u**2 + 15.0 * u - 10.0) + 1.0
                 s0_val = (sw / r - avg_ref[ti, k, 0]) / std_ref[ti, k, 0]
-                tj = atype[j]
+                tj = int(atype[j])
             else:
                 s0_val = (0.0 - avg_ref[ti, k, 0]) / std_ref[ti, k, 0]
                 tj = ntypes

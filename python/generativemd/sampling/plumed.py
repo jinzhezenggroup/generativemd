@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import importlib
 import os
 import sys
 from ctypes import c_char_p, c_double, c_int32, c_void_p
@@ -32,6 +33,7 @@ import numpy as np
 from .bias import BOLTZ_EV, BiasEvaluation, BiasPotential
 
 if TYPE_CHECKING:
+    from ..core.distributed import DistributedContext
     from ..core.system import System
 
 # Exact SI 2019 / CODATA 2018 unit conversion constants
@@ -167,24 +169,28 @@ class _PythonPlumedBackend:
         self._plumed = plumed_mod.Plumed()
 
     def cmd(self, key: str, val: Any = None) -> None:
+        plumed_inst = self._plumed
+        if plumed_inst is None:
+            raise RuntimeError("PlumedBias has been closed")
         if val is None:
-            self._plumed.cmd(key)
+            plumed_inst.cmd(key)
         elif isinstance(val, (c_int32, c_double)):
             # `plumed` Python wrapper accepts scalar Python values or 1-element arrays for outputs
             if key == "getBias":
                 buf = np.zeros(1, dtype=np.float64)
-                self._plumed.cmd(key, buf)
+                plumed_inst.cmd(key, buf)
                 val.value = float(buf[0])
             else:
-                self._plumed.cmd(key, val.value)
+                plumed_inst.cmd(key, val.value)
         elif isinstance(val, bytes):
-            self._plumed.cmd(key, val.decode("utf-8"))
+            plumed_inst.cmd(key, val.decode("utf-8"))
         else:
-            self._plumed.cmd(key, val)
+            plumed_inst.cmd(key, val)
 
     def close(self) -> None:
-        if getattr(self, "_plumed", None) is not None:
-            self._plumed.finalize()
+        plumed_inst = getattr(self, "_plumed", None)
+        if plumed_inst is not None:
+            plumed_inst.finalize()
             self._plumed = None
 
 
@@ -244,7 +250,7 @@ class PlumedBias(BiasPotential):
             return
 
         try:
-            import plumed as plumed_mod  # type: ignore[import-not-found]
+            plumed_mod = importlib.import_module("plumed")
         except ImportError as exc:
             raise ImportError(
                 "PLUMED is not installed or `libplumedKernel.so` could not be found. "
@@ -335,7 +341,7 @@ class PlumedBias(BiasPotential):
         temp_k: float,
         cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
         allow_deposit: bool = True,
-        comm: object | None = None,
+        comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         if self._backend is None:
             raise RuntimeError("PlumedBias has been closed")
@@ -404,8 +410,9 @@ class PlumedBias(BiasPotential):
         )
 
     def close(self) -> None:
-        if getattr(self, "_backend", None) is not None:
-            self._backend.close()
+        backend = getattr(self, "_backend", None)
+        if backend is not None:
+            backend.close()
             self._backend = None
 
     def __enter__(self) -> Self:

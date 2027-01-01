@@ -7,14 +7,8 @@ from __future__ import annotations
 import generativemd as gmd
 import numpy as np
 import pytest
-
-try:
-    from .test_triclinic_and_barostat import _build_triclinic_molecular_system
-except ImportError:
-    from test_triclinic_and_barostat import _build_triclinic_molecular_system
-
-
 from _capabilities import has_cuda_gpu as _has_gpu
+from test_triclinic_and_barostat import _build_triclinic_molecular_system
 
 
 def _build_spce_box(
@@ -274,6 +268,7 @@ def _build_solvated_peptide_box(coul_method: str = "pme") -> gmd.System:
 def test_system_with_hmr_conserves_mass_and_skips_water() -> None:
     """Verify System.with_hmr() shifts mass onto solute H, conserves total mass, and skips water."""
     sys_p = _build_solvated_peptide_box(coul_method="pme")
+    assert sys_p.masses is not None
     m_before = sys_p.masses.copy()
     sys_hmr = sys_p.with_hmr(h_mass_amu=3.024)
     assert sys_hmr.masses is not None
@@ -288,6 +283,7 @@ def test_system_with_hmr_conserves_mass_and_skips_water() -> None:
     # Regression check for 4.0 amu HMR on -CH3 bonded to C: C mass drops to 3.035 <= 3.5,
     # and must NOT be misclassified as H on the subsequent C-C bond!
     sys_hmr4 = sys_p.with_hmr(h_mass_amu=4.0, min_heavy_mass_amu=2.0, skip_water=True)
+    assert sys_hmr4.masses is not None
     np.testing.assert_allclose(
         np.sum(sys_hmr4.masses), np.sum(sys_p.masses), rtol=0.0, atol=1e-10
     )
