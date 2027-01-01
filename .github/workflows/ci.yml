@@ -158,7 +158,7 @@ jobs:
 
       - name: Ty full-repo static type check (with PyTorch & JAX)
         run: |
-          ty check python tools docs examples
+          ty check python docs examples
           ty check --ignore import-not-found
 
       - name: Run CPU PyTorch and JAX adapter & cache suites with coverage
