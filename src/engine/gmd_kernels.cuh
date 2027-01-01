@@ -20,10 +20,87 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "gmd_cell.hpp"
 
 namespace gmd {
+
+// Shared CUDA lifecycle & allocation primitives reused across single-GPU, multi-GPU DD,
+// distributed MPI DD, and cluster/water nonbonded workspaces.
+inline void check_cuda_call(cudaError_t e, const char* what) {
+  if (e != cudaSuccess) {
+    throw std::runtime_error(std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
+  }
+}
+
+template <typename T>
+inline void free_dev_ptr(T*& p) {
+  if (p) {
+    cudaFree(p);
+    p = nullptr;
+  }
+}
+
+template <typename... Ts>
+inline void free_dev_all(Ts*&... ps) {
+  (free_dev_ptr(ps), ...);
+}
+
+template <typename T>
+inline void free_host_ptr(T*& p) {
+  if (p) {
+    cudaFreeHost(p);
+    p = nullptr;
+  }
+}
+
+template <typename... Ts>
+inline void free_host_all(Ts*&... ps) {
+  (free_host_ptr(ps), ...);
+}
+
+template <typename... Ts>
+inline void destroy_events_all(Ts&... evs) {
+  auto d = [](cudaEvent_t& ev) {
+    if (ev) {
+      cudaEventDestroy(ev);
+      ev = nullptr;
+    }
+  };
+  (d(evs), ...);
+}
+
+template <typename... Ts>
+inline void destroy_streams_all(Ts&... strms) {
+  auto d = [](cudaStream_t& s) {
+    if (s) {
+      cudaStreamDestroy(s);
+      s = nullptr;
+    }
+  };
+  (d(strms), ...);
+}
+
+template <typename T>
+inline void alloc_dev(T*& p, size_t count, const char* what = "cudaMalloc") {
+  check_cuda_call(cudaMalloc(&p, count * sizeof(T)), what);
+}
+
+template <typename T>
+inline void realloc_dev(T*& p, size_t count, const char* what = "cudaMalloc") {
+  free_dev_ptr(p);
+  if (count > 0) alloc_dev(p, count, what);
+}
+
+template <typename T>
+inline void upload_dev(T*& p, const T* src, size_t count, const char* what = "upload_dev") {
+  alloc_dev(p, count, what);
+  if (count > 0) {
+    check_cuda_call(cudaMemcpy(p, src, count * sizeof(T), cudaMemcpyHostToDevice), what);
+  }
+}
 
 // Minimum-image displacement dr = r_b - r_a under general triclinic or orthogonal PBC.
 __device__ __forceinline__ void mic_delta(
@@ -32,116 +109,6 @@ __device__ __forceinline__ void mic_delta(
     const GmdBox& cell,
     double& dx, double& dy, double& dz) {
   cell.mic_delta(ax, ay, az, bx, by, bz, dx, dy, dz);
-}
-
-// Minimum-image displacement dr = r_b - r_a in FP32 for SPFP bonded kernels.
-// Preserves exact FP64 coordinate subtraction (so short ~1-4 A bonded vectors keep full
-// 24-bit mantissa precision even at large coordinates) while bypassing FP64 multiplies
-// and nearbyint for the 98%+ of covalent terms that do not straddle a periodic face.
-__device__ __forceinline__ void mic_delta_f32(
-    double ax, double ay, double az,
-    double bx, double by, double bz,
-    const GmdBox& cell,
-    float& dx, float& dy, float& dz) {
-  double ddx = bx - ax;
-  double ddy = by - ay;
-  double ddz = bz - az;
-  if (!cell.is_triclinic) {
-    if (cell.pbc[0] && fabsf(static_cast<float>(ddx)) > 0.5f * static_cast<float>(cell.lx)) {
-      ddx -= cell.lx * nearbyint(ddx * cell.inv_lx);
-    }
-    if (cell.pbc[1] && fabsf(static_cast<float>(ddy)) > 0.5f * static_cast<float>(cell.ly)) {
-      ddy -= cell.ly * nearbyint(ddy * cell.inv_ly);
-    }
-    if (cell.pbc[2] && fabsf(static_cast<float>(ddz)) > 0.5f * static_cast<float>(cell.lz)) {
-      ddz -= cell.lz * nearbyint(ddz * cell.inv_lz);
-    }
-  } else {
-    cell.mic_delta(ax, ay, az, bx, by, bz, ddx, ddy, ddz);
-  }
-  dx = static_cast<float>(ddx);
-  dy = static_cast<float>(ddy);
-  dz = static_cast<float>(ddz);
-}
-
-// Legacy orthogonal overload kept for callers with axis-aligned bounds.
-__device__ __forceinline__ void mic_delta(
-    double ax, double ay, double az,
-    double bx, double by, double bz,
-    double lx, double ly, double lz,
-    int32_t px, int32_t py, int32_t pz,
-    double& dx, double& dy, double& dz) {
-  dx = bx - ax;
-  dy = by - ay;
-  dz = bz - az;
-  if (px && lx > 0.0) dx -= lx * nearbyint(dx / lx);
-  if (py && ly > 0.0) dy -= ly * nearbyint(dy / ly);
-  if (pz && lz > 0.0) dz -= lz * nearbyint(dz / lz);
-}
-
-// Atomic helper accumulating 6-component symmetric virial {xx, yy, zz, xy, xz, yz} in eV.
-__device__ __forceinline__ void accum_virial6_block(
-    double wxx, double wyy, double wzz, double wxy, double wxz, double wyz,
-    double* __restrict__ d_vir6) {
-  for (int off = 16; off > 0; off >>= 1) {
-    wxx += __shfl_down_sync(0xFFFFFFFFu, wxx, off);
-    wyy += __shfl_down_sync(0xFFFFFFFFu, wyy, off);
-    wzz += __shfl_down_sync(0xFFFFFFFFu, wzz, off);
-    wxy += __shfl_down_sync(0xFFFFFFFFu, wxy, off);
-    wxz += __shfl_down_sync(0xFFFFFFFFu, wxz, off);
-    wyz += __shfl_down_sync(0xFFFFFFFFu, wyz, off);
-  }
-  if ((threadIdx.x & 31) == 0 && d_vir6 != nullptr) {
-    atomicAdd(d_vir6 + 0, wxx);
-    atomicAdd(d_vir6 + 1, wyy);
-    atomicAdd(d_vir6 + 2, wzz);
-    atomicAdd(d_vir6 + 3, wxy);
-    atomicAdd(d_vir6 + 4, wxz);
-    atomicAdd(d_vir6 + 5, wyz);
-  }
-}
-
-// Block-level (CTA) 6-component virial reduction across warps via SMEM: cuts global FP64
-// atomicAdd contention by 4x-8x on barostat/virial steps! Requires ALL threads in the CTA
-// to reach this call uniformly (no early `return;` before calling).
-__device__ __forceinline__ void accum_virial6_cta(
-    double wxx, double wyy, double wzz, double wxy, double wxz, double wyz,
-    double* __restrict__ d_vir6) {
-  for (int off = 16; off > 0; off >>= 1) {
-    wxx += __shfl_down_sync(0xFFFFFFFFu, wxx, off);
-    wyy += __shfl_down_sync(0xFFFFFFFFu, wyy, off);
-    wzz += __shfl_down_sync(0xFFFFFFFFu, wzz, off);
-    wxy += __shfl_down_sync(0xFFFFFFFFu, wxy, off);
-    wxz += __shfl_down_sync(0xFFFFFFFFu, wxz, off);
-    wyz += __shfl_down_sync(0xFFFFFFFFu, wyz, off);
-  }
-  __shared__ double s_v[8][6];
-  const int lane = threadIdx.x & 31;
-  const int wid = threadIdx.x >> 5;
-  const int nwarps = (blockDim.x + 31) >> 5;
-  if (lane == 0) {
-    s_v[wid][0] = wxx;
-    s_v[wid][1] = wyy;
-    s_v[wid][2] = wzz;
-    s_v[wid][3] = wxy;
-    s_v[wid][4] = wxz;
-    s_v[wid][5] = wyz;
-  }
-  __syncthreads();
-  if (threadIdx.x < 6 && d_vir6 != nullptr) {
-    double sum = 0.0;
-    for (int w = 0; w < nwarps; ++w) sum += s_v[w][threadIdx.x];
-    if (sum != 0.0) atomicAdd(d_vir6 + threadIdx.x, sum);
-  }
-}
-
-__device__ __forceinline__ void accum_energy_warp(double e, double* __restrict__ d_pe) {
-  for (int off = 16; off > 0; off >>= 1) {
-    e += __shfl_down_sync(0xFFFFFFFFu, e, off);
-  }
-  if ((threadIdx.x & 31) == 0 && d_pe != nullptr) {
-    atomicAdd(d_pe, e);
-  }
 }
 
 // Wrap local coordinates into primary fractional cell [0, 1)^3 on periodic axes,
@@ -169,57 +136,65 @@ inline __global__ void wrap_and_hold_kernel(
   d_tag[i] = i + 1;
 }
 
-// Accumulate scaled [etotal, virial6[0..5]] on GPU for subtractive/negative-scale
-// async thermo models without introducing a host synchronization.
-inline __global__ void add_scaled_ev7_kernel(
+// Accumulate small device vector `dst[k] += scale * src[k]` (used for async ev7 and virial6).
+inline __global__ void add_scaled_vec_kernel(
+    int32_t begin_k,
+    int32_t end_k,
     double scale,
-    const double* __restrict__ d_src_ev7,
-    double* __restrict__ d_dst_ev7,
-    int32_t add_e,
-    int32_t add_v) {
+    const double* __restrict__ d_src,
+    double* __restrict__ d_dst) {
   const int k = threadIdx.x;
-  if (k == 0 && add_e != 0) {
-    d_dst_ev7[0] += scale * d_src_ev7[0];
-  } else if (k >= 1 && k < 7 && add_v != 0) {
-    d_dst_ev7[k] += scale * d_src_ev7[k];
+  if (k >= begin_k && k < end_k) {
+    d_dst[k] += scale * d_src[k];
   }
 }
 
-// Accumulate a 6-component device vector (e.g. constraint virial) into dst6 on GPU.
-inline __global__ void add_vec6_kernel(
-    const double* __restrict__ d_src6,
-    double* __restrict__ d_dst6) {
-  const int k = threadIdx.x;
-  if (k < 6) {
-    d_dst6[k] += d_src6[k];
-  }
-}
-
-inline __global__ void gather_subset_coords_kernel(
-    int32_t n_sub,
-    const int32_t* __restrict__ d_active_idx,
-    const double* __restrict__ d_x_full,
-    double* __restrict__ d_x_sub) {
+// Unified 3D indexed gather with optional per-item shift `d_shift3` or constant `(sx, sy, sz)`.
+// Replaces subset coord gather, single-node DD pack, and distributed DD pack kernels.
+inline __global__ void gather_shifted_vec3_kernel(
+    int32_t count,
+    const double* __restrict__ d_src,
+    const int32_t* __restrict__ d_src_idx,
+    const double* __restrict__ d_shift3,
+    double sx,
+    double sy,
+    double sz,
+    double* __restrict__ d_out) {
   const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= n_sub) return;
-  const int32_t i = d_active_idx[k];
-  d_x_sub[3 * k + 0] = d_x_full[3 * i + 0];
-  d_x_sub[3 * k + 1] = d_x_full[3 * i + 1];
-  d_x_sub[3 * k + 2] = d_x_full[3 * i + 2];
+  if (k >= count) return;
+  const int32_t i = d_src_idx[k];
+  const double ox = d_shift3 ? d_shift3[3 * k + 0] : sx;
+  const double oy = d_shift3 ? d_shift3[3 * k + 1] : sy;
+  const double oz = d_shift3 ? d_shift3[3 * k + 2] : sz;
+  d_out[3 * k + 0] = d_src[3 * i + 0] + ox;
+  d_out[3 * k + 1] = d_src[3 * i + 1] + oy;
+  d_out[3 * k + 2] = d_src[3 * i + 2] + oz;
 }
 
-inline __global__ void scatter_add_subset_forces_kernel(
-    int32_t n_sub,
+// Unified 3D indexed scatter-add (`kAtomic=false` for unique subset indices, `kAtomic=true`
+// for reverse DD ghost force folding where multiple ghosts share an owning local atom).
+template <bool kAtomic>
+inline __global__ void scatter_add_vec3_kernel(
+    int32_t count,
     double scale,
-    const int32_t* __restrict__ d_active_idx,
-    const double* __restrict__ d_f_sub,
-    double* __restrict__ d_f_full) {
+    const int32_t* __restrict__ d_dst_idx,
+    const double* __restrict__ d_in,
+    double* __restrict__ d_dst) {
   const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= n_sub) return;
-  const int32_t i = d_active_idx[k];
-  d_f_full[3 * i + 0] += scale * d_f_sub[3 * k + 0];
-  d_f_full[3 * i + 1] += scale * d_f_sub[3 * k + 1];
-  d_f_full[3 * i + 2] += scale * d_f_sub[3 * k + 2];
+  if (k >= count) return;
+  const int32_t i = d_dst_idx[k];
+  const double fx = scale * d_in[3 * k + 0];
+  const double fy = scale * d_in[3 * k + 1];
+  const double fz = scale * d_in[3 * k + 2];
+  if constexpr (kAtomic) {
+    atomicAdd(d_dst + 3 * i + 0, fx);
+    atomicAdd(d_dst + 3 * i + 1, fy);
+    atomicAdd(d_dst + 3 * i + 2, fz);
+  } else {
+    d_dst[3 * i + 0] += fx;
+    d_dst[3 * i + 1] += fy;
+    d_dst[3 * i + 2] += fz;
+  }
 }
 
 __device__ __forceinline__ bool image_in_slab(double u, double L, int s, double r_list) {
@@ -404,64 +379,41 @@ inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) nlist_warp_kernel(
 // generated at build time from TensorIR specs in
 // python/generativemd/_codegen/integrator_specs.py into ${CMAKE_BINARY_DIR}/generated/gmd_fused_loops.cuh.
 
-// Split-Horizon skin rebuild check:
-//   When d_skin_role == nullptr: sets *d_need_rebuild = 1 for any mobile atom > half_skin.
-//   When d_skin_role != nullptr (water-decomposed SPFP mode):
-//     role == 0 (water H1/H2): skip (rigidly bound to O; absorbed in r2_cull_OO/SW)
-//     role == 1 (water O):     sets bit 0 (1 -> full rebuild)
-//     role == 2 (solute atom): sets bit 1 (2 -> solute-only incremental rebuild!)
+// Unified Split-Horizon skin rebuild check:
+//   kSubset=false: checks `[0..n)` with optional `d_skin_role` (0=skip, 1=water O, 2=solute).
+//   kSubset=true:  checks only `d_subset_atoms[0..n)` and sets solute rebuild bit (2).
+template <bool kSubset = false>
 inline __global__ void check_skin_rebuild_kernel(
-    int32_t nlocal,
+    int32_t n,
     double half_skin_sq,
     const double* __restrict__ d_inv_mass,
     const double* __restrict__ d_x_hold,
     const double* __restrict__ d_x,
     int32_t* __restrict__ d_need_rebuild,
     const uint8_t* __restrict__ d_skin_role = nullptr,
-    const double* __restrict__ d_half_skin_sq = nullptr) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nlocal || d_inv_mass[i] <= 0.0) return;
-  if (d_half_skin_sq != nullptr) half_skin_sq = *d_half_skin_sq;
-  uint8_t role = 3u;
-  if (d_skin_role != nullptr) {
-    role = __ldg(d_skin_role + i);
-    if (role == 0u) return;
-  }
-  const double dx = d_x[3 * i + 0] - d_x_hold[3 * i + 0];
-  const double dy = d_x[3 * i + 1] - d_x_hold[3 * i + 1];
-  const double dz = d_x[3 * i + 2] - d_x_hold[3 * i + 2];
-  if (dx * dx + dy * dy + dz * dz > half_skin_sq) {
-    if (d_skin_role != nullptr) {
-      atomicOr(d_need_rebuild, static_cast<int32_t>(role));
-    } else {
-      *d_need_rebuild = 1;
-    }
-  }
-}
-
-// Solute-only skin rebuild check paired with fused water-O skin check inside
-// `settle_positions_spfp_kernel`: checks only the `n_solute` non-water atoms and sets bit 1 (2)
-// so water-only steps skip `check_skin_rebuild_kernel` completely and solvated systems run this
-// tiny kernel concurrently with SETTLE on `bonded_stream`.
-inline __global__ void check_skin_rebuild_solute_kernel(
-    int32_t n_solute,
-    double half_skin_sq,
-    const int32_t* __restrict__ d_solute_atoms,
-    const double* __restrict__ d_inv_mass,
-    const double* __restrict__ d_x_hold,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_need_rebuild,
-    const double* __restrict__ d_half_skin_sq = nullptr) {
-  const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (s >= n_solute) return;
-  const int32_t i = __ldg(d_solute_atoms + s);
+    const double* __restrict__ d_half_skin_sq = nullptr,
+    const int32_t* __restrict__ d_subset_atoms = nullptr) {
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= n) return;
+  const int32_t i = kSubset ? __ldg(d_subset_atoms + tid) : tid;
   if (__ldg(d_inv_mass + i) <= 0.0) return;
   if (d_half_skin_sq != nullptr) half_skin_sq = *d_half_skin_sq;
+  uint8_t role = kSubset ? 2u : 3u;
+  if constexpr (!kSubset) {
+    if (d_skin_role != nullptr) {
+      role = __ldg(d_skin_role + i);
+      if (role == 0u) return;
+    }
+  }
   const double dx = d_x[3 * i + 0] - __ldg(d_x_hold + 3 * i + 0);
   const double dy = d_x[3 * i + 1] - __ldg(d_x_hold + 3 * i + 1);
   const double dz = d_x[3 * i + 2] - __ldg(d_x_hold + 3 * i + 2);
   if (dx * dx + dy * dy + dz * dz > half_skin_sq) {
-    atomicOr(d_need_rebuild, 2);
+    if (kSubset || d_skin_role != nullptr) {
+      atomicOr(d_need_rebuild, static_cast<int32_t>(role));
+    } else {
+      *d_need_rebuild = 1;
+    }
   }
 }
 

@@ -1135,49 +1135,16 @@ struct GpuClusterNbState {
   }
 
   void destroy() {
-    auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-    fr(d_nb_atom_type);
-    fr(d_lj_tab_f);
-
-    ewald_g_alpha = -1.0;
-    ewald_g_rcut = -1.0;
-    fr(d_f_f32);
-    fr(d_keys_in);
-    fr(d_keys_out);
-    fr(d_idx_in);
-    fr(d_idx_out);
-    fr(d_ghost_cell);
-    fr(d_bkt_cnt);
-    fr(d_bkt_a_off);
-    fr(d_bkt_c_cnt);
-    fr(d_bkt_c_off);
-    fr(d_bkt_write);
-    fr(d_sort_tmp);
-    fr(d_c2a);
-    fr(d_c_owner);
-    fr(d_ctype);
-    fr(d_c_q);
-    fr(d_cx4);
-    fr(d_bbmin);
-    fr(d_bbmax);
-    fr(d_c_cell);
-    fr(d_cell_cnt);
-    fr(d_cell_start);
-    fr(d_cell_write);
-    fr(d_cell_clusters);
-    fr(d_cp_cnt);
-    fr(d_cp_row_ptr);
-    fr(d_cp_ci);
-    fr(d_cp_col_idx);
-    fr(d_cp_excl);
-    fr(d_max_span_bits);
-    if (h_max_span_bits) {
-      cudaFreeHost(h_max_span_bits);
-      h_max_span_bits = nullptr;
-    }
+    free_dev_all(
+        d_nb_atom_type, d_lj_tab_f, d_f_f32, d_keys_in, d_keys_out, d_idx_in, d_idx_out,
+        d_ghost_cell, d_bkt_cnt, d_bkt_a_off, d_bkt_c_cnt, d_bkt_c_off, d_bkt_write, d_sort_tmp,
+        d_c2a, d_c_owner, d_ctype, d_c_q, d_cx4, d_bbmin, d_bbmax, d_c_cell, d_cell_cnt,
+        d_cell_start, d_cell_write, d_cell_clusters, d_cp_cnt, d_cp_row_ptr, d_cp_ci, d_cp_col_idx,
+        d_cp_excl, d_max_span_bits);
+    free_host_all(h_max_span_bits);
+    ewald_g_alpha = ewald_g_rcut = -1.0;
     active = false;
-    n_lj_types = 0;
-    n_ci = n_cg = n_call = 0;
+    n_lj_types = n_ci = n_cg = n_call = 0;
     cap_clusters = cap_sort = cap_ghost = cap_buckets = cap_cells = cap_pairs = total_pairs = 0;
     sort_tmp_bytes = 0;
   }
