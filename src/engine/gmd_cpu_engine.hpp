@@ -33,6 +33,7 @@
 #include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
 #include "gmd_progress.hpp"
+#include "gmd_spatial_pairs.cuh"
 #include <string>
 #include <vector>
 
@@ -1251,6 +1252,10 @@ struct CpuEngine {
       if (enable_nonbonded) {
         const double rc2 = nb_rcut * nb_rcut;
         const double irc = 1.0 / nb_rcut, irc2 = irc * irc;
+        const double irc6 = irc2 * irc2 * irc2;
+        const double irc9 = irc6 * irc2 * irc;
+        const double irc12 = irc6 * irc6;
+        const double sf_flag = disp_lrc ? 0.0 : 1.0;
         const double erfc_arc = (coul_method == 1) ? 0.0 : std::erfc(beta_eff * nb_rcut);
         const double A_rc = (coul_method == 1) ? 0.0 : (erfc_arc * irc);
         const double B_rc =
@@ -1283,51 +1288,35 @@ struct CpuEngine {
               continue;
             }
 
-            const double r = std::sqrt(r2);
-            const double ir = 1.0 / r, ir2 = ir * ir;
             double sig, eps;
             lookup_lj(i, j, sig, eps);
-
-            double up = 0.0, fmr = 0.0;
+            double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
             if (eps > 0.0 && sig > 0.0) {
+              const double s2 = sig * sig, s6 = s2 * s2 * s2;
               if (lj_form == 1) {
-                const double sr = sig * ir, sr3 = sr * sr * sr, sr6 = sr3 * sr3, sr9 = sr6 * sr3;
-                const double sc = sig * irc, sc3 = sc * sc * sc, sc6 = sc3 * sc3, sc9 = sc6 * sc3;
-                if (disp_lrc) {
-                  up += eps * (2.0 * sr9 - 3.0 * sr6 - 2.0 * sc9 + 3.0 * sc6);
-                  fmr += 18.0 * eps * (sr9 - sr6) * ir2;
-                } else {
-                  const double f_rc = 18.0 * eps * (sc9 - sc6) * irc;
-                  const double f_r = 18.0 * eps * (sr9 - sr6) * ir;
-                  up += eps * (2.0 * sr9 - 3.0 * sr6 - 2.0 * sc9 + 3.0 * sc6) + (r - nb_rcut) * f_rc;
-                  fmr += (f_r - f_rc) * ir;
-                }
+                const double s9 = s6 * s2 * sig;
+                t0 = 3.0 * eps * s6;
+                t1 = 2.0 * eps * s9;
+                t2 = t1 * irc9 - t0 * irc6;
+                t3 = (9.0 * t1 * irc9 - 6.0 * t0 * irc6) * irc;
               } else {
-                const double sr2 = sig * sig * ir2, sr6 = sr2 * sr2 * sr2, sr12 = sr6 * sr6;
-                if (disp_lrc) {
-                  // Standard cutoff LJ (paired with exact analytical LRC tail)
-                  const double sc2 = sig * sig * irc2, sc6 = sc2 * sc2 * sc2, sc12 = sc6 * sc6;
-                  up += 4.0 * eps * (sr12 - sr6 - sc12 + sc6);
-                  fmr += 24.0 * eps * (2.0 * sr12 - sr6) * ir2;
-                } else {
-                  const double sc2 = sig * sig * irc2, sc6 = sc2 * sc2 * sc2, sc12 = sc6 * sc6;
-                  const double f_rc = 24.0 * eps * (2.0 * sc12 - sc6) * irc;
-                  const double f_r = 24.0 * eps * (2.0 * sr12 - sr6) * ir;
-                  up += 4.0 * eps * (sr12 - sr6 - sc12 + sc6) + (r - nb_rcut) * f_rc;
-                  fmr += (f_r - f_rc) * ir;
-                }
+                const double s12 = s6 * s6;
+                t0 = 4.0 * eps * s6;
+                t1 = 4.0 * eps * s12;
+                t2 = t1 * irc12 - t0 * irc6;
+                t3 = (12.0 * t1 * irc12 - 6.0 * t0 * irc6) * irc;
               }
             }
-
             const double qq = kCpuCoulEvAng * qi * q[j];
-            if (qq != 0.0) {
-              const double erfc_ar = std::erfc(beta_eff * r);
-              const double A_r = erfc_ar * ir;
-              const double B_r =
-                  erfc_ar * ir2 +
-                  kCpuTwoOverSqrtPi * beta_eff * std::exp(-beta_eff * beta_eff * r2) * ir;
-              up += qq * (A_r - A_rc + (r - nb_rcut) * B_rc);
-              fmr += qq * (B_r - B_rc) * ir;
+            if (qq == 0.0 && t0 == 0.0 && t1 == 0.0) continue;
+
+            double up = 0.0, fmr = 0.0;
+            if (lj_form == 1) {
+              gmd::compiled_pairs::step_pair_nb_csr_lj9_fp64(
+                  dx, dy, dz, t0, t1, t2, t3, qq, nb_rcut, beta_eff, A_rc, B_rc, sf_flag, up, fmr);
+            } else {
+              gmd::compiled_pairs::step_pair_nb_csr_lj12_fp64(
+                  dx, dy, dz, t0, t1, t2, t3, qq, nb_rcut, beta_eff, A_rc, B_rc, sf_flag, up, fmr);
             }
 
             const double dfx = -fmr * dx, dfy = -fmr * dy, dfz = -fmr * dz;

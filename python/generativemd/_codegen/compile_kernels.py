@@ -32,8 +32,12 @@ def generate_all_headers(out_dir: Path) -> dict[str, int]:
         ParticleMeshSpec,
         emit_particle_mesh_header,
     )
+    from generative_compiler.tensor.spatial_tile_pair import (
+        emit_spatial_tile_pair_header,
+    )
 
     from generativemd._codegen.integrator_specs import all_integrator_loop_specs
+    from generativemd._codegen.pair_specs import all_spatial_pair_specs
     from generativemd._codegen.topology_specs import (
         all_bonded_stencil_specs,
         all_pme_excl_stencil_specs,
@@ -80,6 +84,13 @@ def generate_all_headers(out_dir: Path) -> dict[str, int]:
         block_threads=256,
     )
     _write_if_changed(out_dir / "gmd_fused_loops.cuh", loop_hdr)
+
+    pair_hdr = emit_spatial_tile_pair_header(
+        all_spatial_pair_specs(),
+        namespace="gmd::compiled_pairs",
+        symbol_prefix="gmd_pair",
+    )
+    _write_if_changed(out_dir / "gmd_spatial_pairs.cuh", pair_hdr)
     return {"sincos_fused": n_sincos + n_loop_sincos}
 
 
