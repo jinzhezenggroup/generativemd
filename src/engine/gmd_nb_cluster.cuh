@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "gmd_kernels.cuh"
+#include "gmd_spatial_pairs.cuh"
 
 namespace gmd {
 
@@ -570,328 +571,134 @@ inline __global__ void build_cluster_excl_masks_kernel(
   }
 }
 
-// Singularity-cancelled r^2-indexed SMEM C^1 cubic Hermite Ewald force evaluator:
-//   g(alpha * r) / r^3 = 1/r^3 + y(r^2),  where y(r^2) = -alpha^3 * Phi(alpha^2 * r^2)
-//   and Phi(s) = (erf(sqrt(s)) - (2/sqrt(pi))*sqrt(s)*exp(-s)) / s^(3/2) is entire &
-//   smooth in s = alpha^2 * r^2 (no sqrt(r^2), no alpha registers, no __expf, no __frcp_rn).
-// Because y(r^2) depends ONLY on r^2, the SMEM load and cubic Horner execute in parallel
-// with rsqrtf(r2), hiding SFU latency while keeping register count <= 64 (100% occupancy).
-// 256 float4 entries = 4 KB SMEM per block -> < 1e-7 FP32 accuracy across all physical
-// (alpha, rcut) pairs (including rcut up to 14 A, alpha up to 0.5 A^-1).
-static constexpr int32_t kEwaldGTabN = 256;
+// Build compact type-indexed 4-double LJ table (c6, c12_or_c9, u_rc, f_rc) on host for
+// both 8x8 cluster-pair SPFP kernels and FP64/SPFP CSR bulk nonbonded kernels.
+inline bool build_nb_tab4_host(
+    int32_t nlocal,
+    int32_t lj_form,
+    int32_t comb_rule,
+    double rcut,
+    int32_t max_types,
+    int32_t ext_n_lj_types,
+    const int32_t* h_ext_atom_type,
+    const double* h_ext_sig_tab,
+    const double* h_ext_eps_tab,
+    const double* h_sigma,
+    const double* h_epsilon,
+    int32_t& out_T,
+    std::vector<int32_t>& out_atom_type,
+    std::vector<double>& out_tab4_f64) {
+  out_T = 0;
+  out_atom_type.assign(static_cast<size_t>(std::max(0, nlocal)), -1);
+  out_tab4_f64.clear();
+  if (nlocal <= 0) return false;
 
-__device__ __forceinline__ float eval_ewald_phi_r2_smem_fp32(
-    const float4* __restrict__ s_tab, float r2, float inv_dr2) {
-  const float rf = r2 * inv_dr2;
-  const int idx = min(kEwaldGTabN - 1, static_cast<int>(rf));
-  const float dt = rf - static_cast<float>(idx);
-  const float4 c = s_tab[idx];
-  return fmaf(dt, fmaf(dt, fmaf(dt, c.w, c.z), c.y), c.x);
-}
+  std::vector<double> sig_tab;
+  std::vector<double> eps_tab;
+  int32_t T = 0;
 
-// Zero-SMEM [4/4] minimax rational evaluator for singularity-cancelled Ewald force
-// correction y(r^2) = -alpha^3 * Phi(alpha^2 * r^2) on t = r^2 / r2_max in [0, 1].
-// Fitted once on CPU via Sanathanan-Koerner weighted Chebyshev-Lobatto least squares
-// (max relative error ~3.3e-7 at alpha*rcut=3.12, <= 3.6e-6 up to alpha*rcut=5.0,
-// denominator strictly >= 1.0 everywhere on [0, 1]).
-// Eliminates the 4 KB SMEM table, all 4-way float4 SMEM bank conflicts, and __syncthreads()!
-struct EwaldRat44 {
-  float inv_r2_max;
-  float a0, a1, a2, a3, a4;
-  float b1, b2, b3, b4;
-};
-
-__device__ __forceinline__ float eval_ewald_phi_r2_rat44_fp32(
-    const EwaldRat44& c, float r2) {
-  const float t = r2 * c.inv_r2_max;
-  const float t2 = t * t;
-  const float num = fmaf(t2, fmaf(c.a4, t2, fmaf(c.a3, t, c.a2)), fmaf(c.a1, t, c.a0));
-  const float den = fmaf(t2, fmaf(c.b4, t2, fmaf(c.b3, t, c.b2)), fmaf(c.b1, t, 1.0f));
-  return __fdividef(num, den);
-}
-
-// Fast in-register FP32 erfc(x) and (2/sqrt(pi)) * exp(-x^2) (Abramowitz & Stegun 7.1.26,
-// max error < 1.5e-7 across all x >= 0) used on energy/virial steps.
-__device__ __forceinline__ void eval_erfc_gauss_reg_fp32(
-    float x, float& erfc_val, float& two_over_sqrtpi_exp) {
-  const float e = __expf(-x * x);
-  two_over_sqrtpi_exp = 1.1283791670955126f * e;
-  const float t = 1.0f / fmaf(0.3275911f, x, 1.0f);
-  const float poly = fmaf(
-      t,
-      fmaf(t,
-           fmaf(t, fmaf(t, 1.061405429f, -1.453152027f), 1.421413741f),
-           -0.284496736f),
-      0.254829592f);
-  erfc_val = poly * t * e;
-}
-
-// Warp-cooperative 4 x (8x8) symmetric Newton-3rd-law cluster-pair nonbonded SPFP kernel:
-//   - 1 warp (32 threads) owns 1 i-cluster (8 atoms) split into 4 sub-warps of 8 threads.
-//   - Local-local cluster pairs (cj < n_ci && cj != ci) use a load-balanced checkerboard
-//     half-list and ring-shift (xj, yj, zj, qj, tj, fjx, fjy, fjz) around the 8-lane sub-warp
-//     so each pair is evaluated ONCE and emits only 8 L2-cached FP32 atomics per 64 pairs.
-//   - Self-cluster (cj == ci) and ghost-cluster (cj >= n_ci) pairs accumulate directly onto i
-//     with zero atomics and 0.5 energy/virial weighting.
-// kEvMode: 0 = force-only, 1 = virial-only (NPT barostat: zero erfc/exp/energy codegen!),
-//          2 = full energy + virial (thermo steps).
-template <int kLjForm, int kCoulMethod, int kDispLrc, int kEvMode, int kSplit = 1>
-inline __global__ void __launch_bounds__(128) nonbonded_cluster8x8_spfp_kernel(
-    int32_t n_ci,
-    int32_t n_lj_types,
-    const float4* __restrict__ d_lj_tab_f,
-    EwaldRat44 ewald_rat44,
-    float rcut,
-    float alpha,
-    float A_rc,
-    float B_rc,
-    const int32_t* __restrict__ d_cp_row_ptr,
-    const int32_t* __restrict__ d_cp_col_idx,
-    const uint64_t* __restrict__ d_cp_excl,
-    const int32_t* __restrict__ d_c2a,
-    const float4* __restrict__ d_cx4,
-    const int32_t* __restrict__ d_ctype,
-    float* __restrict__ d_f_f32,
-    double* __restrict__ d_f,
-    double* __restrict__ d_pe,
-    double* __restrict__ d_vir6,
-    const int32_t* __restrict__ d_cp_row_end = nullptr) {
-  const int32_t warp_id = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  const int32_t ci = warp_id / kSplit;
-  const int sp = warp_id % kSplit;
-  const int lane = threadIdx.x & 31;
-  const int ti = lane & 7;
-  const int s = lane >> 3;
-  const unsigned submask = 0xFFu << (s * 8);
-  const int next_lane = (ti + 1) & 7;
-
-  constexpr bool kDoPe = (kEvMode == 2);
-  constexpr bool kDoVir = (kEvMode >= 1);
-  float ei_acc = 0.0f;
-  float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f, wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;
-  const bool need_pe = kDoPe && (d_pe != nullptr);
-  const bool need_vir = kDoVir && (d_vir6 != nullptr);
-
-  if (ci < n_ci) {
-    const float4 xi_q = __ldg(d_cx4 + ci * 8 + ti);
-    const float xi = xi_q.x;
-    const float yi = xi_q.y;
-    const float zi = xi_q.z;
-    const float qi_pref = static_cast<float>(kCoulombEvAng) * xi_q.w;
-    const int32_t ti_raw = __ldg(d_ctype + ci * 8 + ti);
-    const int32_t ti_base = (ti_raw >= 0) ? (ti_raw * n_lj_types) : -1;
-    const float rcut2 = rcut * rcut;
-
-    float fx = 0.0f, fy = 0.0f, fz = 0.0f;
-
-    const int32_t beg = __ldg(d_cp_row_ptr + ci);
-    const int32_t end = (d_cp_row_end != nullptr) ? __ldg(d_cp_row_end + ci)
-                                                  : __ldg(d_cp_row_ptr + ci + 1);
-
-    auto eval_pair = [&](float xj, float yj, float zj, float qj, int32_t tj,
-                         float& out_fx, float& out_fy, float& out_fz,
-                         float& out_u, float& out_fr,
-                         float& out_dx, float& out_dy, float& out_dz) -> bool {
-      const float dx = xj - xi;
-      const float dy = yj - yi;
-      const float dz = zj - zi;
-      const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-      if (r2 >= rcut2 || r2 <= 1e-12f) return false;
-
-      const float qq = qi_pref * qj;
-      // Fast-path for zero-LJ atoms (e.g. water/AMBER/CHARMM hydrogens, ~89% of water pairs):
-      // skip d_lj_tab_f load and all LJ polynomial FLOPs completely!
-      const bool has_lj_pair = (ti_base >= 0) && (tj >= 0);
-      if (qq == 0.0f && !has_lj_pair) return false;
-
-      float4 lj = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (has_lj_pair) {
-        lj = __ldg(d_lj_tab_f + (ti_base + tj));
-        if (qq == 0.0f && lj.x == 0.0f && lj.y == 0.0f) return false;
+  if (ext_n_lj_types > 0 && h_ext_atom_type && h_ext_sig_tab && h_ext_eps_tab) {
+    if (ext_n_lj_types > max_types) return false;
+    T = ext_n_lj_types;
+    out_atom_type.assign(h_ext_atom_type, h_ext_atom_type + nlocal);
+    sig_tab.assign(h_ext_sig_tab, h_ext_sig_tab + static_cast<size_t>(T) * T);
+    eps_tab.assign(h_ext_eps_tab, h_ext_eps_tab + static_cast<size_t>(T) * T);
+  } else {
+    struct PairHash {
+      size_t operator()(const std::pair<uint64_t, uint64_t>& p) const noexcept {
+        return std::hash<uint64_t>{}(p.first) ^
+               (std::hash<uint64_t>{}(p.second) * 0x9e3779b97f4a7c15ULL);
       }
-
-      const float inv_r = rsqrtf(r2);
-      const float inv_r2 = inv_r * inv_r;
-      const float r = r2 * inv_r;
-
-      float f_over_r = 0.0f;
-      float u_pair = 0.0f;
-
-      if (has_lj_pair && (lj.x != 0.0f || lj.y != 0.0f)) {
-        if constexpr (kLjForm == 1) {
-          const float inv_r3 = inv_r2 * inv_r;
-          const float inv_r6 = inv_r3 * inv_r3;
-          const float inv_r9 = inv_r6 * inv_r3;
-          const float c6_r6 = lj.x * inv_r6;
-          const float c9_r9 = lj.y * inv_r9;
-          if constexpr (kDispLrc != 0) {
-            f_over_r = (9.0f * c9_r9 - 6.0f * c6_r6) * inv_r2;
-            if constexpr (kDoPe) u_pair = c9_r9 - c6_r6 - lj.z;
-          } else {
-            f_over_r = (9.0f * c9_r9 - 6.0f * c6_r6) * inv_r2 - lj.w * inv_r;
-            if constexpr (kDoPe) u_pair = c9_r9 - c6_r6 - lj.z + (r - rcut) * lj.w;
-          }
-        } else {
-          const float inv_r6 = inv_r2 * inv_r2 * inv_r2;
-          const float c6_r6 = lj.x * inv_r6;
-          const float c12_r12 = lj.y * inv_r6 * inv_r6;
-          if constexpr (kDispLrc != 0) {
-            f_over_r = (12.0f * c12_r12 - 6.0f * c6_r6) * inv_r2;
-            if constexpr (kDoPe) u_pair = c12_r12 - c6_r6 - lj.z;
-          } else {
-            f_over_r = (12.0f * c12_r12 - 6.0f * c6_r6) * inv_r2 - lj.w * inv_r;
-            if constexpr (kDoPe) u_pair = c12_r12 - c6_r6 - lj.z + (r - rcut) * lj.w;
-          }
-        }
-      }
-
-      if (qq != 0.0f) {
-        if constexpr (!kDoPe) {
-          // Singularity-cancelled r^2-indexed SMEM cubic Hermite for -alpha^3 * Phi(alpha^2 * r^2).
-          const float corr = eval_ewald_phi_r2_rat44_fp32(ewald_rat44, r2);
-          const float g_r3 = fmaf(inv_r, inv_r2, corr);
-          if constexpr (kCoulMethod == 1) {
-            f_over_r = fmaf(qq, g_r3, f_over_r);
-          } else {
-            f_over_r = fmaf(qq, fmaf(-B_rc, inv_r, g_r3), f_over_r);
-          }
-        } else if (!need_pe) {
-          const float corr = eval_ewald_phi_r2_rat44_fp32(ewald_rat44, r2);
-          const float g_r3 = fmaf(inv_r, inv_r2, corr);
-          if constexpr (kCoulMethod == 1) {
-            f_over_r = fmaf(qq, g_r3, f_over_r);
-          } else {
-            f_over_r = fmaf(qq, fmaf(-B_rc, inv_r, g_r3), f_over_r);
-          }
-        } else {
-          float erfc_ar, g_ar;
-          eval_erfc_gauss_reg_fp32(alpha * r, erfc_ar, g_ar);
-          const float f_coul = erfc_ar * inv_r2 + g_ar * alpha * inv_r;
-          if constexpr (kCoulMethod == 1) {
-            f_over_r = fmaf(qq, f_coul * inv_r, f_over_r);
-            u_pair = fmaf(qq, erfc_ar * inv_r, u_pair);
-          } else {
-            f_over_r = fmaf(qq, (f_coul - B_rc) * inv_r, f_over_r);
-            u_pair = fmaf(qq, erfc_ar * inv_r - A_rc + B_rc * (r - rcut), u_pair);
-          }
-        }
-      }
-
-      out_fx = -f_over_r * dx;
-      out_fy = -f_over_r * dy;
-      out_fz = -f_over_r * dz;
-      out_u = u_pair;
-      out_fr = f_over_r;
-      out_dx = dx;
-      out_dy = dy;
-      out_dz = dz;
-      return true;
     };
-
-    for (int32_t e = beg + sp * 4 + s; e < end; e += kSplit * 4) {
-      const int32_t cj = __ldg(d_cp_col_idx + e);
-      const uint64_t emask = __ldg(d_cp_excl + e);
-      const uint32_t my_excl = static_cast<uint32_t>((emask >> (ti * 8)) & 0xFFu);
-
-      const float4 xj_q = __ldg(d_cx4 + cj * 8 + ti);
-      const int32_t tj_lane = __ldg(d_ctype + cj * 8 + ti);
-      const bool is_half_sym = (cj < n_ci) && (cj != ci);
-      const float ev_wt = is_half_sym ? 1.0f : 0.5f;
-
-      float xj = xj_q.x;
-      float yj = xj_q.y;
-      float zj = xj_q.z;
-      float qj = xj_q.w;
-      int32_t tj = tj_lane;
-      float fjx = 0.0f, fjy = 0.0f, fjz = 0.0f;
-
-#pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        const int j_bit = (ti + k) & 7;
-        if ((my_excl & (1u << j_bit)) == 0u) {
-          float fx_ij, fy_ij, fz_ij, u_pair, fr, dx, dy, dz;
-          if (eval_pair(xj, yj, zj, qj, tj, fx_ij, fy_ij, fz_ij, u_pair, fr, dx, dy, dz)) {
-            fx += fx_ij;
-            fy += fy_ij;
-            fz += fz_ij;
-            fjx -= fx_ij;
-            fjy -= fy_ij;
-            fjz -= fz_ij;
-            if constexpr (kDoVir) {
-              if constexpr (kDoPe) {
-                if (need_pe) ei_acc = fmaf(ev_wt, u_pair, ei_acc);
-              }
-              if (need_vir) {
-                const float frw = ev_wt * fr;
-                const float frx = frw * dx;
-                const float fry = frw * dy;
-                const float frz = frw * dz;
-                wxx = fmaf(frx, dx, wxx);
-                wyy = fmaf(fry, dy, wyy);
-                wzz = fmaf(frz, dz, wzz);
-                wxy = fmaf(frx, dy, wxy);
-                wxz = fmaf(frx, dz, wxz);
-                wyz = fmaf(fry, dz, wyz);
-              }
-            }
-          }
-        }
-        // Ring-shift reaction forces all 8 times so lane `ti` ends holding atom `cj*8 + ti`.
-        fjx = __shfl_sync(submask, fjx, next_lane, 8);
-        fjy = __shfl_sync(submask, fjy, next_lane, 8);
-        fjz = __shfl_sync(submask, fjz, next_lane, 8);
-        if (k < 7) {
-          xj = __shfl_sync(submask, xj, next_lane, 8);
-          yj = __shfl_sync(submask, yj, next_lane, 8);
-          zj = __shfl_sync(submask, zj, next_lane, 8);
-          qj = __shfl_sync(submask, qj, next_lane, 8);
-          tj = __shfl_sync(submask, tj, next_lane, 8);
-        }
-      }
-      if (is_half_sym) {
-        const int32_t atom_j = __ldg(d_c2a + cj * 8 + ti);
-        if (atom_j >= 0 && (fjx != 0.0f || fjy != 0.0f || fjz != 0.0f)) {
-          atomicAdd(d_f_f32 + 3 * atom_j + 0, fjx);
-          atomicAdd(d_f_f32 + 3 * atom_j + 1, fjy);
-          atomicAdd(d_f_f32 + 3 * atom_j + 2, fjz);
-        }
+    std::unordered_map<std::pair<uint64_t, uint64_t>, int32_t, PairHash> uniq;
+    std::vector<double> u_sig, u_eps;
+    for (int32_t i = 0; i < nlocal; ++i) {
+      const double si = h_sigma ? h_sigma[i] : 0.0;
+      const double ei = h_epsilon ? h_epsilon[i] : 0.0;
+      uint64_t ks = 0, ke = 0;
+      static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit");
+      std::memcpy(&ks, &si, sizeof(double));
+      std::memcpy(&ke, &ei, sizeof(double));
+      auto it = uniq.find({ks, ke});
+      if (it == uniq.end()) {
+        if (static_cast<int32_t>(u_sig.size()) >= max_types) return false;
+        const int32_t id = static_cast<int32_t>(u_sig.size());
+        uniq.emplace(std::make_pair(ks, ke), id);
+        u_sig.push_back(si);
+        u_eps.push_back(ei);
+        out_atom_type[i] = id;
+      } else {
+        out_atom_type[i] = it->second;
       }
     }
-
-    // Reduce the 4 sub-warps (s=0..3) into s=0 using 2 warp shuffles (zero SMEM!).
-    fx += __shfl_xor_sync(0xffffffffu, fx, 16);
-    fx += __shfl_xor_sync(0xffffffffu, fx, 8);
-    fy += __shfl_xor_sync(0xffffffffu, fy, 16);
-    fy += __shfl_xor_sync(0xffffffffu, fy, 8);
-    fz += __shfl_xor_sync(0xffffffffu, fz, 16);
-    fz += __shfl_xor_sync(0xffffffffu, fz, 8);
-
-    if (s == 0) {
-      const int32_t atom_i = __ldg(d_c2a + ci * 8 + ti);
-      if (atom_i >= 0) {
-        if constexpr (kSplit == 1) {
-          d_f[3 * atom_i + 0] += static_cast<double>(fx);
-          d_f[3 * atom_i + 1] += static_cast<double>(fy);
-          d_f[3 * atom_i + 2] += static_cast<double>(fz);
-        } else if (fx != 0.0f || fy != 0.0f || fz != 0.0f) {
-          atomicAdd(d_f_f32 + 3 * atom_i + 0, fx);
-          atomicAdd(d_f_f32 + 3 * atom_i + 1, fy);
-          atomicAdd(d_f_f32 + 3 * atom_i + 2, fz);
+    T = std::max<int32_t>(1, static_cast<int32_t>(u_sig.size()));
+    sig_tab.assign(static_cast<size_t>(T) * T, 0.0);
+    eps_tab.assign(static_cast<size_t>(T) * T, 0.0);
+    for (int32_t a = 0; a < T; ++a) {
+      for (int32_t b = 0; b < T; ++b) {
+        const double ea = u_eps[a], eb = u_eps[b];
+        const double sa = u_sig[a], sb = u_sig[b];
+        if (ea <= 0.0 || eb <= 0.0 || sa <= 0.0 || sb <= 0.0) continue;
+        double sig = 0.0, eps = 0.0;
+        if (comb_rule == 1) {
+          sig = std::sqrt(sa * sb);
+          eps = std::sqrt(ea * eb);
+        } else if (comb_rule == 2) {
+          const double s3a = sa * sa * sa, s3b = sb * sb * sb;
+          const double s6a = s3a * s3a, s6b = s3b * s3b;
+          sig = std::cbrt(std::sqrt(0.5 * (s6a + s6b)));
+          eps = 2.0 * std::sqrt(ea * eb) * (s3a * s3b) / (s6a + s6b);
+        } else {
+          sig = 0.5 * (sa + sb);
+          eps = std::sqrt(ea * eb);
         }
+        sig_tab[static_cast<size_t>(a) * T + b] = sig;
+        eps_tab[static_cast<size_t>(a) * T + b] = eps;
       }
     }
   }
 
-  if constexpr (kDoVir) {
-    if constexpr (kDoPe) {
-      if (need_pe) accum_energy_warp(static_cast<double>(ei_acc), d_pe);
-    }
-    if (need_vir) {
-      accum_virial6_cta(static_cast<double>(wxx), static_cast<double>(wyy),
-                        static_cast<double>(wzz), static_cast<double>(wxy),
-                        static_cast<double>(wxz), static_cast<double>(wyz), d_vir6);
+  const double inv_rc = 1.0 / std::max(rcut, 1e-6);
+  const double inv_rc6 = std::pow(inv_rc, 6);
+  const double inv_rc9 = std::pow(inv_rc, 9);
+  const double inv_rc12 = inv_rc6 * inv_rc6;
+
+  out_tab4_f64.assign(static_cast<size_t>(T) * T * 4, 0.0);
+  std::vector<uint8_t> type_has_lj(static_cast<size_t>(T), 0);
+  for (int32_t a = 0; a < T; ++a) {
+    for (int32_t b = 0; b < T; ++b) {
+      const size_t k = static_cast<size_t>(a) * T + b;
+      const double sig = sig_tab[k];
+      const double eps = eps_tab[k];
+      if (eps <= 0.0 || sig <= 0.0) continue;
+      const double sig6 = std::pow(sig, 6);
+      double c6 = 0.0, c_rep = 0.0, u_rc = 0.0, f_rc = 0.0;
+      if (lj_form == 1) {
+        const double sig9 = std::pow(sig, 9);
+        c6 = 3.0 * eps * sig6;
+        c_rep = 2.0 * eps * sig9;
+        u_rc = c_rep * inv_rc9 - c6 * inv_rc6;
+        f_rc = (9.0 * c_rep * inv_rc9 - 6.0 * c6 * inv_rc6) * inv_rc;
+      } else {
+        const double sig12 = sig6 * sig6;
+        c6 = 4.0 * eps * sig6;
+        c_rep = 4.0 * eps * sig12;
+        u_rc = c_rep * inv_rc12 - c6 * inv_rc6;
+        f_rc = (12.0 * c_rep * inv_rc12 - 6.0 * c6 * inv_rc6) * inv_rc;
+      }
+      out_tab4_f64[4 * k + 0] = c6;
+      out_tab4_f64[4 * k + 1] = c_rep;
+      out_tab4_f64[4 * k + 2] = u_rc;
+      out_tab4_f64[4 * k + 3] = f_rc;
+      if (c6 != 0.0 || c_rep != 0.0) type_has_lj[a] = 1;
     }
   }
+  for (int32_t i = 0; i < nlocal; ++i) {
+    const int32_t t = out_atom_type[i];
+    if (t < 0 || t >= T || !type_has_lj[t]) out_atom_type[i] = -1;
+  }
+  out_T = T;
+  return true;
 }
 
 // Self-contained GPU workspace for spatially-tight 8x8 cluster-pair SPFP nonbonded evaluation.
@@ -903,9 +710,7 @@ struct GpuClusterNbState {
   int32_t n_lj_types = 0;
   int32_t* d_nb_atom_type = nullptr;  // [nlocal], -1 for zero-LJ atoms
   float4* d_lj_tab_f = nullptr;       // [T * T]: (c6, c12_or_c9, u_rc, f_rc)
-  float4* d_ewald_g_tab = nullptr;    // [kEwaldGTabN]: cubic Hermite coeffs for g(u)
-  float ewald_g_inv_du = 0.0f;
-  EwaldRat44 ewald_rat44{};
+  compiled_pairs::Rat44Coeffs ewald_rat44{};
   double ewald_g_alpha = -1.0;
   double ewald_g_rcut = -1.0;
   float* d_f_f32 = nullptr;           // [3 * nlocal]: FP32 Newton-3rd-law reaction forces
@@ -972,125 +777,21 @@ struct GpuClusterNbState {
                      const double* h_sigma,
                      const double* h_epsilon) {
     destroy();
-    if (nlocal <= 0) return false;
-    std::vector<int32_t> atom_type(static_cast<size_t>(nlocal), 0);
-    std::vector<double> sig_tab;
-    std::vector<double> eps_tab;
     int32_t T = 0;
-
-    if (ext_n_lj_types > 0 && h_ext_atom_type && h_ext_sig_tab && h_ext_eps_tab) {
-      if (ext_n_lj_types > kMaxAutoLjTypes) return false;
-      T = ext_n_lj_types;
-      atom_type.assign(h_ext_atom_type, h_ext_atom_type + nlocal);
-      sig_tab.assign(h_ext_sig_tab, h_ext_sig_tab + static_cast<size_t>(T) * T);
-      eps_tab.assign(h_ext_eps_tab, h_ext_eps_tab + static_cast<size_t>(T) * T);
-    } else {
-      struct PairHash {
-        size_t operator()(const std::pair<uint64_t, uint64_t>& p) const noexcept {
-          return std::hash<uint64_t>{}(p.first) ^
-                 (std::hash<uint64_t>{}(p.second) * 0x9e3779b97f4a7c15ULL);
-        }
-      };
-      std::unordered_map<std::pair<uint64_t, uint64_t>, int32_t, PairHash> uniq;
-      std::vector<double> u_sig, u_eps;
-      for (int32_t i = 0; i < nlocal; ++i) {
-        const double si = h_sigma ? h_sigma[i] : 0.0;
-        const double ei = h_epsilon ? h_epsilon[i] : 0.0;
-        uint64_t ks = 0, ke = 0;
-        static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit");
-        std::memcpy(&ks, &si, sizeof(double));
-        std::memcpy(&ke, &ei, sizeof(double));
-        auto it = uniq.find({ks, ke});
-        if (it == uniq.end()) {
-          if (static_cast<int32_t>(u_sig.size()) >= kMaxAutoLjTypes) return false;
-          const int32_t id = static_cast<int32_t>(u_sig.size());
-          uniq.emplace(std::make_pair(ks, ke), id);
-          u_sig.push_back(si);
-          u_eps.push_back(ei);
-          atom_type[i] = id;
-        } else {
-          atom_type[i] = it->second;
-        }
-      }
-      T = std::max<int32_t>(1, static_cast<int32_t>(u_sig.size()));
-      sig_tab.assign(static_cast<size_t>(T) * T, 0.0);
-      eps_tab.assign(static_cast<size_t>(T) * T, 0.0);
-      for (int32_t a = 0; a < T; ++a) {
-        for (int32_t b = 0; b < T; ++b) {
-          const double ea = u_eps[a], eb = u_eps[b];
-          const double sa = u_sig[a], sb = u_sig[b];
-          if (ea <= 0.0 || eb <= 0.0 || sa <= 0.0 || sb <= 0.0) continue;
-          double sig = 0.0, eps = 0.0;
-          if (comb_rule == 1) {
-            sig = std::sqrt(sa * sb);
-            eps = std::sqrt(ea * eb);
-          } else if (comb_rule == 2) {
-            const double s3a = sa * sa * sa, s3b = sb * sb * sb;
-            const double s6a = s3a * s3a, s6b = s3b * s3b;
-            sig = std::cbrt(std::sqrt(0.5 * (s6a + s6b)));
-            eps = 2.0 * std::sqrt(ea * eb) * (s3a * s3b) / (s6a + s6b);
-          } else {
-            sig = 0.5 * (sa + sb);
-            eps = std::sqrt(ea * eb);
-          }
-          sig_tab[static_cast<size_t>(a) * T + b] = sig;
-          eps_tab[static_cast<size_t>(a) * T + b] = eps;
-        }
-      }
+    std::vector<int32_t> atom_type;
+    std::vector<double> tab4_f64;
+    if (!build_nb_tab4_host(nlocal, lj_form, comb_rule, rcut, kMaxAutoLjTypes,
+                            ext_n_lj_types, h_ext_atom_type, h_ext_sig_tab, h_ext_eps_tab,
+                            h_sigma, h_epsilon, T, atom_type, tab4_f64)) {
+      return false;
     }
-
-    const double inv_rc = 1.0 / std::max(rcut, 1e-6);
-    const double inv_rc6 = std::pow(inv_rc, 6);
-    const double inv_rc9 = std::pow(inv_rc, 9);
-    const double inv_rc12 = inv_rc6 * inv_rc6;
-
-    std::vector<float4> h_tab(static_cast<size_t>(T) * T, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
-    for (int32_t a = 0; a < T; ++a) {
-      for (int32_t b = 0; b < T; ++b) {
-        const size_t k = static_cast<size_t>(a) * T + b;
-        const double sig = sig_tab[k];
-        const double eps = eps_tab[k];
-        if (eps <= 0.0 || sig <= 0.0) continue;
-        const double sig6 = std::pow(sig, 6);
-        if (lj_form == 1) {
-          const double sig9 = std::pow(sig, 9);
-          const double c6 = 3.0 * eps * sig6;
-          const double c9 = 2.0 * eps * sig9;
-          const double u_rc = c9 * inv_rc9 - c6 * inv_rc6;
-          const double f_rc = (9.0 * c9 * inv_rc9 - 6.0 * c6 * inv_rc6) * inv_rc;
-          h_tab[k] = make_float4(static_cast<float>(c6), static_cast<float>(c9),
-                                 static_cast<float>(u_rc), static_cast<float>(f_rc));
-        } else {
-          const double sig12 = sig6 * sig6;
-          const double c6 = 4.0 * eps * sig6;
-          const double c12 = 4.0 * eps * sig12;
-          const double u_rc = c12 * inv_rc12 - c6 * inv_rc6;
-          const double f_rc = (12.0 * c12 * inv_rc12 - 6.0 * c6 * inv_rc6) * inv_rc;
-          h_tab[k] = make_float4(static_cast<float>(c6), static_cast<float>(c12),
-                                 static_cast<float>(u_rc), static_cast<float>(f_rc));
-        }
-      }
+    std::vector<float4> h_tab(static_cast<size_t>(T) * T);
+    for (size_t k = 0; k < h_tab.size(); ++k) {
+      h_tab[k] = make_float4(static_cast<float>(tab4_f64[4 * k + 0]),
+                             static_cast<float>(tab4_f64[4 * k + 1]),
+                             static_cast<float>(tab4_f64[4 * k + 2]),
+                             static_cast<float>(tab4_f64[4 * k + 3]));
     }
-
-    // Mark types with all-zero LJ rows as -1 so nonbonded_cluster8x8_spfp_kernel skips
-    // d_lj_tab_f loads and LJ math completely on hydrogens / virtual charge sites.
-    std::vector<uint8_t> type_has_lj(static_cast<size_t>(T), 0);
-    for (int32_t a = 0; a < T; ++a) {
-      for (int32_t b = 0; b < T; ++b) {
-        const float4 entry = h_tab[static_cast<size_t>(a) * T + b];
-        if (entry.x != 0.0f || entry.y != 0.0f) {
-          type_has_lj[a] = 1;
-          break;
-        }
-      }
-    }
-    for (int32_t i = 0; i < nlocal; ++i) {
-      const int32_t t = atom_type[i];
-      if (t < 0 || t >= T || !type_has_lj[t]) {
-        atom_type[i] = -1;
-      }
-    }
-
     n_local_atoms = nlocal;
     n_lj_types = T;
     if (cudaMalloc(&d_nb_atom_type, static_cast<size_t>(nlocal) * sizeof(int32_t)) != cudaSuccess ||
@@ -1409,145 +1110,31 @@ struct GpuClusterNbState {
   }
 
   void ensure_ewald_g_tab(double alpha_d, double rcut_d, cudaStream_t stream) {
-    if (d_ewald_g_tab != nullptr && ewald_g_alpha == alpha_d && ewald_g_rcut == rcut_d) {
-      return;
-    }
-    const double r2_max = std::max(rcut_d * rcut_d + 0.5, 1.0);
-    const double dr2 = r2_max / static_cast<double>(kEwaldGTabN);
-    const double a2 = alpha_d * alpha_d;
-    const double a3 = a2 * alpha_d;
-    const double a5 = a3 * a2;
-    std::vector<float4> h_tab(kEwaldGTabN);
-    // y(r^2) = -alpha^3 * Phi(alpha^2 * r^2), dy/d(r^2) = -alpha^5 * Phi'(alpha^2 * r^2),
-    // where Phi(s) = (erf(sqrt(s)) - (2/sqrt(pi))*sqrt(s)*exp(-s)) / s^(3/2) is entire in s.
-    auto eval_y = [alpha_d, a2, a3, a5](double r2, double& y, double& dy) {
-      if (alpha_d <= 0.0) {
-        y = 0.0;
-        dy = 0.0;
-        return;
-      }
-      const double s = a2 * r2;
-      double phi = 0.0;
-      double dphi = 0.0;
-      if (s < 1e-2) {
-        // Exact alternating Maclaurin series (converges to < 1e-16 in 10 terms for s < 1e-2):
-        //   Phi(s)  = (4/sqrt(pi)) * sum_{m>=0} (-s)^m / (m! * (2m+3))
-        //   Phi'(s) = -(4/sqrt(pi)) * sum_{k>=0} (-s)^k / (k! * (2k+5))
-        double term = 1.0;
-        for (int m = 0; m < 10; ++m) {
-          phi += term / static_cast<double>(2 * m + 3);
-          dphi -= term / static_cast<double>(2 * m + 5);
-          term *= -s / static_cast<double>(m + 1);
-        }
-        phi *= (2.0 * kTwoOverSqrtPi);
-        dphi *= (2.0 * kTwoOverSqrtPi);
-      } else {
-        const double u = std::sqrt(s);
-        const double e = std::exp(-s);
-        phi = (std::erf(u) - kTwoOverSqrtPi * u * e) / (u * s);
-        dphi = (kTwoOverSqrtPi * e - 1.5 * phi) / s;
-      }
-      y = -a3 * phi;
-      dy = -a5 * dphi;
-    };
-    for (int32_t k = 0; k < kEwaldGTabN; ++k) {
-      double y0, d0, y1, d1;
-      eval_y(static_cast<double>(k) * dr2, y0, d0);
-      eval_y(static_cast<double>(k + 1) * dr2, y1, d1);
-      const double m0 = d0 * dr2;
-      const double m1 = d1 * dr2;
-      const double a0 = y0;
-      const double a1 = m0;
-      const double a2c = 3.0 * (y1 - y0) - 2.0 * m0 - m1;
-      const double a3c = 2.0 * (y0 - y1) + m0 + m1;
-      h_tab[k] = make_float4(static_cast<float>(a0), static_cast<float>(a1),
-                             static_cast<float>(a2c), static_cast<float>(a3c));
-    }
-    if (d_ewald_g_tab == nullptr) {
-      check_cuda(cudaMalloc(&d_ewald_g_tab, static_cast<size_t>(kEwaldGTabN) * sizeof(float4)),
-                 "ewald_g_tab");
-    }
     (void)stream;
-    check_cuda(cudaMemcpy(d_ewald_g_tab, h_tab.data(),
-                          static_cast<size_t>(kEwaldGTabN) * sizeof(float4),
-                          cudaMemcpyHostToDevice),
-               "ewald_g_tab H2D");
-    ewald_g_inv_du = static_cast<float>(static_cast<double>(kEwaldGTabN) / r2_max);
-
-    // Fit zero-SMEM [4/4] minimax rational approximation for y(t) = -alpha^3 * Phi(alpha^2 * r2_max_rat * t)
-    // on t = r^2 / r2_max_rat in [0, 1] via 64 Chebyshev-Lobatto nodes + 6 Sanathanan-Koerner steps.
+    if (ewald_g_alpha == alpha_d && ewald_g_rcut == rcut_d) return;
     if (alpha_d <= 0.0) {
-      ewald_rat44 = EwaldRat44{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      ewald_rat44 = compiled_pairs::Rat44Coeffs{};
     } else {
+      const double a2 = alpha_d * alpha_d;
+      const double a3 = a2 * alpha_d;
       const double r2_rat = std::max(rcut_d * rcut_d, 1.0);
-      constexpr int kN = 64;
-      double xs[kN], ys[kN], w[kN];
-      for (int k = 0; k < kN; ++k) {
-        xs[k] = 0.5 * (1.0 + std::cos(kPi * static_cast<double>(k) / static_cast<double>(kN - 1)));
-        double yk = 0.0, dyk = 0.0;
-        eval_y(r2_rat * xs[k], yk, dyk);
-        ys[k] = yk;
-        w[k] = 1.0;
-      }
-      double coef[9] = {};
-      for (int sk = 0; sk < 6; ++sk) {
-        double M[9][10] = {};
-        for (int k = 0; k < kN; ++k) {
-          const double x = xs[k];
-          const double y = ys[k];
-          const double wk = w[k];
-          double row[9];
-          double xp = 1.0;
-          for (int i = 0; i < 5; ++i) {
-            row[i] = xp;
-            xp *= x;
+      auto eval_y = [a2, a3](double r2) -> double {
+        const double s = a2 * r2;
+        if (s < 1e-2) {
+          double phi = 0.0;
+          double term = 1.0;
+          for (int m = 0; m < 10; ++m) {
+            phi += term / static_cast<double>(2 * m + 3);
+            term *= -s / static_cast<double>(m + 1);
           }
-          xp = x;
-          for (int j = 0; j < 4; ++j) {
-            row[5 + j] = -y * xp;
-            xp *= x;
-          }
-          const double w2 = wk * wk;
-          for (int r = 0; r < 9; ++r) {
-            M[r][9] += w2 * row[r] * y;
-            for (int c = 0; c < 9; ++c) M[r][c] += w2 * row[r] * row[c];
-          }
+          return -a3 * (2.0 * kTwoOverSqrtPi) * phi;
         }
-        // Partial-pivoted Gaussian elimination (9x9)
-        for (int col = 0; col < 9; ++col) {
-          int piv = col;
-          for (int r = col + 1; r < 9; ++r) {
-            if (std::fabs(M[r][col]) > std::fabs(M[piv][col])) piv = r;
-          }
-          if (piv != col) {
-            for (int c = col; c < 10; ++c) std::swap(M[col][c], M[piv][c]);
-          }
-          const double inv_p = (std::fabs(M[col][col]) > 1e-30) ? (1.0 / M[col][col]) : 0.0;
-          for (int r = col + 1; r < 9; ++r) {
-            const double f = M[r][col] * inv_p;
-            for (int c = col; c < 10; ++c) M[r][c] -= f * M[col][c];
-          }
-        }
-        for (int r = 8; r >= 0; --r) {
-          double sum = M[r][9];
-          for (int c = r + 1; c < 9; ++c) sum -= M[r][c] * coef[c];
-          coef[r] = (std::fabs(M[r][r]) > 1e-30) ? (sum / M[r][r]) : 0.0;
-        }
-        for (int k = 0; k < kN; ++k) {
-          const double x = xs[k];
-          const double den = 1.0 + x * (coef[5] + x * (coef[6] + x * (coef[7] + x * coef[8])));
-          w[k] = 1.0 / std::max(std::fabs(den), 1e-6);
-        }
-      }
-      ewald_rat44 = EwaldRat44{
-          static_cast<float>(1.0 / r2_rat),
-          static_cast<float>(coef[0]), static_cast<float>(coef[1]),
-          static_cast<float>(coef[2]), static_cast<float>(coef[3]), static_cast<float>(coef[4]),
-          static_cast<float>(coef[5]), static_cast<float>(coef[6]),
-          static_cast<float>(coef[7]), static_cast<float>(coef[8]),
+        const double u = std::sqrt(s);
+        const double phi = (std::erf(u) - kTwoOverSqrtPi * u * std::exp(-s)) / (u * s);
+        return -a3 * phi;
       };
+      ewald_rat44 = compiled_pairs::fit_rat44_host(eval_y, r2_rat);
     }
-
     ewald_g_alpha = alpha_d;
     ewald_g_rcut = rcut_d;
   }
@@ -1582,64 +1169,32 @@ struct GpuClusterNbState {
     }
 
     const int ev_mode = (d_pe_ptr != nullptr) ? 2 : ((d_vir_ptr != nullptr) ? 1 : 0);
-    // Split i-clusters across multiple warps when n_ci is small so wide GPUs (e.g. 170-SM
-    // RTX 5090) stay saturated with >= 20 warps/SM and zero tail-wave stalls.
     const int split_k = (n_ci <= 600) ? 8 : ((n_ci <= 1600) ? 4 : ((n_ci <= 4000) ? 2 : 1));
-    const int blocks = (n_ci * split_k * 32 + 127) / 128;
-
     cudaMemsetAsync(d_f_f32, 0, static_cast<size_t>(n_local_atoms) * 3 * sizeof(float), stream);
 
-    auto launch = [&](auto lj_tag, auto coul_tag, auto lrc_tag, auto ev_tag) {
-      constexpr int kLj = decltype(lj_tag)::value;
-      constexpr int kCoul = decltype(coul_tag)::value;
-      constexpr int kLrc = decltype(lrc_tag)::value;
-      constexpr int kEv = decltype(ev_tag)::value;
-      if (split_k == 8) {
-        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 8><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
-            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
-            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
-      } else if (split_k == 4) {
-        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 4><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
-            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
-            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
-      } else if (split_k == 2) {
-        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 2><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
-            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
-            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
-      } else {
-        nonbonded_cluster8x8_spfp_kernel<kLj, kCoul, kLrc, kEv, 1><<<blocks, 128, 0, stream>>>(
-            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44, rcut, alpha, A_rc, B_rc,
-            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
-            d_f_f32, d_f, d_pe_ptr, d_vir_ptr);
-      }
+    using LaunchFn = cudaError_t (*)(
+        int32_t, int32_t, const float4*, compiled_pairs::Rat44Coeffs,
+        float, float, float, float, float, float,
+        const int32_t*, const int32_t*, const uint64_t*,
+        const int32_t*, const float4*, const int32_t*,
+        float*, double*, double*, double*,
+        const int32_t*, int32_t, int32_t, cudaStream_t);
+    static constexpr LaunchFn kLaunch1x1[2][2][2] = {
+        {{compiled_pairs::launch_nb_1x1_lj12_dsf_sf, compiled_pairs::launch_nb_1x1_lj12_dsf_lrc},
+         {compiled_pairs::launch_nb_1x1_lj12_pme_sf, compiled_pairs::launch_nb_1x1_lj12_pme_lrc}},
+        {{compiled_pairs::launch_nb_1x1_lj9_dsf_sf, compiled_pairs::launch_nb_1x1_lj9_dsf_lrc},
+         {compiled_pairs::launch_nb_1x1_lj9_pme_sf, compiled_pairs::launch_nb_1x1_lj9_pme_lrc}},
     };
-
-    auto launch_ev = [&](auto lj_tag, auto coul_tag, auto lrc_tag) {
-      if (ev_mode == 2) launch(lj_tag, coul_tag, lrc_tag, std::integral_constant<int, 2>{});
-      else if (ev_mode == 1) launch(lj_tag, coul_tag, lrc_tag, std::integral_constant<int, 1>{});
-      else launch(lj_tag, coul_tag, lrc_tag, std::integral_constant<int, 0>{});
-    };
-
-    if (lj_form == 1) {
-      if (coul_method == 1) {
-        if (disp_lrc) launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-        else          launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
-      } else {
-        if (disp_lrc) launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
-        else          launch_ev(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-      }
-    } else {
-      if (coul_method == 1) {
-        if (disp_lrc) launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-        else          launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
-      } else {
-        if (disp_lrc) launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
-        else          launch_ev(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-      }
-    }
+    const int i_lj = (lj_form == 1) ? 1 : 0;
+    const int i_coul = (coul_method == 1) ? 1 : 0;
+    const int i_lrc = disp_lrc ? 1 : 0;
+    check_cuda(
+        kLaunch1x1[i_lj][i_coul][i_lrc](
+            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44,
+            rcut, static_cast<float>(kCoulombEvAng), rcut, alpha, A_rc, B_rc,
+            d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
+            d_f_f32, d_f, d_pe_ptr, d_vir_ptr, nullptr, ev_mode, split_k, stream),
+        "launch_nb_1x1");
 
     const int32_t n3 = n_local_atoms * 3;
     if (n3 > 0) {
@@ -1651,8 +1206,7 @@ struct GpuClusterNbState {
     auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     fr(d_nb_atom_type);
     fr(d_lj_tab_f);
-    fr(d_ewald_g_tab);
-    ewald_g_inv_du = 0.0f;
+
     ewald_g_alpha = -1.0;
     ewald_g_rcut = -1.0;
     fr(d_f_f32);

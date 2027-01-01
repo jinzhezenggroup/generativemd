@@ -326,8 +326,9 @@ struct gmd_engine_t {
   int32_t* d_excl_col_idx = nullptr;
   int32_t n_excl_pairs_pme = 0;
   int32_t* d_excl_pairs_pme = nullptr;
-  double2* d_nb_erfc_tab = nullptr;
-  float2* d_nb_erfc_tab_f = nullptr;
+  int32_t nb_csr_n_types = 0;
+  int32_t* d_nb_csr_type = nullptr;
+  double* d_nb_csr_tab4 = nullptr;
   bool nb_mixed_precision = false;
   gmd::GpuClusterNbState cluster_nb;
   gmd::GpuWaterClusterNbState water_nb;
@@ -426,9 +427,6 @@ struct gmd_engine_t {
   std::vector<double> h_qmmm_resp_ha;
 
   int32_t n_lj_types = 0;
-  int32_t* d_atom_lj_type = nullptr;
-  double* d_lj_sig_tab = nullptr;
-  double* d_lj_eps_tab = nullptr;
 
   int32_t* d_vsite_types = nullptr;
   int32_t* d_vsite_atoms = nullptr;
@@ -1552,7 +1550,6 @@ struct gmd_engine_t {
       }
       if (enable_nonbonded && nlocal > 0) {
         const double alpha_eff = (coul_method == GMD_COUL_PME) ? pme.beta : coul_alpha;
-        const int nb_blocks = (nlocal * 8 + 127) / 128;
         if (early_water_nb) {
           // Already launched immediately after ev_pme_start above to hide cuFFT host latency.
         } else if (nb_mixed_precision && water_nb.active) {
@@ -1563,36 +1560,48 @@ struct gmd_engine_t {
         } else if (nb_mixed_precision && cluster_nb.active) {
           cluster_nb.evaluate(lj_form, coul_method, disp_lrc, nb_rcut, alpha_eff, cell, d_x, d_f,
                               d_pe_ptr, d_vir_ptr, ago, stream);
-        } else if (nb_mixed_precision) {
-          if (lj_form == GMD_LJ_9_6) {
-            gmd::nonbonded_csr_dsf_spfp_kernel<1, 8><<<nb_blocks, 128, 0, stream>>>(
-                nlocal, comb_rule, coul_method, disp_lrc,
-                n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-                cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
-                d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-                d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab_f, d_cell);
-          } else {
-            gmd::nonbonded_csr_dsf_spfp_kernel<0, 8><<<nb_blocks, 128, 0, stream>>>(
-                nlocal, comb_rule, coul_method, disp_lrc,
-                n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-                cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
-                d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-                d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab_f, d_cell);
-          }
-        } else if (lj_form == GMD_LJ_9_6) {
-          gmd::nonbonded_csr_dsf_kernel<1, 8><<<nb_blocks, 128, 0, stream>>>(
-              nlocal, comb_rule, coul_method, disp_lrc,
-              n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
-              d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-              d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab, d_cell);
         } else {
-          gmd::nonbonded_csr_dsf_kernel<0, 8><<<nb_blocks, 128, 0, stream>>>(
-              nlocal, comb_rule, coul_method, disp_lrc,
-              n_lj_types, d_atom_lj_type, d_lj_sig_tab, d_lj_eps_tab,
-              cell_arg, nb_rcut, alpha_eff, d_row_ptr, d_col_idx, d_tag,
-              d_excl_row_ptr, d_excl_col_idx, d_q, d_sigma, d_epsilon,
-              d_x, d_f, d_pe_ptr, d_vir_ptr, d_nb_erfc_tab, d_cell);
+          const double* cell_h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
+          const double* cell_hinv6 = (d_cell != nullptr) ? nullptr : &cell.inv_lx;
+          const int32_t pbc_mask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+          const double* d_cell_h12 = (d_cell != nullptr) ? &d_cell->lx : nullptr;
+          double A_rc = 0.0, B_rc = 0.0;
+          if (coul_method != GMD_COUL_PME) {
+            const double ar = alpha_eff * nb_rcut;
+            const double erfc_arc = std::erfc(ar);
+            const double g_arc = gmd::kTwoOverSqrtPi * std::exp(-ar * ar);
+            const double inv_rc = 1.0 / nb_rcut;
+            A_rc = erfc_arc * inv_rc;
+            B_rc = erfc_arc * inv_rc * inv_rc + g_arc * alpha_eff * inv_rc;
+          }
+          const double sf_flag = disp_lrc ? 0.0 : 1.0;
+          if (nb_mixed_precision) {
+            if (lj_form == GMD_LJ_9_6) {
+              GMD_CUDA_TRY(gmd::compiled_pairs::launch_nb_csr_lj9_fp32_accum_fp64(
+                  nlocal, nb_csr_n_types, cell_h6, cell_hinv6, pbc_mask, d_cell_h12,
+                  nb_rcut, gmd::kCoulombEvAng, nb_rcut, alpha_eff, A_rc, B_rc, sf_flag,
+                  d_row_ptr, d_col_idx, d_tag, d_excl_row_ptr, d_excl_col_idx,
+                  d_nb_csr_type, d_nb_csr_tab4, d_q, d_x, d_f, d_pe_ptr, d_vir_ptr, stream));
+            } else {
+              GMD_CUDA_TRY(gmd::compiled_pairs::launch_nb_csr_lj12_fp32_accum_fp64(
+                  nlocal, nb_csr_n_types, cell_h6, cell_hinv6, pbc_mask, d_cell_h12,
+                  nb_rcut, gmd::kCoulombEvAng, nb_rcut, alpha_eff, A_rc, B_rc, sf_flag,
+                  d_row_ptr, d_col_idx, d_tag, d_excl_row_ptr, d_excl_col_idx,
+                  d_nb_csr_type, d_nb_csr_tab4, d_q, d_x, d_f, d_pe_ptr, d_vir_ptr, stream));
+            }
+          } else if (lj_form == GMD_LJ_9_6) {
+            GMD_CUDA_TRY(gmd::compiled_pairs::launch_nb_csr_lj9_fp64(
+                nlocal, nb_csr_n_types, cell_h6, cell_hinv6, pbc_mask, d_cell_h12,
+                nb_rcut, gmd::kCoulombEvAng, nb_rcut, alpha_eff, A_rc, B_rc, sf_flag,
+                d_row_ptr, d_col_idx, d_tag, d_excl_row_ptr, d_excl_col_idx,
+                d_nb_csr_type, d_nb_csr_tab4, d_q, d_x, d_f, d_pe_ptr, d_vir_ptr, stream));
+          } else {
+            GMD_CUDA_TRY(gmd::compiled_pairs::launch_nb_csr_lj12_fp64(
+                nlocal, nb_csr_n_types, cell_h6, cell_hinv6, pbc_mask, d_cell_h12,
+                nb_rcut, gmd::kCoulombEvAng, nb_rcut, alpha_eff, A_rc, B_rc, sf_flag,
+                d_row_ptr, d_col_idx, d_tag, d_excl_row_ptr, d_excl_col_idx,
+                d_nb_csr_type, d_nb_csr_tab4, d_q, d_x, d_f, d_pe_ptr, d_vir_ptr, stream));
+          }
         }
         if (overlap_bonded && !overlap_pme_gather_f32) {
           GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
@@ -2029,11 +2038,9 @@ struct gmd_engine_t {
     free_dev(d_excl_row_ptr);
     free_dev(d_excl_col_idx);
     free_dev(d_excl_pairs_pme);
-    free_dev(d_nb_erfc_tab);
-    free_dev(d_nb_erfc_tab_f);
-    free_dev(d_atom_lj_type);
-    free_dev(d_lj_sig_tab);
-    free_dev(d_lj_eps_tab);
+    free_dev(d_nb_csr_type);
+    free_dev(d_nb_csr_tab4);
+    nb_csr_n_types = 0;
     free_dev(d_vsite_types);
     free_dev(d_vsite_atoms);
     free_dev(d_vsite_params);
@@ -2667,7 +2674,6 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
                                 static_cast<size_t>(eng->nlocal) * sizeof(double),
                                 cudaMemcpyHostToDevice));
         eng->comb_rule = tp.comb_rule;
-        // Upload L1-resident Taylor erfc/exp tables (FP64 default + optional SPFP).
         const char* nb_prec_env = std::getenv("GMD_NONBONDED_PRECISION");
         bool env_spfp = false;
         if (nb_prec_env != nullptr) {
@@ -2676,21 +2682,6 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
           env_spfp = (s == "spfp" || s == "mixed" || s == "fp32");
         }
         eng->nb_mixed_precision = (tp.mixed_precision != 0) || env_spfp;
-        std::vector<double2> h_erfc_tab(static_cast<size_t>(gmd::kNbErfcTabN + 1));
-        std::vector<float2> h_erfc_tab_f(static_cast<size_t>(gmd::kNbErfcTabN + 1));
-        for (int32_t k = 0; k <= gmd::kNbErfcTabN; ++k) {
-          const double x = static_cast<double>(k) * gmd::kNbErfcTabH;
-          const double f = std::erfc(x);
-          const double g = gmd::kTwoOverSqrtPi * std::exp(-x * x);
-          h_erfc_tab[k] = make_double2(f, g);
-          h_erfc_tab_f[k] = make_float2(static_cast<float>(f), static_cast<float>(g));
-        }
-        GMD_CUDA_TRY(cudaMalloc(&eng->d_nb_erfc_tab, h_erfc_tab.size() * sizeof(double2)));
-        GMD_CUDA_TRY(cudaMemcpy(eng->d_nb_erfc_tab, h_erfc_tab.data(),
-                                h_erfc_tab.size() * sizeof(double2), cudaMemcpyHostToDevice));
-        GMD_CUDA_TRY(cudaMalloc(&eng->d_nb_erfc_tab_f, h_erfc_tab_f.size() * sizeof(float2)));
-        GMD_CUDA_TRY(cudaMemcpy(eng->d_nb_erfc_tab_f, h_erfc_tab_f.data(),
-                                h_erfc_tab_f.size() * sizeof(float2), cudaMemcpyHostToDevice));
       }
       if (tp.n_pairs14 > 0) {
         eng->n_pairs14 = tp.n_pairs14;
@@ -2735,18 +2726,26 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       if (tp.n_lj_types > 0 && tp.atom_lj_types && tp.lj_sigma_table && tp.lj_epsilon_table) {
         eng->n_lj_types = tp.n_lj_types;
         eng->has_topology = true;
-        const size_t t2 = static_cast<size_t>(tp.n_lj_types) * tp.n_lj_types;
-        GMD_CUDA_TRY(cudaMalloc(&eng->d_atom_lj_type,
-                                static_cast<size_t>(eng->nlocal) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&eng->d_lj_sig_tab, t2 * sizeof(double)));
-        GMD_CUDA_TRY(cudaMalloc(&eng->d_lj_eps_tab, t2 * sizeof(double)));
-        GMD_CUDA_TRY(cudaMemcpy(eng->d_atom_lj_type, tp.atom_lj_types,
-                                static_cast<size_t>(eng->nlocal) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice));
-        GMD_CUDA_TRY(cudaMemcpy(eng->d_lj_sig_tab, tp.lj_sigma_table,
-                                t2 * sizeof(double), cudaMemcpyHostToDevice));
-        GMD_CUDA_TRY(cudaMemcpy(eng->d_lj_eps_tab, tp.lj_epsilon_table,
-                                t2 * sizeof(double), cudaMemcpyHostToDevice));
+      }
+      if (tp.enable_nonbonded) {
+        int32_t csr_T = 0;
+        std::vector<int32_t> csr_types;
+        std::vector<double> csr_tab4;
+        if (gmd::build_nb_tab4_host(
+                eng->nlocal, tp.lj_form, tp.comb_rule,
+                (tp.nb_rcut_ang > 0.0) ? tp.nb_rcut_ang : 10.0, 1024,
+                tp.n_lj_types, tp.atom_lj_types, tp.lj_sigma_table, tp.lj_epsilon_table,
+                tp.sigma, tp.epsilon, csr_T, csr_types, csr_tab4)) {
+          eng->nb_csr_n_types = csr_T;
+          GMD_CUDA_TRY(cudaMalloc(&eng->d_nb_csr_type,
+                                  static_cast<size_t>(eng->nlocal) * sizeof(int32_t)));
+          GMD_CUDA_TRY(cudaMalloc(&eng->d_nb_csr_tab4, csr_tab4.size() * sizeof(double)));
+          GMD_CUDA_TRY(cudaMemcpy(eng->d_nb_csr_type, csr_types.data(),
+                                  static_cast<size_t>(eng->nlocal) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice));
+          GMD_CUDA_TRY(cudaMemcpy(eng->d_nb_csr_tab4, csr_tab4.data(),
+                                  csr_tab4.size() * sizeof(double), cudaMemcpyHostToDevice));
+        }
       }
       if (tp.n_vsites > 0 && tp.vsite_types && tp.vsite_atoms && tp.vsite_params) {
         eng->n_vsites = tp.n_vsites;
@@ -3619,7 +3618,6 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       }
 
       const auto t0 = std::chrono::steady_clock::now();
-      const int blk_n = (handle->nlocal + 255) / 256;
       const double half_skin_sq = (0.5 * handle->skin) * (0.5 * handle->skin);
       int32_t ago = 0;
       int64_t rebuilds = 0;
@@ -3656,9 +3654,10 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         }
 
         const double half_dt_accel = 0.5 * dt_ps * inv_m_fire;
-        gmd::fire_mix_kick_step_kernel<<<blk_n, 256, 0, handle->stream>>>(
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_fire_mix_kick_step(
             handle->nlocal, c_v, c_f, half_dt_accel, dt_ps, max_step, half_skin_sq,
-            handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v, handle->d_need_rebuild);
+            handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v, handle->d_need_rebuild,
+            handle->stream));
 
         GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                      sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));

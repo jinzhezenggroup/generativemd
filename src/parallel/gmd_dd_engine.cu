@@ -22,6 +22,7 @@
 #include "gmd_formats.hpp"
 #include "gmd_fused_loops.cuh"
 #include "gmd_kernels.cuh"
+#include "gmd_nb_cluster.cuh"
 #include "gmd_progress.hpp"
 
 #include <cub/device/device_scan.cuh>
@@ -219,9 +220,9 @@ struct SubdomainGpu {
   double* d_epsilon = nullptr;
   int32_t* d_excl_row_ptr = nullptr;
   int32_t* d_excl_col_idx = nullptr;
-  int32_t* d_atom_lj_type = nullptr;
-  double* d_lj_sig_tab = nullptr;
-  double* d_lj_eps_tab = nullptr;
+  int32_t nb_csr_n_types = 0;
+  int32_t* d_nb_csr_type = nullptr;
+  double* d_nb_csr_tab4 = nullptr;
 
   void* d_cub_tmp = nullptr;
   size_t cub_tmp_bytes = 0;
@@ -385,9 +386,9 @@ struct SubdomainGpu {
     fr(d_epsilon);
     fr(d_excl_row_ptr);
     fr(d_excl_col_idx);
-    fr(d_atom_lj_type);
-    fr(d_lj_sig_tab);
-    fr(d_lj_eps_tab);
+    fr(d_nb_csr_type);
+    fr(d_nb_csr_tab4);
+    nb_csr_n_types = 0;
     fr(d_cub_tmp);
     fr(d_need_rebuild);
     fr(d_ke);
@@ -967,13 +968,24 @@ struct gmd_dd_engine_t {
             if (need_e) d_pe_ptr = dom.d_topo_ev7;
             if (need_v) d_vir_ptr = dom.d_topo_ev7 + 1;
           }
-          gmd::nonbonded_csr_dsf_kernel<<<(dom.nlocal + 127) / 128, 128, 0, dom.stream>>>(
-              dom.nlocal, comb_rule, coul_method, disp_lrc,
-              n_lj_types, dom.d_atom_lj_type, dom.d_lj_sig_tab, dom.d_lj_eps_tab,
-              gmd::GmdBox::ortho(lo, box, pbc),
-              nb_rcut, coul_alpha, dom.d_row_ptr, dom.d_col_idx, dom.d_tag,
-              dom.d_excl_row_ptr, dom.d_excl_col_idx, dom.d_q, dom.d_sigma, dom.d_epsilon,
-              dom.d_x, dom.d_f, d_pe_ptr, d_vir_ptr);
+          const auto box_nb = gmd::GmdBox::ortho(lo, box, pbc);
+          const int32_t pbc_mask = (pbc[0] ? 1 : 0) | (pbc[1] ? 2 : 0) | (pbc[2] ? 4 : 0);
+          double A_rc = 0.0, B_rc = 0.0;
+          if (coul_method != 1) {
+            const double ar = coul_alpha * nb_rcut;
+            const double erfc_arc = std::erfc(ar);
+            const double g_arc = gmd::kTwoOverSqrtPi * std::exp(-ar * ar);
+            const double inv_rc = 1.0 / nb_rcut;
+            A_rc = erfc_arc * inv_rc;
+            B_rc = erfc_arc * inv_rc * inv_rc + g_arc * coul_alpha * inv_rc;
+          }
+          const double sf_flag = disp_lrc ? 0.0 : 1.0;
+          GMD_DD_CUDA_TRY(gmd::compiled_pairs::launch_nb_csr_lj12_fp64(
+              dom.nlocal, dom.nb_csr_n_types, &box_nb.lx, &box_nb.inv_lx, pbc_mask, nullptr,
+              nb_rcut, gmd::kCoulombEvAng, nb_rcut, coul_alpha, A_rc, B_rc, sf_flag,
+              dom.d_row_ptr, dom.d_col_idx, dom.d_tag, dom.d_excl_row_ptr, dom.d_excl_col_idx,
+              dom.d_nb_csr_type, dom.d_nb_csr_tab4, dom.d_q, dom.d_x, dom.d_f,
+              d_pe_ptr, d_vir_ptr, dom.stream));
           if (need_e || need_v) {
             GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_topo_ev7, dom.d_topo_ev7, 7 * sizeof(double),
                                             cudaMemcpyDeviceToHost, dom.stream));
@@ -1464,22 +1476,27 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
           GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_excl_col_idx, ex_ci.data(),
                                      ex_ci.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         }
-        if (dd->n_lj_types > 0) {
-          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_atom_lj_type,
+        int32_t csr_T = 0;
+        std::vector<int32_t> csr_types;
+        std::vector<double> csr_tab4;
+        if (gmd::build_nb_tab4_host(
+                dd->n_total, 0, dd->comb_rule, dd->nb_rcut, 1024,
+                dd->n_lj_types,
+                dd->h_atom_lj_type.empty() ? nullptr : dd->h_atom_lj_type.data(),
+                dd->h_lj_sig_tab.empty() ? nullptr : dd->h_lj_sig_tab.data(),
+                dd->h_lj_eps_tab.empty() ? nullptr : dd->h_lj_eps_tab.data(),
+                dd->h_sigma.empty() ? nullptr : dd->h_sigma.data(),
+                dd->h_epsilon.empty() ? nullptr : dd->h_epsilon.data(),
+                csr_T, csr_types, csr_tab4)) {
+          dom->nb_csr_n_types = csr_T;
+          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_nb_csr_type,
                                      static_cast<size_t>(dd->n_total) * sizeof(int32_t)));
-          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_lj_sig_tab,
-                                     dd->h_lj_sig_tab.size() * sizeof(double)));
-          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_lj_eps_tab,
-                                     dd->h_lj_eps_tab.size() * sizeof(double)));
-          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_atom_lj_type, dd->h_atom_lj_type.data(),
+          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_nb_csr_tab4, csr_tab4.size() * sizeof(double)));
+          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_nb_csr_type, csr_types.data(),
                                      static_cast<size_t>(dd->n_total) * sizeof(int32_t),
                                      cudaMemcpyHostToDevice));
-          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_lj_sig_tab, dd->h_lj_sig_tab.data(),
-                                     dd->h_lj_sig_tab.size() * sizeof(double),
-                                     cudaMemcpyHostToDevice));
-          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_lj_eps_tab, dd->h_lj_eps_tab.data(),
-                                     dd->h_lj_eps_tab.size() * sizeof(double),
-                                     cudaMemcpyHostToDevice));
+          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_nb_csr_tab4, csr_tab4.data(),
+                                     csr_tab4.size() * sizeof(double), cudaMemcpyHostToDevice));
         }
       }
 

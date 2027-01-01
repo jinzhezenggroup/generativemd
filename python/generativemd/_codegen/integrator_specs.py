@@ -24,11 +24,13 @@ from generative_compiler.tensor.fused_loop import (
 from generative_compiler.tensor.ir import (
     Node,
     add,
+    compare,
     constant,
     input_tensor,
     multiply,
     power,
     sqrt,
+    where,
 )
 from generative_compiler.tensor.program import Program
 from generative_compiler.tensor.types import TensorSpec
@@ -338,6 +340,75 @@ def _spec_fire_kick_unit_mass() -> FusedLoopSpec:
     return fuse_loop_stages("fire_kick_unit_mass", (stage,))
 
 
+def _spec_fire_mix_kick_step() -> FusedLoopSpec:
+    """FIRE mix + half-kick + clamped displacement step + skin rebuild flag."""
+    cf_tot = add(_in("c_f"), _in("half_dt_accel"))
+    vx_n = add(multiply(_in("c_v"), _in("v_0")), multiply(cf_tot, _in("f_0")))
+    vy_n = add(multiply(_in("c_v"), _in("v_1")), multiply(cf_tot, _in("f_1")))
+    vz_n = add(multiply(_in("c_v"), _in("v_2")), multiply(cf_tot, _in("f_2")))
+
+    dx = multiply(_in("dt_ps"), vx_n)
+    dy = multiply(_in("dt_ps"), vy_n)
+    dz = multiply(_in("dt_ps"), vz_n)
+    dr2 = add(add(multiply(dx, dx), multiply(dy, dy)), multiply(dz, dz))
+    max_s = _in("max_step_ang")
+    ms2 = multiply(max_s, max_s)
+    gt = compare("greater", dr2, ms2)
+    safe_dr = sqrt(where(gt, dr2, _c(1)))
+    step_scale = where(gt, multiply(max_s, power(safe_dr, -1)), _c(1))
+
+    xn = add(_in("x_0"), multiply(step_scale, dx))
+    yn = add(_in("x_1"), multiply(step_scale, dy))
+    zn = add(_in("x_2"), multiply(step_scale, dz))
+
+    hx = add(xn, _in("x_hold_0"), coefficients=(1, -1))
+    hy = add(yn, _in("x_hold_1"), coefficients=(1, -1))
+    hz = add(zn, _in("x_hold_2"), coefficients=(1, -1))
+    h2 = add(add(multiply(hx, hx), multiply(hy, hy)), multiply(hz, hz))
+    skin_exc = add(h2, _in("half_skin_sq"), coefficients=(1, -1))
+
+    stage = LoopStageSpec(
+        name="fire_mix_kick_step",
+        program=Program(
+            {
+                "v_0": vx_n,
+                "v_1": vy_n,
+                "v_2": vz_n,
+                "x_0": xn,
+                "x_1": yn,
+                "x_2": zn,
+                "skin_exceeded": skin_exc,
+            }
+        ),
+        buffers=(
+            BufferBinding("f", dtype="float64", components=3, access="readonly"),
+            BufferBinding(
+                "x_hold",
+                dtype="float64",
+                components=3,
+                access="readonly",
+                optional=True,
+            ),
+            BufferBinding("x", dtype="float64", components=3, access="readwrite"),
+            BufferBinding("v", dtype="float64", components=3, access="readwrite"),
+        ),
+        scalars=(
+            ScalarBinding("c_v", dtype="float64"),
+            ScalarBinding("c_f", dtype="float64"),
+            ScalarBinding("half_dt_accel", dtype="float64"),
+            ScalarBinding("dt_ps", dtype="float64"),
+            ScalarBinding("max_step_ang", dtype="float64"),
+            ScalarBinding("half_skin_sq", dtype="float64"),
+        ),
+        reductions=(
+            ReductionSpec(
+                "d_need_rebuild", kind="flag_nonzero", input_vars=("skin_exceeded",)
+            ),
+        ),
+    )
+    return fuse_loop_stages("fire_mix_kick_step", (stage,))
+
+
 def _spec_scale_add_forces() -> FusedLoopSpec:
     """Accumulate scaled force array: ``dst_f += scale * src_f``."""
     outs = {
@@ -394,5 +465,6 @@ def all_integrator_loop_specs() -> Sequence[FusedLoopSpec]:
         _spec_affine_scale_cell(),
         _spec_fire_metrics(),
         _spec_fire_kick_unit_mass(),
+        _spec_fire_mix_kick_step(),
         _spec_scale_add_forces(),
     )
