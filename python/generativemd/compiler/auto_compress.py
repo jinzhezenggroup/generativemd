@@ -495,12 +495,13 @@ def _eval_einsum_abs_and_ref_f64(
     rhs64 = np.asarray(rhs, dtype=np.float64)
     abs_lhs64 = np.abs(lhs64)
     abs_rhs64 = np.abs(rhs64)
+    einsum_interleaved = typing.cast("typing.Any", np.einsum)
     for group in range(num_groups):
         start = int(offsets[group])
         stop = int(offsets[group + 1])
         if stop > start and lhs64.size > 0 and rhs64.size > 0:
             ref_out[group] = (
-                np.einsum(
+                einsum_interleaved(
                     lhs64[start:stop],
                     lhs_idx,
                     rhs64[start:stop],
@@ -510,7 +511,7 @@ def _eval_einsum_abs_and_ref_f64(
                 )
                 * coeff
             )
-            abs_out[group] = np.einsum(
+            abs_out[group] = einsum_interleaved(
                 abs_lhs64[start:stop],
                 lhs_idx,
                 abs_rhs64[start:stop],
@@ -595,6 +596,7 @@ def _eval_einsum_simulated(
                 elem_label = max((lbl for row in labels for lbl in row), default=-1) + 1
                 lhs_idx = [elem_label, *labels[0]]
                 rhs_idx = [elem_label, *labels[1]]
+                einsum_interleaved = typing.cast("typing.Any", np.einsum)
                 for group in range(num_groups):
                     start = int(offsets[group])
                     stop = int(offsets[group + 1])
@@ -602,7 +604,7 @@ def _eval_einsum_simulated(
                         return None
                     if stop > start and lhs_q.size > 0 and rhs_q.size > 0:
                         res[group] = (
-                            np.einsum(
+                            einsum_interleaved(
                                 lhs_q[start:stop],
                                 lhs_idx,
                                 rhs_q[start:stop],
