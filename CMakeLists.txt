@@ -69,10 +69,11 @@ endif()
 
 # Mode A build-time AOT CUDA codegen via `generative-compiler` (zero runtime JIT latency).
 # When `generative_compiler.mlip.amber_codegen` is available and CUDA is enabled,
-# regenerate `generated/gmd_gen_{bonded,ewald_rat44,water_nb}.cuh` into the build tree
-# and prepend `${CMAKE_CURRENT_BINARY_DIR}` ahead of `src/engine` so `<generated/...>`
-# resolves to freshly generated headers; otherwise fall back cleanly to the checked-in
-# compiler-generated headers in `src/engine/generated/`.
+# regenerate `generated/gmd_gen_*.cuh` (bonded, ewald_rat44, water_nb, cluster_nb,
+# csr_nb, pme, constraints) into the build tree and prepend `${CMAKE_CURRENT_BINARY_DIR}`
+# ahead of `src/engine` so `<generated/...>` resolves to freshly generated headers;
+# otherwise fall back cleanly to the checked-in compiler-generated headers in
+# `src/engine/generated/`.
 set(GMD_AMBER_CODEGEN_ACTIVE OFF)
 set(GMD_AMBER_GEN_INCLUDE_DIR "")
 if(GMD_HAS_CUDA AND NOT GMD_REGEN_AMBER_KERNELS STREQUAL "OFF")
