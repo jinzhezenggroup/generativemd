@@ -1809,73 +1809,43 @@ struct gmd_dist_dd_t {
 #ifdef GMD_HAS_CUDA
       if (use_cuda && root_pme_gpu) {
         GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-        double* d_px = nullptr;
-        double* d_pf = nullptr;
-        double* d_pq = nullptr;
-        int32_t* d_pexcl = nullptr;
-        double* d_pe_pme = nullptr;
-        double* d_vir_pme = nullptr;
+        struct PmeTmpBufs {
+          double *d_px = nullptr, *d_pf = nullptr, *d_pq = nullptr, *d_pe = nullptr, *d_vir = nullptr;
+          int32_t* d_pexcl = nullptr;
+          ~PmeTmpBufs() { gmd::free_dev_all(d_px, d_pf, d_pq, d_pexcl, d_pe, d_vir); }
+        } b;
         const int32_t n_ex_pairs = static_cast<int32_t>(pme_excl_pairs.size() / 2);
-        GMD_DIST_CUDA_TRY(cudaMalloc(&d_px, gx.size() * sizeof(double)));
-        GMD_DIST_CUDA_TRY(cudaMalloc(&d_pf, gx.size() * sizeof(double)));
-        GMD_DIST_CUDA_TRY(cudaMalloc(&d_pq, h_q.size() * sizeof(double)));
-        if (n_ex_pairs > 0) {
-          GMD_DIST_CUDA_TRY(cudaMalloc(&d_pexcl, pme_excl_pairs.size() * sizeof(int32_t)));
-        }
-        GMD_DIST_CUDA_TRY(cudaMalloc(&d_pe_pme, sizeof(double)));
-        GMD_DIST_CUDA_TRY(cudaMalloc(&d_vir_pme, 6 * sizeof(double)));
-        try {
-          GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_px, gx.data(), gx.size() * sizeof(double),
-                                            cudaMemcpyHostToDevice, stream));
-          GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_pq, h_q.data(), h_q.size() * sizeof(double),
-                                            cudaMemcpyHostToDevice, stream));
-          if (n_ex_pairs > 0) {
-            GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_pexcl, pme_excl_pairs.data(),
-                                              pme_excl_pairs.size() * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice, stream));
-          }
-          GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_pf, 0, gx.size() * sizeof(double), stream));
-          GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_pe_pme, 0, sizeof(double), stream));
-          GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_vir_pme, 0, 6 * sizeof(double), stream));
+        gmd::upload_dev(b.d_px, gx.data(), gx.size(), "pme.x");
+        gmd::upload_dev(b.d_pq, h_q.data(), h_q.size(), "pme.q");
+        if (n_ex_pairs > 0) gmd::upload_dev(b.d_pexcl, pme_excl_pairs.data(), pme_excl_pairs.size());
+        gmd::alloc_dev(b.d_pf, gx.size());
+        gmd::alloc_dev(b.d_pe, 1);
+        gmd::alloc_dev(b.d_vir, 6);
+        GMD_DIST_CUDA_TRY(cudaMemsetAsync(b.d_pf, 0, gx.size() * sizeof(double), stream));
+        GMD_DIST_CUDA_TRY(cudaMemsetAsync(b.d_pe, 0, sizeof(double), stream));
+        GMD_DIST_CUDA_TRY(cudaMemsetAsync(b.d_vir, 0, 6 * sizeof(double), stream));
 
-          double h_const_pe = 0.0, h_const_vir6[6] = {};
-          root_pme_gpu->eval_reciprocal(n_total, lo, box, pbc, d_px, d_pq,
-                                        n_ex_pairs, d_pexcl, d_pf,
-                                        need_e ? d_pe_pme : nullptr,
-                                        need_v ? d_vir_pme : nullptr,
-                                        h_const_pe, h_const_vir6, stream);
-
-          GMD_DIST_CUDA_TRY(cudaMemcpyAsync(pme_f_global.data(), d_pf,
-                                            pme_f_global.size() * sizeof(double),
+        double h_const_pe = 0.0, h_const_vir6[6] = {};
+        root_pme_gpu->eval_reciprocal(n_total, lo, box, pbc, b.d_px, b.d_pq,
+                                      n_ex_pairs, b.d_pexcl, b.d_pf,
+                                      need_e ? b.d_pe : nullptr, need_v ? b.d_vir : nullptr,
+                                      h_const_pe, h_const_vir6, stream);
+        GMD_DIST_CUDA_TRY(cudaMemcpyAsync(pme_f_global.data(), b.d_pf,
+                                          pme_f_global.size() * sizeof(double),
+                                          cudaMemcpyDeviceToHost, stream));
+        double h_pe_r = 0.0, h_vir_r[6] = {};
+        if (need_e) {
+          GMD_DIST_CUDA_TRY(cudaMemcpyAsync(&h_pe_r, b.d_pe, sizeof(double),
                                             cudaMemcpyDeviceToHost, stream));
-          double h_pe_r = 0.0, h_vir_r[6] = {};
-          if (need_e) {
-            GMD_DIST_CUDA_TRY(cudaMemcpyAsync(&h_pe_r, d_pe_pme, sizeof(double),
-                                              cudaMemcpyDeviceToHost, stream));
-          }
-          if (need_v) {
-            GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_vir_r, d_vir_pme, 6 * sizeof(double),
-                                              cudaMemcpyDeviceToHost, stream));
-          }
-          GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
-          if (need_e) pe_local += h_pe_r + h_const_pe;
-          if (need_v) {
-            for (int c = 0; c < 6; ++c) vir_local[c] += h_vir_r[c] + h_const_vir6[c];
-          }
-          cudaFree(d_px);
-          cudaFree(d_pf);
-          cudaFree(d_pq);
-          if (d_pexcl) cudaFree(d_pexcl);
-          cudaFree(d_pe_pme);
-          cudaFree(d_vir_pme);
-        } catch (...) {
-          cudaFree(d_px);
-          cudaFree(d_pf);
-          cudaFree(d_pq);
-          if (d_pexcl) cudaFree(d_pexcl);
-          cudaFree(d_pe_pme);
-          cudaFree(d_vir_pme);
-          throw;
+        }
+        if (need_v) {
+          GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_vir_r, b.d_vir, 6 * sizeof(double),
+                                            cudaMemcpyDeviceToHost, stream));
+        }
+        GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
+        if (need_e) pe_local += h_pe_r + h_const_pe;
+        if (need_v) {
+          for (int c = 0; c < 6; ++c) vir_local[c] += h_vir_r[c] + h_const_vir6[c];
         }
       } else
 #endif
@@ -2487,12 +2457,11 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
 #ifdef GMD_HAS_CUDA
     if (eng->use_cuda) {
       GMD_DIST_CUDA_TRY(cudaSetDevice(eng->device_id));
-      GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_map_array,
-                                   static_cast<size_t>(eng->n_total + 1) * sizeof(int32_t)));
-      GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_need_rebuild, sizeof(int32_t)));
-      GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_ke, 6 * sizeof(double)));
-      GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_topo_ev7, 7 * sizeof(double)));
-      GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_fire4, 4 * sizeof(double)));
+      gmd::alloc_dev(eng->d_map_array, static_cast<size_t>(eng->n_total + 1));
+      gmd::alloc_dev(eng->d_need_rebuild, 1);
+      gmd::alloc_dev(eng->d_ke, 6);
+      gmd::alloc_dev(eng->d_topo_ev7, 7);
+      gmd::alloc_dev(eng->d_fire4, 4);
 
       GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_need_rebuild, sizeof(int32_t), cudaHostAllocDefault));
       GMD_DIST_CUDA_TRY(cudaHostAlloc(&eng->h_scalar_i32, sizeof(int32_t), cudaHostAllocDefault));
@@ -2502,25 +2471,12 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
 
       if (eng->enable_nonbonded) {
         const size_t nt = static_cast<size_t>(eng->n_total);
-        GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_q, nt * sizeof(double)));
-        GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_sigma, nt * sizeof(double)));
-        GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_epsilon, nt * sizeof(double)));
-        GMD_DIST_CUDA_TRY(
-            cudaMemcpy(eng->d_q, eng->h_q.data(), nt * sizeof(double), cudaMemcpyHostToDevice));
-        GMD_DIST_CUDA_TRY(cudaMemcpy(eng->d_sigma, eng->h_sigma.data(), nt * sizeof(double),
-                                     cudaMemcpyHostToDevice));
-        GMD_DIST_CUDA_TRY(cudaMemcpy(eng->d_epsilon, eng->h_epsilon.data(), nt * sizeof(double),
-                                     cudaMemcpyHostToDevice));
-
-        GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_excl_row_ptr, (nt + 1) * sizeof(int32_t)));
-        GMD_DIST_CUDA_TRY(cudaMemcpy(eng->d_excl_row_ptr, eng->excl_row_ptr.data(),
-                                     (nt + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        gmd::upload_dev(eng->d_q, eng->h_q.data(), nt);
+        gmd::upload_dev(eng->d_sigma, eng->h_sigma.data(), nt);
+        gmd::upload_dev(eng->d_epsilon, eng->h_epsilon.data(), nt);
+        gmd::upload_dev(eng->d_excl_row_ptr, eng->excl_row_ptr.data(), nt + 1);
         if (!eng->excl_col_idx.empty()) {
-          GMD_DIST_CUDA_TRY(
-              cudaMalloc(&eng->d_excl_col_idx, eng->excl_col_idx.size() * sizeof(int32_t)));
-          GMD_DIST_CUDA_TRY(cudaMemcpy(eng->d_excl_col_idx, eng->excl_col_idx.data(),
-                                       eng->excl_col_idx.size() * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice));
+          gmd::upload_dev(eng->d_excl_col_idx, eng->excl_col_idx.data(), eng->excl_col_idx.size());
         }
         int32_t csr_T = 0;
         std::vector<int32_t> csr_types;
@@ -2535,12 +2491,8 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
                 eng->h_epsilon.empty() ? nullptr : eng->h_epsilon.data(),
                 csr_T, csr_types, csr_tab4)) {
           eng->nb_csr_n_types = csr_T;
-          GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_nb_csr_type, nt * sizeof(int32_t)));
-          GMD_DIST_CUDA_TRY(cudaMalloc(&eng->d_nb_csr_tab4, csr_tab4.size() * sizeof(double)));
-          GMD_DIST_CUDA_TRY(cudaMemcpy(eng->d_nb_csr_type, csr_types.data(),
-                                       nt * sizeof(int32_t), cudaMemcpyHostToDevice));
-          GMD_DIST_CUDA_TRY(cudaMemcpy(eng->d_nb_csr_tab4, csr_tab4.data(),
-                                       csr_tab4.size() * sizeof(double), cudaMemcpyHostToDevice));
+          gmd::upload_dev(eng->d_nb_csr_type, csr_types.data(), nt);
+          gmd::upload_dev(eng->d_nb_csr_tab4, csr_tab4.data(), csr_tab4.size());
         }
       }
     }

@@ -71,18 +71,22 @@ inline __global__ void counts_to_cluster_counts_kernel(
   d_c_cnt[b] = (d_cnt[b] + 7) >> 3;
 }
 
+// Unified cluster slot initializer supporting generic atom clusters (d_c_owner/d_ctype/d_c_q),
+// shift-based solute clusters (d_c_shift/d_ctype/d_c_q), and water clusters (d_c_shift only).
 inline __global__ void init_cluster_slots_empty_kernel(
     int32_t total_slots,
     int32_t* __restrict__ d_c2a,
     int32_t* __restrict__ d_c_owner,
     int32_t* __restrict__ d_ctype,
-    float* __restrict__ d_c_q) {
+    float* __restrict__ d_c_q,
+    int4* __restrict__ d_c_shift = nullptr) {
   const int32_t slot = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (slot >= total_slots) return;
   d_c2a[slot] = -1;
-  d_c_owner[slot] = -1;
-  d_ctype[slot] = -1;
-  d_c_q[slot] = 0.0f;
+  if (d_c_owner) d_c_owner[slot] = -1;
+  if (d_ctype) d_ctype[slot] = -1;
+  if (d_c_q) d_c_q[slot] = 0.0f;
+  if (d_c_shift) d_c_shift[slot] = make_int4(0, 0, 0, 0);
 }
 
 // Scatter sorted local atoms directly into per-column 8-atom clusters (never crossing columns).
@@ -184,14 +188,18 @@ inline __global__ void pack_cluster_x4_kernel(
   }
 }
 
-// Compute tight AABB (bbmin, bbmax) for each 8-atom cluster and record max cluster extent.
+// Compute tight AABB (bbmin, bbmax) for each 8-slot cluster (optionally including 2 extra
+// companion site arrays d_cx_ext1/d_cx_ext2 for 3-site all-atom water AABBs) and optionally
+// record the global max cluster extent into d_max_span_bits.
 inline __global__ void compute_cluster_bbox_kernel(
     int32_t n_clusters,
     const int32_t* __restrict__ d_c2a,
     const float4* __restrict__ d_cx4,
     float4* __restrict__ d_bbmin,
     float4* __restrict__ d_bbmax,
-    uint32_t* __restrict__ d_max_span_bits) {
+    uint32_t* __restrict__ d_max_span_bits = nullptr,
+    const float4* __restrict__ d_cx_ext1 = nullptr,
+    const float4* __restrict__ d_cx_ext2 = nullptr) {
   const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int32_t c = tid >> 3;
   const int lane = tid & 7;
@@ -200,14 +208,25 @@ inline __global__ void compute_cluster_bbox_kernel(
   const unsigned submask = 0xFFu << (threadIdx.x & 24);
   const int32_t slot = c * 8 + lane;
   const int32_t a = __ldg(d_c2a + slot);
-  const float4 xq = __ldg(d_cx4 + slot);
 
-  float minx = (a >= 0) ? xq.x : 1e30f;
-  float miny = (a >= 0) ? xq.y : 1e30f;
-  float minz = (a >= 0) ? xq.z : 1e30f;
-  float maxx = (a >= 0) ? xq.x : -1e30f;
-  float maxy = (a >= 0) ? xq.y : -1e30f;
-  float maxz = (a >= 0) ? xq.z : -1e30f;
+  float minx = 1e30f, miny = 1e30f, minz = 1e30f;
+  float maxx = -1e30f, maxy = -1e30f, maxz = -1e30f;
+  if (a >= 0) {
+    const float4 xq = __ldg(d_cx4 + slot);
+    minx = maxx = xq.x;
+    miny = maxy = xq.y;
+    minz = maxz = xq.z;
+    if (d_cx_ext1 != nullptr && d_cx_ext2 != nullptr) {
+      const float4 e1 = __ldg(d_cx_ext1 + slot);
+      const float4 e2 = __ldg(d_cx_ext2 + slot);
+      minx = fminf(minx, fminf(e1.x, e2.x));
+      miny = fminf(miny, fminf(e1.y, e2.y));
+      minz = fminf(minz, fminf(e1.z, e2.z));
+      maxx = fmaxf(maxx, fmaxf(e1.x, e2.x));
+      maxy = fmaxf(maxy, fmaxf(e1.y, e2.y));
+      maxz = fmaxf(maxz, fmaxf(e1.z, e2.z));
+    }
+  }
 
 #pragma unroll
   for (int off = 4; off >= 1; off >>= 1) {
@@ -222,9 +241,9 @@ inline __global__ void compute_cluster_bbox_kernel(
   if (lane == 0) {
     d_bbmin[c] = make_float4(minx, miny, minz, 0.0f);
     d_bbmax[c] = make_float4(maxx, maxy, maxz, 0.0f);
-    const float span = fmaxf(maxx - minx, fmaxf(maxy - miny, maxz - minz));
-    if (span > 0.0f) {
-      atomicMax(d_max_span_bits, __float_as_uint(span));
+    if (d_max_span_bits != nullptr) {
+      const float span = fmaxf(maxx - minx, fmaxf(maxy - miny, maxz - minz));
+      if (span > 0.0f) atomicMax(d_max_span_bits, __float_as_uint(span));
     }
   }
 }
@@ -274,19 +293,22 @@ __device__ __forceinline__ float aabb_dist2(const float4& a_min, const float4& a
   return fmaf(dx, dx, fmaf(dy, dy, dz * dz));
 }
 
-// Compute exact global maximum squared distance among all topology exclusion pairs (i, j)
-// under minimum-image convention, so build_cluster_excl_masks_kernel can skip binary search
-// on >90% of cluster pairs separated by more than max_excl_r.
+// Compute exact global maximum squared distance among topology exclusion pairs (i, j)
+// under minimum-image convention (full local range or optional `d_subset_atoms` subset).
 inline __global__ void compute_max_excl_dist2_kernel(
-    int32_t nlocal,
+    int32_t n_items,
     GmdBox cell,
     const double* __restrict__ d_x,
     const int32_t* __restrict__ d_excl_row_ptr,
     const int32_t* __restrict__ d_excl_col_idx,
-    uint32_t* __restrict__ d_max_excl_r2_bits) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint32_t* __restrict__ d_max_excl_r2_bits,
+    const int32_t* __restrict__ d_subset_atoms = nullptr,
+    int32_t nlocal_limit = -1) {
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t lim = (nlocal_limit > 0) ? nlocal_limit : n_items;
   float max_r2 = 0.0f;
-  if (i < nlocal) {
+  if (tid < n_items) {
+    const int32_t i = (d_subset_atoms != nullptr) ? __ldg(d_subset_atoms + tid) : tid;
     const int32_t beg = __ldg(d_excl_row_ptr + i);
     const int32_t end = __ldg(d_excl_row_ptr + i + 1);
     if (end > beg) {
@@ -295,13 +317,12 @@ inline __global__ void compute_max_excl_dist2_kernel(
       const double zi = __ldg(d_x + 3 * i + 2);
       for (int32_t p = beg; p < end; ++p) {
         const int32_t j = __ldg(d_excl_col_idx + p);
-        if (j <= i || j >= nlocal) continue;
+        if (j <= i || j >= lim) continue;
         double dx, dy, dz;
         mic_delta(xi, yi, zi,
                   __ldg(d_x + 3 * j + 0), __ldg(d_x + 3 * j + 1), __ldg(d_x + 3 * j + 2),
                   cell, dx, dy, dz);
-        const float r2 = static_cast<float>(dx * dx + dy * dy + dz * dz);
-        max_r2 = fmaxf(max_r2, r2);
+        max_r2 = fmaxf(max_r2, static_cast<float>(dx * dx + dy * dy + dz * dz));
       }
     }
   }
@@ -311,20 +332,6 @@ inline __global__ void compute_max_excl_dist2_kernel(
   }
   if ((threadIdx.x & 31) == 0 && max_r2 > 0.0f) {
     atomicMax(d_max_excl_r2_bits, __float_as_uint(max_r2));
-  }
-}
-
-// Coalesced accumulation of FP32 Newton-3rd-law reaction forces into FP64 d_f.
-// Generic CUDA device buffer reallocator used by GpuClusterNbState & GpuWaterClusterNbState.
-template <typename T>
-inline void realloc_dev_buf(T*& ptr, size_t count, const char* tag) {
-  if (ptr) {
-    cudaFree(ptr);
-    ptr = nullptr;
-  }
-  cudaError_t err = cudaMalloc(&ptr, count * sizeof(T));
-  if (err != cudaSuccess) {
-    throw std::runtime_error(std::string(tag) + ": " + cudaGetErrorString(err));
   }
 }
 
@@ -417,6 +424,9 @@ inline __global__ void __launch_bounds__(128) cluster_pairs_kernel(
 
 // Precompute 64-bit exclusion bitmask per cluster-pair (8 threads per cluster-pair),
 // skipping exclusion binary search for distant cluster pairs beyond max_excl_r2_cut.
+//   kHasShift=false: ghost-coordinate clusters (using d_c_owner)
+//   kHasShift=true:  shift-based solute clusters (using d_c_shift for cj >= n_local_clusters)
+template <bool kHasShift = false>
 inline __global__ void build_cluster_excl_masks_kernel(
     int32_t n_pairs,
     GmdBox cell,
@@ -430,7 +440,9 @@ inline __global__ void build_cluster_excl_masks_kernel(
     const double* __restrict__ d_x,
     const int32_t* __restrict__ d_excl_row_ptr,
     const int32_t* __restrict__ d_excl_col_idx,
-    uint64_t* __restrict__ d_cp_excl) {
+    uint64_t* __restrict__ d_cp_excl,
+    int32_t n_local_clusters = 0,
+    const int4* __restrict__ d_c_shift = nullptr) {
   const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int32_t pair_idx = static_cast<int32_t>(tid >> 3);
   const int ti = static_cast<int>(tid & 7);
@@ -440,14 +452,11 @@ inline __global__ void build_cluster_excl_masks_kernel(
   const int32_t ci = __ldg(d_cp_ci + pair_idx);
   const int32_t cj = __ldg(d_cp_col_idx + pair_idx);
 
-  // Uniform AABB distance check across all 8 threads of the sub-warp: >90% of cluster
-  // pairs are farther apart than the longest topology exclusion bond/1-4 distance!
   const bool maybe_excl =
       (d_excl_row_ptr != nullptr) && (max_excl_r2_cut >= 0.0f) &&
       (aabb_dist2(__ldg(d_bbmin + ci), __ldg(d_bbmax + ci),
                   __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <= max_excl_r2_cut);
 
-  // Fast O(1) exit for full, distinct, distant cluster pairs (zero shuffles, zero reads of d_x!).
   if (!maybe_excl && ci != cj &&
       __ldg(d_c2a + ci * 8 + 7) >= 0 && __ldg(d_c2a + cj * 8 + 7) >= 0) {
     if (ti == 0) d_cp_excl[pair_idx] = 0ULL;
@@ -456,17 +465,28 @@ inline __global__ void build_cluster_excl_masks_kernel(
 
   const int32_t ai = __ldg(d_c2a + ci * 8 + ti);
   const int32_t aj_lane = __ldg(d_c2a + cj * 8 + ti);
-  const int32_t owner_i = (maybe_excl && ai >= 0) ? __ldg(d_c_owner + ci * 8 + ti) : -1;
-  const int32_t owner_j_lane = (maybe_excl && aj_lane >= 0) ? __ldg(d_c_owner + cj * 8 + ti) : -1;
+  const int32_t owner_i =
+      kHasShift ? ai : ((maybe_excl && ai >= 0) ? __ldg(d_c_owner + ci * 8 + ti) : -1);
+  const int32_t owner_j_lane =
+      kHasShift ? aj_lane
+                : ((maybe_excl && aj_lane >= 0) ? __ldg(d_c_owner + cj * 8 + ti) : -1);
+  const int4 sj_lane = (kHasShift && cj >= n_local_clusters)
+                           ? __ldg(d_c_shift + cj * 8 + ti)
+                           : make_int4(0, 0, 0, 0);
 
-  // Broadcast all 8 j-atom indices and owners across the sub-warp BEFORE any
-  // branch on `ai < 0` so every lane in `submask` participates in __shfl_sync!
-  int32_t aj_arr[8];
-  int32_t oj_arr[8];
+  int32_t aj_arr[8], oj_arr[8], sx_arr[8], sy_arr[8], sz_arr[8];
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
     aj_arr[k] = __shfl_sync(submask, aj_lane, k, 8);
-    oj_arr[k] = maybe_excl ? __shfl_sync(submask, owner_j_lane, k, 8) : -1;
+    if constexpr (kHasShift) {
+      oj_arr[k] = aj_arr[k];
+      sx_arr[k] = __shfl_sync(submask, sj_lane.x, k, 8);
+      sy_arr[k] = __shfl_sync(submask, sj_lane.y, k, 8);
+      sz_arr[k] = __shfl_sync(submask, sj_lane.z, k, 8);
+    } else {
+      oj_arr[k] = maybe_excl ? __shfl_sync(submask, owner_j_lane, k, 8) : -1;
+      sx_arr[k] = sy_arr[k] = sz_arr[k] = 0;
+    }
   }
 
   uint32_t my_byte = 0u;
@@ -475,16 +495,13 @@ inline __global__ void build_cluster_excl_masks_kernel(
   } else {
     const int32_t ex_beg = maybe_excl ? __ldg(d_excl_row_ptr + owner_i) : 0;
     const int32_t ex_end = maybe_excl ? __ldg(d_excl_row_ptr + owner_i + 1) : 0;
+    bool loaded_xi = false;
     double xi = 0.0, yi = 0.0, zi = 0.0;
-    if (ex_end > ex_beg) {
-      xi = __ldg(d_x + 3 * ai + 0);
-      yi = __ldg(d_x + 3 * ai + 1);
-      zi = __ldg(d_x + 3 * ai + 2);
-    }
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const int32_t aj = aj_arr[k];
-      bool excl = (aj < 0) || (ai == aj);
+      const bool same_img = !kHasShift || (sx_arr[k] == 0 && sy_arr[k] == 0 && sz_arr[k] == 0);
+      bool excl = (aj < 0) || (ai == aj && same_img);
       if (!excl && ex_end > ex_beg) {
         const int32_t oj = oj_arr[k];
         int32_t lo_k = ex_beg, hi_k = ex_end - 1;
@@ -492,17 +509,27 @@ inline __global__ void build_cluster_excl_masks_kernel(
         while (lo_k <= hi_k) {
           const int32_t mid = (lo_k + hi_k) >> 1;
           const int32_t ex_j = __ldg(d_excl_col_idx + mid);
-          if (ex_j == oj) {
-            in_excl = true;
-            break;
-          }
+          if (ex_j == oj) { in_excl = true; break; }
           if (ex_j < oj) lo_k = mid + 1;
           else hi_k = mid - 1;
         }
         if (in_excl) {
-          const double dx = __ldg(d_x + 3 * aj + 0) - xi;
-          const double dy = __ldg(d_x + 3 * aj + 1) - yi;
-          const double dz = __ldg(d_x + 3 * aj + 2) - zi;
+          if (!loaded_xi) {
+            xi = __ldg(d_x + 3 * ai + 0);
+            yi = __ldg(d_x + 3 * ai + 1);
+            zi = __ldg(d_x + 3 * ai + 2);
+            loaded_xi = true;
+          }
+          double shx = 0.0, shy = 0.0, shz = 0.0;
+          if constexpr (kHasShift) {
+            if (!same_img) {
+              cell.frac_to_cart(static_cast<double>(sx_arr[k]), static_cast<double>(sy_arr[k]),
+                                static_cast<double>(sz_arr[k]), shx, shy, shz);
+            }
+          }
+          const double dx = (__ldg(d_x + 3 * aj + 0) + shx) - xi;
+          const double dy = (__ldg(d_x + 3 * aj + 1) + shy) - yi;
+          const double dz = (__ldg(d_x + 3 * aj + 2) + shz) - zi;
           excl = cell.is_nearest_image(dx, dy, dz);
         }
       }
@@ -772,23 +799,23 @@ struct GpuClusterNbState {
     if (need_local > cap_sort) {
       cap_sort = std::max(need_local + need_local / 4 + 256, 256);
       const size_t n = static_cast<size_t>(cap_sort);
-      realloc_dev_buf(d_keys_in, n, "keys_in");
-      realloc_dev_buf(d_keys_out, n, "keys_out");
-      realloc_dev_buf(d_idx_in, n, "idx_in");
-      realloc_dev_buf(d_idx_out, n, "idx_out");
+      realloc_dev(d_keys_in, n, "keys_in");
+      realloc_dev(d_keys_out, n, "keys_out");
+      realloc_dev(d_idx_in, n, "idx_in");
+      realloc_dev(d_idx_out, n, "idx_out");
     }
     if (need_ghost > cap_ghost) {
       cap_ghost = std::max(need_ghost + need_ghost / 4 + 256, 256);
-      realloc_dev_buf(d_ghost_cell, static_cast<size_t>(cap_ghost), "ghost_cell");
+      realloc_dev(d_ghost_cell, static_cast<size_t>(cap_ghost), "ghost_cell");
     }
     if (need_buckets > cap_buckets) {
       cap_buckets = std::max(need_buckets + need_buckets / 4 + 256, 256);
       const size_t b = static_cast<size_t>(cap_buckets);
-      realloc_dev_buf(d_bkt_cnt, b + 1, "bkt_cnt");
-      realloc_dev_buf(d_bkt_a_off, b + 1, "bkt_a_off");
-      realloc_dev_buf(d_bkt_c_cnt, b + 1, "bkt_c_cnt");
-      realloc_dev_buf(d_bkt_c_off, b + 1, "bkt_c_off");
-      realloc_dev_buf(d_bkt_write, b, "bkt_write");
+      realloc_dev(d_bkt_cnt, b + 1, "bkt_cnt");
+      realloc_dev(d_bkt_a_off, b + 1, "bkt_a_off");
+      realloc_dev(d_bkt_c_cnt, b + 1, "bkt_c_cnt");
+      realloc_dev(d_bkt_c_off, b + 1, "bkt_c_off");
+      realloc_dev(d_bkt_write, b, "bkt_write");
     }
     size_t req_sort = 0, req_scan = 0;
     cub::DeviceRadixSort::SortPairs(nullptr, req_sort, d_keys_in, d_keys_out,
@@ -802,17 +829,17 @@ struct GpuClusterNbState {
     if (need_clusters > cap_clusters) {
       cap_clusters = std::max(need_clusters + need_clusters / 4 + 128, 128);
       const size_t c = static_cast<size_t>(cap_clusters);
-      realloc_dev_buf(d_c2a, c * 8, "c2a");
-      realloc_dev_buf(d_c_owner, c * 8, "c_owner");
-      realloc_dev_buf(d_ctype, c * 8, "ctype");
-      realloc_dev_buf(d_c_q, c * 8, "c_q");
-      realloc_dev_buf(d_cx4, c * 8, "cx4");
-      realloc_dev_buf(d_bbmin, c, "bbmin");
-      realloc_dev_buf(d_bbmax, c, "bbmax");
-      realloc_dev_buf(d_c_cell, c, "c_cell");
-      realloc_dev_buf(d_cell_clusters, c, "cell_clusters");
-      realloc_dev_buf(d_cp_cnt, c + 1, "cp_cnt");
-      realloc_dev_buf(d_cp_row_ptr, c + 1, "cp_row_ptr");
+      realloc_dev(d_c2a, c * 8, "c2a");
+      realloc_dev(d_c_owner, c * 8, "c_owner");
+      realloc_dev(d_ctype, c * 8, "ctype");
+      realloc_dev(d_c_q, c * 8, "c_q");
+      realloc_dev(d_cx4, c * 8, "cx4");
+      realloc_dev(d_bbmin, c, "bbmin");
+      realloc_dev(d_bbmax, c, "bbmax");
+      realloc_dev(d_c_cell, c, "c_cell");
+      realloc_dev(d_cell_clusters, c, "cell_clusters");
+      realloc_dev(d_cp_cnt, c + 1, "cp_cnt");
+      realloc_dev(d_cp_row_ptr, c + 1, "cp_row_ptr");
     }
     size_t req_scan = 0;
     cub::DeviceScan::ExclusiveSum(nullptr, req_scan, d_cp_cnt, d_cp_row_ptr,
@@ -824,9 +851,9 @@ struct GpuClusterNbState {
     if (ncells > cap_cells) {
       cap_cells = std::max(ncells + ncells / 4 + 64, 64);
       const size_t c = static_cast<size_t>(cap_cells);
-      realloc_dev_buf(d_cell_cnt, c + 1, "cell_cnt");
-      realloc_dev_buf(d_cell_start, c + 1, "cell_start");
-      realloc_dev_buf(d_cell_write, c, "cell_write");
+      realloc_dev(d_cell_cnt, c + 1, "cell_cnt");
+      realloc_dev(d_cell_start, c + 1, "cell_start");
+      realloc_dev(d_cell_write, c, "cell_write");
       size_t req = 0;
       cub::DeviceScan::ExclusiveSum(nullptr, req, d_cell_cnt, d_cell_start, cap_cells + 1);
       ensure_tmp_bytes(req);
@@ -837,9 +864,9 @@ struct GpuClusterNbState {
     if (need_pairs > cap_pairs) {
       cap_pairs = std::max(need_pairs + need_pairs / 4 + 1024, 1024);
       const size_t p = static_cast<size_t>(cap_pairs);
-      realloc_dev_buf(d_cp_ci, p, "cp_ci");
-      realloc_dev_buf(d_cp_col_idx, p, "cp_col_idx");
-      realloc_dev_buf(d_cp_excl, p, "cp_excl");
+      realloc_dev(d_cp_ci, p, "cp_ci");
+      realloc_dev(d_cp_col_idx, p, "cp_col_idx");
+      realloc_dev(d_cp_excl, p, "cp_excl");
     }
   }
 

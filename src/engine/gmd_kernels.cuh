@@ -111,16 +111,18 @@ __device__ __forceinline__ void mic_delta(
   cell.mic_delta(ax, ay, az, bx, by, bz, dx, dy, dz);
 }
 
-// Wrap local coordinates into primary fractional cell [0, 1)^3 on periodic axes,
+// Wrap local (or subset) coordinates into primary fractional cell [0, 1)^3 on periodic axes,
 // snapshot x_hold for skin tracking, and assign 1-based local tags d_tag[i] = i + 1.
 inline __global__ void wrap_and_hold_kernel(
-    int32_t nlocal,
+    int32_t n_items,
     GmdBox cell,
     double* __restrict__ d_x,
     double* __restrict__ d_x_hold,
-    int32_t* __restrict__ d_tag) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nlocal) return;
+    int32_t* __restrict__ d_tag,
+    const int32_t* __restrict__ d_subset_atoms = nullptr) {
+  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= n_items) return;
+  const int32_t i = (d_subset_atoms != nullptr) ? __ldg(d_subset_atoms + tid) : tid;
 
   double x = d_x[3 * i + 0];
   double y = d_x[3 * i + 1];
