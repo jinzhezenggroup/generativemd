@@ -24,7 +24,8 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.spec import (
+
+from generativemd.compiler.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     register_mlip_frontend,
@@ -32,7 +33,7 @@ from generative_compiler.mlip.spec import (
 )
 
 if typing.TYPE_CHECKING:
-    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generativemd.compiler.array_api_trace import TracedMlipProgram
 
 _SYM_TO_Z: dict[str, int] = {
     "H": 1,

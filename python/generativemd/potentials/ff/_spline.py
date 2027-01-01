@@ -23,14 +23,15 @@ import typing
 from fractions import Fraction
 
 import numpy as np
-from generative_compiler.mlip.spec import (
+
+from generativemd.compiler.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
 )
 
 if typing.TYPE_CHECKING:
-    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generativemd.compiler.array_api_trace import TracedMlipProgram
 
 
 def build_pair_hermite_spline(

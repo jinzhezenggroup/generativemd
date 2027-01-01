@@ -106,10 +106,11 @@ def test_jax_potential_cache_hit_and_hash_sensitivity(tmp_path: Path) -> None:
     with (
         patch("generativemd.core.compiler.detect_cuda_arch", return_value="120"),
         patch(
-            "generative_compiler.jax_jaxpr.trace_jax_edge_mlip", side_effect=fake_trace
+            "generativemd.compiler.jax_export.trace_jax_edge_mlip",
+            side_effect=fake_trace,
         ),
         patch(
-            "generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle",
+            "generativemd.compiler.cuda_export.compile_mlip_cuda_bundle",
             side_effect=fake_compile,
         ),
     ):

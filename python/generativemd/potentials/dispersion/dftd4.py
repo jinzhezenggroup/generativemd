@@ -26,7 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.spec import (
+
+from generativemd.compiler.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
@@ -41,7 +42,7 @@ from .dftd3 import (
 )
 
 if typing.TYPE_CHECKING:
-    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generativemd.compiler.array_api_trace import TracedMlipProgram
 
 # Exact dftd4 electronegativity & hardness constants (Z = 1..86, matching GenerativeQC d4_element_data.hpp)
 _D4_EN_Z1_86: tuple[float, ...] = (
