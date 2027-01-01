@@ -21,7 +21,8 @@ import typing
 from dataclasses import dataclass
 
 import numpy as np
-from generative_compiler.mlip.spec import (
+
+from generativemd.compiler.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
@@ -30,7 +31,7 @@ from generative_compiler.mlip.spec import (
 if typing.TYPE_CHECKING:
     from pathlib import Path
 
-    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generativemd.compiler.array_api_trace import TracedMlipProgram
 
 
 @dataclass(frozen=True)

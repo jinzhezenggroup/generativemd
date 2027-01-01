@@ -17,7 +17,7 @@ torch = pytest.importorskip("torch")
 def test_adapt_torch_mlip_generic_module_and_trace_parity() -> None:
     """Generic PyTorch nn.Module adapts and traces with exact energy & force parity."""
     from generative_compiler.tensor import execute
-    from generative_compiler.torch_fx import trace_torch_edge_mlip
+    from generativemd.compiler.torch_export import trace_torch_edge_mlip
     from generativemd.core.torch_adapters import adapt_torch_mlip
 
     class PairMlpTorch(torch.nn.Module):
@@ -104,7 +104,7 @@ def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
     mace_blocks = pytest.importorskip("mace.modules.blocks")
 
     from generative_compiler.tensor import execute
-    from generative_compiler.torch_fx import trace_torch_edge_mlip
+    from generativemd.compiler.torch_export import trace_torch_edge_mlip
     from generativemd.core.torch_adapters import adapt_torch_mlip
 
     e3nn.set_optimization_defaults(jit_script_fx=False)
@@ -256,10 +256,11 @@ def test_torch_potential_cache_identity_public_wrapper(tmp_path: Path) -> None:
     with (
         patch("generativemd.core.compiler.detect_cuda_arch", return_value="120"),
         patch(
-            "generative_compiler.torch_fx.trace_torch_edge_mlip", side_effect=fake_trace
+            "generativemd.compiler.torch_export.trace_torch_edge_mlip",
+            side_effect=fake_trace,
         ),
         patch(
-            "generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle",
+            "generativemd.compiler.cuda_export.compile_mlip_cuda_bundle",
             side_effect=fake_compile,
         ),
     ):

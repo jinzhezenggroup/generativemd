@@ -97,7 +97,7 @@ def _prepare_torch_module(
     torch_dt = torch.float64 if edge_dtype == "float64" else torch.float32
     target = model
     if unscript:
-        from generative_compiler.torch_fx import unscript_e3nn_module
+        from generativemd.compiler.torch_export import unscript_e3nn_module
 
         target = unscript_e3nn_module(model, inplace=False)
     return target.to(device="cpu", dtype=torch_dt).eval()

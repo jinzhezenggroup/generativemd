@@ -4,7 +4,7 @@ Instead of duplicating JAX/Flax MLIP architectures (GRACE, Flax Linen MPNNs,
 Equinox, Haiku, or JAX-MD potentials) in Array API, each adapter is a thin
 20–35 line wrapper that maps GenerativeMD's dynamic
 ``(edge_vec, dst_idx, src_idx, dst_type)`` tensors into the unmodified JAX
-callable so ``generative_compiler.jax_jaxpr.trace_jax_edge_mlip`` lowers the
+callable so ``generativemd.compiler.jax_export.trace_jax_edge_mlip`` lowers the
 ``ClosedJaxpr`` directly into dynamic ``(N, E)`` TensorIR and compiles a
 standalone zero-JAX CUDA/CPU ``.so``.
 """

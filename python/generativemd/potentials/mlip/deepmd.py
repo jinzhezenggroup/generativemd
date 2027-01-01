@@ -43,12 +43,13 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import (
+
+from generativemd.compiler.array_api_trace import (
     _TRACE_PATCH_LOCK,
     ArrayApiTracer,
     TracedMlipProgram,
 )
-from generative_compiler.mlip.spec import (
+from generativemd.compiler.spec import (
     DenseNlistInputs,
     EdgeGraphInputs,
     MlipModelSpec,

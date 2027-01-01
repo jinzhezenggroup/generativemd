@@ -21,7 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.spec import (
+
+from generativemd.compiler.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
@@ -31,7 +32,7 @@ from .._basis import _real_sph_harm_basis, _stack_channels
 from ._spline import build_pair_hermite_spline, trace_csr_fused_pair_potential
 
 if typing.TYPE_CHECKING:
-    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generativemd.compiler.array_api_trace import TracedMlipProgram
 
 COULOMB_EV_ANG = 14.39964547842567
 

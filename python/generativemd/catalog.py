@@ -985,7 +985,7 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
         [
             "# Zero-Array-API PyTorch MLIP Compiler (`gmd.torch_potential`)",
             "",
-            "Compiles PyTorch `torch.nn.Module` models and edge-graph functions directly via PyTorch Core ATen FX (`generative_compiler.torch_fx.trace_torch_edge_mlip`) into dynamic `(N, E)` TensorIR, derives exact analytical forces $-\\nabla_{\\mathbf{R}} E$ and 6-component virials via symbolic reverse-mode AD, and AOT-compiles a standalone **zero-PyTorch CUDA `.so`** (`~1 MB`).",
+            "Compiles PyTorch `torch.nn.Module` models and edge-graph functions directly via PyTorch Core ATen FX (`generativemd.compiler.torch_export.trace_torch_edge_mlip`) into dynamic `(N, E)` TensorIR, derives exact analytical forces $-\\nabla_{\\mathbf{R}} E$ and 6-component virials via symbolic reverse-mode AD, and AOT-compiles a standalone **zero-PyTorch CUDA `.so`** (`~1 MB`).",
             "",
             "## Module & Graph Requirements",
             "",
@@ -1125,7 +1125,7 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
         [
             "# Zero-Array-API JAX / Flax MLIP Compiler (`gmd.jax_potential`)",
             "",
-            "Compiles JAX, Flax Linen, GRACE (`tensorpotential`), Equinox, and JAX-MD edge-graph models directly via `jax.make_jaxpr` (`generative_compiler.jax_jaxpr.trace_jax_edge_mlip`) into dynamic `(N, E)` TensorIR, derives exact analytical forces $-\\nabla_{\\mathbf{R}} E$ and 6-component virials via symbolic reverse-mode AD, and AOT-compiles a standalone **zero-JAX CUDA `.so`** (`~1 MB`).",
+            "Compiles JAX, Flax Linen, GRACE (`tensorpotential`), Equinox, and JAX-MD edge-graph models directly via `jax.make_jaxpr` (`generativemd.compiler.jax_export.trace_jax_edge_mlip`) into dynamic `(N, E)` TensorIR, derives exact analytical forces $-\\nabla_{\\mathbf{R}} E$ and 6-component virials via symbolic reverse-mode AD, and AOT-compiles a standalone **zero-JAX CUDA `.so`** (`~1 MB`).",
             "",
             "## Module & Graph Requirements",
             "",

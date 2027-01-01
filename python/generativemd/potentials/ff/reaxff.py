@@ -16,7 +16,8 @@ import typing
 from dataclasses import dataclass
 
 import numpy as np
-from generative_compiler.mlip.spec import (
+
+from generativemd.compiler.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
@@ -28,7 +29,7 @@ from ._spline import build_pair_hermite_spline, trace_csr_fused_pair_potential
 if typing.TYPE_CHECKING:
     from pathlib import Path
 
-    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generativemd.compiler.array_api_trace import TracedMlipProgram
 
 # Uncorrected sigma bond order BO'_{ij} smoothly switches to exact 0 on [4.5, 5.0] A.
 REAXFF_BO_RCUT = 5.0
