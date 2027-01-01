@@ -928,7 +928,7 @@ def _prepare_progress_binding(
             )
             ret = progress_callback(py_ev)
             return 1 if ret is False else 0
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - ctypes FFI boundary must capture & re-raise
             exc_box.append(exc)
             return 1
 
