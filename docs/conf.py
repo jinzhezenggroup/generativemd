@@ -108,7 +108,7 @@ class GmdCatalogDirective(SphinxDirective):
 
     required_arguments = 0
     optional_arguments = 1
-    option_spec = {
+    option_spec = {  # noqa: RUF012 - docutils Directive overrides mutable option_spec
         "lang": directives.unchanged,
     }
 
