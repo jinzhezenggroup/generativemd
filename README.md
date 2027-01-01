@@ -71,11 +71,14 @@ See the **[Installation Guide](https://md.jinzhezeng.group/en/latest/getting-sta
 import generativemd as gmd
 
 # Dispersion-corrected foundation MLIP (`hybrid/overlay`)
-pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32") + gmd.potential("dftd4:r2scan", species=["O", "H"])
+pot = gmd.potential(
+    "DPA4C-Air.pt", species=["O", "H"], precision="fp32"
+) + gmd.potential("dftd4:r2scan", species=["O", "H"])
 
 # Species-region `pair_style hybrid`, linear alchemical mixing, & custom Array-API potentials
 pot_hybrid = gmd.hybrid(pot_si.on_species("Si"), pot_water.on_species(["O", "H"]))
-pot_ti     = (1.0 - 0.25) * pot_a + 0.25 * pot_b
+pot_ti = (1.0 - 0.25) * pot_a + 0.25 * pot_b
+
 
 @gmd.custom_potential(rcut=6.0, species=["Ar"])
 def soft_sphere(r, xp):
@@ -90,10 +93,15 @@ def soft_sphere(r, xp):
 ```python
 # Run 24 umbrella-sampling windows concurrently across GPUs/CPU cores + WHAM PMF
 res = gmd.run_umbrella_pmf(
-    system, pot, cv=gmd.CV.distance(0, 1),
-    centers=[2.0 + 0.2 * i for i in range(24)], k_ev=5.0,
-    steps_equil=2_000, steps_prod=10_000,
-    integrator=gmd.NVT(dt_fs=0.5, temp_k=300.0), max_workers=4,
+    system,
+    pot,
+    cv=gmd.CV.distance(0, 1),
+    centers=[2.0 + 0.2 * i for i in range(24)],
+    k_ev=5.0,
+    steps_equil=2_000,
+    steps_prod=10_000,
+    integrator=gmd.NVT(dt_fs=0.5, temp_k=300.0),
+    max_workers=4,
 )
 ```
 

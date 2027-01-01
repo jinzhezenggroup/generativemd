@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
 import pytest
 from _capabilities import has_cuda_gpu as _has_cuda_and_core
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 HAS_CUDA = _has_cuda_and_core()
 
@@ -167,12 +170,26 @@ def test_triclinic_canonicalization_and_ase_adapter() -> None:
         ]
     )
     pos0 = frac @ cell0
-    vel0 = np.array([[0.5, -0.3, 0.1], [-0.2, 0.4, -0.1], [0.1, 0.2, 0.3], [-0.4, -0.3, -0.3]])
+    vel0 = np.array(
+        [[0.5, -0.3, 0.1], [-0.2, 0.4, -0.1], [0.1, 0.2, 0.3], [-0.4, -0.3, -0.3]]
+    )
 
     # Apply an arbitrary 3D proper rotation R to lattice vectors, positions, and velocities
     ang1, ang2 = 0.63, -0.41
-    rz = np.array([[math.cos(ang1), -math.sin(ang1), 0.0], [math.sin(ang1), math.cos(ang1), 0.0], [0.0, 0.0, 1.0]])
-    rx = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(ang2), -math.sin(ang2)], [0.0, math.sin(ang2), math.cos(ang2)]])
+    rz = np.array(
+        [
+            [math.cos(ang1), -math.sin(ang1), 0.0],
+            [math.sin(ang1), math.cos(ang1), 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    rx = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, math.cos(ang2), -math.sin(ang2)],
+            [0.0, math.sin(ang2), math.cos(ang2)],
+        ]
+    )
     rot = rx @ rz
     assert np.isclose(np.linalg.det(rot), 1.0)
 
@@ -249,7 +266,9 @@ def test_triclinic_io_roundtrip_all_formats(
     )
     pos = frac @ cell
     vel = np.array([[0.12, -0.34, 0.56], [-0.22, 0.41, -0.15], [0.10, -0.07, -0.41]])
-    sys0 = gmd.System(symbols=["Mo", "S", "S"], positions=pos, cell=cell, velocities=vel)
+    sys0 = gmd.System(
+        symbols=["Mo", "S", "S"], positions=pos, cell=cell, velocities=vel
+    )
     assert sys0.is_triclinic
 
     # 1. Extended XYZ (9-float Lattice)
@@ -290,8 +309,8 @@ def test_triclinic_io_roundtrip_all_formats(
     pdb_p = tmp_path / f"{name}.pdb"
     pdb_p.write_text(
         f"CRYST1{a:9.3f}{b:9.3f}{c:9.3f}{al:7.2f}{be:7.2f}{ga:7.2f} P 1           1\n"
-        f"ATOM      1  Mo  MOL     1    {pos[0,0]:8.3f}{pos[0,1]:8.3f}{pos[0,2]:8.3f}  1.00  0.00          Mo\n"
-        f"ATOM      2  S   MOL     1    {pos[1,0]:8.3f}{pos[1,1]:8.3f}{pos[1,2]:8.3f}  1.00  0.00           S\n"
+        f"ATOM      1  Mo  MOL     1    {pos[0, 0]:8.3f}{pos[0, 1]:8.3f}{pos[0, 2]:8.3f}  1.00  0.00          Mo\n"
+        f"ATOM      2  S   MOL     1    {pos[1, 0]:8.3f}{pos[1, 1]:8.3f}{pos[1, 2]:8.3f}  1.00  0.00           S\n"
         "END\n",
         encoding="utf-8",
     )
@@ -322,7 +341,9 @@ def test_triclinic_mic_skewed_hexagonal_bond(backend: str) -> None:
         bond_atoms=np.array([[0, 1]], dtype=np.int32),
         bond_params=np.array([[k_bond, r0]], dtype=np.float64),
     )
-    sys_hex = gmd.System(symbols=["Ar", "Ar"], positions=np.vstack([ra, rb]), cell=cell, topology=topo)
+    sys_hex = gmd.System(
+        symbols=["Ar", "Ar"], positions=np.vstack([ra, rb]), cell=cell, topology=topo
+    )
     with gmd.Simulation(sys_hex, "topology", device=backend) as sim:
         pe, forces, vir6 = sim.eval(compute_virial=True)
 
@@ -352,7 +373,9 @@ def test_triclinic_forces_and_6comp_virial_vs_finite_diff(
     """Verify exact forces AND all 6 virial components (incl. shear xy, xz, yz) on triclinic cell."""
     box, tilt = gmd.cell_from_lengths_angles(13.5, 12.8, 14.0, 81.0, 102.0, 114.0)
     cell0 = gmd.cell_from_box_tilt(box, tilt)
-    sys_tri = _build_triclinic_molecular_system(cell0, coul_method=coul_method, disp_lrc=False)
+    sys_tri = _build_triclinic_molecular_system(
+        cell0, coul_method=coul_method, disp_lrc=False
+    )
 
     with gmd.Simulation(sys_tri, "topology", skin=1.0, device=backend) as sim:
         pe0, f_ana, vir_ana = sim.eval(compute_virial=True)
@@ -414,9 +437,13 @@ def test_triclinic_cpu_vs_gpu_parity(coul_method: str) -> None:
     """CPU OpenMP and RTX 5090 CUDA engines agree on triclinic energy, forces, and 6-virial."""
     box, tilt = gmd.cell_from_lengths_angles(13.5, 12.8, 14.0, 81.0, 102.0, 114.0)
     cell0 = gmd.cell_from_box_tilt(box, tilt)
-    sys_tri = _build_triclinic_molecular_system(cell0, coul_method=coul_method, disp_lrc=(coul_method == "pme"))
+    sys_tri = _build_triclinic_molecular_system(
+        cell0, coul_method=coul_method, disp_lrc=(coul_method == "pme")
+    )
 
-    with gmd.Simulation(sys_tri, "topology", skin=1.0, device="cpu", threads=4) as sim_cpu:
+    with gmd.Simulation(
+        sys_tri, "topology", skin=1.0, device="cpu", threads=4
+    ) as sim_cpu:
         pe_cpu, f_cpu, v_cpu = sim_cpu.eval(compute_virial=True)
     with gmd.Simulation(sys_tri, "topology", skin=1.0, device="cuda") as sim_gpu:
         pe_gpu, f_gpu, v_gpu = sim_gpu.eval(compute_virial=True)
@@ -460,13 +487,18 @@ def test_crescale_all_four_barostat_modes(backend: str, tmp_path: Path) -> None:
         np.testing.assert_allclose(b_iso[0], b_iso[1], rtol=1e-12)
         np.testing.assert_allclose(b_iso[1], b_iso[2], rtol=1e-12)
         np.testing.assert_allclose(t_iso, 0.0, atol=1e-12)
-        assert res_iso.final_press6_bar is not None and res_iso.final_press6_bar.shape == (6,)
+        assert (
+            res_iso.final_press6_bar is not None
+            and res_iso.final_press6_bar.shape == (6,)
+        )
 
     # 3B. Semi-isotropic + Surface Tension: keeps lx == ly locked while decoupling lz,
     #     and higher positive external surface tension gamma expands lateral area A = lx * ly!
     areas: dict[float, float] = {}
     for gamma_mn_m in (0.0, 250.0):
-        with gmd.Simulation(sys_base, "topology", skin=1.0, device=backend, seed=23) as sim:
+        with gmd.Simulation(
+            sys_base, "topology", skin=1.0, device=backend, seed=23
+        ) as sim:
             sim.run(
                 400,
                 integrator=gmd.NPT(
@@ -511,7 +543,9 @@ def test_crescale_all_four_barostat_modes(backend: str, tmp_path: Path) -> None:
         np.testing.assert_allclose(sim.tilt, 0.0, atol=1e-12)
 
     # 3D. Triclinic: full 3x3 cell driven by 6-component stress tensor (and trajectory DCD/extxyz)
-    sys_tri = _build_lj_fluid_system(nx=4, ny=4, nz=4, spacing=3.85, tilt=(1.8, -0.7, 0.9))
+    sys_tri = _build_lj_fluid_system(
+        nx=4, ny=4, nz=4, spacing=3.85, tilt=(1.8, -0.7, 0.9)
+    )
     dcd_p = tmp_path / f"tri_{backend}.dcd"
     xyz_p = tmp_path / f"tri_{backend}.extxyz"
     with gmd.Simulation(sys_tri, "topology", skin=1.0, device=backend, seed=41) as sim:
@@ -569,7 +603,9 @@ def test_toml_triclinic_and_barostat_modes(tmp_path: Path) -> None:
     """Verify C++ `gmd_run_toml_file` parses triclinic cells & 4-mode C-rescale barostat fields."""
     gro_p = tmp_path / "ar_tri.gro"
     top_p = tmp_path / "ar_tri.top"
-    sys_tri = _build_lj_fluid_system(nx=3, ny=3, nz=3, spacing=3.90, tilt=(1.2, 0.4, -0.5))
+    sys_tri = _build_lj_fluid_system(
+        nx=3, ny=3, nz=3, spacing=3.90, tilt=(1.2, 0.4, -0.5)
+    )
     sys_tri.write_gro(gro_p)
 
     top_p.write_text(
@@ -636,7 +672,9 @@ def test_toml_triclinic_and_barostat_modes(tmp_path: Path) -> None:
 def test_triclinic_python_cv_and_trajectory_images() -> None:
     s = gmd.System(
         symbols=["O", "H", "O", "Ar"],
-        positions=np.array([[2.0, 2.0, 2.0], [2.0, 3.0, 2.0], [2.0, 4.8, 2.0], [3.0, 2.0, 2.0]]),
+        positions=np.array(
+            [[2.0, 2.0, 2.0], [2.0, 3.0, 2.0], [2.0, 4.8, 2.0], [3.0, 2.0, 2.0]]
+        ),
         box=(10.0, 10.0, 10.0),
         tilt=(4.0, -1.0, 2.0),
     )
@@ -646,12 +684,16 @@ def test_triclinic_python_cv_and_trajectory_images() -> None:
     tv = gmd.TrajectoryView(gmd.TrajectoryView([s, image]))
     np.testing.assert_allclose(tv.unwrapped_coords[1], s.positions, atol=1e-12)
     np.testing.assert_allclose(gmd.CV.distance(0, 1).project([s, image]), [1.0, 1.0])
-    np.testing.assert_allclose(gmd.compute_rdf(tv, r_max=1.5).coordination_number[-1], 1.5)
+    np.testing.assert_allclose(
+        gmd.compute_rdf(tv, r_max=1.5).coordination_number[-1], 1.5
+    )
     adf = gmd.compute_adf([image], center_species="O", rcut_ang=1.5)
     np.testing.assert_allclose(adf.mean_angle_deg, 90.0)
     q4 = gmd.compute_steinhardt_ql(tv, degrees=(4,), rcut_ang=1.5).ql_per_atom[4]
     np.testing.assert_allclose(q4[1], q4[0], atol=1e-12)
-    np.testing.assert_array_equal(gmd.compute_hydrogen_bonds(tv).counts_per_frame, [1, 1])
+    np.testing.assert_array_equal(
+        gmd.compute_hydrogen_bonds(tv).counts_per_frame, [1, 1]
+    )
 
 
 def test_python_cv_skew_cell_nearest_image_and_gradient() -> None:
@@ -662,7 +704,9 @@ def test_python_cv_skew_cell_nearest_image_and_gradient() -> None:
     dr = _brute_force_mic(pos[0], pos[1], cell)
     distance, gradient = gmd.CV.distance(0, 1).evaluate_with_grad(s)
     np.testing.assert_allclose(distance, np.linalg.norm(dr))
-    np.testing.assert_allclose(gradient, np.array([-dr, dr]) / np.linalg.norm(dr), atol=1e-12)
+    np.testing.assert_allclose(
+        gradient, np.array([-dr, dr]) / np.linalg.norm(dr), atol=1e-12
+    )
 
 
 @pytest.mark.parametrize("xy", [0.0, 4.0])
@@ -691,7 +735,9 @@ def test_partial_pbc_translates_whole_lattice_vectors() -> None:
         pbc=(False, True, False),
     )
     np.testing.assert_allclose(gmd.CV.distance(0, 1).evaluate(s), 1.0)
-    np.testing.assert_allclose(gmd.compute_rdf([s], r_max=2.0).coordination_number[-1], 1.0)
+    np.testing.assert_allclose(
+        gmd.compute_rdf([s], r_max=2.0).coordination_number[-1], 1.0
+    )
 
 
 @pytest.mark.parametrize("backend", _available_backends())
@@ -719,7 +765,9 @@ def test_npt_skin_aware_rebuild_avoidance_and_exact_force_parity(backend: str) -
         )
         # Previously NPT forced a rebuild every `check_every` (40 rebuilds in 200 steps).
         # With skin-aware box-strain tracking on 90 K Ar (skin=2.0 A), rebuilds drop dramatically.
-        assert res.rebuilds < 15, f"Expected skin-aware NPT to avoid forced rebuilds, got {res.rebuilds}"
+        assert res.rebuilds < 15, (
+            f"Expected skin-aware NPT to avoid forced rebuilds, got {res.rebuilds}"
+        )
         pos_end = sim.positions.copy()
         box_end = sim.box.copy()
         pe_end = res.final_pe_ev

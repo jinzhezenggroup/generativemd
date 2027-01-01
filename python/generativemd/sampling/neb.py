@@ -9,13 +9,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..core.compiler import PotentialBundle
 from ..core.compiler import potential as make_potential
 from ..core.simulation import Simulation
-from ..core.system import System
+
+if TYPE_CHECKING:
+    from ..core.system import System
 
 EV_TO_KCAL_MOL = 23.06054783061903
 
@@ -44,7 +47,9 @@ class NEBResult:
             img.write_extxyz(p, append=(idx > 0))
 
 
-def _mic_disp(dx: np.ndarray, box: np.ndarray, pbc: tuple[bool, bool, bool]) -> np.ndarray:
+def _mic_disp(
+    dx: np.ndarray, box: np.ndarray, pbc: tuple[bool, bool, bool]
+) -> np.ndarray:
     out = dx.copy()
     for a in range(3):
         if pbc[a] and box[a] > 0.0:
@@ -103,9 +108,13 @@ def run_cineb(
     images across multi-node ranks and evaluates image forces in parallel across nodes.
     """
     if n_images < 3:
-        raise ValueError("CI-NEB requires at least 3 images (initial, >=1 interior, final)")
+        raise ValueError(
+            "CI-NEB requires at least 3 images (initial, >=1 interior, final)"
+        )
     if initial.n_atoms != final.n_atoms or initial.symbols != final.symbols:
-        raise ValueError("Initial and final systems must have identical atom ordering and symbols")
+        raise ValueError(
+            "Initial and final systems must have identical atom ordering and symbols"
+        )
 
     bundle = make_potential(potential)
     ini = initial.copy()
@@ -118,13 +127,17 @@ def run_cineb(
     dev_ord = int(getattr(comm, "local_rank", 0)) if comm is not None else 0
 
     # Evaluate (and optionally relax) endpoints
-    with Simulation(ini, bundle, device=device, threads=threads, device_id=dev_ord) as s0:
+    with Simulation(
+        ini, bundle, device=device, threads=threads, device_id=dev_ord
+    ) as s0:
         if relax_endpoints:
             s0.minimize(fmax=fmax, steps=200)
             ini.positions = s0.positions
         e_ini, _, _ = s0.eval(compute_virial=False)
 
-    with Simulation(fin, bundle, device=device, threads=threads, device_id=dev_ord) as s1:
+    with Simulation(
+        fin, bundle, device=device, threads=threads, device_id=dev_ord
+    ) as s1:
         if relax_endpoints:
             s1.minimize(fmax=fmax, steps=200)
             fin.positions = s1.positions
@@ -183,13 +196,19 @@ def run_cineb(
                 true_f = comm.allreduce_sum(true_f)
             energies[1:-1] = int_e
 
-            ci_idx = int(np.argmax(energies[1:-1])) + 1 if (climb and step_idx >= climb_after) else -1
+            ci_idx = (
+                int(np.argmax(energies[1:-1])) + 1
+                if (climb and step_idx >= climb_after)
+                else -1
+            )
             neb_f = np.empty_like(true_f)
             max_f = 0.0
             for m in range(1, n_images - 1):
                 dm_prev = _mic_disp(coords[m] - coords[m - 1], box, pbc)
                 dm_next = _mic_disp(coords[m + 1] - coords[m], box, pbc)
-                tau = _improved_neb_tangent(dm_prev, dm_next, energies[m - 1], energies[m], energies[m + 1])
+                tau = _improved_neb_tangent(
+                    dm_prev, dm_next, energies[m - 1], energies[m], energies[m + 1]
+                )
                 fm = true_f[m - 1]
                 f_dot_tau = float(np.sum(fm * tau))
                 if m == ci_idx:
@@ -220,7 +239,9 @@ def run_cineb(
             if st == 1:
                 vel.fill(0.0)
             elif p_power > 0.0:
-                vel = (1.0 - alpha) * vel + (alpha * (v_norm / max(f_norm, 1e-30))) * neb_f
+                vel = (1.0 - alpha) * vel + (
+                    alpha * (v_norm / max(f_norm, 1e-30))
+                ) * neb_f
                 n_pos += 1
                 if n_pos > 5:
                     dt = min(dt * f_inc, dt_max)
@@ -236,7 +257,9 @@ def run_cineb(
             dx = dt * vel
             # Per-atom step clamp across all interior replicas
             dr = np.linalg.norm(dx, axis=-1, keepdims=True)
-            scale = np.where(dr > max_step_ang, max_step_ang / np.maximum(dr, 1e-30), 1.0)
+            scale = np.where(
+                dr > max_step_ang, max_step_ang / np.maximum(dr, 1e-30), 1.0
+            )
             coords[1:-1] += dx * scale
 
             neb_f, max_f = eval_neb_forces(st)

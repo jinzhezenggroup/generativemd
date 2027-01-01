@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import ctypes
 import math
-from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import c_char_p, c_double, c_void_p
 from dataclasses import dataclass
@@ -26,8 +25,11 @@ from typing import TYPE_CHECKING, Any, Self, TypeVar
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from ..sampling.bias import BiasPotential, WellTemperedMetadynamics
     from ..sampling.cv import CV
+    from .system import System
 
 from .compiler import PotentialBundle
 from .compiler import potential as make_potential
@@ -54,7 +56,6 @@ from .simulation import (
     _ptr_f64,
     _ptr_i32,
 )
-from .system import System
 
 BOLTZMANN_EV_K = 8.617333262145179e-5
 T = TypeVar("T")
@@ -88,7 +89,9 @@ class DomainDecomposedSimulation:
         if devices is not None:
             dev_list = [int(d) for d in devices]
             if not dev_list:
-                raise ValueError("`devices` must contain at least one GPU device ordinal")
+                raise ValueError(
+                    "`devices` must contain at least one GPU device ordinal"
+                )
         else:
             ndom = int(n_domains) if n_domains is not None else 2
             dev_list = [0] * max(1, ndom)
@@ -115,7 +118,10 @@ class DomainDecomposedSimulation:
             csys.pbc[a] = 1 if self.system.pbc[a] else 0
 
         so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]
-        w_bytes = [str(w).encode("utf-8") if w is not None else None for w in self.bundle.weights_paths]
+        w_bytes = [
+            str(w).encode("utf-8") if w is not None else None
+            for w in self.bundle.weights_paths
+        ]
         n_mod = len(so_bytes)
         c_models = (_CModelBundle * max(1, n_mod))()
         for m in range(n_mod):
@@ -172,7 +178,9 @@ class DomainDecomposedSimulation:
     def n_atoms(self) -> int:
         return self.system.n_atoms
 
-    def eval(self, *, compute_virial: bool = True) -> tuple[float, np.ndarray, np.ndarray]:
+    def eval(
+        self, *, compute_virial: bool = True
+    ) -> tuple[float, np.ndarray, np.ndarray]:
         """Evaluate single-point `(pe_ev, forces_N3, virial6_ev)` across `n_domains` subdomains."""
         pe = c_double(0.0)
         forces = np.empty((self.n_atoms, 3), dtype=np.float64)
@@ -189,24 +197,32 @@ class DomainDecomposedSimulation:
     @property
     def positions(self) -> np.ndarray:
         out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_dd_engine_get_positions(self._handle, _ptr_f64(out)))
+        self._check_rc(
+            self._lib.gmd_dd_engine_get_positions(self._handle, _ptr_f64(out))
+        )
         return out
 
     @positions.setter
     def positions(self, xyz: np.ndarray) -> None:
         arr = np.ascontiguousarray(xyz, dtype=np.float64).reshape(self.n_atoms, 3)
-        self._check_rc(self._lib.gmd_dd_engine_set_positions(self._handle, _ptr_f64(arr)))
+        self._check_rc(
+            self._lib.gmd_dd_engine_set_positions(self._handle, _ptr_f64(arr))
+        )
 
     @property
     def velocities(self) -> np.ndarray:
         out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_dd_engine_get_velocities(self._handle, _ptr_f64(out)))
+        self._check_rc(
+            self._lib.gmd_dd_engine_get_velocities(self._handle, _ptr_f64(out))
+        )
         return out
 
     @velocities.setter
     def velocities(self, vel: np.ndarray) -> None:
         arr = np.ascontiguousarray(vel, dtype=np.float64).reshape(self.n_atoms, 3)
-        self._check_rc(self._lib.gmd_dd_engine_set_velocities(self._handle, _ptr_f64(arr)))
+        self._check_rc(
+            self._lib.gmd_dd_engine_set_velocities(self._handle, _ptr_f64(arr))
+        )
         self._has_initialized_vel = True
 
     @property
@@ -246,7 +262,9 @@ class DomainDecomposedSimulation:
             init_t = -1.0
 
         ens_b = integ.ensemble.encode("utf-8")
-        name_b = (stage_name if stage_name is not None else "production").encode("utf-8")
+        name_b = (stage_name if stage_name is not None else "production").encode(
+            "utf-8"
+        )
         traj_b = str(traj).encode("utf-8") if traj is not None else None
         dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
 
@@ -261,7 +279,9 @@ class DomainDecomposedSimulation:
         sd.init_temp_k = init_t
         sd.press_bar = float(getattr(integ, "press_bar", 1.0))
         sd.tau_p_fs = float(getattr(integ, "tau_p_fs", 1000.0))
-        sd.compressibility_bar_inv = float(getattr(integ, "compressibility_bar_inv", 4.5e-5))
+        sd.compressibility_bar_inv = float(
+            getattr(integ, "compressibility_bar_inv", 4.5e-5)
+        )
         sd.barostat_mode = _BARO_MODE_MAP[
             _normalize_barostat_mode(getattr(integ, "barostat_mode", "isotropic"))
         ]
@@ -272,7 +292,9 @@ class DomainDecomposedSimulation:
                 sd.press_target6_bar[c_i] = float(press_tensor[c_i])
         else:
             sd.has_press_tensor = 0
-        sd.surface_tension_bar_ang = float(getattr(integ, "surface_tension", 0.0)) * 100.0
+        sd.surface_tension_bar_ang = (
+            float(getattr(integ, "surface_tension", 0.0)) * 100.0
+        )
         sd.seed = int(seed if seed is not None else self.seed)
         sd.thermo_every = int(thermo)
         sd.check_every = int(check_every)
@@ -283,14 +305,18 @@ class DomainDecomposedSimulation:
         sd.dump_forces_path = dump_b
         sd.verbose = 1 if verbose else 0
         prog_every, prog_cb, prog_exc = _prepare_progress_binding(
-            progress_every_steps, progress_callback, default_steps=max(int(steps), int(warmup))
+            progress_every_steps,
+            progress_callback,
+            default_steps=max(int(steps), int(warmup)),
         )
         sd.progress_every_steps = prog_every
         sd.progress_callback = prog_cb
         sd.progress_user_data = None
 
         cr = _CStageResult()
-        rc = self._lib.gmd_dd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        rc = self._lib.gmd_dd_engine_run_stage(
+            self._handle, ctypes.byref(sd), ctypes.byref(cr)
+        )
         if prog_exc:
             raise prog_exc[0]
         self._check_rc(rc)
@@ -341,7 +367,9 @@ class ReplicaPool:
             ) as sim:
                 return worker_fn(idx, sim)
 
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, max(1, len(systems)))) as pool:
+        with ThreadPoolExecutor(
+            max_workers=min(self.max_workers, max(1, len(systems)))
+        ) as pool:
             return list(pool.map(_run_one, range(len(systems))))
 
 
@@ -406,15 +434,23 @@ def run_windows(
 class RemdResult:
     """Replica-Exchange Molecular Dynamics (PT-REMD, REUS, PT-WTE, PTWTE-WTM, PT-OPES) results."""
 
-    temperatures_k: np.ndarray        # (M,) target temperatures [K]
-    acceptance_rates: np.ndarray      # (M - 1,) neighbor-pair exchange acceptance fractions
-    potential_energy_traces: np.ndarray  # (M, n_exchanges) unbiased PE [eV] per replica slot
+    temperatures_k: np.ndarray  # (M,) target temperatures [K]
+    acceptance_rates: np.ndarray  # (M - 1,) neighbor-pair exchange acceptance fractions
+    potential_energy_traces: (
+        np.ndarray
+    )  # (M, n_exchanges) unbiased PE [eV] per replica slot
     mean_potential_energies: np.ndarray  # (M,) mean unbiased PE [eV] per replica slot
-    mean_temperatures_k: np.ndarray   # (M,) measured kinetic temperature [K] per replica slot
-    final_systems: list[System]       # Final atomic configurations at each replica slot
-    bias_energy_traces: np.ndarray | None = None  # (M, n_exchanges) bias V_r(r_r, U_r) [eV]
-    biases: tuple[BiasPotential | None, ...] = ()  # Per-replica biases with updated state
-    exchange_mode: str = "pt"         # "pt", "reus", or "biased_pt"
+    mean_temperatures_k: (
+        np.ndarray
+    )  # (M,) measured kinetic temperature [K] per replica slot
+    final_systems: list[System]  # Final atomic configurations at each replica slot
+    bias_energy_traces: np.ndarray | None = (
+        None  # (M, n_exchanges) bias V_r(r_r, U_r) [eV]
+    )
+    biases: tuple[
+        BiasPotential | None, ...
+    ] = ()  # Per-replica biases with updated state
+    exchange_mode: str = "pt"  # "pt", "reus", or "biased_pt"
 
 
 @dataclass(frozen=True)
@@ -466,7 +502,9 @@ def _normalize_remd_inputs(
 
     if biases is None:
         if isinstance(temperatures_k, (int, float)):
-            raise ValueError("Unbiased REMD requires a sequence of at least 2 temperatures")
+            raise ValueError(
+                "Unbiased REMD requires a sequence of at least 2 temperatures"
+            )
         temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
         m_rep = int(temps.size)
         bias_list: list[BiasPotential | None] = [None] * m_rep
@@ -655,7 +693,9 @@ def run_replica_exchange_remd(
             temp_acc = np.zeros(m_rep, dtype=np.float64)
 
             for ex in range(n_exchanges):
-                step_out = list(pool.map(lambda r, ex_i=ex: _step_one(r, ex_i), range(m_rep)))
+                step_out = list(
+                    pool.map(lambda r, ex_i=ex: _step_one(r, ex_i), range(m_rep))
+                )
                 energies = np.array([row[0] for row in step_out], dtype=np.float64)
                 for r in range(m_rep):
                     pe_traces[r, ex] = energies[r]
@@ -903,7 +943,9 @@ def run_ptwte_wtm(
     )
 
 
-def eval_batched_qmmm(sims: Sequence[Simulation]) -> tuple[np.ndarray, list[np.ndarray]]:
+def eval_batched_qmmm(
+    sims: Sequence[Simulation],
+) -> tuple[np.ndarray, list[np.ndarray]]:
     """Evaluate potential energies and forces across ``B`` GPU QM/MM simulations in one batched QM solve.
 
     All ``Simulation`` instances must reside on the same CUDA device and use

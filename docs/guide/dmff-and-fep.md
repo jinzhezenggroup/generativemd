@@ -14,10 +14,14 @@ import generativemd as gmd
 sys = gmd.load("electrolyte.gro", topology="electrolyte.top")
 assert sys.topology is not None
 
-sys.topology.coul_method = gmd.COUL_PME     # 4th-order B-spline cuFFT PME (GPU) / Ewald (CPU)
-sys.topology.coul_alpha = 0.30              # Ewald splitting parameter beta [1/Angstrom]
-sys.topology.pme_grid_spacing = 1.0         # Target 3D FFT mesh spacing [Angstrom]
-sys.topology.disp_lrc = True                # Exact multi-component isotropic C6/C12 tail energy & pressure
+sys.topology.coul_method = (
+    gmd.COUL_PME
+)  # 4th-order B-spline cuFFT PME (GPU) / Ewald (CPU)
+sys.topology.coul_alpha = 0.30  # Ewald splitting parameter beta [1/Angstrom]
+sys.topology.pme_grid_spacing = 1.0  # Target 3D FFT mesh spacing [Angstrom]
+sys.topology.disp_lrc = (
+    True  # Exact multi-component isotropic C6/C12 tail energy & pressure
+)
 
 with gmd.Simulation(sys, "topology", device="cuda") as sim:
     pe, forces, vir6 = sim.eval(compute_virial=True)
@@ -80,13 +84,15 @@ xml_ff = """
 </ForceField>
 """
 
-positions = np.array([
-    [5.00, 5.00, 5.00],  # 0: OW
-    [5.76, 5.59, 5.00],  # 1: HW
-    [4.24, 5.59, 5.00],  # 2: HW
-    [5.00, 5.13, 5.00],  # 3: MW (TIP4P/2005 M-site)
-    [5.00, 2.65, 5.00],  # 4: Na+
-])
+positions = np.array(
+    [
+        [5.00, 5.00, 5.00],  # 0: OW
+        [5.76, 5.59, 5.00],  # 1: HW
+        [4.24, 5.59, 5.00],  # 2: HW
+        [5.00, 5.13, 5.00],  # 3: MW (TIP4P/2005 M-site)
+        [5.00, 2.65, 5.00],  # 4: Na+
+    ]
+)
 
 sys = gmd.load_dmff_xml(
     xml_ff,
@@ -95,7 +101,15 @@ sys = gmd.load_dmff_xml(
     positions=positions,
     box=(20.0, 20.0, 20.0),
     bonds=[(0, 1), (0, 2)],
-    vsites=[{"type": "linear3", "site": 3, "parents": (0, 1, 2), "w1": 0.13194, "w2": 0.13194}],
+    vsites=[
+        {
+            "type": "linear3",
+            "site": 3,
+            "parents": (0, 1, 2),
+            "w1": 0.13194,
+            "w2": 0.13194,
+        }
+    ],
     coul_method="pme",
 )
 
@@ -149,12 +163,15 @@ import generativemd as gmd
 
 # 2 electrode atoms held at +1.0 V / -1.0 V + 2 conserved-charge electrolyte ions
 pos = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 8.0], [0.0, 0.0, 3.0], [0.0, 0.0, 5.0]])
-chi = np.array([4.8, 4.8, 3.2, 6.1])      # Electronegativity [eV]
-eta = np.array([6.5, 6.5, 8.0, 9.2])      # Idempotential / hardness [eV]
-rad = np.array([1.1, 1.1, 0.9, 1.0])      # Gaussian charge width [Angstrom]
+chi = np.array([4.8, 4.8, 3.2, 6.1])  # Electronegativity [eV]
+eta = np.array([6.5, 6.5, 8.0, 9.2])  # Idempotential / hardness [eV]
+rad = np.array([1.1, 1.1, 0.9, 1.0])  # Gaussian charge width [Angstrom]
 
 res_qeq = gmd.solve_qeq(
-    pos, chi, eta, rad,
+    pos,
+    chi,
+    eta,
+    rad,
     box=(15.0, 15.0, 15.0),
     total_charge=0.0,
     electrode_mask=[True, True, False, False],
@@ -170,8 +187,13 @@ print("Exact conservative QEq forces [eV/A]:\n", res_qeq.forces_ev_ang)
 res_pol = gmd.eval_thole_polarizable(
     positions=pos,
     charges=[+0.8, -0.8, +0.5, -0.5],
-    polarizabilities_ang3=[1.45, 2.90, 0.80, 1.65],  # isotropic polarizability volume [A^3]
-    thole_a=0.39,                                    # AMOEBA exponential Thole damping parameter
+    polarizabilities_ang3=[
+        1.45,
+        2.90,
+        0.80,
+        1.65,
+    ],  # isotropic polarizability volume [A^3]
+    thole_a=0.39,  # AMOEBA exponential Thole damping parameter
     box=(15.0, 15.0, 15.0),
     excl_pairs=[(0, 1)],
 )
@@ -212,7 +234,9 @@ print(f"Delta F (BAR)  = {bar.delta_f:.4f} +- {bar.uncertainty:.4f} eV")
 
 # Multistate BAR across K lambda windows: u_kn has shape (K_eval, N_total_samples)
 mbar = gmd.solve_mbar(u_kn_ev, n_k=[200, 200, 200, 200, 200], kbt_ev=kbt_300)
-print(f"Delta F (MBAR) = {mbar.delta_f_total:.4f} +- {mbar.delta_f_total_uncertainty:.4f} eV")
+print(
+    f"Delta F (MBAR) = {mbar.delta_f_total:.4f} +- {mbar.delta_f_total_uncertainty:.4f} eV"
+)
 ```
 
 ### Differentiable Force-Field Parameter Fitting (`gmd.ForceFieldOptimizer`)
@@ -224,14 +248,19 @@ def model_eval(theta, coords):
     # Evaluate (energy_ev, forces_N3_ev_ang) at parameter vector theta
     ...
 
+
 opt = gmd.ForceFieldOptimizer(
     model_eval,
     weight_energy=1.0,
     weight_forces=10.0,
     bounds=[(0.01, 5.0), (2.5, 4.5)],
 )
-fit_res = opt.fit(initial_params=[0.5, 3.4], positions_list=train_xyz,
-                  ref_energies_ev=dft_e, ref_forces_list=dft_f)
+fit_res = opt.fit(
+    initial_params=[0.5, 3.4],
+    positions_list=train_xyz,
+    ref_energies_ev=dft_e,
+    ref_forces_list=dft_f,
+)
 print("Fitted params:", fit_res.params, "Force RMSE:", fit_res.force_rmse_ev_ang)
 ```
 

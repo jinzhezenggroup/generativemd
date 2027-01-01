@@ -52,8 +52,10 @@ jobs:
           cmake --build build-cov
           ./build-cov/gmd --version
 
-      - name: Ruff lint check
-        run: ruff check python tests examples scripts docs/conf.py
+      - name: Ruff lint and format check
+        run: |
+          ruff check .
+          ruff format --check .
 
       - name: Check auto-generated README method catalog
         run: python -m generativemd.catalog --check-readme

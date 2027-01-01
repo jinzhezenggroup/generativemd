@@ -11,7 +11,9 @@ import math
 import typing
 
 
-def _real_sph_harm_basis(tr: typing.Any, ux: typing.Any, uy: typing.Any, uz: typing.Any, lmax: int) -> list[list[typing.Any]]:
+def _real_sph_harm_basis(
+    tr: typing.Any, ux: typing.Any, uy: typing.Any, uz: typing.Any, lmax: int
+) -> list[list[typing.Any]]:
     """Real spherical harmonics Z_lm(u) normalized so sum_m Z_lm(u) Z_lm(v) = P_l(u.v).
 
     Evaluated in degree-major (l-outer) order so only two rolling Q(l-1, m) / Q(l-2, m)
@@ -47,7 +49,9 @@ def _real_sph_harm_basis(tr: typing.Any, ux: typing.Any, uy: typing.Any, uz: typ
             if m == 0:
                 row.append(qlm)
             else:
-                norm = math.sqrt(2.0 * math.factorial(l_deg - m) / math.factorial(l_deg + m))
+                norm = math.sqrt(
+                    2.0 * math.factorial(l_deg - m) / math.factorial(l_deg + m)
+                )
                 row.append((norm * qlm) * cm[m])
                 row.append((norm * qlm) * sm[m])
         q_prev2, q_prev1 = q_prev1, q_cur

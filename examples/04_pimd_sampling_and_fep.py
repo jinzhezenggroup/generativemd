@@ -16,7 +16,9 @@ def demo_quantum_pimd() -> gmd.PimdResult:
     """1. Compare 8-bead quantum TRPMD H2 bond vibrations against classical equipartition."""
     topo_h2 = gmd.Topology(
         bond_atoms=np.array([[0, 1]], dtype=np.int32),
-        bond_params=np.array([[32.0, 0.74]], dtype=np.float64),  # k = 32 eV/A^2, r0 = 0.74 A
+        bond_params=np.array(
+            [[32.0, 0.74]], dtype=np.float64
+        ),  # k = 32 eV/A^2, r0 = 0.74 A
     )
     h2 = gmd.System(
         symbols=["H", "H"],
@@ -46,7 +48,9 @@ def demo_enhanced_sampling_metad() -> gmd.EnhancedSamplingResult:
     """2. Algebraic CV + Well-Tempered Metadynamics + FlatBottomWall on a 4-atom torsion."""
     topo = gmd.Topology(
         bond_atoms=np.array([[0, 1], [1, 2], [2, 3]], dtype=np.int32),
-        bond_params=np.array([[20.0, 1.50], [20.0, 1.50], [20.0, 1.50]], dtype=np.float64),
+        bond_params=np.array(
+            [[20.0, 1.50], [20.0, 1.50], [20.0, 1.50]], dtype=np.float64
+        ),
         angle_atoms=np.array([[0, 1, 2], [1, 2, 3]], dtype=np.int32),
         angle_params=np.array([[4.0, 1.91], [4.0, 1.91]], dtype=np.float64),
         dihedral_atoms=np.array([[0, 1, 2, 3]], dtype=np.int32),
@@ -116,7 +120,9 @@ def demo_conp_qeq_and_alchemical_mbar() -> tuple[gmd.QEqResult, gmd.MbarResult]:
     k_s = np.array([1.0, 1.4, 2.0, 2.8])
     c_s = np.array([0.0, 0.3, 0.6, 0.9])
     n_per = 400
-    xs = np.concatenate([rng.normal(c_s[k], 1.0 / math.sqrt(k_s[k]), size=n_per) for k in range(4)])
+    xs = np.concatenate(
+        [rng.normal(c_s[k], 1.0 / math.sqrt(k_s[k]), size=n_per) for k in range(4)]
+    )
     u_kn = 0.5 * k_s[:, None] * ((xs[None, :] - c_s[:, None]) ** 2)
     mbar = gmd.solve_mbar(u_kn, [n_per] * 4)
     print(

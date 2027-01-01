@@ -80,7 +80,9 @@ def _write_sample_gromacs(tmp_path: Path) -> tuple[Path, Path]:
     gro_lines = ["Two united-atom butane chains", f"{len(coords_nm):5d}"]
     for idx, (x, y, z) in enumerate(coords_nm, 1):
         resnr = 1 if idx <= 4 else 2
-        gro_lines.append(f"{resnr:5d}BUT  {'C' + str((idx - 1) % 4 + 1):>5s}{idx:5d}{x:8.3f}{y:8.3f}{z:8.3f}")
+        gro_lines.append(
+            f"{resnr:5d}BUT  {'C' + str((idx - 1) % 4 + 1):>5s}{idx:5d}{x:8.3f}{y:8.3f}{z:8.3f}"
+        )
     gro_lines.append("   2.50000   2.50000   2.50000")
     gro.write_text("\n".join(gro_lines) + "\n", encoding="utf-8")
 
@@ -195,9 +197,13 @@ def test_gromacs_and_amber_and_gpumd_importers(tmp_path: Path) -> None:
     assert sys_amb.topology.n_angles == 2
     assert sys_amb.topology.n_dihedrals == 1
     assert sys_amb.topology.n_pairs14 == 1
-    np.testing.assert_allclose(sys_amb.topology.charges, [-0.15, 0.15, 0.15, -0.15], atol=1e-10)
+    np.testing.assert_allclose(
+        sys_amb.topology.charges, [-0.15, 0.15, 0.15, -0.15], atol=1e-10
+    )
     np.testing.assert_allclose(sys_amb.topology.sigma, [3.5, 3.5, 3.5, 3.5], atol=1e-8)
-    np.testing.assert_allclose(sys_amb.topology.pairs14_scales[0], [0.5, 1.0 / 1.2], atol=1e-10)
+    np.testing.assert_allclose(
+        sys_amb.topology.pairs14_scales[0], [0.5, 1.0 / 1.2], atol=1e-10
+    )
 
     # GPUMD run.in -> gmd.toml converter
     run_in = tmp_path / "run.in"
@@ -217,7 +223,9 @@ def test_gromacs_and_amber_and_gpumd_importers(tmp_path: Path) -> None:
     assert "steps = 5000" in toml_txt
 
 
-@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ host compiler not installed")
+@pytest.mark.skipif(
+    shutil.which("g++") is None, reason="g++ host compiler not installed"
+)
 def test_cpp_header_parsers_match_python_importers(tmp_path: Path) -> None:
     """Compile and run a host C++17 check verifying gmd_toml.hpp & gmd_formats.hpp match Python."""
     repo_root = Path(__file__).resolve().parents[1]

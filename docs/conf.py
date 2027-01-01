@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from docutils import nodes
 from docutils.parsers.rst import directives
 from docutils.statemachine import StringList
-from sphinx.application import Sphinx
 from sphinx.util.docutils import SphinxDirective
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +21,9 @@ from generativemd.catalog import (
     generate_potential_docs,
     render_catalog_markdown,
 )
+
+if TYPE_CHECKING:
+    from sphinx.application import Sphinx
 
 project = "GenerativeMD"
 author = "GenerativeMD Contributors"

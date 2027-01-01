@@ -121,7 +121,9 @@ def inspect_pt2_file(path: str | Path) -> Pt2FileInfo:
         ]
         if not aoti_so_candidates:
             aoti_so_candidates = [
-                n for n in names if "/data/aotinductor/" in f"/{n}" and n.endswith(".so")
+                n
+                for n in names
+                if "/data/aotinductor/" in f"/{n}" and n.endswith(".so")
             ]
         aoti_wrapper_so_entry = (
             min(aoti_so_candidates, key=len) if aoti_so_candidates else None
@@ -230,7 +232,9 @@ def _extract_aoti_payload(
 ) -> tuple[Path, Path, dict[str, Any]]:
     """Safely and atomically extract ``data/aotinductor/`` files and parse ``extra/metadata.json``."""
     if not info.has_aoti or info.aoti_wrapper_so_entry is None:
-        raise ValueError(f"Archive {pt2_path} does not contain an AOTInductor wrapper .so")
+        raise ValueError(
+            f"Archive {pt2_path} does not contain an AOTInductor wrapper .so"
+        )
     if not info.has_deepmd_metadata or info.deepmd_metadata_entry is None:
         raise ValueError(
             f"Pure AOTI archive {pt2_path} is missing `extra/metadata.json` "
@@ -311,8 +315,14 @@ def _emit_aoti_adapter_cpp(
         sel_offsets.append(acc)
         acc += int(s)
     sel_off_c = ", ".join(str(o) for o in sel_offsets)
-    default_fp_c = ", ".join(f"{float(v)!r}" for v in default_fparam) if default_fparam else "0.0"
-    default_cs_c = ", ".join(f"{float(v)!r}" for v in default_chg_spin) if default_chg_spin else "0.0"
+    default_fp_c = (
+        ", ".join(f"{float(v)!r}" for v in default_fparam) if default_fparam else "0.0"
+    )
+    default_cs_c = (
+        ", ".join(f"{float(v)!r}" for v in default_chg_spin)
+        if default_chg_spin
+        else "0.0"
+    )
 
     ntypes = len(type_map)
     excl_tbl = [1] * (ntypes * ntypes)
@@ -323,8 +333,12 @@ def _emit_aoti_adapter_cpp(
     excl_tbl_c = ", ".join(str(v) for v in excl_tbl)
 
     idx_energy = output_keys.index("energy") if "energy" in output_keys else -1
-    idx_energy_redu = output_keys.index("energy_redu") if "energy_redu" in output_keys else -1
-    idx_force = output_keys.index("energy_derv_r") if "energy_derv_r" in output_keys else -1
+    idx_energy_redu = (
+        output_keys.index("energy_redu") if "energy_redu" in output_keys else -1
+    )
+    idx_force = (
+        output_keys.index("energy_derv_r") if "energy_derv_r" in output_keys else -1
+    )
     idx_virial = (
         output_keys.index("energy_derv_c_redu")
         if "energy_derv_c_redu" in output_keys
@@ -1649,7 +1663,9 @@ def build_aoti_pt2_bundle(
         )
 
     dev_key = _normalize_aoti_device_key(info.aoti_device_key, p)
-    raw_target = target if target is not None else (os.environ.get("GMD_COMPILE_TARGET") or None)
+    raw_target = (
+        target if target is not None else (os.environ.get("GMD_COMPILE_TARGET") or None)
+    )
     if raw_target is not None:
         req = str(raw_target).strip().lower()
         if req not in ("auto", "cpu", "cuda", "both", "universal"):
@@ -1755,11 +1771,15 @@ def build_aoti_pt2_bundle(
 
     rcut = float(meta.get("rcut", 0.0))
     if not (rcut > 0.0):
-        raise ValueError(f"Pure AOTI archive {p} has invalid rcut={rcut!r} in metadata.json")
+        raise ValueError(
+            f"Pure AOTI archive {p} has invalid rcut={rcut!r} in metadata.json"
+        )
 
     sel = [int(s) for s in (meta.get("sel") or ())]
     if not sel or any(s < 0 for s in sel):
-        raise ValueError(f"Pure AOTI archive {p} has invalid sel={sel!r} in metadata.json")
+        raise ValueError(
+            f"Pure AOTI archive {p} has invalid sel={sel!r} in metadata.json"
+        )
     mixed_types = bool(meta.get("mixed_types", len(sel) == 1 and len(type_map) > 1))
     if not mixed_types and len(sel) < len(type_map):
         raise ValueError(
@@ -1797,7 +1817,9 @@ def build_aoti_pt2_bundle(
     ]
     output_keys = [str(k) for k in (meta.get("output_keys") or ())]
     if not output_keys:
-        raise ValueError(f"Pure AOTI archive {p} has empty 'output_keys' in metadata.json")
+        raise ValueError(
+            f"Pure AOTI archive {p} has empty 'output_keys' in metadata.json"
+        )
     if "energy_derv_r" not in output_keys:
         raise ValueError(
             f"Pure AOTI archive {p} is missing required force output 'energy_derv_r' in output_keys={output_keys!r}"

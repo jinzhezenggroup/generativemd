@@ -19,15 +19,18 @@ from __future__ import annotations
 import math
 import typing
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
 )
+
+if typing.TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 
 @dataclass(frozen=True)
@@ -106,7 +109,9 @@ def _legendre_coeffs_tersoff_g(p: TersoffParams, lmax: int) -> np.ndarray:
     )
 
 
-def _real_sph_harm_basis(tr, ux, uy, uz, lmax: int) -> list:
+def _real_sph_harm_basis(
+    tr: typing.Any, ux: typing.Any, uy: typing.Any, uz: typing.Any, lmax: int
+) -> list[list[typing.Any]]:
     """Real spherical harmonics Z_lm(u) normalized so sum_m Z_lm(u) Z_lm(v) = P_l(u.v)."""
     one = ux * 0.0 + 1.0
     Cm = [one]
@@ -128,7 +133,7 @@ def _real_sph_harm_basis(tr, ux, uy, uz, lmax: int) -> list:
             c2 = (l + m - 1) / float(l - m)
             Q[(l, m)] = c1 * uz * Q[(l - 1, m)] - c2 * Q[(l - 2, m)]
 
-    basis: list[list] = []
+    basis: list[list[typing.Any]] = []
     for l in range(lmax + 1):
         row = [Q[(l, 0)]]
         for m in range(1, l + 1):
@@ -140,7 +145,7 @@ def _real_sph_harm_basis(tr, ux, uy, uz, lmax: int) -> list:
     return basis
 
 
-def _stack_channels(tr, chans: list) -> typing.Any:
+def _stack_channels(tr: typing.Any, chans: list[typing.Any]) -> typing.Any:
     """Stack arbitrary number of 1D (E,) channel arrays into (E, C), respecting <=64-arg stack."""
     if len(chans) <= 32:
         return tr.stack(chans, axis=-1)
@@ -154,7 +159,9 @@ def load_tersoff_params(source: str | Path | TersoffParams) -> TersoffParams:
     key = str(source).strip().lower()
     if key in TERSOFF_PRESETS:
         return TERSOFF_PRESETS[key]
-    raise ValueError(f"Unknown Tersoff preset: {source} (available: {sorted(TERSOFF_PRESETS)})")
+    raise ValueError(
+        f"Unknown Tersoff preset: {source} (available: {sorted(TERSOFF_PRESETS)})"
+    )
 
 
 def load_and_trace_tersoff(
@@ -196,7 +203,7 @@ def load_and_trace_tersoff(
     beta_n = (p.beta * g_scale) ** p.n
     inv_neg_2n = -0.5 / p.n
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         cw = tr.asarray(chan_weights, dtype=dt)
@@ -224,7 +231,7 @@ def load_and_trace_tersoff(
         zeta = tr.maximum(zeta_raw, 0.0)
 
         zeta_safe = tr.maximum(zeta, 1e-30)
-        bz_n = tr.where(zeta > 1e-24, beta_n * (zeta_safe ** p.n), 0.0)
+        bz_n = tr.where(zeta > 1e-24, beta_n * (zeta_safe**p.n), 0.0)
         b_ij = (1.0 + bz_n) ** inv_neg_2n
 
         fR = p.A * tr.exp(-p.lam1 * r)

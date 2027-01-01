@@ -15,10 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import MlipModelSpec
 
 from ._spline import trace_pairwise_potential
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 
 @dataclass(frozen=True)
@@ -27,9 +29,11 @@ class LJParams:
 
     species: tuple[str, ...]
     epsilon: np.ndarray  # (P, P) in eV
-    sigma: np.ndarray    # (P, P) in Angstrom
+    sigma: np.ndarray  # (P, P) in Angstrom
     rcut: float
-    r_on: float | None = None  # If set (< rcut), apply C^2 quintic switch on [r_on, rcut]
+    r_on: float | None = (
+        None  # If set (< rcut), apply C^2 quintic switch on [r_on, rcut]
+    )
 
 
 LJ_PRESETS: dict[str, LJParams] = {
@@ -104,8 +108,8 @@ def load_and_trace_lj(
     r_on = params.r_on
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
 
-    sr2_c = (sig_mat ** 2) / (rcut * rcut)
-    sr6_c = sr2_c ** 3
+    sr2_c = (sig_mat**2) / (rcut * rcut)
+    sr6_c = sr2_c**3
     shift_m = 4.0 * eps_mat * (sr6_c * sr6_c - sr6_c)
 
     four_eps_np = (4.0 * eps_mat).astype(np_dt)
@@ -116,7 +120,12 @@ def load_and_trace_lj(
         sr6 = sr2 * sr2 * sr2
         return 4.0 * float(eps_mat[ti, tj]) * (sr6 * sr6 - sr6)
 
-    def _v_raw_tr(tr, _r, r2_s, pidx):
+    def _v_raw_tr(
+        tr: typing.Any,
+        _r: typing.Any,
+        r2_s: typing.Any,
+        pidx: list[tuple[int, typing.Any]],
+    ) -> typing.Any:
         four_eps = tr.indexed_select(tr.asarray(four_eps_np, dtype=edge_dtype), pidx)
         sig2 = tr.indexed_select(tr.asarray(sig2_np, dtype=edge_dtype), pidx)
         sr2 = sig2 / r2_s

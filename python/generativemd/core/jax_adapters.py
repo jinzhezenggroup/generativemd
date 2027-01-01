@@ -21,9 +21,9 @@ JAX_ADAPTERS: tuple[str, ...] = ("flax", "grace", "callable")
 def _is_flax_module(obj: Any) -> bool:
     cls = type(obj)
     mod = getattr(cls, "__module__", "")
-    return (mod.startswith("flax.") or hasattr(obj, "apply") and hasattr(obj, "init")) and callable(
-        getattr(obj, "apply", None)
-    )
+    return (
+        mod.startswith("flax.") or (hasattr(obj, "apply") and hasattr(obj, "init"))
+    ) and callable(getattr(obj, "apply", None))
 
 
 def _is_grace_model(obj: Any) -> bool:
@@ -34,7 +34,9 @@ def _is_grace_model(obj: Any) -> bool:
     )
 
 
-def _infer_callable_arity(fn: typing.Callable[..., Any], *, has_leading_params: bool = False) -> int:
+def _infer_callable_arity(
+    fn: typing.Callable[..., Any], *, has_leading_params: bool = False
+) -> int:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -42,7 +44,8 @@ def _infer_callable_arity(fn: typing.Callable[..., Any], *, has_leading_params: 
     params = [
         p
         for p in sig.parameters.values()
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
         return 4
@@ -59,11 +62,15 @@ def _adapt_flax(
 ) -> tuple[typing.Callable[..., Any], float, tuple[str, ...], str]:
     """Adapt an unmodified Flax ``linen.Module`` (or ``nnx`` callable) + ``params``."""
     if params is None:
-        raise ValueError("Flax adapter requires `params=...` (the `variables` pytree from `module.init(...)`)")
+        raise ValueError(
+            "Flax adapter requires `params=...` (the `variables` pytree from `module.init(...)`)"
+        )
     if rcut is None or float(rcut) <= 0.0:
         inferred = getattr(module, "rcut", None) or getattr(module, "r_max", None)
         if inferred is None:
-            raise ValueError("Flax adapter requires positive `rcut` when not set on the module")
+            raise ValueError(
+                "Flax adapter requires positive `rcut` when not set on the module"
+            )
         rcut = float(inferred)
     if not species:
         raise ValueError("Flax adapter requires a non-empty `species` sequence")
@@ -104,11 +111,15 @@ def _adapt_grace(
         else float(getattr(model, "rcut", None) or getattr(model, "cutoff", 0.0))
     )
     if inferred_rcut <= 0.0:
-        raise ValueError("GRACE adapter requires positive `rcut` when not exposed on the model")
+        raise ValueError(
+            "GRACE adapter requires positive `rcut` when not exposed on the model"
+        )
     if species is None:
         raw_sp = getattr(model, "elements", None) or getattr(model, "species", None)
         if not raw_sp:
-            raise ValueError("GRACE adapter requires `species` when not exposed on the model")
+            raise ValueError(
+                "GRACE adapter requires `species` when not exposed on the model"
+            )
         species = tuple(str(s) for s in raw_sp)
 
     use_apply = hasattr(model, "apply") and callable(model.apply)
@@ -165,9 +176,13 @@ def adapt_jax_mlip(
             f"Unknown JAX MLIP adapter {adapter!r}; expected 'auto', 'flax', 'grace', or 'callable'"
         )
     if rcut is None or float(rcut) <= 0.0:
-        raise ValueError("jax_potential requires positive `rcut` for generic JAX callables")
+        raise ValueError(
+            "jax_potential requires positive `rcut` for generic JAX callables"
+        )
     if not sp_tuple:
-        raise ValueError("jax_potential requires a non-empty `species` sequence for generic JAX callables")
+        raise ValueError(
+            "jax_potential requires a non-empty `species` sequence for generic JAX callables"
+        )
 
     if params is not None:
         arity = _infer_callable_arity(model_or_fn, has_leading_params=True)

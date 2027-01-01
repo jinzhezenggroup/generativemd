@@ -5,13 +5,17 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_bench_module():
+def _load_bench_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location(
         "benchmark_dd_crossover", REPO_ROOT / "scripts" / "benchmark_dd_crossover.py"
     )
@@ -80,7 +84,14 @@ def test_crossover_benchmark_cpu_smoke_and_report_regeneration(tmp_path: Path) -
     # Verify --from-json regenerates identical Markdown report without re-running simulations.
     md_regen = tmp_path / "dd_bench_regen.md"
     subprocess.run(
-        [sys.executable, str(script), "--from-json", str(json_out), "--markdown", str(md_regen)],
+        [
+            sys.executable,
+            str(script),
+            "--from-json",
+            str(json_out),
+            "--markdown",
+            str(md_regen),
+        ],
         check=True,
         timeout=30,
     )
@@ -98,14 +109,32 @@ def test_crossover_benchmark_cpu_smoke_and_report_regeneration(tmp_path: Path) -
                     "64": {
                         "modes": {
                             "direct": {
-                                "steady_state_ms_per_step": {"median": 0.30, "iqr": 0.01},
-                                "warm_non_rebuild_ms_per_step": {"median": 0.28, "iqr": 0.01},
-                                "rebuild_migration_ms_per_rebuild": {"median": 0.50, "iqr": 0.02},
+                                "steady_state_ms_per_step": {
+                                    "median": 0.30,
+                                    "iqr": 0.01,
+                                },
+                                "warm_non_rebuild_ms_per_step": {
+                                    "median": 0.28,
+                                    "iqr": 0.01,
+                                },
+                                "rebuild_migration_ms_per_rebuild": {
+                                    "median": 0.50,
+                                    "iqr": 0.02,
+                                },
                             },
                             "slab2_same": {
-                                "steady_state_ms_per_step": {"median": 0.47, "iqr": 0.02},
-                                "warm_non_rebuild_ms_per_step": {"median": 0.45, "iqr": 0.02},
-                                "rebuild_migration_ms_per_rebuild": {"median": 0.80, "iqr": 0.03},
+                                "steady_state_ms_per_step": {
+                                    "median": 0.47,
+                                    "iqr": 0.02,
+                                },
+                                "warm_non_rebuild_ms_per_step": {
+                                    "median": 0.45,
+                                    "iqr": 0.02,
+                                },
+                                "rebuild_migration_ms_per_rebuild": {
+                                    "median": 0.80,
+                                    "iqr": 0.03,
+                                },
                             },
                         }
                     }

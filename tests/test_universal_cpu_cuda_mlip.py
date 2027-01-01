@@ -8,16 +8,23 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
 import pytest
 from _capabilities import has_core_lib, has_cuda_gpu
 
+if TYPE_CHECKING:
+    from typing import Any
+
 
 def _has_universal_export() -> bool:
     try:
-        return importlib.util.find_spec("generative_compiler.mlip.universal_export") is not None
+        return (
+            importlib.util.find_spec("generative_compiler.mlip.universal_export")
+            is not None
+        )
     except ModuleNotFoundError:
         return False
 
@@ -85,7 +92,17 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) {{ return ""; }}
         encoding="utf-8",
     )
     subprocess.run(
-        [cxx, "-O2", "-std=c++17", "-shared", "-fPIC", f"-I{inc_dir}", str(src), "-o", str(so)],
+        [
+            cxx,
+            "-O2",
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            f"-I{inc_dir}",
+            str(src),
+            "-o",
+            str(so),
+        ],
         check=True,
     )
     return so
@@ -107,15 +124,23 @@ def test_target_both_and_universal_routing_mocked(
     # CLI accepts --target both and --target universal
     captured: dict[str, object] = {}
 
-    def _fake_pot(spec, **kwargs):
+    def _fake_pot(spec: str, **kwargs: Any) -> gmd.PotentialBundle:
         captured["spec"] = spec
         captured.update(kwargs)
         return gmd.PotentialBundle(so_paths=(tmp_path / "dummy.so",))
 
     monkeypatch.setattr(cli, "potential", _fake_pot)
-    assert cli.main(["compile", "dftd3:pbe", "--precision", "fp64", "--target", "both"]) == 0
+    assert (
+        cli.main(["compile", "dftd3:pbe", "--precision", "fp64", "--target", "both"])
+        == 0
+    )
     assert captured["target"] == "both"
-    assert cli.main(["compile", "dftd3:pbe", "--precision", "fp64", "--target", "universal"]) == 0
+    assert (
+        cli.main(
+            ["compile", "dftd3:pbe", "--precision", "fp64", "--target", "universal"]
+        )
+        == 0
+    )
     assert captured["target"] == "universal"
 
     # Mock generative_compiler.mlip.universal_export for both export_mlip_universal (potential)
@@ -125,11 +150,13 @@ def test_target_both_and_universal_routing_mocked(
     fake_univ = types.ModuleType("generative_compiler.mlip.universal_export")
 
     class _FakeArt:
-        def __init__(self, so_path: Path):
+        def __init__(self, so_path: Path) -> None:
             self.so_path = so_path
             self.weights_path = None
 
-    def _fake_compile_univ(traced, spec, out_dir, **kwargs):
+    def _fake_compile_univ(
+        traced: Any, spec: Any, out_dir: str | Path, **kwargs: Any
+    ) -> _FakeArt:
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         so = out / f"{kwargs['model_id']}.so"
@@ -137,7 +164,7 @@ def test_target_both_and_universal_routing_mocked(
         calls_bundle.append(kwargs)
         return _FakeArt(so)
 
-    def _fake_export_univ(source, out_dir, **kwargs):
+    def _fake_export_univ(source: Any, out_dir: str | Path, **kwargs: Any) -> _FakeArt:
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         so = out / f"{kwargs['model_id']}.so"
@@ -147,7 +174,9 @@ def test_target_both_and_universal_routing_mocked(
 
     fake_univ.compile_mlip_universal_bundle = _fake_compile_univ  # type: ignore[attr-defined]
     fake_univ.export_mlip_universal = _fake_export_univ  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", fake_univ)
+    monkeypatch.setitem(
+        sys.modules, "generative_compiler.mlip.universal_export", fake_univ
+    )
     monkeypatch.setattr(compiler, "_compiler_supports_fp64_cuda", lambda: True)
 
     # 1. Fail-fast when nvcc is missing (before creating cache out_dir)
@@ -166,7 +195,9 @@ def test_target_both_and_universal_routing_mocked(
 
     # 2. With nvcc available, potential(..., target="both") routes to export_mlip_universal
     #    and a second call with target="universal" hits the exact same _both_ cache entry!
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvcc" if name == "nvcc" else None)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/nvcc" if name == "nvcc" else None
+    )
     pot_both = gmd.potential(
         "dftd3:pbe",
         species=["C", "H"],
@@ -209,9 +240,11 @@ def test_target_both_and_universal_routing_mocked(
 
     # 4. custom_potential(..., target="universal") routes through _compile_or_load_cached_bundle
     if importlib.util.find_spec("generative_compiler") is not None:
-        monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", fake_univ)
+        monkeypatch.setitem(
+            sys.modules, "generative_compiler.mlip.universal_export", fake_univ
+        )
 
-        def _pair_fn(r, xp):
+        def _pair_fn(r: Any, xp: Any) -> Any:
             return 0.1 * r * r
 
         pb = gmd.custom_potential(
@@ -229,7 +262,9 @@ def test_target_both_and_universal_routing_mocked(
         assert calls_bundle[0]["precision_mode"] == "fp64"
         assert calls_bundle[0]["cuda_archs"] == ("80",)
 
-        monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", None)
+        monkeypatch.setitem(
+            sys.modules, "generative_compiler.mlip.universal_export", None
+        )
         with pytest.raises(ImportError, match="universal_export"):
             gmd.custom_potential(
                 _pair_fn,
@@ -243,7 +278,9 @@ def test_target_both_and_universal_routing_mocked(
 
 
 @pytest.mark.core_lib
-def test_cpu_engine_accepts_native_cpu_universal_and_rejects_cuda_only(tmp_path: Path) -> None:
+def test_cpu_engine_accepts_native_cpu_universal_and_rejects_cuda_only(
+    tmp_path: Path,
+) -> None:
     """CpuEngine accepts universal .so (CAP_NATIVE_CPU) and rejects CUDA-only .so."""
     assert has_core_lib()
     s = gmd.System(
@@ -290,12 +327,16 @@ def test_cpu_engine_accepts_native_cpu_universal_and_rejects_cuda_only(tmp_path:
         "mock_cpu_only",
         "GQC_MLIP_CUDA_CAP_HOST_EVAL | GQC_MLIP_CUDA_CAP_NATIVE_CPU | GQC_MLIP_CUDA_CAP_VIRIAL",
     )
-    mixed_ok = gmd.PotentialBundle(so_paths=(univ_so, cpu_only_so), include_topology=False)
+    mixed_ok = gmd.PotentialBundle(
+        so_paths=(univ_so, cpu_only_so), include_topology=False
+    )
     with gmd.Simulation(s.copy(), mixed_ok, device="auto") as sim_mix:
         e_mix, _, _ = sim_mix.eval()
         assert e_mix == pytest.approx(-2.50)
 
-    mixed_bad = gmd.PotentialBundle(so_paths=(cuda_only_so, cpu_only_so), include_topology=False)
+    mixed_bad = gmd.PotentialBundle(
+        so_paths=(cuda_only_so, cpu_only_so), include_topology=False
+    )
     with pytest.raises(RuntimeError, match="compiled for CUDA only"):
         gmd.Simulation(s.copy(), mixed_bad, device="auto")
 
@@ -324,7 +365,9 @@ def test_end_to_end_universal_dftd3_zero_cuda_deps_and_cpu_eval(tmp_path: Path) 
     pot = gmd.potential("dftd3:pbe", **pot_kwargs)
     assert pot.so_path is not None and pot.so_path.is_file()
     needed = _elf_needed_libs(pot.so_path)
-    assert not any("cuda" in lib.lower() or "cublas" in lib.lower() for lib in needed), needed
+    assert not any(
+        "cuda" in lib.lower() or "cublas" in lib.lower() for lib in needed
+    ), needed
 
     pos = np.array(
         [[4.0, 4.0, 4.0], [5.4, 4.1, 4.05], [7.2, 4.5, 4.2], [4.8, 5.7, 4.3]],

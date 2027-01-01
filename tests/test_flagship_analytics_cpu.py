@@ -57,13 +57,17 @@ def test_wham_1d_reconstructs_exact_double_well_barrier() -> None:
         pts = rng.choice(grid, size=4000, p=w) + rng.normal(0.0, 5e-4, size=4000)
         window_samples.append(pts)
 
-    res = gmd.solve_wham_1d(window_samples, centers, k_umb, temp_k=temp_k, n_bins=55, cv_range=(-1.5, 1.5))
+    res = gmd.solve_wham_1d(
+        window_samples, centers, k_umb, temp_k=temp_k, n_bins=55, cv_range=(-1.5, 1.5)
+    )
     assert res.converged
     # Check barrier at x ~ 0 relative to minima at x ~ +-1
     idx_zero = int(np.argmin(np.abs(res.bin_centers - 0.0)))
     idx_min_l = int(np.argmin(np.abs(res.bin_centers + 1.0)))
     idx_min_r = int(np.argmin(np.abs(res.bin_centers - 1.0)))
-    est_barrier = res.pmf_ev[idx_zero] - 0.5 * (res.pmf_ev[idx_min_l] + res.pmf_ev[idx_min_r])
+    est_barrier = res.pmf_ev[idx_zero] - 0.5 * (
+        res.pmf_ev[idx_min_l] + res.pmf_ev[idx_min_r]
+    )
     assert abs(est_barrier - barrier_ev) < 0.02
 
 
@@ -71,7 +75,9 @@ def test_rdf_fcc_coordination_and_pbc_unwrapped_msd_and_vdos() -> None:
     """Verify FCC 1st-shell coordination N=12, PBC-unwrapped MSD diffusion D, and VDOS peak."""
     # 1. Ideal 2x2x2 FCC Cu supercell (32 atoms, a = 3.615 A -> r_nn = a / sqrt(2) = 2.556 A, Z = 12)
     a = 3.615
-    fcc_basis = np.array([[0.0, 0.0, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]])
+    fcc_basis = np.array(
+        [[0.0, 0.0, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]]
+    )
     pts = []
     for ix in range(2):
         for iy in range(2):
@@ -98,7 +104,9 @@ def test_rdf_fcc_coordination_and_pbc_unwrapped_msd_and_vdos() -> None:
     steps[0] = rng.uniform(0.0, 10.0, size=(n_atoms, 3))
     unwrapped = np.cumsum(steps, axis=0)
     box_md = np.array([8.0, 8.0, 8.0], dtype=np.float64)
-    wrapped = np.mod(unwrapped, box_md[None, None, :])  # Heavy periodic boundary crossings!
+    wrapped = np.mod(
+        unwrapped, box_md[None, None, :]
+    )  # Heavy periodic boundary crossings!
 
     diff = gmd.compute_msd_diffusion(wrapped, box=box_md, dt_ps=dt_ps)
     assert abs(diff.diffusion_ang2_ps - d_true) / d_true < 0.08
@@ -129,5 +137,9 @@ def test_green_kubo_shear_viscosity_si_units() -> None:
     time_s = np.arange(10) * 0.2e-12
     eta_pa_s = 1e-26 * (1e7**2) * time_s / (1.380649e-23 * 300.0)
     np.testing.assert_allclose(result.stress_acf_bar2, 100.0**2)
-    np.testing.assert_allclose(result.running_viscosity_mpas, eta_pa_s * 1e3, rtol=1e-12)
-    np.testing.assert_allclose(result.viscosity_mpas, eta_pa_s[4:8].mean() * 1e3, rtol=1e-12)
+    np.testing.assert_allclose(
+        result.running_viscosity_mpas, eta_pa_s * 1e3, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        result.viscosity_mpas, eta_pa_s[4:8].mean() * 1e3, rtol=1e-12
+    )

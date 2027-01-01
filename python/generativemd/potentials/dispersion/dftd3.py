@@ -31,7 +31,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -42,37 +41,196 @@ from ...core.system import Z_TO_SYMBOL as _Z_TO_SYMBOL
 from .._basis import _real_sph_harm_basis, _stack_channels
 from ..ff._spline import build_pair_hermite_spline
 
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+
 _SYM_TO_Z: dict[str, int] = {sym: z for z, sym in _Z_TO_SYMBOL.items() if z <= 86}
 
 BOHR_TO_ANG = 0.529177210903
 HARTREE_TO_EV = 27.211386245988
-C6_AU_TO_EV_ANG6 = HARTREE_TO_EV * (BOHR_TO_ANG**6)  # ~0.59681048 eV * A^6 / (Eh * a0^6)
+C6_AU_TO_EV_ANG6 = HARTREE_TO_EV * (
+    BOHR_TO_ANG**6
+)  # ~0.59681048 eV * A^6 / (Eh * a0^6)
 
 # Scaled D3 covalent radii (in Bohr, already multiplied by 4/3 per Grimme 2010) and
 # sqrt(0.5 * sqrt(Z) * <r^4>/<r^2>) `r4r2` factors (exact values matching dftd3/dftd4)
 # for standalone fallback when GenerativeQC's d3_production.bin is not on disk.
 _FALLBACK_RCOV_BOHR_Z1_86: tuple[float, ...] = (
-    0.806283, 1.159032, 3.023562, 2.368457, 1.940119, 1.889726, 1.788941, 1.587370, 1.612566, 1.688155,
-    3.527489, 3.149544, 2.847187, 2.620420, 2.771598, 2.570028, 2.494438, 2.418849, 4.434557, 3.880238,
-    3.351114, 3.073954, 3.048758, 2.771598, 2.696009, 2.620420, 2.519635, 2.494438, 2.544831, 2.746402,
-    2.821991, 2.746402, 2.897580, 2.771598, 2.872384, 2.947973, 4.762110, 4.207790, 3.703863, 3.502292,
-    3.325918, 3.124347, 2.897580, 2.847187, 2.847187, 2.721206, 2.897580, 3.099151, 3.225133, 3.174740,
-    3.174740, 3.099151, 3.325918, 3.300722, 5.266037, 4.434557, 4.081808, 3.703863, 3.981023, 3.955827,
-    3.930630, 3.905434, 3.804649, 3.829845, 3.804649, 3.779452, 3.754256, 3.754256, 3.729060, 3.855041,
-    3.678667, 3.451900, 3.300722, 3.099151, 2.973169, 2.922776, 2.796795, 2.821991, 2.847187, 3.325918,
-    3.275525, 3.275525, 3.426703, 3.300722, 3.477096, 3.577881,
+    0.806283,
+    1.159032,
+    3.023562,
+    2.368457,
+    1.940119,
+    1.889726,
+    1.788941,
+    1.587370,
+    1.612566,
+    1.688155,
+    3.527489,
+    3.149544,
+    2.847187,
+    2.620420,
+    2.771598,
+    2.570028,
+    2.494438,
+    2.418849,
+    4.434557,
+    3.880238,
+    3.351114,
+    3.073954,
+    3.048758,
+    2.771598,
+    2.696009,
+    2.620420,
+    2.519635,
+    2.494438,
+    2.544831,
+    2.746402,
+    2.821991,
+    2.746402,
+    2.897580,
+    2.771598,
+    2.872384,
+    2.947973,
+    4.762110,
+    4.207790,
+    3.703863,
+    3.502292,
+    3.325918,
+    3.124347,
+    2.897580,
+    2.847187,
+    2.847187,
+    2.721206,
+    2.897580,
+    3.099151,
+    3.225133,
+    3.174740,
+    3.174740,
+    3.099151,
+    3.325918,
+    3.300722,
+    5.266037,
+    4.434557,
+    4.081808,
+    3.703863,
+    3.981023,
+    3.955827,
+    3.930630,
+    3.905434,
+    3.804649,
+    3.829845,
+    3.804649,
+    3.779452,
+    3.754256,
+    3.754256,
+    3.729060,
+    3.855041,
+    3.678667,
+    3.451900,
+    3.300722,
+    3.099151,
+    2.973169,
+    2.922776,
+    2.796795,
+    2.821991,
+    2.847187,
+    3.325918,
+    3.275525,
+    3.275525,
+    3.426703,
+    3.300722,
+    3.477096,
+    3.577881,
 )
 
 _FALLBACK_R4R2_Z1_86: tuple[float, ...] = (
-    2.007349, 1.566371, 5.019869, 3.853790, 3.644466, 3.104928, 2.711752, 2.593617, 2.388252, 2.215225,
-    6.585855, 5.462960, 5.652167, 4.882849, 4.297276, 4.041089, 3.729323, 3.446773, 7.977627, 7.076239,
-    6.608441, 6.287914, 6.077287, 5.546431, 5.804912, 5.584156, 5.413745, 5.284972, 5.225928, 5.098171,
-    6.121497, 5.540837, 5.066969, 4.870051, 4.590896, 4.311763, 9.554617, 8.673961, 7.972102, 7.434399,
-    6.587119, 6.195362, 6.015173, 5.816234, 5.657104, 5.526407, 5.442633, 5.582854, 7.020819, 6.468155,
-    5.980891, 5.816866, 5.533218, 5.254770, 11.022046, 10.156795, 9.351678, 9.069261, 8.972412, 8.900928,
-    8.859848, 8.817368, 8.793177, 7.899696, 8.805884, 8.424392, 8.542893, 8.475834, 8.450909, 8.473394,
-    7.835256, 8.207028, 7.705591, 7.327560, 7.038874, 6.689787, 6.054500, 5.887520, 5.706615, 5.784507,
-    7.797807, 7.264439, 6.781520, 6.678832, 6.390243, 6.095280,
+    2.007349,
+    1.566371,
+    5.019869,
+    3.853790,
+    3.644466,
+    3.104928,
+    2.711752,
+    2.593617,
+    2.388252,
+    2.215225,
+    6.585855,
+    5.462960,
+    5.652167,
+    4.882849,
+    4.297276,
+    4.041089,
+    3.729323,
+    3.446773,
+    7.977627,
+    7.076239,
+    6.608441,
+    6.287914,
+    6.077287,
+    5.546431,
+    5.804912,
+    5.584156,
+    5.413745,
+    5.284972,
+    5.225928,
+    5.098171,
+    6.121497,
+    5.540837,
+    5.066969,
+    4.870051,
+    4.590896,
+    4.311763,
+    9.554617,
+    8.673961,
+    7.972102,
+    7.434399,
+    6.587119,
+    6.195362,
+    6.015173,
+    5.816234,
+    5.657104,
+    5.526407,
+    5.442633,
+    5.582854,
+    7.020819,
+    6.468155,
+    5.980891,
+    5.816866,
+    5.533218,
+    5.254770,
+    11.022046,
+    10.156795,
+    9.351678,
+    9.069261,
+    8.972412,
+    8.900928,
+    8.859848,
+    8.817368,
+    8.793177,
+    7.899696,
+    8.805884,
+    8.424392,
+    8.542893,
+    8.475834,
+    8.450909,
+    8.473394,
+    7.835256,
+    8.207028,
+    7.705591,
+    7.327560,
+    7.038874,
+    6.689787,
+    6.054500,
+    5.887520,
+    5.706615,
+    5.784507,
+    7.797807,
+    7.264439,
+    6.781520,
+    6.678832,
+    6.390243,
+    6.095280,
 )
 
 # Standalone homonuclear reference (CN_ref, C6_ii_au) anchors for Z=1..86; cross-species
@@ -121,8 +279,8 @@ class D3FunctionalParams:
     damping: str  # "bj" or "zero"
     s6: float
     s8: float
-    a1: float     # BJ a1 (dimensionless) or Zero s_r6
-    a2: float     # BJ a2 (Bohr) or Zero alpha_6 (=14.0)
+    a1: float  # BJ a1 (dimensionless) or Zero s_r6
+    a2: float  # BJ a2 (Bohr) or Zero alpha_6 (=14.0)
     s9: float = 0.0
     rcut: float = 9.0
     r_cn_cut: float = 7.5
@@ -134,19 +292,37 @@ D3_PRESETS: dict[str, D3FunctionalParams] = {
     "pbe0": D3FunctionalParams("pbe0", "bj", s6=1.0, s8=1.2177, a1=0.4145, a2=4.8593),
     "b3lyp": D3FunctionalParams("b3lyp", "bj", s6=1.0, s8=1.9889, a1=0.3981, a2=4.4211),
     "rpbe": D3FunctionalParams("rpbe", "bj", s6=1.0, s8=0.8318, a1=0.1820, a2=4.0094),
-    "revpbe": D3FunctionalParams("revpbe", "bj", s6=1.0, s8=2.3550, a1=0.5238, a2=3.5016),
-    "r2scan": D3FunctionalParams("r2scan", "bj", s6=1.0, s8=0.6019, a1=0.4948, a2=5.7308),
+    "revpbe": D3FunctionalParams(
+        "revpbe", "bj", s6=1.0, s8=2.3550, a1=0.5238, a2=3.5016
+    ),
+    "r2scan": D3FunctionalParams(
+        "r2scan", "bj", s6=1.0, s8=0.6019, a1=0.4948, a2=5.7308
+    ),
     "scan": D3FunctionalParams("scan", "bj", s6=1.0, s8=0.0, a1=0.5380, a2=5.4200),
     "wb97x": D3FunctionalParams("wb97x", "bj", s6=1.0, s8=0.2641, a1=0.0, a2=5.4959),
     "tpss": D3FunctionalParams("tpss", "bj", s6=1.0, s8=1.9435, a1=0.4535, a2=4.4752),
     "bp86": D3FunctionalParams("bp86", "bj", s6=1.0, s8=3.2822, a1=0.3946, a2=4.8516),
-    "pbe_zero": D3FunctionalParams("pbe", "zero", s6=1.0, s8=0.7220, a1=1.2170, a2=14.0),
-    "pbe0_zero": D3FunctionalParams("pbe0", "zero", s6=1.0, s8=1.2177, a1=1.2870, a2=14.0),
-    "b3lyp_zero": D3FunctionalParams("b3lyp", "zero", s6=1.0, s8=1.7030, a1=1.2610, a2=14.0),
-    "rpbe_zero": D3FunctionalParams("rpbe", "zero", s6=1.0, s8=0.5140, a1=0.8720, a2=14.0),
-    "revpbe_zero": D3FunctionalParams("revpbe", "zero", s6=1.0, s8=1.0100, a1=0.9230, a2=14.0),
-    "tpss_zero": D3FunctionalParams("tpss", "zero", s6=1.0, s8=1.1050, a1=1.1660, a2=14.0),
-    "bp86_zero": D3FunctionalParams("bp86", "zero", s6=1.0, s8=1.6830, a1=1.1390, a2=14.0),
+    "pbe_zero": D3FunctionalParams(
+        "pbe", "zero", s6=1.0, s8=0.7220, a1=1.2170, a2=14.0
+    ),
+    "pbe0_zero": D3FunctionalParams(
+        "pbe0", "zero", s6=1.0, s8=1.2177, a1=1.2870, a2=14.0
+    ),
+    "b3lyp_zero": D3FunctionalParams(
+        "b3lyp", "zero", s6=1.0, s8=1.7030, a1=1.2610, a2=14.0
+    ),
+    "rpbe_zero": D3FunctionalParams(
+        "rpbe", "zero", s6=1.0, s8=0.5140, a1=0.8720, a2=14.0
+    ),
+    "revpbe_zero": D3FunctionalParams(
+        "revpbe", "zero", s6=1.0, s8=1.0100, a1=0.9230, a2=14.0
+    ),
+    "tpss_zero": D3FunctionalParams(
+        "tpss", "zero", s6=1.0, s8=1.1050, a1=1.1660, a2=14.0
+    ),
+    "bp86_zero": D3FunctionalParams(
+        "bp86", "zero", s6=1.0, s8=1.6830, a1=1.1390, a2=14.0
+    ),
 }
 
 # Verified Grimme D3 86-element binary table container (derived from simple-dftd3, LGPL-3.0).
@@ -205,7 +381,9 @@ def _unpack_d3_production_bytes(
     counts = [int(elements[z - 1][1]) for z in z_list]
     m_max = max(counts)
 
-    rcov_ang = np.array([rcov_all[z - 1] * BOHR_TO_ANG for z in z_list], dtype=np.float64)
+    rcov_ang = np.array(
+        [rcov_all[z - 1] * BOHR_TO_ANG for z in z_list], dtype=np.float64
+    )
     r4r2 = np.array([r4r2_all[z - 1] for z in z_list], dtype=np.float64)
     cn_ref = np.zeros((p, m_max), dtype=np.float64)
     ref_mask = np.zeros((p, m_max), dtype=np.float64)
@@ -224,7 +402,9 @@ def _unpack_d3_production_bytes(
             c6_off, ni, nj = pairs[pair_idx]
             vdw_r0_ang[i, j] = vdw_all[pair_idx] * BOHR_TO_ANG
             blk = (
-                np.array(c6_all[c6_off : c6_off + ni * nj], dtype=np.float64).reshape(ni, nj)
+                np.array(c6_all[c6_off : c6_off + ni * nj], dtype=np.float64).reshape(
+                    ni, nj
+                )
                 * C6_AU_TO_EV_ANG6
             )
             if zi >= zj:
@@ -237,7 +417,9 @@ def _unpack_d3_production_bytes(
 
 def _try_load_gqc_d3_tables(
     z_list: list[int],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+) -> (
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+):
     """Load exact 86-element Grimme D3 tables from bundled ``data/d3_production.bin`` (or external checkout)."""
     # 1. Bundled exact 86-element table shipped inside generativemd wheels/sdists.
     try:
@@ -298,7 +480,10 @@ def _build_d3_species_tables(
             refs_per_t.append(((0.0, c6_est), (3.0, 0.72 * c6_est)))
     m_max = max(len(r) for r in refs_per_t)
 
-    rcov_ang = np.array([_FALLBACK_RCOV_BOHR_Z1_86[z - 1] * BOHR_TO_ANG for z in z_list], dtype=np.float64)
+    rcov_ang = np.array(
+        [_FALLBACK_RCOV_BOHR_Z1_86[z - 1] * BOHR_TO_ANG for z in z_list],
+        dtype=np.float64,
+    )
     r4r2 = np.array([_FALLBACK_R4R2_Z1_86[z - 1] for z in z_list], dtype=np.float64)
     cn_ref = np.zeros((p, m_max), dtype=np.float64)
     ref_mask = np.zeros((p, m_max), dtype=np.float64)
@@ -318,7 +503,9 @@ def _build_d3_species_tables(
                 for mj in range(len(refs_per_t[j])):
                     ci, cj = homo_c6[i, mi], homo_c6[j, mj]
                     qi, qj = r4r2[i], r4r2[j]
-                    c6_ij_au = (2.0 * ci * cj) / max((qj / qi) * ci + (qi / qj) * cj, 1e-12)
+                    c6_ij_au = (2.0 * ci * cj) / max(
+                        (qj / qi) * ci + (qi / qj) * cj, 1e-12
+                    )
                     c6_ref_ev[i, j, mi, mj] = c6_ij_au * C6_AU_TO_EV_ANG6
 
     return rcov_ang, r4r2, cn_ref, ref_mask, c6_ref_ev, vdw_r0_ang
@@ -349,11 +536,15 @@ def load_d3_params(
             base = D3FunctionalParams(**data)
             is_preset_str = False
         else:
-            raise ValueError(f"Unknown DFT-D3 functional preset {source!r}; available: {sorted(D3_PRESETS)}")
+            raise ValueError(
+                f"Unknown DFT-D3 functional preset {source!r}; available: {sorted(D3_PRESETS)}"
+            )
 
     dmp = (damping or base.damping).strip().lower()
     if dmp not in ("bj", "zero"):
-        raise ValueError(f"Unsupported DFT-D3 damping mode {dmp!r}; expected 'bj' or 'zero'")
+        raise ValueError(
+            f"Unsupported DFT-D3 damping mode {dmp!r}; expected 'bj' or 'zero'"
+        )
     if is_preset_str and dmp != base.damping:
         alt_key = f"{base.xc}_{dmp}" if dmp == "zero" else base.xc
         if alt_key in D3_PRESETS and D3_PRESETS[alt_key].damping == dmp:
@@ -417,7 +608,9 @@ def load_and_trace_dftd3(
     sp = tuple(species) if species is not None else ("C", "H", "N", "O")
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
 
-    rcov_ang, r4r2, cn_ref, ref_mask, c6_ref_ev, vdw_r0_ang = _build_d3_species_tables(sp)
+    rcov_ang, r4r2, cn_ref, ref_mask, c6_ref_ev, vdw_r0_ang = _build_d3_species_tables(
+        sp
+    )
     p = len(sp)
     m_max = cn_ref.shape[1]
 
@@ -427,7 +620,9 @@ def load_and_trace_dftd3(
     qq_ang2_m = (3.0 * (r4r2[:, None] * r4r2[None, :]) * (BOHR_TO_ANG**2)).astype(np_dt)
 
     if params.damping == "bj":
-        r0_bj_m = (params.a1 * np.sqrt(qq_ang2_m) + params.a2 * BOHR_TO_ANG).astype(np_dt)
+        r0_bj_m = (params.a1 * np.sqrt(qq_ang2_m) + params.a2 * BOHR_TO_ANG).astype(
+            np_dt
+        )
     else:
         r0_bj_m = vdw_r0_ang.astype(np_dt)
 
@@ -447,7 +642,9 @@ def load_and_trace_dftd3(
     # single Hermite cubic spline so CN, BJ/zero C6+C8 damping, and C^2 switching
     # collapse into one spline lookup with <1e-10 eV accuracy.
     rcov_f64 = (rcov_ang[:, None] + rcov_ang[None, :]).astype(np.float64)
-    qq_f64 = (3.0 * (r4r2[:, None] * r4r2[None, :]) * (BOHR_TO_ANG**2)).astype(np.float64)
+    qq_f64 = (3.0 * (r4r2[:, None] * r4r2[None, :]) * (BOHR_TO_ANG**2)).astype(
+        np.float64
+    )
     r0_f64 = (
         (params.a1 * np.sqrt(qq_f64) + params.a2 * BOHR_TO_ANG)
         if params.damping == "bj"
@@ -519,7 +716,7 @@ def load_and_trace_dftd3(
     )
     del rcov_sum_m, qq_ang2_m, r0_bj_m
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         assert g.src_idx is not None
         tr = g.tracer
         dt = edge_dtype
@@ -540,7 +737,9 @@ def load_and_trace_dftd3(
         )  # (E, 2 or 3): [f_cn, k_disp, (k_atm)]
 
         # 1. Fractional coordination number CN_A (smoothly switched or exact unswitched step)
-        f_cn_e = rad_e[:, 0] if params.switching else tr.where(r < rcn, rad_e[:, 0], 0.0)
+        f_cn_e = (
+            rad_e[:, 0] if params.switching else tr.where(r < rcn, rad_e[:, 0], 0.0)
+        )
         cn_atom = tr.scatter_add(
             tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, f_cn_e, axis=0
         )
@@ -555,10 +754,14 @@ def load_and_trace_dftd3(
         # 3. Dynamic environment-dependent C6_AB -> 2-body energy (C6 + C8 combined in k_disp!)
         w_i = tr.take(w_atom, g.dst_idx, axis=0)  # (E, M)
         w_j = tr.take(w_atom, g.src_idx, axis=0)  # (E, M)
-        w_outer = tr.reshape(w_i[:, :, None] * w_j[:, None, :], (g.n_edges, m_max * m_max))
+        w_outer = tr.reshape(
+            w_i[:, :, None] * w_j[:, None, :], (g.n_edges, m_max * m_max)
+        )
         c6_tbl_e = tr.indexed_select(tr.asarray(c6_flat_t, dtype=dt), pidx)
         c6_e = tr.sum(c6_tbl_e * w_outer, axis=-1)
-        k_disp_e = rad_e[:, 1] if params.switching else tr.where(r < rc, rad_e[:, 1], 0.0)
+        k_disp_e = (
+            rad_e[:, 1] if params.switching else tr.where(r < rc, rad_e[:, 1], 0.0)
+        )
         e_edge = c6_e * k_disp_e
 
         # 4. Optional O(E) ATM 3-body repulsion packed with e_edge in ONE (N, 8) scatter_add!
@@ -567,7 +770,9 @@ def load_and_trace_dftd3(
             ux = g.edge_vec[:, 0] * inv_r
             uy = g.edge_vec[:, 1] * inv_r
             uz = g.edge_vec[:, 2] * inv_r
-            k_atm_e = rad_e[:, 2] if params.switching else tr.where(r < rcn, rad_e[:, 2], 0.0)
+            k_atm_e = (
+                rad_e[:, 2] if params.switching else tr.where(r < rcn, rad_e[:, 2], 0.0)
+            )
             w_atm = tr.sqrt(tr.maximum(c6_e, 0.0)) * k_atm_e
             sh2 = _real_sph_harm_basis(tr, ux, uy, uz, 2)
             z2 = _stack_channels(tr, sh2[2]) * w_atm[:, None]

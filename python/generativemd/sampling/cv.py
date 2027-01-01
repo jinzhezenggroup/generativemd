@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import base64
 import math
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..core.system import System, _minimum_image_fn
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 CV_OP_DISTANCE = 0
 CV_OP_ANGLE = 1
@@ -69,7 +72,11 @@ class CVPrimitiveSpec:
         if isinstance(ref_raw, dict):
             buf = base64.b64decode(str(ref_raw["data_b64"]).encode("ascii"))
             shape = tuple(int(s) for s in ref_raw["shape"])  # type: ignore[union-attr]
-            ref_arr = np.frombuffer(buf, dtype="<f8").astype(np.float64, copy=True).reshape(shape)
+            ref_arr = (
+                np.frombuffer(buf, dtype="<f8")
+                .astype(np.float64, copy=True)
+                .reshape(shape)
+            )
         elif ref_raw is not None:
             ref_arr = np.ascontiguousarray(ref_raw, dtype=np.float64)
         return cls(
@@ -86,7 +93,9 @@ class CVPrimitiveSpec:
         self, system: System, *, potential_energy_ev: float | None = None
     ) -> tuple[float, np.ndarray]:
         """Evaluate `(value, grad_N3)` directly in Python/NumPy for inspection & post-processing."""
-        val, grad, _ = self.evaluate_python_full(system, potential_energy_ev=potential_energy_ev)
+        val, grad, _ = self.evaluate_python_full(
+            system, potential_energy_ev=potential_energy_ev
+        )
         return val, grad
 
     def evaluate_python_full(
@@ -171,7 +180,10 @@ class CVPrimitiveSpec:
                         un, um = u**ne, u**me
                         num, den = 1.0 - un, 1.0 - um
                         s_val = num / den
-                        ds_dr = ((-ne * (u ** (ne - 1)) * den + num * me * (u ** (me - 1))) / (den * den)) * inv_r0
+                        ds_dr = (
+                            (-ne * (u ** (ne - 1)) * den + num * me * (u ** (me - 1)))
+                            / (den * den)
+                        ) * inv_r0
                     cn += s_val
                     g_ij = (ds_dr / r) * d
                     grad[ia] -= g_ij
@@ -236,7 +248,8 @@ class CV:
         is_periodic: bool = False,
         period: float = 2.0 * math.pi,
         name: str = "cv",
-        custom_fn: Callable[[np.ndarray, np.ndarray], tuple[float, np.ndarray]] | None = None,
+        custom_fn: Callable[[np.ndarray, np.ndarray], tuple[float, np.ndarray]]
+        | None = None,
     ) -> None:
         self.terms: tuple[tuple[float, CVPrimitiveSpec], ...] = tuple(
             (float(w), spec) for w, spec in terms if abs(float(w)) > 0.0
@@ -293,22 +306,36 @@ class CV:
         """Unbiased system potential energy `U(r)` [eV] as a collective variable (WTE / PT-WTE)."""
         spec = CVPrimitiveSpec(kind=CV_OP_ENERGY, group_a=())
         return cls(terms=((1.0, spec),), name=str(name))
+
     @classmethod
     def distance(cls, atom_i: int, atom_j: int, *, name: str | None = None) -> CV:
         spec = CVPrimitiveSpec(kind=CV_OP_DISTANCE, group_a=(int(atom_i), int(atom_j)))
         return cls(terms=((1.0, spec),), name=name or f"d({atom_i},{atom_j})")
 
     @classmethod
-    def angle(cls, atom_i: int, atom_j: int, atom_k: int, *, name: str | None = None) -> CV:
-        spec = CVPrimitiveSpec(kind=CV_OP_ANGLE, group_a=(int(atom_i), int(atom_j), int(atom_k)))
-        return cls(terms=((1.0, spec),), name=name or f"ang({atom_i},{atom_j},{atom_k})")
+    def angle(
+        cls, atom_i: int, atom_j: int, atom_k: int, *, name: str | None = None
+    ) -> CV:
+        spec = CVPrimitiveSpec(
+            kind=CV_OP_ANGLE, group_a=(int(atom_i), int(atom_j), int(atom_k))
+        )
+        return cls(
+            terms=((1.0, spec),), name=name or f"ang({atom_i},{atom_j},{atom_k})"
+        )
 
     @classmethod
     def dihedral(
-        cls, atom_i: int, atom_j: int, atom_k: int, atom_l: int, *, name: str | None = None
+        cls,
+        atom_i: int,
+        atom_j: int,
+        atom_k: int,
+        atom_l: int,
+        *,
+        name: str | None = None,
     ) -> CV:
         spec = CVPrimitiveSpec(
-            kind=CV_OP_DIHEDRAL, group_a=(int(atom_i), int(atom_j), int(atom_k), int(atom_l))
+            kind=CV_OP_DIHEDRAL,
+            group_a=(int(atom_i), int(atom_j), int(atom_k), int(atom_l)),
         )
         return cls(
             terms=((1.0, spec),),
@@ -351,7 +378,9 @@ class CV:
 
     @classmethod
     def gyration_radius(cls, atoms: Sequence[int], *, name: str = "rg") -> CV:
-        spec = CVPrimitiveSpec(kind=CV_OP_GYRATION, group_a=tuple(int(x) for x in atoms))
+        spec = CVPrimitiveSpec(
+            kind=CV_OP_GYRATION, group_a=tuple(int(x) for x in atoms)
+        )
         return cls(terms=((1.0, spec),), name=name)
 
     @classmethod
@@ -363,8 +392,14 @@ class CV:
         name: str = "rmsd",
     ) -> CV:
         if isinstance(reference, System):
-            idx = tuple(range(reference.n_atoms)) if atoms is None else tuple(int(i) for i in atoms)
-            ref_pos = np.ascontiguousarray(reference.positions[list(idx)], dtype=np.float64)
+            idx = (
+                tuple(range(reference.n_atoms))
+                if atoms is None
+                else tuple(int(i) for i in atoms)
+            )
+            ref_pos = np.ascontiguousarray(
+                reference.positions[list(idx)], dtype=np.float64
+            )
         else:
             raw = np.ascontiguousarray(reference, dtype=np.float64)
             if atoms is None:
@@ -472,7 +507,11 @@ class CV:
         """
         if self.custom_fn is not None:
             val, grad = self.custom_fn(system.positions, system.box)
-            return float(val), np.asarray(grad, dtype=np.float64).reshape(system.n_atoms, 3), 0.0
+            return (
+                float(val),
+                np.asarray(grad, dtype=np.float64).reshape(system.n_atoms, 3),
+                0.0,
+            )
         val = self.offset
         grad_tot = np.zeros_like(system.positions)
         d_du_tot = 0.0
@@ -494,9 +533,13 @@ class CV:
         )
         return val, grad
 
-    def evaluate(self, system: System, *, potential_energy_ev: float | None = None) -> float:
+    def evaluate(
+        self, system: System, *, potential_energy_ev: float | None = None
+    ) -> float:
         """Evaluate scalar collective-variable value `xi(system)`."""
-        return self.evaluate_with_grad_and_du(system, potential_energy_ev=potential_energy_ev)[0]
+        return self.evaluate_with_grad_and_du(
+            system, potential_energy_ev=potential_energy_ev
+        )[0]
 
     def project(
         self,

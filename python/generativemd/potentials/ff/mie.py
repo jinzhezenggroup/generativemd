@@ -17,10 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import MlipModelSpec
 
 from ._spline import trace_pairwise_potential
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 KB_EV = 8.617333262145179e-5
 
@@ -31,7 +33,7 @@ class MieParams:
 
     species: tuple[str, ...]
     epsilon: np.ndarray  # (P, P) in eV
-    sigma: np.ndarray    # (P, P) zero-crossing diameter in Angstrom
+    sigma: np.ndarray  # (P, P) zero-crossing diameter in Angstrom
     gamma_r: np.ndarray  # (P, P) repulsive exponent (> gamma_a)
     gamma_a: np.ndarray  # (P, P) attractive exponent (> 0)
     rcut: float
@@ -146,9 +148,16 @@ def load_and_trace_mie(
 
     def _v_raw_np(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
         sr = float(sig_m[ti, tj]) / np.maximum(r, 1e-6)
-        return float(ceps_m[ti, tj]) * (sr ** float(gr_m[ti, tj]) - sr ** float(ga_m[ti, tj]))
+        return float(ceps_m[ti, tj]) * (
+            sr ** float(gr_m[ti, tj]) - sr ** float(ga_m[ti, tj])
+        )
 
-    def _v_raw_tr(tr, r, _r2_s, pidx):
+    def _v_raw_tr(
+        tr: typing.Any,
+        r: typing.Any,
+        _r2_s: typing.Any,
+        pidx: list[tuple[int, typing.Any]],
+    ) -> typing.Any:
         ceps_e = tr.indexed_select(tr.asarray(ceps_t, dtype=edge_dtype), pidx)
         sig_e = tr.indexed_select(tr.asarray(sig_t, dtype=edge_dtype), pidx)
         gr_e = tr.indexed_select(tr.asarray(gr_t, dtype=edge_dtype), pidx)

@@ -41,7 +41,7 @@ THZ_TO_CM_INV = 33.356409519815204
 ANG2_PS_TO_CM2_S = 1e-4
 BOLTZ_EV = 8.617333262145179e-5
 AMU_ANG_M3_TO_G_CM3 = 1.66053906660  # 1 amu / A^3 = 1.660539 g / cm^3
-EPSILON0_E_V_ANG = 5.526349406e-3    # vacuum permittivity eps_0 in e / (V * Angstrom)
+EPSILON0_E_V_ANG = 5.526349406e-3  # vacuum permittivity eps_0 in e / (V * Angstrom)
 # Convert bar^2 ps Angstrom^3 / eV to mPa s via Pa^2 s m^3 / J = Pa s.
 BAR2_PS_ANG3_EV_TO_MPAS = (1e5**2 * 1e-12 * 1e-30 * 1e3) / 1.602176634e-19
 
@@ -61,8 +61,12 @@ class AtomSelector:
         sel = np.ones(n_atoms, dtype=bool)
         if self.species is not None:
             if symbols is None:
-                raise ValueError("Trajectory lacks chemical symbols required by `AtomSelector(species=...)`")
-            sp_set = {self.species} if isinstance(self.species, str) else set(self.species)
+                raise ValueError(
+                    "Trajectory lacks chemical symbols required by `AtomSelector(species=...)`"
+                )
+            sp_set = (
+                {self.species} if isinstance(self.species, str) else set(self.species)
+            )
             sel &= np.array([s in sp_set for s in symbols], dtype=bool)
         if self.indices is not None:
             idx_mask = np.zeros(n_atoms, dtype=bool)
@@ -104,18 +108,26 @@ class TrajectoryView:
             frames = read_trajectory_extxyz(source)
             source = frames
 
-        if isinstance(source, Sequence) and len(source) > 0 and isinstance(source[0], System):
+        if (
+            isinstance(source, Sequence)
+            and len(source) > 0
+            and isinstance(source[0], System)
+        ):
             frames_list = list(source)
             self.coords = np.stack([f.positions for f in frames_list], axis=0)
             self.boxes = np.stack([f.box for f in frames_list], axis=0)
             self.tilts = np.stack([f.tilt for f in frames_list], axis=0)
             self.pbc = np.asarray([f.pbc for f in frames_list], dtype=bool)
             f0 = frames_list[0]
-            self.symbols: list[str] | None = list(symbols) if symbols is not None else list(f0.symbols)
+            self.symbols: list[str] | None = (
+                list(symbols) if symbols is not None else list(f0.symbols)
+            )
             self.masses = (
                 np.asarray(masses, dtype=np.float64)
                 if masses is not None
-                else (f0.masses.copy() if f0.masses is not None else np.ones(f0.n_atoms))
+                else (
+                    f0.masses.copy() if f0.masses is not None else np.ones(f0.n_atoms)
+                )
             )
             if charges is not None:
                 self.charges = np.asarray(charges, dtype=np.float64)
@@ -126,7 +138,10 @@ class TrajectoryView:
             if velocities is not None:
                 self.velocities = np.asarray(velocities, dtype=np.float64)
             elif all(f.velocities is not None for f in frames_list):
-                self.velocities = np.stack([f.velocities for f in frames_list if f.velocities is not None], axis=0)
+                self.velocities = np.stack(
+                    [f.velocities for f in frames_list if f.velocities is not None],
+                    axis=0,
+                )
             else:
                 self.velocities = None
         else:
@@ -134,11 +149,15 @@ class TrajectoryView:
             if arr.ndim == 2:
                 arr = arr[None, :, :]
             if box is None:
-                raise ValueError("`box` must be provided when wrapping raw coordinate arrays")
+                raise ValueError(
+                    "`box` must be provided when wrapping raw coordinate arrays"
+                )
             bx = np.asarray(box, dtype=np.float64)
             self.coords = arr
             self.boxes = (
-                np.broadcast_to(bx.reshape(1, 3), (arr.shape[0], 3)).copy() if bx.ndim == 1 else bx
+                np.broadcast_to(bx.reshape(1, 3), (arr.shape[0], 3)).copy()
+                if bx.ndim == 1
+                else bx
             )
             self.tilts = np.zeros((arr.shape[0], 3), dtype=np.float64)
             self.pbc = np.ones((arr.shape[0], 3), dtype=bool)
@@ -155,7 +174,9 @@ class TrajectoryView:
                 else np.zeros(n_at, dtype=np.float64)
             )
             self.velocities = (
-                np.asarray(velocities, dtype=np.float64) if velocities is not None else None
+                np.asarray(velocities, dtype=np.float64)
+                if velocities is not None
+                else None
             )
 
         self.dt_ps = float(dt_ps)
@@ -224,7 +245,8 @@ class TrajectoryPipeline:
 
     def __init__(
         self,
-        steps: Sequence[str | tuple[str, Mapping[str, Any]]] | Mapping[str, Mapping[str, Any]],
+        steps: Sequence[str | tuple[str, Mapping[str, Any]]]
+        | Mapping[str, Mapping[str, Any]],
     ) -> None:
         if isinstance(steps, Mapping):
             self.steps: list[str | tuple[str, Mapping[str, Any]]] = [
@@ -233,8 +255,14 @@ class TrajectoryPipeline:
         else:
             self.steps = list(steps)
 
-    def run(self, traj: TrajectoryView | Sequence[System] | str | Path, **view_kwargs: Any) -> dict[str, Any]:
-        tv = traj if isinstance(traj, TrajectoryView) else TrajectoryView(traj, **view_kwargs)
+    def run(
+        self, traj: TrajectoryView | Sequence[System] | str | Path, **view_kwargs: Any
+    ) -> dict[str, Any]:
+        tv = (
+            traj
+            if isinstance(traj, TrajectoryView)
+            else TrajectoryView(traj, **view_kwargs)
+        )
         results: dict[str, Any] = {}
         for item in self.steps:
             if isinstance(item, str):
@@ -253,7 +281,8 @@ class TrajectoryPipeline:
 
 def analyze(
     traj: TrajectoryView | Sequence[System] | str | Path,
-    analyzers: Sequence[str | tuple[str, Mapping[str, Any]]] | Mapping[str, Mapping[str, Any]],
+    analyzers: Sequence[str | tuple[str, Mapping[str, Any]]]
+    | Mapping[str, Mapping[str, Any]],
     **view_kwargs: Any,
 ) -> dict[str, Any]:
     """Convenience one-call post-processing pipeline runner."""
@@ -281,7 +310,9 @@ def _as_tv(
     )
 
 
-def _fft_autocorrelation_1d(series: np.ndarray, max_lag: int | None = None) -> np.ndarray:
+def _fft_autocorrelation_1d(
+    series: np.ndarray, max_lag: int | None = None
+) -> np.ndarray:
     """Exact unbiased FFT autocorrelation `C(m) = (1/(T-m)) sum_{k=0}^{T-1-m} x_k . x_{k+m}`."""
     arr = np.asarray(series, dtype=np.float64)
     if arr.ndim == 1:
@@ -332,8 +363,12 @@ def compute_rdf(
     if pair is not None:
         if syms is None:
             raise ValueError("`symbols` required when `pair=(A, B)` is specified")
-        idx_a = np.array([i for i, s in enumerate(syms) if s == pair[0]], dtype=np.int32)
-        idx_b = np.array([i for i, s in enumerate(syms) if s == pair[1]], dtype=np.int32)
+        idx_a = np.array(
+            [i for i, s in enumerate(syms) if s == pair[0]], dtype=np.int32
+        )
+        idx_b = np.array(
+            [i for i, s in enumerate(syms) if s == pair[1]], dtype=np.int32
+        )
         same_set = pair[0] == pair[1]
     else:
         idx_a = np.arange(n_atoms, dtype=np.int32)
@@ -412,7 +447,9 @@ def compute_static_structure_factor(
     rho = rdf.number_density_ang3
     q = np.linspace(float(q_min), float(q_max), int(n_q))
 
-    win = np.sinc(r / rc) if lorch_window else np.ones_like(r)  # np.sinc(x) == sin(pi*x)/(pi*x)
+    win = (
+        np.sinc(r / rc) if lorch_window else np.ones_like(r)
+    )  # np.sinc(x) == sin(pi*x)/(pi*x)
     integrand_base = r * (rdf.g_r - 1.0) * win  # (B,)
     qr = q[:, None] * r[None, :]
     integral = np.trapezoid(integrand_base[None, :] * np.sin(qr), r, axis=1)
@@ -442,8 +479,14 @@ def compute_adf(
 ) -> ADFResult:
     """Compute Bond-Angle Distribution Function `P(theta)` within `r < rcut_ang`."""
     tv = _as_tv(frames_or_coords, box)
-    idx_c = tv.select(species=center_species) if center_species else np.arange(tv.n_atoms)
-    idx_n = tv.select(species=neighbor_species) if neighbor_species else np.arange(tv.n_atoms)
+    idx_c = (
+        tv.select(species=center_species) if center_species else np.arange(tv.n_atoms)
+    )
+    idx_n = (
+        tv.select(species=neighbor_species)
+        if neighbor_species
+        else np.arange(tv.n_atoms)
+    )
 
     edges_deg = np.linspace(0.0, 180.0, n_bins + 1)
     centers_deg = 0.5 * (edges_deg[:-1] + edges_deg[1:])
@@ -502,7 +545,9 @@ def _associated_legendre_all_m(l_deg: int, x: np.ndarray) -> list[np.ndarray]:
             else:
                 pll = pmmp1
                 for ll in range(m + 2, l_deg + 1):
-                    pll = ((2 * ll - 1) * x_c * pmmp1 - (ll + m - 1) * pmm) / float(ll - m)
+                    pll = ((2 * ll - 1) * x_c * pmmp1 - (ll + m - 1) * pmm) / float(
+                        ll - m
+                    )
                     pmm = pmmp1
                     pmmp1 = pll
                 out.append(pll)
@@ -514,8 +559,10 @@ class SteinhardtResult:
     """Steinhardt bond-orientational order parameters `Q_l` and Lechner-Dellago `Qbar_l`."""
 
     degrees: tuple[int, ...]
-    ql_per_atom: dict[int, np.ndarray]      # l -> (T, N)
-    qbar_l_per_atom: dict[int, np.ndarray]  # l -> (T, N) neighbor-averaged Lechner-Dellago
+    ql_per_atom: dict[int, np.ndarray]  # l -> (T, N)
+    qbar_l_per_atom: dict[
+        int, np.ndarray
+    ]  # l -> (T, N) neighbor-averaged Lechner-Dellago
     mean_ql: dict[int, float]
     mean_qbar_l: dict[int, float]
 
@@ -574,9 +621,9 @@ def compute_steinhardt_ql(
             for i_at in range(n_at):
                 nbrs = jj[ii == i_at]
                 if nbrs.size > 0:
-                    qlm_bar[i_at] = (qlm_avg[i_at] + np.sum(qlm_avg[nbrs], axis=0)) / float(
-                        1 + nbrs.size
-                    )
+                    qlm_bar[i_at] = (
+                        qlm_avg[i_at] + np.sum(qlm_avg[nbrs], axis=0)
+                    ) / float(1 + nbrs.size)
             qb_out[lv][f] = np.sqrt(pref * np.sum(np.abs(qlm_bar) ** 2, axis=1))
 
     return SteinhardtResult(
@@ -619,7 +666,9 @@ def compute_hydrogen_bonds(
     idx_h = tv.select(species=hydrogen_species)
     idx_a = tv.select(species=acceptor_species)
 
-    cos_max = math.cos(math.radians(angle_dha_min_deg))  # note angle >= 150 deg => cos(angle) <= cos(150) < 0
+    cos_max = math.cos(
+        math.radians(angle_dha_min_deg)
+    )  # note angle >= 150 deg => cos(angle) <= cos(150) < 0
     counts = np.zeros(tv.n_frames, dtype=np.int32)
     frame_sets: list[set[tuple[int, int, int]]] = []
 
@@ -680,7 +729,9 @@ def compute_hydrogen_bonds(
 # ============================================================================
 # 3. Structural Alignment, Shape & Interface Profile Analyzers
 # ============================================================================
-def _kabsch_align(coords_sub: np.ndarray, ref_sub: np.ndarray) -> tuple[np.ndarray, float]:
+def _kabsch_align(
+    coords_sub: np.ndarray, ref_sub: np.ndarray
+) -> tuple[np.ndarray, float]:
     """Return `(aligned_centered_M3, rmsd_ang)` mapping `coords_sub` onto `ref_sub`."""
     xc = coords_sub - np.mean(coords_sub, axis=0, keepdims=True)
     yc = ref_sub - np.mean(ref_sub, axis=0, keepdims=True)
@@ -743,9 +794,9 @@ class ShapeGyrationResult:
     """Mass-weighted Radius of Gyration `R_g(t)` and gyration-tensor shape descriptors."""
 
     rg_ang: np.ndarray
-    eigenvalues_ang2: np.ndarray      # (T, 3) sorted lambda_1 <= lambda_2 <= lambda_3
-    asphericity_ang2: np.ndarray      # b = lambda_3 - 0.5*(lambda_1 + lambda_2)
-    acylindricity_ang2: np.ndarray    # c = lambda_2 - lambda_1
+    eigenvalues_ang2: np.ndarray  # (T, 3) sorted lambda_1 <= lambda_2 <= lambda_3
+    asphericity_ang2: np.ndarray  # b = lambda_3 - 0.5*(lambda_1 + lambda_2)
+    acylindricity_ang2: np.ndarray  # c = lambda_2 - lambda_1
     relative_anisotropy_kappa2: np.ndarray  # kappa^2 in [0, 1] (0=sphere, 1=rod)
 
 
@@ -883,7 +934,11 @@ def compute_msd_diffusion(
 ) -> DiffusionResult:
     """Unwrap periodic jumps across frames and compute `MSD(t)`, `D`, and non-Gaussian `alpha_2(t)`."""
     tv = _as_tv(frames_or_coords, box, dt_ps=dt_ps, symbols=symbols)
-    dt = tv.dt_ps if isinstance(frames_or_coords, TrajectoryView) and dt_ps == 0.1 else float(dt_ps)
+    dt = (
+        tv.dt_ps
+        if isinstance(frames_or_coords, TrajectoryView) and dt_ps == 0.1
+        else float(dt_ps)
+    )
     n_t = tv.n_frames
     if n_t < 3:
         raise ValueError("MSD diffusion fit requires at least 3 trajectory frames")
@@ -973,7 +1028,9 @@ def compute_vacf_vdos(
     elif isinstance(velocities, list):
         if not velocities or velocities[0].velocities is None:
             raise ValueError("Trajectory frames do not contain velocities")
-        vel = np.stack([f.velocities for f in velocities if f.velocities is not None], axis=0)
+        vel = np.stack(
+            [f.velocities for f in velocities if f.velocities is not None], axis=0
+        )
         dt_eff = float(dt_ps)
         if masses is None:
             masses = velocities[0].masses
@@ -987,7 +1044,11 @@ def compute_vacf_vdos(
     m_lag = min(n_t // 2, max_lag_frames) if max_lag_frames is not None else (n_t // 2)
     m_lag = max(4, m_lag)
 
-    w = np.ones(n_atoms, dtype=np.float64) if masses is None else np.asarray(masses, dtype=np.float64)
+    w = (
+        np.ones(n_atoms, dtype=np.float64)
+        if masses is None
+        else np.asarray(masses, dtype=np.float64)
+    )
     w = w / np.mean(w)
 
     n_fft = 1 << (2 * n_t - 1).bit_length()
@@ -1000,11 +1061,15 @@ def compute_vacf_vdos(
     vacf_raw = np.sum(acf_per_comp.reshape(m_lag, n_atoms, 3), axis=2).mean(axis=1)
     d_gk_ang2_ps = max(0.0, float(np.trapezoid(vacf_raw, dx=dt_eff)) / 3.0)
 
-    w_acf = np.sum(acf_per_comp.reshape(m_lag, n_atoms, 3) * w[None, :, None], axis=(1, 2))
+    w_acf = np.sum(
+        acf_per_comp.reshape(m_lag, n_atoms, 3) * w[None, :, None], axis=(1, 2)
+    )
     vacf_norm = w_acf / max(float(w_acf[0]), 1e-30)
 
     lags = np.arange(m_lag, dtype=np.float64) * dt_eff
-    hann = 0.5 * (1.0 + np.cos(math.pi * np.arange(m_lag, dtype=np.float64) / float(m_lag - 1)))
+    hann = 0.5 * (
+        1.0 + np.cos(math.pi * np.arange(m_lag, dtype=np.float64) / float(m_lag - 1))
+    )
     win_vacf = vacf_norm * hann
     sym_signal = np.concatenate([win_vacf, win_vacf[-2:0:-1]])
     spec = np.maximum(0.0, np.real(np.fft.rfft(sym_signal)))
@@ -1047,7 +1112,11 @@ def compute_ir_spectrum(
         if traj_or_velocities.velocities is None:
             raise ValueError("IR spectrum requires velocities on TrajectoryView")
         vel = traj_or_velocities.velocities
-        q = traj_or_velocities.charges if charges is None else np.asarray(charges, dtype=np.float64)
+        q = (
+            traj_or_velocities.charges
+            if charges is None
+            else np.asarray(charges, dtype=np.float64)
+        )
         dt_eff = traj_or_velocities.dt_ps
     elif isinstance(traj_or_velocities, list):
         tv = TrajectoryView(traj_or_velocities, dt_ps=dt_ps, charges=charges)
@@ -1057,17 +1126,23 @@ def compute_ir_spectrum(
     else:
         vel = np.asarray(traj_or_velocities, dtype=np.float64)
         if charges is None:
-            raise ValueError("`charges` required when passing raw velocity array to `compute_ir_spectrum`")
+            raise ValueError(
+                "`charges` required when passing raw velocity array to `compute_ir_spectrum`"
+            )
         q = np.asarray(charges, dtype=np.float64).reshape(vel.shape[1])
         dt_eff = float(dt_ps)
 
     # Total dipole time derivative J(t) = dM/dt = sum_i q_i * v_i(t)  [e * A / ps]
     j_t = np.sum(vel * q[None, :, None], axis=1)  # (T, 3)
     n_t = j_t.shape[0]
-    m_lag = max(4, min(n_t // 2, max_lag_frames) if max_lag_frames is not None else (n_t // 2))
+    m_lag = max(
+        4, min(n_t // 2, max_lag_frames) if max_lag_frames is not None else (n_t // 2)
+    )
     acf = _fft_autocorrelation_1d(j_t, max_lag=m_lag)
 
-    hann = 0.5 * (1.0 + np.cos(math.pi * np.arange(m_lag, dtype=np.float64) / float(m_lag - 1)))
+    hann = 0.5 * (
+        1.0 + np.cos(math.pi * np.arange(m_lag, dtype=np.float64) / float(m_lag - 1))
+    )
     win_acf = acf * hann
     sym = np.concatenate([win_acf, win_acf[-2:0:-1]])
     spec = np.maximum(0.0, np.real(np.fft.rfft(sym)) * dt_eff)
@@ -1109,7 +1184,9 @@ def compute_shear_viscosity_green_kubo(
     if p_arr.ndim == 1:
         p_arr = p_arr[:, None]
     n_t, n_comp = p_arr.shape
-    m_lag = max(4, min(n_t // 2, max_lag_frames) if max_lag_frames is not None else (n_t // 2))
+    m_lag = max(
+        4, min(n_t // 2, max_lag_frames) if max_lag_frames is not None else (n_t // 2)
+    )
     acf_sum = _fft_autocorrelation_1d(p_arr, max_lag=m_lag)
     acf_avg = acf_sum / float(n_comp)
 
@@ -1154,7 +1231,11 @@ def compute_ionic_conductivity(
     max_lag_frames: int | None = None,
 ) -> IonicConductivityResult:
     """Compute collective Green-Kubo & single-ion Nernst-Einstein ionic conductivity [S/m] + Haven ratio."""
-    tv = traj if isinstance(traj, TrajectoryView) else TrajectoryView(traj, dt_ps=dt_ps or 0.1, charges=charges)
+    tv = (
+        traj
+        if isinstance(traj, TrajectoryView)
+        else TrajectoryView(traj, dt_ps=dt_ps or 0.1, charges=charges)
+    )
     if tv.velocities is None:
         raise ValueError("Ionic conductivity requires trajectory velocities")
     dt_eff = tv.dt_ps if dt_ps is None else float(dt_ps)
@@ -1171,7 +1252,9 @@ def compute_ionic_conductivity(
 
     j_t = np.sum(tv.velocities * q[None, :, None], axis=1)  # (T, 3)
     n_t = j_t.shape[0]
-    m_lag = max(4, min(n_t // 2, max_lag_frames) if max_lag_frames is not None else (n_t // 2))
+    m_lag = max(
+        4, min(n_t // 2, max_lag_frames) if max_lag_frames is not None else (n_t // 2)
+    )
     acf_j = _fft_autocorrelation_1d(j_t, max_lag=m_lag)
     lags = np.arange(m_lag, dtype=np.float64) * dt_eff
 
@@ -1191,7 +1274,9 @@ def compute_ionic_conductivity(
     fv = np.fft.rfft(flat_v, n=n_fft, axis=0)
     acf_comp = np.fft.irfft(fv * np.conj(fv), n=n_fft, axis=0)[:m_lag]
     norm = np.arange(n_t, n_t - m_lag, -1, dtype=np.float64)[:, None]
-    v_self_acf = np.sum((acf_comp / norm).reshape(m_lag, tv.n_atoms, 3), axis=2)  # (m_lag, N)
+    v_self_acf = np.sum(
+        (acf_comp / norm).reshape(m_lag, tv.n_atoms, 3), axis=2
+    )  # (m_lag, N)
     q2_vacf = v_self_acf @ (q * q)  # (m_lag,)
     cum_ne = np.zeros(m_lag, dtype=np.float64)
     if m_lag > 1:

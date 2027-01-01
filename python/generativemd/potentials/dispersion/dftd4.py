@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -41,41 +40,275 @@ from .dftd3 import (
     _build_d3_species_tables,
 )
 
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+
 # Exact dftd4 electronegativity & hardness constants (Z = 1..86, matching GenerativeQC d4_element_data.hpp)
 _D4_EN_Z1_86: tuple[float, ...] = (
-    2.20, 3.00, 0.98, 1.57, 2.04, 2.55, 3.04, 3.44, 3.98, 4.50,
-    0.93, 1.31, 1.61, 1.90, 2.19, 2.58, 3.16, 3.50, 0.82, 1.00,
-    1.36, 1.54, 1.63, 1.66, 1.55, 1.83, 1.88, 1.91, 1.90, 1.65,
-    1.81, 2.01, 2.18, 2.55, 2.96, 3.00, 0.82, 0.95, 1.22, 1.33,
-    1.60, 2.16, 1.90, 2.20, 2.28, 2.20, 1.93, 1.69, 1.78, 1.96,
-    2.05, 2.10, 2.66, 2.60, 0.79, 0.89, 1.10, 1.12, 1.13, 1.14,
-    1.15, 1.17, 1.18, 1.20, 1.21, 1.22, 1.23, 1.24, 1.25, 1.26,
-    1.27, 1.30, 1.50, 2.36, 1.90, 2.20, 2.20, 2.28, 2.54, 2.00,
-    1.62, 2.33, 2.02, 2.00, 2.20, 2.20,
+    2.20,
+    3.00,
+    0.98,
+    1.57,
+    2.04,
+    2.55,
+    3.04,
+    3.44,
+    3.98,
+    4.50,
+    0.93,
+    1.31,
+    1.61,
+    1.90,
+    2.19,
+    2.58,
+    3.16,
+    3.50,
+    0.82,
+    1.00,
+    1.36,
+    1.54,
+    1.63,
+    1.66,
+    1.55,
+    1.83,
+    1.88,
+    1.91,
+    1.90,
+    1.65,
+    1.81,
+    2.01,
+    2.18,
+    2.55,
+    2.96,
+    3.00,
+    0.82,
+    0.95,
+    1.22,
+    1.33,
+    1.60,
+    2.16,
+    1.90,
+    2.20,
+    2.28,
+    2.20,
+    1.93,
+    1.69,
+    1.78,
+    1.96,
+    2.05,
+    2.10,
+    2.66,
+    2.60,
+    0.79,
+    0.89,
+    1.10,
+    1.12,
+    1.13,
+    1.14,
+    1.15,
+    1.17,
+    1.18,
+    1.20,
+    1.21,
+    1.22,
+    1.23,
+    1.24,
+    1.25,
+    1.26,
+    1.27,
+    1.30,
+    1.50,
+    2.36,
+    1.90,
+    2.20,
+    2.20,
+    2.28,
+    2.54,
+    2.00,
+    1.62,
+    2.33,
+    2.02,
+    2.00,
+    2.20,
+    2.20,
 )
 
 _D4_GAMMA_Z1_86: tuple[float, ...] = (
-    0.472593, 0.922034, 0.174529, 0.257007, 0.339491, 0.421954, 0.504382, 0.586919, 0.669314, 0.751916,
-    0.179641, 0.221573, 0.263486, 0.305396, 0.347340, 0.389247, 0.431157, 0.473083, 0.171055, 0.202762,
-    0.210073, 0.217396, 0.224710, 0.232015, 0.239340, 0.246656, 0.253983, 0.261289, 0.268595, 0.275926,
-    0.307630, 0.339316, 0.372360, 0.402735, 0.434458, 0.466117, 0.155851, 0.186493, 0.193562, 0.200633,
-    0.207705, 0.214773, 0.221846, 0.228919, 0.235986, 0.243056, 0.250130, 0.257199, 0.287848, 0.318487,
-    0.349124, 0.379766, 0.410408, 0.441058, 0.050193, 0.067626, 0.085044, 0.102477, 0.119911, 0.137328,
-    0.154763, 0.172183, 0.189613, 0.207048, 0.224468, 0.241896, 0.259325, 0.276761, 0.294182, 0.311596,
-    0.329023, 0.345923, 0.363880, 0.381306, 0.398775, 0.416143, 0.433645, 0.451040, 0.468490, 0.485845,
-    0.125267, 0.142687, 0.160116, 0.177559, 0.194976, 0.212408,
+    0.472593,
+    0.922034,
+    0.174529,
+    0.257007,
+    0.339491,
+    0.421954,
+    0.504382,
+    0.586919,
+    0.669314,
+    0.751916,
+    0.179641,
+    0.221573,
+    0.263486,
+    0.305396,
+    0.347340,
+    0.389247,
+    0.431157,
+    0.473083,
+    0.171055,
+    0.202762,
+    0.210073,
+    0.217396,
+    0.224710,
+    0.232015,
+    0.239340,
+    0.246656,
+    0.253983,
+    0.261289,
+    0.268595,
+    0.275926,
+    0.307630,
+    0.339316,
+    0.372360,
+    0.402735,
+    0.434458,
+    0.466117,
+    0.155851,
+    0.186493,
+    0.193562,
+    0.200633,
+    0.207705,
+    0.214773,
+    0.221846,
+    0.228919,
+    0.235986,
+    0.243056,
+    0.250130,
+    0.257199,
+    0.287848,
+    0.318487,
+    0.349124,
+    0.379766,
+    0.410408,
+    0.441058,
+    0.050193,
+    0.067626,
+    0.085044,
+    0.102477,
+    0.119911,
+    0.137328,
+    0.154763,
+    0.172183,
+    0.189613,
+    0.207048,
+    0.224468,
+    0.241896,
+    0.259325,
+    0.276761,
+    0.294182,
+    0.311596,
+    0.329023,
+    0.345923,
+    0.363880,
+    0.381306,
+    0.398775,
+    0.416143,
+    0.433645,
+    0.451040,
+    0.468490,
+    0.485845,
+    0.125267,
+    0.142687,
+    0.160116,
+    0.177559,
+    0.194976,
+    0.212408,
 )
 
 _D4_ZEFF_Z1_86: tuple[float, ...] = (
-    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
-    11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0,
-    21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0,
-    31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 9.0, 10.0, 11.0, 12.0,
-    13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0,
-    23.0, 24.0, 25.0, 26.0, 9.0, 10.0, 11.0, 30.0, 31.0, 32.0,
-    33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0, 40.0, 41.0, 42.0,
-    43.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0,
-    21.0, 22.0, 23.0, 24.0, 25.0, 26.0,
+    1.0,
+    2.0,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    7.0,
+    8.0,
+    9.0,
+    10.0,
+    11.0,
+    12.0,
+    13.0,
+    14.0,
+    15.0,
+    16.0,
+    17.0,
+    18.0,
+    19.0,
+    20.0,
+    21.0,
+    22.0,
+    23.0,
+    24.0,
+    25.0,
+    26.0,
+    27.0,
+    28.0,
+    29.0,
+    30.0,
+    31.0,
+    32.0,
+    33.0,
+    34.0,
+    35.0,
+    36.0,
+    9.0,
+    10.0,
+    11.0,
+    12.0,
+    13.0,
+    14.0,
+    15.0,
+    16.0,
+    17.0,
+    18.0,
+    19.0,
+    20.0,
+    21.0,
+    22.0,
+    23.0,
+    24.0,
+    25.0,
+    26.0,
+    9.0,
+    10.0,
+    11.0,
+    30.0,
+    31.0,
+    32.0,
+    33.0,
+    34.0,
+    35.0,
+    36.0,
+    37.0,
+    38.0,
+    39.0,
+    40.0,
+    41.0,
+    42.0,
+    43.0,
+    12.0,
+    13.0,
+    14.0,
+    15.0,
+    16.0,
+    17.0,
+    18.0,
+    19.0,
+    20.0,
+    21.0,
+    22.0,
+    23.0,
+    24.0,
+    25.0,
+    26.0,
 )
 
 
@@ -97,16 +330,36 @@ class D4FunctionalParams:
 
 
 D4_PRESETS: dict[str, D4FunctionalParams] = {
-    "r2scan": D4FunctionalParams("r2scan", s6=1.0, s8=0.60187490, a1=0.51559235, a2=5.77342911),
-    "pbe": D4FunctionalParams("pbe", s6=1.0, s8=0.95948085, a1=0.38574991, a2=4.80688534),
-    "pbe0": D4FunctionalParams("pbe0", s6=1.0, s8=1.20065498, a1=0.40085597, a2=5.02928789),
-    "b3lyp": D4FunctionalParams("b3lyp", s6=1.0, s8=2.02929367, a1=0.40868035, a2=4.53807137),
-    "rpbe": D4FunctionalParams("rpbe", s6=1.0, s8=1.38451225, a1=0.43682320, a2=3.80661460),
-    "revpbe": D4FunctionalParams("revpbe", s6=1.0, s8=1.74676530, a1=0.53634870, a2=3.07261485),
-    "scan": D4FunctionalParams("scan", s6=1.0, s8=0.45340000, a1=0.55650000, a2=5.67000000),
-    "wb97x": D4FunctionalParams("wb97x", s6=1.0, s8=0.82894510, a1=0.24644530, a2=5.37010000),
-    "tpss": D4FunctionalParams("tpss", s6=1.0, s8=2.12612800, a1=0.42438250, a2=4.65500000),
-    "bp86": D4FunctionalParams("bp86", s6=1.0, s8=3.23494645, a1=0.40861875, a2=4.93326265),
+    "r2scan": D4FunctionalParams(
+        "r2scan", s6=1.0, s8=0.60187490, a1=0.51559235, a2=5.77342911
+    ),
+    "pbe": D4FunctionalParams(
+        "pbe", s6=1.0, s8=0.95948085, a1=0.38574991, a2=4.80688534
+    ),
+    "pbe0": D4FunctionalParams(
+        "pbe0", s6=1.0, s8=1.20065498, a1=0.40085597, a2=5.02928789
+    ),
+    "b3lyp": D4FunctionalParams(
+        "b3lyp", s6=1.0, s8=2.02929367, a1=0.40868035, a2=4.53807137
+    ),
+    "rpbe": D4FunctionalParams(
+        "rpbe", s6=1.0, s8=1.38451225, a1=0.43682320, a2=3.80661460
+    ),
+    "revpbe": D4FunctionalParams(
+        "revpbe", s6=1.0, s8=1.74676530, a1=0.53634870, a2=3.07261485
+    ),
+    "scan": D4FunctionalParams(
+        "scan", s6=1.0, s8=0.45340000, a1=0.55650000, a2=5.67000000
+    ),
+    "wb97x": D4FunctionalParams(
+        "wb97x", s6=1.0, s8=0.82894510, a1=0.24644530, a2=5.37010000
+    ),
+    "tpss": D4FunctionalParams(
+        "tpss", s6=1.0, s8=2.12612800, a1=0.42438250, a2=4.65500000
+    ),
+    "bp86": D4FunctionalParams(
+        "bp86", s6=1.0, s8=3.23494645, a1=0.40861875, a2=4.93326265
+    ),
 }
 
 
@@ -123,9 +376,13 @@ def load_d4_params(
         if key in D4_PRESETS:
             base = D4_PRESETS[key]
         elif Path(source).is_file():
-            base = D4FunctionalParams(**json.loads(Path(source).read_text(encoding="utf-8")))
+            base = D4FunctionalParams(
+                **json.loads(Path(source).read_text(encoding="utf-8"))
+            )
         else:
-            raise ValueError(f"Unknown DFT-D4 functional preset {source!r}; available: {sorted(D4_PRESETS)}")
+            raise ValueError(
+                f"Unknown DFT-D4 functional preset {source!r}; available: {sorted(D4_PRESETS)}"
+            )
 
     rc_val = float(rcut) if rcut is not None else base.rcut
     s9_val = base.s9 if include_atm is None else (1.0 if include_atm else 0.0)
@@ -175,11 +432,17 @@ def load_and_trace_dftd4(
 
     # Exact D4 electronegativity coordination prefactor (d4_math.hpp lines 23-25)
     den_m = np.abs(en_v[:, None] - en_v[None, :]) + 19.08857
-    ken_m = (4.10451 * np.exp(-(den_m * den_m) / (2.0 * 11.28174 * 11.28174))).astype(np_dt)
+    ken_m = (4.10451 * np.exp(-(den_m * den_m) / (2.0 * 11.28174 * 11.28174))).astype(
+        np_dt
+    )
 
     # Antisymmetric local electronegativity-equilibrated charge transfer kernel (sum_A q_A == 0!)
     # Positive q_A on electropositive cation (en_j > en_i => loses electron density => shrinks C6!).
-    dq_pref_m = (0.28 * (en_v[None, :] - en_v[:, None]) / (gam_v[:, None] + gam_v[None, :] + 0.25)).astype(np_dt)
+    dq_pref_m = (
+        0.28
+        * (en_v[None, :] - en_v[:, None])
+        / (gam_v[:, None] + gam_v[None, :] + 0.25)
+    ).astype(np_dt)
 
     qq_ang2_m = (3.0 * (r4r2[:, None] * r4r2[None, :]) * (BOHR_TO_ANG**2)).astype(np_dt)
     r0_bj_m = (params.a1 * np.sqrt(qq_ang2_m) + params.a2 * BOHR_TO_ANG).astype(np_dt)
@@ -200,16 +463,26 @@ def load_and_trace_dftd4(
     # Pre-tabulate pure 1D radial functions [f_d4_cn, dq*bond_w, k_disp, (k_atm)] into
     # one Hermite cubic spline and pack scatters into 2 coalesced reductions!
     rcov_f64 = (rcov_d4[:, None] + rcov_d4[None, :]).astype(np.float64)
-    ken_f64 = (4.10451 * np.exp(-(den_m * den_m) / (2.0 * 11.28174 * 11.28174))).astype(np.float64)
-    dq_f64 = (0.28 * (en_v[None, :] - en_v[:, None]) / (gam_v[:, None] + gam_v[None, :] + 0.25)).astype(np.float64)
-    qq_f64 = (3.0 * (r4r2[:, None] * r4r2[None, :]) * (BOHR_TO_ANG**2)).astype(np.float64)
+    ken_f64 = (4.10451 * np.exp(-(den_m * den_m) / (2.0 * 11.28174 * 11.28174))).astype(
+        np.float64
+    )
+    dq_f64 = (
+        0.28
+        * (en_v[None, :] - en_v[:, None])
+        / (gam_v[:, None] + gam_v[None, :] + 0.25)
+    ).astype(np.float64)
+    qq_f64 = (3.0 * (r4r2[:, None] * r4r2[None, :]) * (BOHR_TO_ANG**2)).astype(
+        np.float64
+    )
     r0_f64 = (params.a1 * np.sqrt(qq_f64) + params.a2 * BOHR_TO_ANG).astype(np.float64)
     n_spl_ch = 4 if params.s9 > 0.0 else 3
 
     def _d4_radial_curves(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
         r_s = np.maximum(r_pts, 1e-6)
         x_erf = -7.5 * (r_s / max(rcov_f64[ti, tj], 0.2) - 1.0)
-        erf_approx = np.tanh(1.1283791670955126 * x_erf * (1.0 + 0.08943 * (x_erf * x_erf)))
+        erf_approx = np.tanh(
+            1.1283791670955126 * x_erf * (1.0 + 0.08943 * (x_erf * x_erf))
+        )
         u_cn = np.clip((r_pts - rcn_on) * inv_cnsw, 0.0, 1.0)
         sw_cn = np.where(r_pts < rcn, 1.0 - (u_cn * u_cn) * (3.0 - 2.0 * u_cn), 0.0)
         bond_w = 0.5 * (1.0 + erf_approx) * sw_cn
@@ -231,7 +504,11 @@ def load_and_trace_dftd4(
             1.0 + (u_sw2 * u_sw) * (-10.0 + u_sw * (15.0 - 6.0 * u_sw)),
             0.0,
         )
-        k_disp = -0.5 * (params.s6 / (r6 + r0_6) + params.s8 * qq_f64[ti, tj] / (r8 + r0_8)) * sw_cut
+        k_disp = (
+            -0.5
+            * (params.s6 / (r6 + r0_6) + params.s8 * qq_f64[ti, tj] / (r8 + r0_8))
+            * sw_cut
+        )
         if params.s9 > 0.0:
             k_atm = sw_cn / (r_s * r2 + r0_2 * r0 + 1.0)
             return np.stack([f_d4_cn, dq_bw, k_disp, k_atm], axis=-1)
@@ -248,7 +525,7 @@ def load_and_trace_dftd4(
     )
     del rcov_sum_m, ken_m, dq_pref_m, qq_ang2_m, r0_bj_m
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         assert g.src_idx is not None
         tr = g.tracer
         dt = edge_dtype
@@ -278,7 +555,9 @@ def load_and_trace_dftd4(
         zeff_a = tr.take(tr.asarray(zeff_t, dtype=dt), g.dst_type, axis=0)
         gam_a = tr.take(tr.asarray(gam_t, dtype=dt), g.dst_type, axis=0)
         z_mod = tr.maximum(zeff_a - q_atom, 0.15 * zeff_a)
-        inner_exp = tr.exp(tr.clip(gam_a * params.gc * (1.0 - zeff_a / z_mod), -12.0, 3.0))
+        inner_exp = tr.exp(
+            tr.clip(gam_a * params.gc * (1.0 - zeff_a / z_mod), -12.0, 3.0)
+        )
         zeta_a = tr.exp(tr.clip(params.ga * (1.0 - inner_exp), -6.0, params.ga))
 
         # 3. Gaussian reference weighting * charge-scaling zeta_A * zeta_B -> C6_AB
@@ -290,7 +569,9 @@ def load_and_trace_dftd4(
 
         w_i = tr.take(w_atom, g.dst_idx, axis=0)
         w_j = tr.take(w_atom, g.src_idx, axis=0)
-        w_outer = tr.reshape(w_i[:, :, None] * w_j[:, None, :], (g.n_edges, m_max * m_max))
+        w_outer = tr.reshape(
+            w_i[:, :, None] * w_j[:, None, :], (g.n_edges, m_max * m_max)
+        )
         c6_tbl_e = tr.indexed_select(tr.asarray(c6_flat_t, dtype=dt), pidx)
         c6_e = tr.sum(c6_tbl_e * w_outer, axis=-1)
         e_edge = c6_e * rad_e[:, 2]

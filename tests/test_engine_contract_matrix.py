@@ -20,7 +20,7 @@ from __future__ import annotations
 import ctypes
 import multiprocessing as mp
 import socket
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
@@ -36,6 +36,9 @@ from generativemd.core.simulation import (
     _ptr_f64,
     _ptr_i32,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Explicit capability contracts for every C ABI descriptor field.
 # Adding a new field to include/generativemd/gmd_c_api.h + simulation.py without
@@ -192,7 +195,9 @@ def test_c_abi_struct_fields_covered_by_dd_contract() -> None:
             f"Unclassified C ABI field(s) in {struct_cls.__name__}: {sorted(missing)}. "
             "Implement support or fail-closed rejection in DistDD & SlabDD, then register them."
         )
-        assert not extra, f"Stale contract entries in {struct_cls.__name__}: {sorted(extra)}"
+        assert not extra, (
+            f"Stale contract entries in {struct_cls.__name__}: {sorted(extra)}"
+        )
 
 
 def _build_supported_dist_dd_system(coul_method: int) -> gmd.System:
@@ -211,28 +216,48 @@ def _build_supported_dist_dd_system(coul_method: int) -> gmd.System:
         dtype=np.float64,
     )
     topo = gmd.Topology(
-        bond_atoms=np.array([[0, 1], [0, 2], [2, 3], [4, 5], [4, 6], [6, 7]], dtype=np.int32),
+        bond_atoms=np.array(
+            [[0, 1], [0, 2], [2, 3], [4, 5], [4, 6], [6, 7]], dtype=np.int32
+        ),
         bond_params=np.array([[15.0, 1.0]] * 6, dtype=np.float64),
-        angle_atoms=np.array([[1, 0, 2], [0, 2, 3], [5, 4, 6], [4, 6, 7]], dtype=np.int32),
+        angle_atoms=np.array(
+            [[1, 0, 2], [0, 2, 3], [5, 4, 6], [4, 6, 7]], dtype=np.int32
+        ),
         angle_params=np.array([[2.0, 1.8]] * 4, dtype=np.float64),
         excl_pairs=np.array(
             [
-                [0, 1], [0, 2], [2, 3], [1, 2], [0, 3], [1, 3],
-                [4, 5], [4, 6], [6, 7], [5, 6], [4, 7], [5, 7],
+                [0, 1],
+                [0, 2],
+                [2, 3],
+                [1, 2],
+                [0, 3],
+                [1, 3],
+                [4, 5],
+                [4, 6],
+                [6, 7],
+                [5, 6],
+                [4, 7],
+                [5, 7],
             ],
             dtype=np.int32,
         ),
         pairs14_atoms=np.array([[1, 3], [5, 7]], dtype=np.int32),
-        pairs14_scales=np.array([[0.5, 0.8333333333], [0.5, 0.8333333333]], dtype=np.float64),
+        pairs14_scales=np.array(
+            [[0.5, 0.8333333333], [0.5, 0.8333333333]], dtype=np.float64
+        ),
         enable_nonbonded=True,
         nb_rcut_ang=4.5,
         coul_alpha=0.30,
         coul_method=coul_method,
         pme_grid_spacing=1.2,
         disp_lrc=True,
-        charges=np.array([-0.5, 0.25, 0.10, 0.15, -0.5, 0.25, 0.10, 0.15], dtype=np.float64),
+        charges=np.array(
+            [-0.5, 0.25, 0.10, 0.15, -0.5, 0.25, 0.10, 0.15], dtype=np.float64
+        ),
         sigma=np.array([3.2, 2.4, 2.8, 2.4, 3.2, 2.4, 2.8, 2.4], dtype=np.float64),
-        epsilon=np.array([0.006, 0.002, 0.004, 0.002, 0.006, 0.002, 0.004, 0.002], dtype=np.float64),
+        epsilon=np.array(
+            [0.006, 0.002, 0.004, 0.002, 0.006, 0.002, 0.004, 0.002], dtype=np.float64
+        ),
         atom_lj_types=np.array([0, 1, 0, 1, 0, 1, 0, 1], dtype=np.int32),
         lj_sigma_table=np.array([[3.2, 2.75], [2.75, 2.4]], dtype=np.float64),
         lj_epsilon_table=np.array([[0.006, 0.0035], [0.0035, 0.002]], dtype=np.float64),
@@ -252,22 +277,44 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _dist_parity_worker(rank: int, port: int, coul_method: int, out_q: mp.Queue) -> None:
+def _dist_parity_worker(
+    rank: int, port: int, coul_method: int, out_q: mp.Queue
+) -> None:
     sys_obj = _build_supported_dist_dd_system(coul_method)
     with (
         gmd.DistributedContext.init(
-            "tcp", rank=rank, world_size=2, local_rank=rank, master_addr="127.0.0.1", master_port=port
+            "tcp",
+            rank=rank,
+            world_size=2,
+            local_rank=rank,
+            master_addr="127.0.0.1",
+            master_port=port,
         ) as ctx,
-        gmd.DistributedSimulation(sys_obj, comm=ctx, grid=(2, 1, 1), device="cpu", threads=1) as dd,
+        gmd.DistributedSimulation(
+            sys_obj, comm=ctx, grid=(2, 1, 1), device="cpu", threads=1
+        ) as dd,
     ):
         pe, f, vir = dd.eval(compute_virial=True)
-        res = dd.run(15, integrator=gmd.NVE(dt_fs=0.15), init_temp=200.0, thermo=3, seed=77)
-        out_q.put((rank, float(pe), f.copy(), vir.copy(), dd.positions.copy(), res.final_box_ang.copy()))
+        res = dd.run(
+            15, integrator=gmd.NVE(dt_fs=0.15), init_temp=200.0, thermo=3, seed=77
+        )
+        out_q.put(
+            (
+                rank,
+                float(pe),
+                f.copy(),
+                vir.copy(),
+                dd.positions.copy(),
+                res.final_box_ang.copy(),
+            )
+        )
 
 
 @pytest.mark.core_lib
 @pytest.mark.parametrize("coul_method", [gmd.COUL_DSF, gmd.COUL_PME])
-def test_dist_dd_supported_features_exact_parity_with_simulation(coul_method: int) -> None:
+def test_dist_dd_supported_features_exact_parity_with_simulation(
+    coul_method: int,
+) -> None:
     """Every supported DistDD feature must match single-system Simulation on 1 and 2 ranks."""
     sys_obj = _build_supported_dist_dd_system(coul_method)
     with gmd.Simulation(sys_obj, device="cpu", threads=1) as ref:
@@ -281,7 +328,9 @@ def test_dist_dd_supported_features_exact_parity_with_simulation(coul_method: in
         np.testing.assert_allclose(pe1, pe_ref, rtol=1e-10, atol=1e-10)
         np.testing.assert_allclose(f1, f_ref, rtol=1e-9, atol=1e-9)
         np.testing.assert_allclose(vir1, vir_ref, rtol=1e-9, atol=1e-9)
-        r1 = dd1.run(15, integrator=gmd.NVE(dt_fs=0.15), init_temp=200.0, thermo=3, seed=77)
+        r1 = dd1.run(
+            15, integrator=gmd.NVE(dt_fs=0.15), init_temp=200.0, thermo=3, seed=77
+        )
         np.testing.assert_allclose(r1.final_box_ang, [11.0, 11.0, 11.0], atol=1e-12)
         np.testing.assert_allclose(dd1.positions, pos_ref, rtol=1e-8, atol=1e-8)
 
@@ -289,7 +338,10 @@ def test_dist_dd_supported_features_exact_parity_with_simulation(coul_method: in
     port = _find_free_port()
     mp_ctx = mp.get_context("spawn")
     q = mp_ctx.Queue()
-    procs = [mp_ctx.Process(target=_dist_parity_worker, args=(r, port, coul_method, q)) for r in range(2)]
+    procs = [
+        mp_ctx.Process(target=_dist_parity_worker, args=(r, port, coul_method, q))
+        for r in range(2)
+    ]
     for p in procs:
         p.start()
     for p in procs:
@@ -304,7 +356,9 @@ def test_dist_dd_supported_features_exact_parity_with_simulation(coul_method: in
     np.testing.assert_allclose(box2, [11.0, 11.0, 11.0], atol=1e-12)
 
 
-@pytest.mark.parametrize("engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation])
+@pytest.mark.parametrize(
+    "engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation]
+)
 def test_spatial_dd_fail_closed_topology_matrix(engine: type) -> None:
     """Every unsupported topology term must fail closed before communicator/GPU setup."""
     base_pos = np.array(
@@ -402,7 +456,12 @@ def test_spatial_dd_fail_closed_topology_matrix(engine: type) -> None:
         )
 
     for topo, reason in cases:
-        s = gmd.System(symbols=["C", "C", "C", "C"], positions=base_pos, box=(12.0, 12.0, 12.0), topology=topo)
+        s = gmd.System(
+            symbols=["C", "C", "C", "C"],
+            positions=base_pos,
+            box=(12.0, 12.0, 12.0),
+            topology=topo,
+        )
         with pytest.raises(ValueError, match=reason):
             engine(s, "topology")
 
@@ -416,11 +475,15 @@ def test_native_c_api_dist_dd_fail_closed_matrix(tmp_path: Path) -> None:
     lib = _get_dist_lib()
     s = gmd.System(
         symbols=["C", "C", "C", "C"],
-        positions=np.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [2.0, 2.0, 1.0], [2.0, 2.0, 2.0]]),
+        positions=np.array(
+            [[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [2.0, 2.0, 1.0], [2.0, 2.0, 2.0]]
+        ),
         box=(12.0, 12.0, 12.0),
     )
 
-    def _call_create(sys_obj: gmd.System, topo: gmd.Topology | None = None) -> tuple[int, str]:
+    def _call_create(
+        sys_obj: gmd.System, topo: gmd.Topology | None = None
+    ) -> tuple[int, str]:
         sp_names, atom_sp = sys_obj.species_encoding()
         sp_bytes = [x.encode("utf-8") for x in sp_names]
         c_sp_arr = (ctypes.c_char_p * len(sp_bytes))(*sp_bytes)
@@ -456,7 +519,11 @@ def test_native_c_api_dist_dd_fail_closed_matrix(tmp_path: Path) -> None:
 
         handle = ctypes.c_void_p(None)
         rc = lib.gmd_dist_dd_create(
-            ctypes.byref(csys), ctypes.byref(cpot), None, ctypes.byref(ddd), ctypes.byref(handle)
+            ctypes.byref(csys),
+            ctypes.byref(cpot),
+            None,
+            ctypes.byref(ddd),
+            ctypes.byref(handle),
         )
         err = lib.gmd_dist_dd_last_error(None).decode("utf-8", errors="replace")
         if handle.value:
@@ -466,16 +533,40 @@ def test_native_c_api_dist_dd_fail_closed_matrix(tmp_path: Path) -> None:
     # Tilted cell rejected directly in C API
     s_tilt = s.copy()
     s_tilt.tilt = np.array([2.0, 0.0, 0.0], dtype=np.float64)
-    rc, err = _call_create(s_tilt, gmd.Topology(bond_atoms=np.array([[0, 1]], np.int32), bond_params=np.array([[2.0, 1.0]])))
+    rc, err = _call_create(
+        s_tilt,
+        gmd.Topology(
+            bond_atoms=np.array([[0, 1]], np.int32), bond_params=np.array([[2.0, 1.0]])
+        ),
+    )
     assert rc != 0 and "orthorhombic" in err
 
     # Unsupported topology terms rejected directly in C API
     for topo, tok in (
-        (gmd.Topology(dihedral_atoms=np.array([[0, 1, 2, 3]], np.int32), dihedral_params=np.array([[0.2, 2.0, 0.0]])), "dihedrals"),
-        (gmd.Topology(ub_atoms=np.array([[0, 2]], np.int32), ub_params=np.array([[5.0, 1.5]])), "CHARMM"),
+        (
+            gmd.Topology(
+                dihedral_atoms=np.array([[0, 1, 2, 3]], np.int32),
+                dihedral_params=np.array([[0.2, 2.0, 0.0]]),
+            ),
+            "dihedrals",
+        ),
+        (
+            gmd.Topology(
+                ub_atoms=np.array([[0, 2]], np.int32), ub_params=np.array([[5.0, 1.5]])
+            ),
+            "CHARMM",
+        ),
         (gmd.Topology(lj_form=gmd.LJ_9_6), "Class-II"),
-        (gmd.Topology(constraint_atoms=np.array([[0, 1]], np.int32), constraint_dists=np.array([1.0])), "constraints"),
+        (
+            gmd.Topology(
+                constraint_atoms=np.array([[0, 1]], np.int32),
+                constraint_dists=np.array([1.0]),
+            ),
+            "constraints",
+        ),
     ):
         rc, err = _call_create(s, topo)
-        assert rc != 0 and tok in err, f"Expected '{tok}' error, got rc={rc}, err={err!r}"
+        assert rc != 0 and tok in err, (
+            f"Expected '{tok}' error, got rc={rc}, err={err!r}"
+        )
     assert tmp_path.is_dir()

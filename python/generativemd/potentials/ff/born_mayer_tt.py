@@ -24,10 +24,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import MlipModelSpec
 
 from ._spline import trace_pairwise_potential
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 
 @dataclass(frozen=True)
@@ -35,11 +37,11 @@ class BornMayerTTParams:
     """Multi-species Born-Mayer + Tang-Toennies C6/C8/C10 parameters (eV, Angstrom)."""
 
     species: tuple[str, ...]
-    a_ev: np.ndarray     # (P, P) Born-Mayer prefactor A_ij [eV]
+    a_ev: np.ndarray  # (P, P) Born-Mayer prefactor A_ij [eV]
     b_inv_ang: np.ndarray  # (P, P) Slater exponent B_ij [1/Angstrom]
-    c6: np.ndarray       # (P, P) C6 dispersion [eV * A^6]
-    c8: np.ndarray       # (P, P) C8 dispersion [eV * A^8]
-    c10: np.ndarray      # (P, P) C10 dispersion [eV * A^10]
+    c6: np.ndarray  # (P, P) C6 dispersion [eV * A^6]
+    c8: np.ndarray  # (P, P) C8 dispersion [eV * A^8]
+    c10: np.ndarray  # (P, P) C10 dispersion [eV * A^10]
     rcut: float
     r_on: float | None = None
 
@@ -70,7 +72,9 @@ BORN_MAYER_TT_PRESETS: dict[str, BornMayerTTParams] = {
 }
 
 
-def load_born_mayer_tt_params(source: str | Path | BornMayerTTParams) -> BornMayerTTParams:
+def load_born_mayer_tt_params(
+    source: str | Path | BornMayerTTParams,
+) -> BornMayerTTParams:
     """Load Born-Mayer Tang-Toennies parameters from preset, JSON file, or dataclass."""
     if isinstance(source, BornMayerTTParams):
         return source
@@ -88,7 +92,9 @@ def load_born_mayer_tt_params(source: str | Path | BornMayerTTParams) -> BornMay
             if arr.ndim == 1 and arr.size == p:
                 if name == "b_inv_ang":
                     return 0.5 * (arr[:, None] + arr[None, :])
-                return np.sqrt(np.maximum(arr[:, None], 0.0) * np.maximum(arr[None, :], 0.0))
+                return np.sqrt(
+                    np.maximum(arr[:, None], 0.0) * np.maximum(arr[None, :], 0.0)
+                )
             return arr.reshape(p, p)
         return np.full((p, p), default, dtype=np.float64)
 
@@ -178,7 +184,12 @@ def load_and_trace_born_mayer_tt(
             float(c10_m[ti, tj]),
         )
 
-    def _v_raw_tr(tr, r, r2_s, pidx):
+    def _v_raw_tr(
+        tr: typing.Any,
+        r: typing.Any,
+        r2_s: typing.Any,
+        pidx: list[tuple[int, typing.Any]],
+    ) -> typing.Any:
         dt = edge_dtype
         a_ij = tr.indexed_select(tr.asarray(a_np, dtype=dt), pidx)
         b_ij = tr.indexed_select(tr.asarray(b_np, dtype=dt), pidx)

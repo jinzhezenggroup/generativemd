@@ -67,7 +67,9 @@ def _sha256_file(path: Path) -> str | None:
 
 def _run_cmd_safe(cmd: list[str], timeout: int = 5) -> str | None:
     try:
-        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout).strip()
+        return subprocess.check_output(
+            cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout
+        ).strip()
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -75,7 +77,9 @@ def _run_cmd_safe(cmd: list[str], timeout: int = 5) -> str | None:
 def _collect_environment_metadata(repo_root: Path) -> dict[str, Any]:
     """Capture git revision, software versions, GPU list, topology/P2P, and MPI transport."""
     git_sha = _run_cmd_safe(["git", "-C", str(repo_root), "rev-parse", "HEAD"])
-    git_dirty = bool(_run_cmd_safe(["git", "-C", str(repo_root), "status", "--porcelain"]))
+    git_dirty = bool(
+        _run_cmd_safe(["git", "-C", str(repo_root), "status", "--porcelain"])
+    )
     gpu_list_raw = _run_cmd_safe(["nvidia-smi", "-L"])
     gpu_list = gpu_list_raw.splitlines() if gpu_list_raw else []
     gpu_topo = _run_cmd_safe(["nvidia-smi", "topo", "-m"])
@@ -109,7 +113,9 @@ def _collect_environment_metadata(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def _make_diamond_si(n_atoms_target: int, seed: int = 42, *, rattle: float = 0.04) -> gmd.System:
+def _make_diamond_si(
+    n_atoms_target: int, seed: int = 42, *, rattle: float = 0.04
+) -> gmd.System:
     """Build a cubic diamond-Si supercell closest to ``n_atoms_target`` (8 * n^3 atoms)."""
     a = 5.43095
     n_side = max(2, round((max(8, n_atoms_target) / 8.0) ** (1.0 / 3.0)))
@@ -137,7 +143,9 @@ def _make_diamond_si(n_atoms_target: int, seed: int = 42, *, rattle: float = 0.0
     rng = np.random.default_rng(seed)
     pos += rng.normal(0.0, rattle, size=pos.shape)
     box_l = n_side * a
-    return gmd.System(symbols=["Si"] * len(pos), positions=pos, box=(box_l, box_l, box_l))
+    return gmd.System(
+        symbols=["Si"] * len(pos), positions=pos, box=(box_l, box_l, box_l)
+    )
 
 
 def _make_bonded_fluid(n_atoms_target: int, seed: int = 42) -> gmd.System:
@@ -199,13 +207,19 @@ def _prepare_workload_artifact(
             "compile_s": time.perf_counter() - t0,
         }
     if workload == "sw":
-        bundle = gmd.potential("si", frontend="sw", precision=precision, cache_dir=cache_dir)
+        bundle = gmd.potential(
+            "si", frontend="sw", precision=precision, cache_dir=cache_dir
+        )
     elif workload == "mlip":
         if not mlip_model:
-            raise ValueError("--mlip-model must be provided when benchmarking workload 'mlip'")
+            raise ValueError(
+                "--mlip-model must be provided when benchmarking workload 'mlip'"
+            )
         bundle = gmd.potential(mlip_model, precision=precision, cache_dir=cache_dir)
     else:
-        raise ValueError(f"Unknown workload {workload!r}; expected 'sw', 'mlip', or 'topology'")
+        raise ValueError(
+            f"Unknown workload {workload!r}; expected 'sw', 'mlip', or 'topology'"
+        )
 
     compile_s = time.perf_counter() - t0
     so_path = bundle.so_path
@@ -383,7 +397,10 @@ def _benchmark_single_mode(
 ) -> dict[str, Any]:
     """Run all timing phases and parity checks for one execution mode."""
     if mode in ("slab1", "slab2_same", "slab2_phys") and device != "cuda":
-        return {"mode": mode, "skipped_reason": f"Slab DD requires CUDA (requested device={device})"}
+        return {
+            "mode": mode,
+            "skipped_reason": f"Slab DD requires CUDA (requested device={device})",
+        }
     if mode == "slab2_phys" and gpu_count < 2:
         return {
             "mode": mode,
@@ -404,7 +421,11 @@ def _benchmark_single_mode(
         device_mapping = [0] if device == "cuda" else ["cpu"]
         transport = "loopback"
     elif mode == "brick2":
-        device_mapping = [0, 1] if (device == "cuda" and gpu_count >= 2) else ([0, 0] if device == "cuda" else ["cpu", "cpu"])
+        device_mapping = (
+            [0, 1]
+            if (device == "cuda" and gpu_count >= 2)
+            else ([0, 0] if device == "cuda" else ["cpu", "cpu"])
+        )
         transport = "tcp"
     else:
         raise ValueError(f"Unsupported mode {mode!r}")
@@ -425,7 +446,11 @@ def _benchmark_single_mode(
             port = _find_free_port()
             mp_ctx = mp.get_context("spawn")
             q = mp_ctx.Queue()
-            pot_serial = str(potential_arg.so_path) if isinstance(potential_arg, gmd.PotentialBundle) else potential_arg
+            pot_serial = (
+                str(potential_arg.so_path)
+                if isinstance(potential_arg, gmd.PotentialBundle)
+                else potential_arg
+            )
             dev_ids = [0, 1] if (device == "cuda" and gpu_count >= 2) else [0, 0]
             procs = [
                 mp_ctx.Process(
@@ -479,7 +504,12 @@ def _benchmark_single_mode(
         t_init0 = time.perf_counter()
         if mode == "direct":
             ctx_mgr = gmd.Simulation(
-                system, potential_arg, device=device, threads=1, skin=skin, seed=rep_seed
+                system,
+                potential_arg,
+                device=device,
+                threads=1,
+                skin=skin,
+                seed=rep_seed,
             )
         elif mode == "slab1":
             ctx_mgr = gmd.DomainDecomposedSimulation(
@@ -495,7 +525,13 @@ def _benchmark_single_mode(
             )
         elif mode == "brick1":
             ctx_mgr = gmd.DistributedSimulation(
-                system, potential_arg, grid=(1, 1, 1), device=device, threads=1, skin=skin, seed=rep_seed
+                system,
+                potential_arg,
+                grid=(1, 1, 1),
+                device=device,
+                threads=1,
+                skin=skin,
+                seed=rep_seed,
             )
         else:
             raise ValueError(mode)
@@ -550,7 +586,13 @@ def _benchmark_single_mode(
             )
         else:
             reb_mgr = gmd.DistributedSimulation(
-                system, potential_arg, grid=(1, 1, 1), device=device, threads=1, skin=0.0, seed=rep_seed
+                system,
+                potential_arg,
+                grid=(1, 1, 1),
+                device=device,
+                threads=1,
+                skin=0.0,
+                seed=rep_seed,
             )
         with reb_mgr as sim_reb:
             r_reb = sim_reb.run(
@@ -567,7 +609,10 @@ def _benchmark_single_mode(
             rebuild_overhead_samples.append(
                 max(
                     0.0,
-                    (float(r_reb.wall_seconds * 1000.0) - non_rebuild_samples[-1] * reb_steps)
+                    (
+                        float(r_reb.wall_seconds * 1000.0)
+                        - non_rebuild_samples[-1] * reb_steps
+                    )
                     / reb_cnt,
                 )
             )
@@ -575,8 +620,12 @@ def _benchmark_single_mode(
     if ref_eval is not None and first_eval is not None:
         parity = {
             "pe_abs_diff_ev": abs(first_eval[0] - ref_eval[0]),
-            "force_max_abs_diff_ev_ang": float(np.max(np.abs(first_eval[1] - ref_eval[1]))),
-            "virial_max_abs_diff_ev": float(np.max(np.abs(first_eval[2] - ref_eval[2]))),
+            "force_max_abs_diff_ev_ang": float(
+                np.max(np.abs(first_eval[1] - ref_eval[1]))
+            ),
+            "virial_max_abs_diff_ev": float(
+                np.max(np.abs(first_eval[2] - ref_eval[2]))
+            ),
         }
 
     return {
@@ -585,7 +634,9 @@ def _benchmark_single_mode(
         "transport": transport,
         "compile_startup_s": _summarize_repeats(startup_samples),
         "warm_non_rebuild_ms_per_step": _summarize_repeats(non_rebuild_samples),
-        "rebuild_migration_ms_per_rebuild": _summarize_repeats(rebuild_overhead_samples),
+        "rebuild_migration_ms_per_rebuild": _summarize_repeats(
+            rebuild_overhead_samples
+        ),
         "steady_state_ms_per_step": _summarize_repeats(steady_samples),
         "steady_state_rebuilds_median": float(statistics.median(steady_rebuilds_list)),
         "nve_drift_mev_per_atom_max": float(max(nve_drifts)),
@@ -622,8 +673,12 @@ def analyze_crossover(raw: dict[str, Any]) -> dict[str, Any]:
                     continue
                 m_steady = rec["steady_state_ms_per_step"]["median"]
                 m_nonreb = rec["warm_non_rebuild_ms_per_step"]["median"]
-                delta_steady = (m_steady - direct_steady) if direct_steady is not None else None
-                delta_nonreb = (m_nonreb - direct_nonreb) if direct_nonreb is not None else None
+                delta_steady = (
+                    (m_steady - direct_steady) if direct_steady is not None else None
+                )
+                delta_nonreb = (
+                    (m_nonreb - direct_nonreb) if direct_nonreb is not None else None
+                )
                 speedup = (
                     (direct_steady / m_steady)
                     if (direct_steady is not None and m_steady > 0.0)
@@ -633,7 +688,9 @@ def analyze_crossover(raw: dict[str, Any]) -> dict[str, Any]:
                     "steady_ms_per_step_median": m_steady,
                     "steady_ms_per_step_iqr": rec["steady_state_ms_per_step"]["iqr"],
                     "non_rebuild_ms_per_step_median": m_nonreb,
-                    "rebuild_ms_per_rebuild_median": rec["rebuild_migration_ms_per_rebuild"]["median"],
+                    "rebuild_ms_per_rebuild_median": rec[
+                        "rebuild_migration_ms_per_rebuild"
+                    ]["median"],
                     "delta_vs_direct_steady_ms": delta_steady,
                     "delta_vs_direct_non_rebuild_ms": delta_nonreb,
                     "strong_scaling_vs_direct": speedup,
@@ -684,7 +741,9 @@ def render_markdown_report(raw: dict[str, Any]) -> str:
             sz_modes = wl_an["per_size"][str(sz)]
             for m_name, m_stat in sz_modes.items():
                 if "skipped_reason" in m_stat:
-                    lines.append(f"| {sz} | `{m_name}` | skipped ({m_stat['skipped_reason']}) | — | — | — | — |")
+                    lines.append(
+                        f"| {sz} | `{m_name}` | skipped ({m_stat['skipped_reason']}) | — | — | — | — |"
+                    )
                     continue
                 delta = m_stat["delta_vs_direct_steady_ms"]
                 spd = m_stat["strong_scaling_vs_direct"]
@@ -701,7 +760,9 @@ def render_markdown_report(raw: dict[str, Any]) -> str:
         lines.append("### Crossover Summary")
         crossovers = wl_an["first_measured_crossover_atoms"]
         if not crossovers:
-            lines.append(f"- No DD modes compared against `direct` within tested sizes {tested}.")
+            lines.append(
+                f"- No DD modes compared against `direct` within tested sizes {tested}."
+            )
         else:
             for m_name, x_n in crossovers.items():
                 if x_n is None:
@@ -720,10 +781,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Reproducible crossover benchmark for single-GPU, same-GPU slabs, and multi-GPU/rank DD."
     )
-    parser.add_argument("--from-json", type=Path, default=None, help="Regenerate report from saved JSON.")
-    parser.add_argument("--workloads", default="sw", help="Comma-separated workloads: sw,mlip,topology")
-    parser.add_argument("--mlip-model", default=None, help="Path to MLIP .so/checkpoint for workload 'mlip'.")
-    parser.add_argument("--sizes", default="64,512,4096,16384", help="Comma-separated target atom counts.")
+    parser.add_argument(
+        "--from-json",
+        type=Path,
+        default=None,
+        help="Regenerate report from saved JSON.",
+    )
+    parser.add_argument(
+        "--workloads", default="sw", help="Comma-separated workloads: sw,mlip,topology"
+    )
+    parser.add_argument(
+        "--mlip-model",
+        default=None,
+        help="Path to MLIP .so/checkpoint for workload 'mlip'.",
+    )
+    parser.add_argument(
+        "--sizes",
+        default="64,512,4096,16384",
+        help="Comma-separated target atom counts.",
+    )
     parser.add_argument(
         "--modes",
         default="direct,slab1,slab2_same,slab2_phys,brick1,brick2",
@@ -733,14 +809,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--precision", default="fp32", choices=("fp32", "fp64"))
     parser.add_argument("--dt-fs", type=float, default=0.5)
     parser.add_argument("--skin", type=float, default=1.0)
-    parser.add_argument("--thermostat", default="nve", choices=("nve", "csvr", "langevin"))
+    parser.add_argument(
+        "--thermostat", default="nve", choices=("nve", "csvr", "langevin")
+    )
     parser.add_argument("--temp-k", type=float, default=300.0)
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--warmup", type=int, default=50)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cache-dir", type=Path, default=None)
-    parser.add_argument("--output", type=Path, default=Path("dd_crossover_results.json"))
+    parser.add_argument(
+        "--output", type=Path, default=Path("dd_crossover_results.json")
+    )
     parser.add_argument("--markdown", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -758,7 +838,11 @@ def main(argv: list[str] | None = None) -> int:
     env = _collect_environment_metadata(repo_root)
     device = args.device
     if device == "auto":
-        device = "cuda" if (env["core_has_cuda"] and env["gpu_count_reported"] > 0) else "cpu"
+        device = (
+            "cuda"
+            if (env["core_has_cuda"] and env["gpu_count_reported"] > 0)
+            else "cpu"
+        )
 
     cache_dir = args.cache_dir or (repo_root / ".gmd_bench_cache")
     workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
@@ -788,7 +872,10 @@ def main(argv: list[str] | None = None) -> int:
 
     for wl in workloads:
         pot, art_meta = _prepare_workload_artifact(
-            wl, precision=args.precision, cache_dir=cache_dir, mlip_model=args.mlip_model
+            wl,
+            precision=args.precision,
+            cache_dir=cache_dir,
+            mlip_model=args.mlip_model,
         )
         wl_entry: dict[str, Any] = {"artifact": art_meta, "sizes": {}}
         for req_n in sizes:
@@ -801,7 +888,9 @@ def main(argv: list[str] | None = None) -> int:
             ref_eval: tuple[float, np.ndarray, np.ndarray] | None = None
             modes_out: dict[str, Any] = {}
             ordered_modes = (
-                ["direct", *[m for m in modes if m != "direct"]] if "direct" in modes else list(modes)
+                ["direct", *[m for m in modes if m != "direct"]]
+                if "direct" in modes
+                else list(modes)
             )
             for mode in ordered_modes:
                 rec = _benchmark_single_mode(

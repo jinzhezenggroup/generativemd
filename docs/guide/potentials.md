@@ -19,38 +19,49 @@ Every potential in `GenerativeMD` — whether an unmodified PyTorch/JAX foundati
 import generativemd as gmd
 
 # 1. Auto-detect built-in Array-API frontend from checkpoint extension (.pt/.pth/.dp -> unified deepmd, .txt -> nep)
-pot_dpa   = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
-pot_dpa45 = gmd.potential("DPA-4.5-Mini.pt", head="Omat24", species=["Si", "O"], precision="fp32")
-pot_sea   = gmd.potential("water_se_e2_a.pth", precision="fp32")
-pot_nep   = gmd.potential("nep89.txt", precision="fp32")
+pot_dpa = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
+pot_dpa45 = gmd.potential(
+    "DPA-4.5-Mini.pt", head="Omat24", species=["Si", "O"], precision="fp32"
+)
+pot_sea = gmd.potential("water_se_e2_a.pth", precision="fp32")
+pot_nep = gmd.potential("nep89.txt", precision="fp32")
 
 # 2. Zero-Array-API PyTorch & JAX/Flax MLIP compilation (see ../potentials/torch_mlip.md & jax_mlip.md for full requirements and concrete MACE / NequIP / Flax / GRACE examples)
 from mace.calculators import mace_off
-mace_model = mace_off(model="small", device="cpu", default_dtype="float32", enable_cueq=False).models[0]
-pot_mace  = gmd.torch_potential(mace_model, precision="fp32")   # rcut & species auto-inferred!
-pot_flax  = gmd.jax_potential(flax_mod, params=variables, rcut=5.0, species=["O", "H"], precision="fp32")
+
+mace_model = mace_off(
+    model="small", device="cpu", default_dtype="float32", enable_cueq=False
+).models[0]
+pot_mace = gmd.torch_potential(
+    mace_model, precision="fp32"
+)  # rcut & species auto-inferred!
+pot_flax = gmd.jax_potential(
+    flax_mod, params=variables, rcut=5.0, species=["O", "H"], precision="fp32"
+)
 
 # 3. Load a precompiled .so bundle directly (zero compiler or Python ML packages needed!)
 pot_pre = gmd.potential("bundles/dpa4c_air_fp32.so")
 
 # 3. Built-in analytical, metal/ceramic many-body & reactive Array-API presets
-pot_sw     = gmd.potential("si", frontend="sw", precision="fp32")
-pot_eam    = gmd.potential("cu", frontend="eam", precision="fp32")
-pot_fs     = gmd.potential("fe", frontend="eam_fs", precision="fp32")
-pot_meam   = gmd.potential("si", frontend="meam", precision="fp32")
-pot_vash   = gmd.potential("sio2", frontend="vashishta", precision="fp32")
-pot_bks    = gmd.potential("buckingham:sio2_bks", species=["Si", "O"], precision="fp32")
-pot_zbl    = gmd.potential("zbl", species=["Si", "O"], r_inner=0.9, rcut=1.5, precision="fp32")
+pot_sw = gmd.potential("si", frontend="sw", precision="fp32")
+pot_eam = gmd.potential("cu", frontend="eam", precision="fp32")
+pot_fs = gmd.potential("fe", frontend="eam_fs", precision="fp32")
+pot_meam = gmd.potential("si", frontend="meam", precision="fp32")
+pot_vash = gmd.potential("sio2", frontend="vashishta", precision="fp32")
+pot_bks = gmd.potential("buckingham:sio2_bks", species=["Si", "O"], precision="fp32")
+pot_zbl = gmd.potential(
+    "zbl", species=["Si", "O"], r_inner=0.9, rcut=1.5, precision="fp32"
+)
 pot_airebo = gmd.potential("rebo:airebo", precision="fp32")
-pot_reax   = gmd.potential("cho", frontend="reaxff", precision="fp32")
-pot_sapt   = gmd.potential("ar_sapt", frontend="born_mayer_tt", precision="fp32")
+pot_reax = gmd.potential("cho", frontend="reaxff", precision="fp32")
+pot_sapt = gmd.potential("ar_sapt", frontend="born_mayer_tt", precision="fp32")
 
 # 4. Grimme DFT-D3(BJ / zero + ATM) & DFT-D4(BJ-EEQ + ATM) dispersion overlays
-pot_d3     = gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
-pot_d4     = gmd.potential("dftd4:r2scan", species=["Si", "O"], precision="fp32")
+pot_d3 = gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
+pot_d4 = gmd.potential("dftd4:r2scan", species=["Si", "O"], precision="fp32")
 
 # 5. Classical AMBER / GROMACS / CHARMM / Class-II / DMFF molecular topology only
-pot_mm     = gmd.potential("topology")
+pot_mm = gmd.potential("topology")
 ```
 
 :::{note}
@@ -129,24 +140,23 @@ When compiling a multi-element universal foundation model (e.g., an 89-element N
 
 ```python
 # Example A: Dispersion-corrected foundation MLIP — PyTorch MACE or DPA4C + Grimme DFT-D3(BJ) / DFT-D4!
-pot_mlip_d3 = (
-    gmd.torch_potential(mace_model, species=["C", "H", "N", "O"], precision="fp32")
-    + gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
-)
-pot_mlip_d4 = (
-    gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
-    + gmd.potential("dftd4:r2scan", species=["O", "H"], precision="fp32")
-)
+pot_mlip_d3 = gmd.torch_potential(
+    mace_model, species=["C", "H", "N", "O"], precision="fp32"
+) + gmd.potential("dftd3:pbe", species=["C", "H", "N", "O"], precision="fp32")
+pot_mlip_d4 = gmd.potential(
+    "DPA4C-Air.pt", species=["O", "H"], precision="fp32"
+) + gmd.potential("dftd4:r2scan", species=["O", "H"], precision="fp32")
 
 # Example B: High-energy radiation-damage cascade — MLIP or BKS oxide + 118-element ZBL core repulsion!
-pot_rad = (
-    gmd.potential("buckingham:sio2_bks", species=["Si", "O"], precision="fp32")
-    + gmd.potential("zbl", species=["Si", "O"], r_inner=0.9, rcut=1.5, precision="fp32")
-)
+pot_rad = gmd.potential(
+    "buckingham:sio2_bks", species=["Si", "O"], precision="fp32"
+) + gmd.potential("zbl", species=["Si", "O"], r_inner=0.9, rcut=1.5, precision="fp32")
 
 # Example C: Hybrid intramolecular GROMACS/AMBER bonded topology + compiled PyTorch/JAX MLIP correction
 sys_mm = gmd.load("ligand.gro", topology="ligand.top")
-pot_qmmm_like = gmd.torch_potential(ani_model, rcut=5.2, species=["C", "H", "N", "O"], precision="fp32") + gmd.potential("topology")
+pot_qmmm_like = gmd.torch_potential(
+    ani_model, rcut=5.2, species=["C", "H", "N", "O"], precision="fp32"
+) + gmd.potential("topology")
 
 with gmd.Simulation(sys_mm, pot_qmmm_like) as sim:
     pe, forces, vir = sim.eval()
@@ -187,11 +197,13 @@ Write any pure Python Array-API energy function — pairwise `fn(r, xp)`, multi-
 ```python
 import generativemd as gmd
 
+
 # 1. Pairwise JAX-MD-style custom potential (auto-AD forces & virial, compiled to native CUDA .so)
 @gmd.custom_potential(rcut=6.0, species=["Ar"])
 def soft_sphere(r, xp):
     u = xp.maximum(1.0 - r / 6.0, 0.0)
     return 0.08 * (u * u * u)
+
 
 # 2. Many-body graph potential (`mode="graph"`) composable with built-in potentials via `+`
 @gmd.custom_potential(rcut=5.0, species=["Si"], mode="graph")
@@ -199,7 +211,9 @@ def custom_embedding(g):
     xp = g.tracer
     r = xp.sqrt(xp.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-16)
     u = xp.clip(1.0 - r / 5.0, 0.0, 1.0)
-    rho = xp.scatter_add(xp.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, u * u, axis=0)
+    rho = xp.scatter_add(
+        xp.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, u * u, axis=0
+    )
     e_atom = -0.4 * xp.sqrt(rho + 1e-4) + 0.05 * rho * rho
     return xp.sum(e_atom), e_atom
 ```
@@ -210,6 +224,7 @@ For lower-level TensorIR control (`trace_edge_mlip`), you can also trace custom 
 # my_morse.py
 from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 
+
 def build_morse(source: str = "pt", **_kw):
     d0, alpha, r0, rcut = 0.7102, 1.6047, 2.8970, 7.5
 
@@ -218,13 +233,19 @@ def build_morse(source: str = "pt", **_kw):
         r = g.dist  # (E,) edge lengths in Angstrom
         # Smooth cosine cutoff envelope for r < rcut
         mask = tr.where(r < rcut, 1.0, 0.0)
-        env = 0.5 * (1.0 + tr.cos(3.141592653589793 * tr.minimum(r, rcut) / rcut)) * mask
+        env = (
+            0.5 * (1.0 + tr.cos(3.141592653589793 * tr.minimum(r, rcut) / rcut)) * mask
+        )
         exp_term = tr.exp(-alpha * (r - r0))
         e_pair = 0.5 * d0 * ((1.0 - exp_term) ** 2 - 1.0) * env
-        e_atom = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=r.dtype), g.dst_idx, e_pair, axis=0)
+        e_atom = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype=r.dtype), g.dst_idx, e_pair, axis=0
+        )
         return tr.sum(e_atom), e_atom
 
-    return trace_edge_mlip(energy_fn, rcut=rcut, species=("Pt",), architecture="custom-morse")
+    return trace_edge_mlip(
+        energy_fn, rcut=rcut, species=("Pt",), architecture="custom-morse"
+    )
 ```
 
 Compile and run it directly via the `python:module:function` URI:
@@ -233,6 +254,8 @@ Compile and run it directly via the `python:module:function` URI:
 from generative_compiler.mlip.cuda_export import export_mlip_cuda
 import generativemd as gmd
 
-art = export_mlip_cuda("python:my_morse:build_morse", "./out_morse", precision_mode="fp32")
+art = export_mlip_cuda(
+    "python:my_morse:build_morse", "./out_morse", precision_mode="fp32"
+)
 pot = gmd.potential(art.so_path)
 ```

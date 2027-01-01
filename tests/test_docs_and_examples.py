@@ -7,9 +7,12 @@ import shutil
 import subprocess
 import tomllib
 from pathlib import Path
-from types import ModuleType
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES_DIR = REPO_ROOT / "examples"
@@ -63,7 +66,9 @@ def test_docs_toctree_targets_exist() -> None:
     for rel in expected_pages:
         page = DOCS_DIR / rel
         assert page.is_file(), f"Missing documentation file: {page}"
-        assert page.stat().st_size > 200, f"Documentation file unexpectedly empty: {page}"
+        assert page.stat().st_size > 200, (
+            f"Documentation file unexpectedly empty: {page}"
+        )
 
 
 def test_example_toml_templates_valid_in_python_and_cpp17(tmp_path: Path) -> None:
@@ -199,7 +204,9 @@ def test_examples_01_and_04_end_to_end_cpu_md() -> None:
     assert enh_res.cv_values.shape == (300, 2)
 
 
-def test_default_precision_is_fp32(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_precision_is_fp32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Default compilation precision must be IEEE fp32 across Python API, CLI, and generated docs."""
     import inspect
 
@@ -208,8 +215,12 @@ def test_default_precision_is_fp32(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     from generativemd.catalog import generate_potential_docs
 
     assert inspect.signature(gmd.potential).parameters["precision"].default == "fp32"
-    assert inspect.signature(gmd.torch_potential).parameters["precision"].default == "fp32"
-    assert inspect.signature(gmd.jax_potential).parameters["precision"].default == "fp32"
+    assert (
+        inspect.signature(gmd.torch_potential).parameters["precision"].default == "fp32"
+    )
+    assert (
+        inspect.signature(gmd.jax_potential).parameters["precision"].default == "fp32"
+    )
 
     captured: dict[str, object] = {}
 

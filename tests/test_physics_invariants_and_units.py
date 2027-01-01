@@ -59,7 +59,9 @@ def test_si_green_kubo_shear_viscosity_scaling_and_5comp() -> None:
         np.full((24, 5), p_bar), dt_ps=dt_ps, volume_ang3=vol_a3, temp_k=temp_k
     )
     times_s = np.arange(len(out3.lag_times_ps)) * (dt_ps * 1e-12)
-    eta_si_mpas = (vol_a3 * 1e-30) * ((p_bar * 1e5) ** 2) * times_s / (_SI_KB_J_K * temp_k) * 1e3
+    eta_si_mpas = (
+        (vol_a3 * 1e-30) * ((p_bar * 1e5) ** 2) * times_s / (_SI_KB_J_K * temp_k) * 1e3
+    )
     np.testing.assert_allclose(out3.running_viscosity_mpas, eta_si_mpas, rtol=1e-11)
     np.testing.assert_allclose(out5.running_viscosity_mpas, eta_si_mpas, rtol=1e-11)
 
@@ -73,9 +75,15 @@ def test_si_green_kubo_shear_viscosity_scaling_and_5comp() -> None:
     out_2t = gmd.compute_shear_viscosity_green_kubo(
         np.full((24, 3), p_bar), dt_ps=dt_ps, volume_ang3=vol_a3, temp_k=2.0 * temp_k
     )
-    np.testing.assert_allclose(out_2v.viscosity_mpas, 2.0 * out3.viscosity_mpas, rtol=1e-12)
-    np.testing.assert_allclose(out_2p.viscosity_mpas, 4.0 * out3.viscosity_mpas, rtol=1e-12)
-    np.testing.assert_allclose(out_2t.viscosity_mpas, 0.5 * out3.viscosity_mpas, rtol=1e-12)
+    np.testing.assert_allclose(
+        out_2v.viscosity_mpas, 2.0 * out3.viscosity_mpas, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        out_2p.viscosity_mpas, 4.0 * out3.viscosity_mpas, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        out_2t.viscosity_mpas, 0.5 * out3.viscosity_mpas, rtol=1e-12
+    )
 
 
 def test_si_ionic_conductivity_nernst_einstein_and_haven_ratio() -> None:
@@ -104,7 +112,9 @@ def test_si_ionic_conductivity_nernst_einstein_and_haven_ratio() -> None:
     lags_s = res_anti.lag_times_ps * 1e-12
     j_si_sq = (2.0 * _SI_E_C * v0_m_s) ** 2
     sigma_gk_si = j_si_sq * lags_s / (3.0 * vol_m3 * _SI_KB_J_K * temp_k)
-    np.testing.assert_allclose(res_anti.running_conductivity_gk_s_m, sigma_gk_si, rtol=1e-10)
+    np.testing.assert_allclose(
+        res_anti.running_conductivity_gk_s_m, sigma_gk_si, rtol=1e-10
+    )
     np.testing.assert_allclose(res_anti.haven_ratio, 2.0, rtol=1e-12)
 
     # Case B: Co-moving neutral ion pair (+v0, +v0) => J(t) == 0 => sigma_GK == 0, H_R == 0.
@@ -140,14 +150,20 @@ def test_si_density_profile_and_poisson_capacitor_voltage() -> None:
     masses = np.full(2 * n_sheet, 20.0, dtype=np.float64)
     charges = np.array([1.0] * n_sheet + [-1.0] * n_sheet, dtype=np.float64)
 
-    tv = gmd.TrajectoryView(pos[None, :, :], box=(lx, ly, lz), masses=masses, charges=charges)
+    tv = gmd.TrajectoryView(
+        pos[None, :, :], box=(lx, ly, lz), masses=masses, charges=charges
+    )
     prof = gmd.compute_density_profile(tv, axis="z", n_bins=n_bins)
 
     # Independent SI mass density in a 10 x 10 x 1 A^3 slab containing 10 * 20 = 200 amu.
     slab_vol_cm3 = (lx * ly * 1.0) * 1e-24
     expected_rho_g_cm3 = (n_sheet * 20.0 / _SI_NA_MOL_INV) / slab_vol_cm3
-    np.testing.assert_allclose(prof.mass_density_g_cm3[4], expected_rho_g_cm3, rtol=1e-7)
-    np.testing.assert_allclose(prof.mass_density_g_cm3[14], expected_rho_g_cm3, rtol=1e-7)
+    np.testing.assert_allclose(
+        prof.mass_density_g_cm3[4], expected_rho_g_cm3, rtol=1e-7
+    )
+    np.testing.assert_allclose(
+        prof.mass_density_g_cm3[14], expected_rho_g_cm3, rtol=1e-7
+    )
     assert float(np.max(prof.mass_density_g_cm3[5:14])) == 0.0
 
     # Independent SI parallel-plate capacitor peak-to-peak voltage drop across the 10 A gap:
@@ -174,7 +190,9 @@ def test_si_msd_diffusion_vacf_vdos_and_ir_spectrum() -> None:
     coords = np.concatenate([np.zeros((1, 64, 3)), np.cumsum(steps, axis=0)], axis=0)
     msd = gmd.compute_msd_diffusion(coords, box=(1000.0, 1000.0, 1000.0), dt_ps=dt_ps)
     # Exact unit relation between returned ang^2/ps and cm^2/s (1 A^2/ps = 1e-20 m^2 / 1e-12 s = 1e-4 cm^2/s).
-    np.testing.assert_allclose(msd.diffusion_cm2_s, msd.diffusion_ang2_ps * 1e-4, rtol=1e-14)
+    np.testing.assert_allclose(
+        msd.diffusion_cm2_s, msd.diffusion_ang2_ps * 1e-4, rtol=1e-14
+    )
     assert abs(msd.diffusion_ang2_ps - d_ang2_ps) / d_ang2_ps < 0.20
 
     # 2. VDOS & IR: pure harmonic vibration at nu0 = 15.0 THz.
@@ -191,8 +209,12 @@ def test_si_msd_diffusion_vacf_vdos_and_ir_spectrum() -> None:
     assert abs(float(vdos.freq_thz[peak_idx]) - nu0_thz) < 0.5
     # CODATA cm^-1 conversion: 1 THz = 1e12 s^-1 / (c_m_s * 100 cm/m)
     thz_to_cm_inv_si = 1e12 / (_SI_C_M_S * 100.0)
-    np.testing.assert_allclose(vdos.freq_cm_inv, vdos.freq_thz * thz_to_cm_inv_si, rtol=1e-9)
-    np.testing.assert_allclose(float(np.trapezoid(vdos.vdos_per_thz, vdos.freq_thz)), 6.0, atol=1e-5)
+    np.testing.assert_allclose(
+        vdos.freq_cm_inv, vdos.freq_thz * thz_to_cm_inv_si, rtol=1e-9
+    )
+    np.testing.assert_allclose(
+        float(np.trapezoid(vdos.vdos_per_thz, vdos.freq_thz)), 6.0, atol=1e-5
+    )
 
     # Opposite charges -> IR active at nu0; equal charges -> IR silent (zero dipole current).
     ir_active = gmd.compute_ir_spectrum(vel_ir, charges=[1.0, -1.0], dt_ps=dt_v)
@@ -214,15 +236,20 @@ def test_minimum_image_matches_bruteforce_all_8_pbc_masks_and_skew_cells() -> No
         ((10.0, 10.0, 10.0), (4.5, 0.0, 0.0)),
         ((10.0, 10.0, 10.0), (-4.5, 0.0, 0.0)),
         ((10.0, 10.0, 10.0), (0.0, 4.0, -3.5)),
-        ((10.0, math.sqrt(75.0), 10.0), (5.0, 0.0, 0.0)),   # 60-deg hexagonal
+        ((10.0, math.sqrt(75.0), 10.0), (5.0, 0.0, 0.0)),  # 60-deg hexagonal
         ((10.0, math.sqrt(75.0), 10.0), (-5.0, 0.0, 0.0)),  # 120-deg hexagonal
         ((8.5, 9.2, 11.0), (3.8, -2.9, 4.1)),
         ((11.0, 8.0, 9.5), (-4.2, 3.7, -3.3)),
-        ((7.0, 7.0, 7.0), (3.4, 3.2, 3.1)),                 # strongly acute skew
-        ((7.0, 7.0, 7.0), (-3.4, 3.1, -3.2)),               # mixed obtuse/acute skew
+        ((7.0, 7.0, 7.0), (3.4, 3.2, 3.1)),  # strongly acute skew
+        ((7.0, 7.0, 7.0), (-3.4, 3.1, -3.2)),  # mixed obtuse/acute skew
         ((12.0, 6.5, 9.0), (2.9, -4.4, 2.8)),
     ]
-    pbc_masks = [(px, py, pz) for px in (False, True) for py in (False, True) for pz in (False, True)]
+    pbc_masks = [
+        (px, py, pz)
+        for px in (False, True)
+        for py in (False, True)
+        for pz in (False, True)
+    ]
 
     for box_t, tilt_t in cells_box_tilt:
         box = np.array(box_t, dtype=np.float64)
@@ -339,7 +366,9 @@ def test_engine_physical_symmetries_across_boundary_conditions(
     )
     topo = gmd.Topology(
         bond_atoms=np.array([[0, 1], [0, 2], [4, 5]], dtype=np.int32),
-        bond_params=np.array([[14.0, 1.05], [12.0, 1.10], [16.0, 0.95]], dtype=np.float64),
+        bond_params=np.array(
+            [[14.0, 1.05], [12.0, 1.10], [16.0, 0.95]], dtype=np.float64
+        ),
         angle_atoms=np.array([[1, 0, 2]], dtype=np.int32),
         angle_params=np.array([[2.5, 1.85]], dtype=np.float64),
         excl_pairs=np.array([[0, 1], [0, 2], [1, 2], [4, 5]], dtype=np.int32),

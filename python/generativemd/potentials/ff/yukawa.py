@@ -15,10 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import MlipModelSpec
 
 from ._spline import trace_pairwise_potential
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 
 @dataclass(frozen=True)
@@ -26,7 +28,7 @@ class YukawaParams:
     """Multi-species Yukawa screened Coulomb parameters (eV*Angstrom, 1/Angstrom, Angstrom)."""
 
     species: tuple[str, ...]
-    A: np.ndarray      # (P, P) amplitude in eV * Angstrom
+    A: np.ndarray  # (P, P) amplitude in eV * Angstrom
     kappa: np.ndarray  # (P, P) inverse Debye screening length in 1/Angstrom
     rcut: float
     r_on: float | None = None
@@ -107,7 +109,12 @@ def load_and_trace_yukawa(
         rs = np.maximum(r, 1e-6)
         return float(a_m[ti, tj]) * np.exp(-float(kap_m[ti, tj]) * rs) / rs
 
-    def _v_raw_tr(tr, r, _r2_s, pidx):
+    def _v_raw_tr(
+        tr: typing.Any,
+        r: typing.Any,
+        _r2_s: typing.Any,
+        pidx: list[tuple[int, typing.Any]],
+    ) -> typing.Any:
         a_e = tr.indexed_select(tr.asarray(a_t, dtype=edge_dtype), pidx)
         kap_e = tr.indexed_select(tr.asarray(kap_t, dtype=edge_dtype), pidx)
         return a_e * tr.exp(-kap_e * r) / r

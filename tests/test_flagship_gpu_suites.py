@@ -1,24 +1,29 @@
 """End-to-end RTX 5090 GPU verification of GenerativeMD's 5 Flagship Functional Suites:
-  1. GPU Dual-Bath Langevin NEMD Thermal Conductivity on Diamond Si (`compute_thermal_conductivity_nemd`)
-  2. Elastic Constants (`C11, C12, B_V`), Birch-Murnaghan EOS, & Phonon Thermodynamics on Diamond Si
-  3. GPU Climbing-Image NEB (`run_cineb`) conformational torsion transition-state barrier
-  4. GPU Umbrella Sampling + WHAM PMF (`run_umbrella_pmf`) & Steered MD (`run_steered_md`)
-  5. Committee Active-Learning `model_devi` (`CommitteeEvaluator`)
+1. GPU Dual-Bath Langevin NEMD Thermal Conductivity on Diamond Si (`compute_thermal_conductivity_nemd`)
+2. Elastic Constants (`C11, C12, B_V`), Birch-Murnaghan EOS, & Phonon Thermodynamics on Diamond Si
+3. GPU Climbing-Image NEB (`run_cineb`) conformational torsion transition-state barrier
+4. GPU Umbrella Sampling + WHAM PMF (`run_umbrella_pmf`) & Steered MD (`run_steered_md`)
+5. Committee Active-Learning `model_devi` (`CommitteeEvaluator`)
 """
 
 from __future__ import annotations
 
 import math
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
 import pytest
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 pytestmark = [pytest.mark.gpu, pytest.mark.cuda_compiler]
 
 
-def _make_diamond_si(nx: int = 1, ny: int = 1, nz: int = 1, a: float = 5.43095) -> gmd.System:
+def _make_diamond_si(
+    nx: int = 1, ny: int = 1, nz: int = 1, a: float = 5.43095
+) -> gmd.System:
     basis = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -45,17 +50,23 @@ def _make_diamond_si(nx: int = 1, ny: int = 1, nz: int = 1, a: float = 5.43095) 
     )
 
 
-def test_pillar1_and_2_diamond_si_nemd_kappa_elastic_eos_and_phonons(tmp_path: Path) -> None:
+def test_pillar1_and_2_diamond_si_nemd_kappa_elastic_eos_and_phonons(
+    tmp_path: Path,
+) -> None:
     """Verify SW Diamond Si elastic tensor, Birch-Murnaghan EOS, phonons, and GPU NEMD kappa."""
     cache_dir = tmp_path / "sw_cache"
     pot_sw = gmd.potential("si", frontend="sw", precision="fp32", cache_dir=cache_dir)
 
     # --- Pillar 2A: Exact Stillinger-Weber Si Elastic Constants (literature: C11~151.4, C12~76.4, B~101.4 GPa) ---
     si_unit = _make_diamond_si(1, 1, 1)
-    el = gmd.compute_elastic_constants(si_unit, pot_sw, strain=2e-3, relax_internal=True, fmax=1e-4)
+    el = gmd.compute_elastic_constants(
+        si_unit, pot_sw, strain=2e-3, relax_internal=True, fmax=1e-4
+    )
     assert 145.0 <= el.c11_gpa <= 158.0, f"Unexpected SW-Si C11={el.c11_gpa} GPa"
     assert 72.0 <= el.c12_gpa <= 81.0, f"Unexpected SW-Si C12={el.c12_gpa} GPa"
-    assert 97.0 <= el.bulk_modulus_voigt_gpa <= 106.0, f"Unexpected SW-Si B={el.bulk_modulus_voigt_gpa} GPa"
+    assert 97.0 <= el.bulk_modulus_voigt_gpa <= 106.0, (
+        f"Unexpected SW-Si B={el.bulk_modulus_voigt_gpa} GPa"
+    )
 
     # --- Pillar 2B: Birch-Murnaghan 3rd-Order EOS ---
     eos = gmd.compute_eos_birch_murnaghan(si_unit, pot_sw)
@@ -94,7 +105,9 @@ def test_pillar1_and_2_diamond_si_nemd_kappa_elastic_eos_and_phonons(tmp_path: P
     assert nemd.heat_rate_ev_ps > 0.0
     assert nemd.grad_temp_k_ang > 0.1
     # Finite-size L ~ 4 nm Casimir-limited SW-Si thermal conductivity is positive & O(1..50) W/(m*K)
-    assert 1.0 <= nemd.kappa_w_mk <= 80.0, f"Unexpected NEMD kappa={nemd.kappa_w_mk} W/(m*K)"
+    assert 1.0 <= nemd.kappa_w_mk <= 80.0, (
+        f"Unexpected NEMD kappa={nemd.kappa_w_mk} W/(m*K)"
+    )
     assert nemd.ns_per_day > 1.0
 
 
@@ -106,7 +119,9 @@ def test_pillar3_4_5_cineb_umbrella_wham_smd_and_committee_al(tmp_path: Path) ->
     k_dih = 0.10
     topo_dih = gmd.Topology(
         bond_atoms=np.array([[0, 1], [1, 2], [2, 3]], dtype=np.int32),
-        bond_params=np.array([[40.0, 1.50], [40.0, 1.50], [40.0, 1.50]], dtype=np.float64),
+        bond_params=np.array(
+            [[40.0, 1.50], [40.0, 1.50], [40.0, 1.50]], dtype=np.float64
+        ),
         angle_atoms=np.array([[0, 1, 2], [1, 2, 3]], dtype=np.int32),
         angle_params=np.array([[15.0, 1.91], [15.0, 1.91]], dtype=np.float64),
         dihedral_atoms=np.array([[0, 1, 2, 3]], dtype=np.int32),
@@ -125,11 +140,21 @@ def test_pillar3_4_5_cineb_umbrella_wham_smd_and_committee_al(tmp_path: Path) ->
             ],
             dtype=np.float64,
         ) + np.array([10.0, 10.0, 10.0])
-        return gmd.System(symbols=["C"] * 4, positions=pos, box=(25.0, 25.0, 25.0), topology=topo_dih)
+        return gmd.System(
+            symbols=["C"] * 4, positions=pos, box=(25.0, 25.0, 25.0), topology=topo_dih
+        )
 
     s_ini = make_torsion_state(-math.pi / 3.0)
     s_fin = make_torsion_state(+math.pi / 3.0)
-    neb_res = gmd.run_cineb(s_ini, s_fin, potential="topology", n_images=7, k_spring=3.0, fmax=0.02, max_steps=300)
+    neb_res = gmd.run_cineb(
+        s_ini,
+        s_fin,
+        potential="topology",
+        n_images=7,
+        k_spring=3.0,
+        fmax=0.02,
+        max_steps=300,
+    )
     assert neb_res.converged
     assert abs(neb_res.barrier_forward_ev - (2.0 * k_dih)) < 0.01
     assert abs(neb_res.barrier_reverse_ev - (2.0 * k_dih)) < 0.01
@@ -148,7 +173,14 @@ def test_pillar3_4_5_cineb_umbrella_wham_smd_and_committee_al(tmp_path: Path) ->
     )
     cv_dist = gmd.CV.distance(0, 1)
     smd = gmd.run_steered_md(
-        diatom, "topology", cv_dist, target_start=1.50, target_end=1.80, k_spring=30.0, steps=1500, warmup_steps=200
+        diatom,
+        "topology",
+        cv_dist,
+        target_start=1.50,
+        target_end=1.80,
+        k_spring=30.0,
+        steps=1500,
+        warmup_steps=200,
     )
     assert smd.total_work_ev > 0.10
 
@@ -180,11 +212,21 @@ def test_pillar3_4_5_cineb_umbrella_wham_smd_and_committee_al(tmp_path: Path) ->
     cache_dir = tmp_path / "al_cache"
     ar_perturbed_json = tmp_path / "ar_perturbed.json"
     ar_perturbed_json.write_text(
-        json.dumps({"species": ["Ar"], "epsilon": [0.0135], "sigma": [3.52], "rcut": 8.5125, "r_on": 7.5}),
+        json.dumps(
+            {
+                "species": ["Ar"],
+                "epsilon": [0.0135],
+                "sigma": [3.52],
+                "rcut": 8.5125,
+                "r_on": 7.5,
+            }
+        ),
         encoding="utf-8",
     )
     p_lj_ar = gmd.potential("ar", frontend="lj", precision="fp32", cache_dir=cache_dir)
-    p_lj_ar2 = gmd.potential(ar_perturbed_json, frontend="lj", precision="fp32", cache_dir=cache_dir)
+    p_lj_ar2 = gmd.potential(
+        ar_perturbed_json, frontend="lj", precision="fp32", cache_dir=cache_dir
+    )
     ar_dimer = gmd.System(
         symbols=["Ar", "Ar"],
         positions=np.array([[2.0, 2.0, 2.0], [5.6, 2.0, 2.0]], dtype=np.float64),

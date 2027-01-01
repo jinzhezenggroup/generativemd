@@ -1,26 +1,22 @@
 """Comprehensive verification of GenerativeMD's Parallel & DMFF Traditional/Differentiable Suites:
-  1. GPU `cuFFT` Smooth PME & OpenMP CPU Ewald: NaCl rock-salt Madelung constant (1.747565) & FD forces
-  2. Virtual Sites (colinear halogen sigma-hole, DMFF bisector, TIP4P linear3) + NBFix + Dispersion LRC
-  3. Multi-Core OpenMP CPU Engine (`device="cpu"`): GPU parity, FIRE, NVE drift, and multi-thread scaling
-  4. Multi-GPU Spatial Domain Decomposition (`DomainDecomposedSimulation`): 2- & 4-domain exact parity & NVE
-  5. Parallel `ReplicaPool` & `run_replica_exchange_remd` (Parallel Tempering REMD)
-  6. DMFF Tang-Toennies Born-Mayer-Dispersion (`born_mayer_tt`) AOT CUDA compilation & FD force check
-  7. OpenMM/DMFF `<ForceField>` XML loader, Differentiable `QEq` (Constant-Q & Electrode CONP),
-     ADMP `Thole` polarizable induced dipoles, Softcore `lambda`-FEP + `BAR`/`MBAR`, & `ForceFieldOptimizer`
+1. GPU `cuFFT` Smooth PME & OpenMP CPU Ewald: NaCl rock-salt Madelung constant (1.747565) & FD forces
+2. Virtual Sites (colinear halogen sigma-hole, DMFF bisector, TIP4P linear3) + NBFix + Dispersion LRC
+3. Multi-Core OpenMP CPU Engine (`device="cpu"`): GPU parity, FIRE, NVE drift, and multi-thread scaling
+4. Multi-GPU Spatial Domain Decomposition (`DomainDecomposedSimulation`): 2- & 4-domain exact parity & NVE
+5. Parallel `ReplicaPool` & `run_replica_exchange_remd` (Parallel Tempering REMD)
+6. DMFF Tang-Toennies Born-Mayer-Dispersion (`born_mayer_tt`) AOT CUDA compilation & FD force check
+7. OpenMM/DMFF `<ForceField>` XML loader, Differentiable `QEq` (Constant-Q & Electrode CONP),
+   ADMP `Thole` polarizable induced dipoles, Softcore `lambda`-FEP + `BAR`/`MBAR`, & `ForceFieldOptimizer`
 """
 
 from __future__ import annotations
 
 import math
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
 import pytest
-
-COULOMB_EV_ANG = 14.39964547842567
-
-
 from _capabilities import (
     has_cuda_gpu as _has_gpu,
 )
@@ -28,8 +24,15 @@ from _capabilities import (
     has_cuda_gpu_and_compiler as _has_gpu_and_gqc,
 )
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def _make_nacl_rocksalt(nx: int = 2, ny: int = 2, nz: int = 2, a: float = 5.64) -> gmd.System:
+COULOMB_EV_ANG = 14.39964547842567
+
+
+def _make_nacl_rocksalt(
+    nx: int = 2, ny: int = 2, nz: int = 2, a: float = 5.64
+) -> gmd.System:
     """Build conventional 8-ion NaCl rock-salt unit cell replicated (nx, ny, nz)."""
     na_basis = [(0.0, 0.0, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0)]
     cl_basis = [(0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.5), (0.5, 0.5, 0.5)]
@@ -66,7 +69,9 @@ def _make_nacl_rocksalt(nx: int = 2, ny: int = 2, nz: int = 2, a: float = 5.64) 
     )
 
 
-def _make_diamond_si(nx: int = 2, ny: int = 2, nz: int = 4, a: float = 5.43095) -> gmd.System:
+def _make_diamond_si(
+    nx: int = 2, ny: int = 2, nz: int = 4, a: float = 5.43095
+) -> gmd.System:
     basis = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -114,8 +119,12 @@ def test_pme_madelung_constant_and_fd_forces_gpu_and_cpu() -> None:
         e_cpu, f_cpu, vir_cpu = sim_cpu.eval(compute_virial=True)
 
     # 1. Exact Madelung energy agreement (< 2e-4 relative error on both cuFFT PME and CPU Ewald)
-    assert abs(e_gpu - e_exact_ev) / abs(e_exact_ev) < 3e-4, f"GPU PME={e_gpu} vs exact={e_exact_ev}"
-    assert abs(e_cpu - e_exact_ev) / abs(e_exact_ev) < 1e-4, f"CPU Ewald={e_cpu} vs exact={e_exact_ev}"
+    assert abs(e_gpu - e_exact_ev) / abs(e_exact_ev) < 3e-4, (
+        f"GPU PME={e_gpu} vs exact={e_exact_ev}"
+    )
+    assert abs(e_cpu - e_exact_ev) / abs(e_exact_ev) < 1e-4, (
+        f"CPU Ewald={e_cpu} vs exact={e_exact_ev}"
+    )
     # Cubic crystal symmetry => zero net force on every lattice site & virial trace == E_coul!
     assert float(np.max(np.abs(f_gpu))) < 1e-10
     assert float(np.max(np.abs(f_cpu))) < 1e-11
@@ -125,12 +134,16 @@ def test_pme_madelung_constant_and_fd_forces_gpu_and_cpu() -> None:
     # 2. Central finite-difference force verification on distorted NaCl crystal with exclusions
     rng = np.random.default_rng(7)
     nacl_pert = nacl.copy()
-    nacl_pert.positions = nacl.positions + rng.normal(0.0, 0.08, size=nacl.positions.shape)
+    nacl_pert.positions = nacl.positions + rng.normal(
+        0.0, 0.08, size=nacl.positions.shape
+    )
     assert nacl_pert.topology is not None
     nacl_pert.topology.excl_pairs = np.array([[0, 1], [2, 3]], dtype=np.int32)
 
     for backend in ("cuda", "cpu"):
-        with gmd.Simulation(nacl_pert, "topology", skin=0.8, device=backend, threads=4) as sim:
+        with gmd.Simulation(
+            nacl_pert, "topology", skin=0.8, device=backend, threads=4
+        ) as sim:
             _, f_ana, _ = sim.eval(compute_virial=False)
             h = 1e-5
             for atom_i in (0, 1, 5):
@@ -181,12 +194,28 @@ def test_virtual_sites_nbfix_disp_lrc_and_multicore_openmp_scaling() -> None:
         dtype=np.float64,
     )
     excl = np.array(
-        [[0, 1], [0, 6], [1, 6], [2, 3], [2, 4], [3, 4], [2, 7], [3, 7], [4, 7], [2, 8], [3, 8], [4, 8], [7, 8]],
+        [
+            [0, 1],
+            [0, 6],
+            [1, 6],
+            [2, 3],
+            [2, 4],
+            [3, 4],
+            [2, 7],
+            [3, 7],
+            [4, 7],
+            [2, 8],
+            [3, 8],
+            [4, 8],
+            [7, 8],
+        ],
         dtype=np.int32,
     )
     topo = gmd.Topology(
         bond_atoms=np.array([[0, 1], [2, 3], [2, 4]], dtype=np.int32),
-        bond_params=np.array([[18.0, 1.80], [22.0, 0.96], [22.0, 0.96]], dtype=np.float64),
+        bond_params=np.array(
+            [[18.0, 1.80], [22.0, 0.96], [22.0, 0.96]], dtype=np.float64
+        ),
         angle_atoms=np.array([[3, 2, 4]], dtype=np.int32),
         angle_params=np.array([[4.5, 1.82]], dtype=np.float64),
         enable_nonbonded=True,
@@ -194,18 +223,28 @@ def test_virtual_sites_nbfix_disp_lrc_and_multicore_openmp_scaling() -> None:
         coul_alpha=0.22,
         coul_method="dsf",
         disp_lrc=True,
-        charges=np.array([-0.25, 0.10, 0.0, 0.52, 0.52, -0.35, +0.15, -0.24, -0.80], dtype=np.float64),
+        charges=np.array(
+            [-0.25, 0.10, 0.0, 0.52, 0.52, -0.35, +0.15, -0.24, -0.80], dtype=np.float64
+        ),
         sigma=np.full(9, 3.2, dtype=np.float64),
         epsilon=np.full(9, 0.01, dtype=np.float64),
         excl_pairs=excl,
         atom_lj_types=np.array([0, 1, 1, 1, 1, 2, 0, 1, 2], dtype=np.int32),
         lj_sigma_table=sig_tab,
         lj_epsilon_table=eps_tab,
-        vsite_types=np.array([gmd.VSITE_COLINEAR, gmd.VSITE_BISECTOR, gmd.VSITE_LINEAR3], dtype=np.int32),
-        vsite_atoms=np.array([[6, 0, 1, 0], [7, 2, 3, 4], [8, 2, 3, 4]], dtype=np.int32),
-        vsite_params=np.array([[1.30, 0.0], [0.45, 0.0], [0.15, 0.15]], dtype=np.float64),
+        vsite_types=np.array(
+            [gmd.VSITE_COLINEAR, gmd.VSITE_BISECTOR, gmd.VSITE_LINEAR3], dtype=np.int32
+        ),
+        vsite_atoms=np.array(
+            [[6, 0, 1, 0], [7, 2, 3, 4], [8, 2, 3, 4]], dtype=np.int32
+        ),
+        vsite_params=np.array(
+            [[1.30, 0.0], [0.45, 0.0], [0.15, 0.15]], dtype=np.float64
+        ),
     )
-    masses = np.array([79.9, 12.0, 16.0, 1.008, 1.008, 35.45, 0.0, 0.0, 0.0], dtype=np.float64)
+    masses = np.array(
+        [79.9, 12.0, 16.0, 1.008, 1.008, 35.45, 0.0, 0.0, 0.0], dtype=np.float64
+    )
     sys_vs = gmd.System(
         symbols=["Br", "C", "O", "H", "H", "Cl", "X", "X", "X"],
         positions=pos,
@@ -247,7 +286,9 @@ def test_virtual_sites_nbfix_disp_lrc_and_multicore_openmp_scaling() -> None:
     # Multi-Core OpenMP CPU Engine Scaling & NVE Conservation on 2,048-atom dense LJ+DSF fluid
     nx = 8
     a_fcc = 5.30
-    fcc = np.array([[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]], dtype=np.float64)
+    fcc = np.array(
+        [[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]], dtype=np.float64
+    )
     pts_fluid = [
         (np.array([ix, iy, iz]) + b) * a_fcc
         for ix in range(nx)
@@ -273,22 +314,32 @@ def test_virtual_sites_nbfix_disp_lrc_and_multicore_openmp_scaling() -> None:
     )
 
     with gmd.Simulation(fluid, "topology", device="cpu", threads=1) as s1:
-        res1 = s1.run(40, warmup=5, integrator=gmd.NVE(dt_fs=1.0), init_temp=120.0, thermo=10)
+        res1 = s1.run(
+            40, warmup=5, integrator=gmd.NVE(dt_fs=1.0), init_temp=120.0, thermo=10
+        )
     with gmd.Simulation(fluid, "topology", device="cpu", threads=16) as s16:
-        res16 = s16.run(40, warmup=5, integrator=gmd.NVE(dt_fs=1.0), init_temp=120.0, thermo=10)
+        res16 = s16.run(
+            40, warmup=5, integrator=gmd.NVE(dt_fs=1.0), init_temp=120.0, thermo=10
+        )
 
     assert res16.nve_drift_mev_per_atom < 0.02
     speedup = res1.ms_per_step / max(res16.ms_per_step, 1e-9)
-    assert speedup > 3.0, f"Expected multi-core OpenMP speedup > 3x (1 vs 16 threads), got {speedup:.2f}x"
+    assert speedup > 3.0, (
+        f"Expected multi-core OpenMP speedup > 3x (1 vs 16 threads), got {speedup:.2f}x"
+    )
 
 
-@pytest.mark.skipif(not _has_gpu_and_gqc(), reason="Requires CUDA GPU, libgmd_core.so, and generativeqc")
+@pytest.mark.skipif(
+    not _has_gpu_and_gqc(), reason="Requires CUDA GPU, libgmd_core.so, and generativeqc"
+)
 def test_multi_gpu_domain_decomposition_born_mayer_tt_and_remd(tmp_path: Path) -> None:
     """Verify 2- & 4-domain Multi-GPU DD exact parity + NVE, Born-Mayer-TT AOT CUDA, & REMD."""
     cache_dir = tmp_path / "dd_cache"
 
     # 1. AOT-compile DMFF Tang-Toennies Born-Mayer-Dispersion (`born_mayer_tt`) to CUDA `.so`!
-    pot_tt = gmd.potential("ar_sapt", frontend="born_mayer_tt", precision="fp32", cache_dir=cache_dir)
+    pot_tt = gmd.potential(
+        "ar_sapt", frontend="born_mayer_tt", precision="fp32", cache_dir=cache_dir
+    )
     ar_pair = gmd.System(
         symbols=["Ar", "Ar"],
         positions=np.array([[3.0, 3.0, 3.0], [6.85, 3.15, 2.90]], dtype=np.float64),
@@ -296,7 +347,9 @@ def test_multi_gpu_domain_decomposition_born_mayer_tt_and_remd(tmp_path: Path) -
     )
     with gmd.Simulation(ar_pair, pot_tt, skin=1.0) as sim_tt:
         e_tt, f_tt, _ = sim_tt.eval(compute_virial=True)
-        assert e_tt < -0.005  # attractive SAPT Ar-Ar dispersion minimum around 3.76-3.85 A
+        assert (
+            e_tt < -0.005
+        )  # attractive SAPT Ar-Ar dispersion minimum around 3.76-3.85 A
         h = 1e-5
         for ax in range(3):
             xp = ar_pair.positions.copy()
@@ -314,7 +367,9 @@ def test_multi_gpu_domain_decomposition_born_mayer_tt_and_remd(tmp_path: Path) -
     pot_sw = gmd.potential("si", frontend="sw", precision="fp32", cache_dir=cache_dir)
     rng = np.random.default_rng(42)
     si_sys = _make_diamond_si(2, 2, 6)
-    si_sys.positions = si_sys.positions + rng.normal(0.0, 0.06, size=si_sys.positions.shape)
+    si_sys.positions = si_sys.positions + rng.normal(
+        0.0, 0.06, size=si_sys.positions.shape
+    )
 
     with gmd.Simulation(si_sys, pot_sw, skin=1.0) as sim_1gpu:
         e_ref, f_ref, vir_ref = sim_1gpu.eval(compute_virial=True)
@@ -324,7 +379,9 @@ def test_multi_gpu_domain_decomposition_born_mayer_tt_and_remd(tmp_path: Path) -
             si_sys, pot_sw, devices=[0] * ndom, skin=1.0
         ) as sim_dd:
             e_dd, f_dd, vir_dd = sim_dd.eval(compute_virial=True)
-            assert abs(e_dd - e_ref) < 1e-10, f"{ndom}-domain PE {e_dd} != 1-GPU {e_ref}"
+            assert abs(e_dd - e_ref) < 1e-10, (
+                f"{ndom}-domain PE {e_dd} != 1-GPU {e_ref}"
+            )
             assert float(np.max(np.abs(f_dd - f_ref))) < 1e-10
             assert float(np.max(np.abs(vir_dd - vir_ref))) < 1e-9
 
@@ -341,7 +398,9 @@ def test_multi_gpu_domain_decomposition_born_mayer_tt_and_remd(tmp_path: Path) -
 
     # 3. Parallel ReplicaPool & Parallel-Tempering REMD
     pool = gmd.ReplicaPool(max_workers=3, devices=[0], backend="cuda")
-    pool_pe = pool.map_replicas([si_sys, si_sys, si_sys], pot_sw, lambda idx, s: s.potential_energy)
+    pool_pe = pool.map_replicas(
+        [si_sys, si_sys, si_sys], pot_sw, lambda idx, s: s.potential_energy
+    )
     assert len(pool_pe) == 3 and all(abs(p - e_ref) < 1e-10 for p in pool_pe)
 
     remd = gmd.run_replica_exchange_remd(
@@ -392,7 +451,9 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
         xml_text,
         symbols=["C", "Cl", "X", "Cl"],
         atom_types=["A1", "B1", "EP", "B1"],
-        positions=np.array([[2.0, 2.0, 2.0], [3.78, 2.0, 2.0], [0.0, 0.0, 0.0], [7.2, 2.1, 2.0]]),
+        positions=np.array(
+            [[2.0, 2.0, 2.0], [3.78, 2.0, 2.0], [0.0, 0.0, 0.0], [7.2, 2.1, 2.0]]
+        ),
         box=(20.0, 20.0, 20.0),
         bonds=[(0, 1)],
         vsites=[{"type": "colinear", "site": 2, "parents": (1, 0), "distance": 1.35}],
@@ -418,11 +479,23 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
     # Constant-potential capacitor: atoms 0 (+1.5 V) and 1 (-1.5 V) are electrodes; 2,3 are neutral electrolyte
     emask = np.array([True, True, False, False])
     qeq_v0 = gmd.solve_qeq(
-        pos_qeq, chi, eta, rad, total_charge=0.0, electrode_mask=emask, electrode_potential_v=0.0
+        pos_qeq,
+        chi,
+        eta,
+        rad,
+        total_charge=0.0,
+        electrode_mask=emask,
+        electrode_potential_v=0.0,
     )
     v_ext = np.array([+1.5, -1.5, 0.0, 0.0], dtype=np.float64)
     qeq_v = gmd.solve_qeq(
-        pos_qeq, chi, eta, rad, total_charge=0.0, electrode_mask=emask, electrode_potential_v=v_ext
+        pos_qeq,
+        chi,
+        eta,
+        rad,
+        total_charge=0.0,
+        electrode_mask=emask,
+        electrode_potential_v=v_ext,
     )
     # Positive +1.5 V bias polarizes electrode 0 positively relative to 0 V bias and -1.5 V cathode!
     assert qeq_v.charges[0] > qeq_v0.charges[0]
@@ -433,7 +506,13 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
     h = 1e-6
     for mode_mask, mode_v in ((None, None), (emask, v_ext)):
         ref = gmd.solve_qeq(
-            pos_qeq, chi, eta, rad, total_charge=0.0, electrode_mask=mode_mask, electrode_potential_v=mode_v
+            pos_qeq,
+            chi,
+            eta,
+            rad,
+            total_charge=0.0,
+            electrode_mask=mode_mask,
+            electrode_potential_v=mode_v,
         )
         for i in range(4):
             for ax in range(3):
@@ -442,15 +521,29 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
                 xp[i, ax] += h
                 xm[i, ax] -= h
                 ep = gmd.solve_qeq(
-                    xp, chi, eta, rad, total_charge=0.0, electrode_mask=mode_mask, electrode_potential_v=mode_v
+                    xp,
+                    chi,
+                    eta,
+                    rad,
+                    total_charge=0.0,
+                    electrode_mask=mode_mask,
+                    electrode_potential_v=mode_v,
                 ).energy_ev
                 em = gmd.solve_qeq(
-                    xm, chi, eta, rad, total_charge=0.0, electrode_mask=mode_mask, electrode_potential_v=mode_v
+                    xm,
+                    chi,
+                    eta,
+                    rad,
+                    total_charge=0.0,
+                    electrode_mask=mode_mask,
+                    electrode_potential_v=mode_v,
                 ).energy_ev
                 assert abs(ref.forces_ev_ang[i, ax] - (-(ep - em) / (2.0 * h))) < 1e-8
 
     # --- C. ADMP / AMOEBA Thole-Damped Polarizable Induced Dipoles & Conservative Forces ---
-    pos_th = np.array([[1.0, 1.2, 1.0], [3.6, 1.5, 1.1], [2.4, 3.9, 0.8]], dtype=np.float64)
+    pos_th = np.array(
+        [[1.0, 1.2, 1.0], [3.6, 1.5, 1.1], [2.4, 3.9, 0.8]], dtype=np.float64
+    )
     q_th = np.array([+0.65, -0.45, -0.20], dtype=np.float64)
     alpha_th = np.array([1.45, 2.10, 0.95], dtype=np.float64)
     th_res = gmd.eval_thole_polarizable(pos_th, q_th, alpha_th, thole_a=0.39)
@@ -461,8 +554,12 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
             xm = pos_th.copy()
             xp[i, ax] += h
             xm[i, ax] -= h
-            ep = gmd.eval_thole_polarizable(xp, q_th, alpha_th, thole_a=0.39).total_energy_ev
-            em = gmd.eval_thole_polarizable(xm, q_th, alpha_th, thole_a=0.39).total_energy_ev
+            ep = gmd.eval_thole_polarizable(
+                xp, q_th, alpha_th, thole_a=0.39
+            ).total_energy_ev
+            em = gmd.eval_thole_polarizable(
+                xm, q_th, alpha_th, thole_a=0.39
+            ).total_energy_ev
             assert abs(th_res.forces_ev_ang[i, ax] - (-(ep - em) / (2.0 * h))) < 1e-8
 
     # --- D. Beutler Softcore Alchemical lambda-FEP + BAR & MBAR Estimators ---
@@ -479,10 +576,17 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
     assert math.isfinite(sc_zero.energy_ev) and math.isfinite(sc_zero.du_dlambda_vdw_ev)
 
     # 2) Analytical forces & TI derivatives dU/dlambda vs central finite differences
-    pos_sc = np.array([[5.0, 5.0, 5.0], [7.9, 5.3, 4.8], [8.5, 7.6, 5.1]], dtype=np.float64)
+    pos_sc = np.array(
+        [[5.0, 5.0, 5.0], [7.9, 5.3, 4.8], [8.5, 7.6, 5.1]], dtype=np.float64
+    )
     sc_ref = gmd.eval_softcore_alchemical(
-        pos_sc, [True, False, False], [0.4, -0.3, -0.1], [3.3, 3.5, 3.1], [0.012, 0.015, 0.008],
-        lambda_vdw=0.55, lambda_elec=0.45,
+        pos_sc,
+        [True, False, False],
+        [0.4, -0.3, -0.1],
+        [3.3, 3.5, 3.1],
+        [0.012, 0.015, 0.008],
+        lambda_vdw=0.55,
+        lambda_elec=0.45,
     )
     for i in range(3):
         for ax in range(3):
@@ -491,22 +595,42 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
             xp[i, ax] += h
             xm[i, ax] -= h
             ep = gmd.eval_softcore_alchemical(
-                xp, [True, False, False], [0.4, -0.3, -0.1], [3.3, 3.5, 3.1], [0.012, 0.015, 0.008],
-                lambda_vdw=0.55, lambda_elec=0.45,
+                xp,
+                [True, False, False],
+                [0.4, -0.3, -0.1],
+                [3.3, 3.5, 3.1],
+                [0.012, 0.015, 0.008],
+                lambda_vdw=0.55,
+                lambda_elec=0.45,
             ).energy_ev
             em = gmd.eval_softcore_alchemical(
-                xm, [True, False, False], [0.4, -0.3, -0.1], [3.3, 3.5, 3.1], [0.012, 0.015, 0.008],
-                lambda_vdw=0.55, lambda_elec=0.45,
+                xm,
+                [True, False, False],
+                [0.4, -0.3, -0.1],
+                [3.3, 3.5, 3.1],
+                [0.012, 0.015, 0.008],
+                lambda_vdw=0.55,
+                lambda_elec=0.45,
             ).energy_ev
             assert abs(sc_ref.forces_ev_ang[i, ax] - (-(ep - em) / (2.0 * h))) < 1e-8
 
     ep_lv = gmd.eval_softcore_alchemical(
-        pos_sc, [True, False, False], [0.4, -0.3, -0.1], [3.3, 3.5, 3.1], [0.012, 0.015, 0.008],
-        lambda_vdw=0.55 + h, lambda_elec=0.45,
+        pos_sc,
+        [True, False, False],
+        [0.4, -0.3, -0.1],
+        [3.3, 3.5, 3.1],
+        [0.012, 0.015, 0.008],
+        lambda_vdw=0.55 + h,
+        lambda_elec=0.45,
     ).energy_ev
     em_lv = gmd.eval_softcore_alchemical(
-        pos_sc, [True, False, False], [0.4, -0.3, -0.1], [3.3, 3.5, 3.1], [0.012, 0.015, 0.008],
-        lambda_vdw=0.55 - h, lambda_elec=0.45,
+        pos_sc,
+        [True, False, False],
+        [0.4, -0.3, -0.1],
+        [3.3, 3.5, 3.1],
+        [0.012, 0.015, 0.008],
+        lambda_vdw=0.55 - h,
+        lambda_elec=0.45,
     ).energy_ev
     assert abs(sc_ref.du_dlambda_vdw_ev - (ep_lv - em_lv) / (2.0 * h)) < 1e-8
 
@@ -518,9 +642,15 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
     centers = np.array([0.0, 0.4, 0.8, 1.1, 1.4], dtype=np.float64)
     offsets = np.array([0.0, 0.3, 0.7, 1.2, 1.8], dtype=np.float64)
     n_per = 1500
-    samples = [rng.normal(centers[k], 1.0 / math.sqrt(k_springs[k]), size=n_per) for k in range(5)]
+    samples = [
+        rng.normal(centers[k], 1.0 / math.sqrt(k_springs[k]), size=n_per)
+        for k in range(5)
+    ]
     x_all = np.concatenate(samples)
-    u_kn = 0.5 * k_springs[:, None] * ((x_all[None, :] - centers[:, None]) ** 2) + offsets[:, None]
+    u_kn = (
+        0.5 * k_springs[:, None] * ((x_all[None, :] - centers[:, None]) ** 2)
+        + offsets[:, None]
+    )
     exact_f = 0.5 * np.log(k_springs / k_springs[0]) + (offsets - offsets[0])
 
     # Check 2-state BAR between state 0 and state 1
@@ -549,17 +679,29 @@ def test_dmff_xml_qeq_electrode_thole_polarizable_fep_mbar_and_optimizer() -> No
         fj = -(k_b * dr / r) * d
         return e, np.vstack([-fj, fj])
 
-    frames = [np.array([[0.0, 0.0, 0.0], [r_val, 0.1, -0.05]]) for r_val in np.linspace(1.32, 1.78, 8)]
+    frames = [
+        np.array([[0.0, 0.0, 0.0], [r_val, 0.1, -0.05]])
+        for r_val in np.linspace(1.32, 1.78, 8)
+    ]
     ref_e, ref_f = zip(*(bond_eval(true_theta, fr) for fr in frames), strict=True)
     opt = gmd.ForceFieldOptimizer(bond_eval, bounds=[(1.0, 100.0), (0.8, 2.5)])
-    fit = opt.fit(initial_params=[8.0, 1.35], positions_list=frames, ref_energies_ev=ref_e, ref_forces_list=ref_f)
+    fit = opt.fit(
+        initial_params=[8.0, 1.35],
+        positions_list=frames,
+        ref_energies_ev=ref_e,
+        ref_forces_list=ref_f,
+    )
     assert fit.converged
     assert float(np.max(np.abs(fit.optimized_params - true_theta))) < 1e-6
     assert fit.energy_rmse_ev < 1e-9 and fit.force_rmse_ev_ang < 1e-9
 
 
-@pytest.mark.parametrize("engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation])
-def test_spatial_dd_rejects_unsupported_bundle_terms(engine: type, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation]
+)
+def test_spatial_dd_rejects_unsupported_bundle_terms(
+    engine: type, tmp_path: Path
+) -> None:
     """Validate before starting a communicator, selecting devices or loading any model."""
     system = gmd.System(
         symbols=["Ar", "Ne"],
@@ -570,7 +712,9 @@ def test_spatial_dd_rejects_unsupported_bundle_terms(engine: type, tmp_path: Pat
             bond_params=np.array([[2.0, 1.0]]),
         ),
     )
-    model = gmd.PotentialBundle(so_paths=(tmp_path / "unused.so",), weights_paths=(None,))
+    model = gmd.PotentialBundle(
+        so_paths=(tmp_path / "unused.so",), weights_paths=(None,)
+    )
     qm = gmd.qmmm(qm_atoms=[0], qm_atomic_numbers=[18])
     for bundle, reason in (
         (qm, "QM/MM"),
