@@ -29,6 +29,8 @@
 #include <random>
 #include <stdexcept>
 
+#include "gmd_constraints.cuh"
+#include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
 #include "gmd_progress.hpp"
 #include <string>
@@ -203,7 +205,7 @@ struct CpuEngine {
   std::vector<int32_t> excl_pairs;
   std::vector<std::vector<int32_t>> excl_adj;
   std::vector<int32_t> p14_atoms;
-  std::vector<double> p14_scales;
+  std::vector<double> p14_params;  // [3 * n_pairs14]: (sig_ij, s_lj * eps_ij, s_qq * kCpuCoulEvAng)
 
   // Half-list / full-list CPU CSR neighbor list over minimum-image pairs (i < j when large box, or general image shifts)
   struct NeighEdge {
@@ -1223,52 +1225,26 @@ struct CpuEngine {
         w3 += w_loc[3]; w4 += w_loc[4]; w5 += w_loc[5];
       }
 
-      // 4. 1-4 scaled pairs
+      // 4. 1-4 scaled pairs (TensorIR-compiled stencil)
+      double pe_p14 = 0.0;
+      double w_p14[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+      double* wp14 = need_v ? w_p14 : nullptr;
       #pragma omp for schedule(static) nowait
       for (int32_t p = 0; p < np14; ++p) {
-        const int32_t i = p14_atoms[2 * p + 0], j = p14_atoms[2 * p + 1];
-        const double slj = p14_scales[2 * p + 0], sqq = p14_scales[2 * p + 1];
-        double dx, dy, dz;
-        host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                 x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, dx, dy, dz);
-        const double r2 = std::max(dx * dx + dy * dy + dz * dz, 1e-24);
-        const double ir2 = 1.0 / r2, ir = std::sqrt(ir2);
-        double sig, eps;
-        lookup_lj(i, j, sig, eps);
-        eps *= slj;
-        double fr = 0.0;
-        if (eps > 0.0 && sig > 0.0) {
-          if (lj_form == 1) {
-            const double sr = sig * ir, sr3 = sr * sr * sr, sr6 = sr3 * sr3, sr9 = sr6 * sr3;
-            if (need_e) pe += eps * (2.0 * sr9 - 3.0 * sr6);
-            fr += 18.0 * eps * (sr9 - sr6) * ir2;
-          } else {
-            const double sr2 = sig * sig * ir2;
-            const double sr6 = sr2 * sr2 * sr2, sr12 = sr6 * sr6;
-            if (need_e) pe += 4.0 * eps * (sr12 - sr6);
-            fr += 24.0 * eps * (2.0 * sr12 - sr6) * ir2;
-          }
+        if (lj_form == 1) {
+          gmd::compiled_stencils::step_pairs14_9_6_fp64(
+              p, lat, p14_atoms.data(), p14_params.data(), x.data(), q.data(),
+              tf, pe_p14, wp14);
+        } else {
+          gmd::compiled_stencils::step_pairs14_12_6_fp64(
+              p, lat, p14_atoms.data(), p14_params.data(), x.data(), q.data(),
+              tf, pe_p14, wp14);
         }
-        const double qq = sqq * kCpuCoulEvAng * q[i] * q[j];
-        if (qq != 0.0) {
-          if (need_e) pe += qq * ir;
-          fr += qq * ir * ir2;
-        }
-        const double fjx = fr * dx, fjy = fr * dy, fjz = fr * dz;
-        tf[3 * i + 0] -= fjx;
-        tf[3 * i + 1] -= fjy;
-        tf[3 * i + 2] -= fjz;
-        tf[3 * j + 0] += fjx;
-        tf[3 * j + 1] += fjy;
-        tf[3 * j + 2] += fjz;
-        if (need_v) {
-          w0 += dx * fjx;
-          w1 += dy * fjy;
-          w2 += dz * fjz;
-          w3 += dx * fjy;
-          w4 += dx * fjz;
-          w5 += dy * fjz;
-        }
+      }
+      if (need_e) pe += pe_p14;
+      if (need_v) {
+        w0 += w_p14[0]; w1 += w_p14[1]; w2 += w_p14[2];
+        w3 += w_p14[3]; w4 += w_p14[4]; w5 += w_p14[5];
       }
 
       // 5. Bulk nonbonded CSR loop (1 atom per iteration -> thread-local direct write!)
@@ -1672,7 +1648,21 @@ struct CpuEngine {
     }
     if (tp.n_pairs14 > 0 && tp.pairs14_atoms && tp.pairs14_scales) {
       p14_atoms.assign(tp.pairs14_atoms, tp.pairs14_atoms + 2 * tp.n_pairs14);
-      p14_scales.assign(tp.pairs14_scales, tp.pairs14_scales + 2 * tp.n_pairs14);
+      p14_params.assign(static_cast<size_t>(tp.n_pairs14) * 3, 0.0);
+      for (int32_t p = 0; p < tp.n_pairs14; ++p) {
+        const int32_t i = p14_atoms[2 * p + 0], j = p14_atoms[2 * p + 1];
+        const double slj = tp.pairs14_scales[2 * p + 0], sqq = tp.pairs14_scales[2 * p + 1];
+        double sig = 0.0, eps = 0.0;
+        lookup_lj(i, j, sig, eps);
+        eps *= slj;
+        if (eps <= 0.0 || sig <= 0.0) {
+          sig = 0.0;
+          eps = 0.0;
+        }
+        p14_params[3 * p + 0] = sig;
+        p14_params[3 * p + 1] = eps;
+        p14_params[3 * p + 2] = sqq * kCpuCoulEvAng;
+      }
     }
     }  // if (pot.topology)
 
@@ -1683,32 +1673,15 @@ struct CpuEngine {
 
   double compute_ke() const {
     double ke = 0.0;
-    #pragma omp parallel for num_threads(num_threads) reduction(+ : ke) schedule(static)
-    for (int32_t i = 0; i < n_atoms; ++i) {
-      if (mass[i] <= 0.0) continue;
-      const double v2 =
-          v[3 * i + 0] * v[3 * i + 0] + v[3 * i + 1] * v[3 * i + 1] + v[3 * i + 2] * v[3 * i + 2];
-      ke += 0.5 * kCpuMvv2e * mass[i] * v2;
-    }
+    gmd::compiled_loops::eval_kinetic_energy(
+        n_atoms, kCpuMvv2e, mass.data(), v.data(), &ke);
     return ke;
   }
 
   void compute_ke_tensor6(double ke6[6]) const {
-    double k0 = 0.0, k1 = 0.0, k2 = 0.0, k3 = 0.0, k4 = 0.0, k5 = 0.0;
-    #pragma omp parallel for num_threads(num_threads) reduction(+ : k0, k1, k2, k3, k4, k5) schedule(static)
-    for (int32_t i = 0; i < n_atoms; ++i) {
-      if (mass[i] <= 0.0) continue;
-      const double m = kCpuMvv2e * mass[i];
-      const double vx = v[3 * i + 0], vy = v[3 * i + 1], vz = v[3 * i + 2];
-      k0 += m * vx * vx;
-      k1 += m * vy * vy;
-      k2 += m * vz * vz;
-      k3 += m * vx * vy;
-      k4 += m * vx * vz;
-      k5 += m * vy * vz;
-    }
-    ke6[0] = k0; ke6[1] = k1; ke6[2] = k2;
-    ke6[3] = k3; ke6[4] = k4; ke6[5] = k5;
+    for (int c = 0; c < 6; ++c) ke6[c] = 0.0;
+    gmd::compiled_loops::eval_kinetic_tensor6(
+        n_atoms, kCpuMvv2e, mass.data(), v.data(), ke6);
   }
 
   double compute_cell_shift_delta(bool& image_count_grew) const {
@@ -1758,281 +1731,44 @@ struct CpuEngine {
     for (int c = 0; c < 6; ++c) cons_vir6[c] = 0.0;
     if (!has_constraints()) return;
 
-    double w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0, w4 = 0.0, w5 = 0.0;
+    const double* h6 = &cell.lx;
+    const double* hinv6 = &cell.inv_lx;
+    const int32_t pbc_mask = (pbc[0] ? 1 : 0) | (pbc[1] ? 2 : 0) | (pbc[2] ? 4 : 0);
+    double* vir_out = need_v ? cons_vir6 : nullptr;
 
     if (n_settle > 0) {
-      #pragma omp parallel for num_threads(num_threads) reduction(+ : w0, w1, w2, w3, w4, w5) schedule(static)
-      for (int32_t s = 0; s < n_settle; ++s) {
-        const int32_t io = settle_atoms[3 * s + 0];
-        const int32_t ih1 = settle_atoms[3 * s + 1];
-        const int32_t ih2 = settle_atoms[3 * s + 2];
-        const double r_oh = settle_params[2 * s + 0], r_hh = settle_params[2 * s + 1];
-        const double mo = mass[io], mh = mass[ih1];
-        const double inv_mtot = 1.0 / (mo + 2.0 * mh);
-        const double rc = 0.5 * r_hh;
-        const double h = std::sqrt(std::max(r_oh * r_oh - rc * rc, 1e-24));
-        const double ra = (2.0 * mh * inv_mtot) * h;
-        const double rb = (mo * inv_mtot) * h;
-
-        const double ox0 = x_prev[3 * io + 0], oy0 = x_prev[3 * io + 1], oz0 = x_prev[3 * io + 2];
-        double d1x0, d1y0, d1z0, d2x0, d2y0, d2z0;
-        host_mic(ox0, oy0, oz0, x_prev[3 * ih1 + 0], x_prev[3 * ih1 + 1], x_prev[3 * ih1 + 2],
-                 box, pbc, d1x0, d1y0, d1z0);
-        host_mic(ox0, oy0, oz0, x_prev[3 * ih2 + 0], x_prev[3 * ih2 + 1], x_prev[3 * ih2 + 2],
-                 box, pbc, d2x0, d2y0, d2z0);
-        const double h1x0 = ox0 + d1x0, h1y0 = oy0 + d1y0, h1z0 = oz0 + d1z0;
-        const double h2x0 = ox0 + d2x0, h2y0 = oy0 + d2y0, h2z0 = oz0 + d2z0;
-
-        double dox, doy, doz, dh1x, dh1y, dh1z, dh2x, dh2y, dh2z;
-        host_mic(ox0, oy0, oz0, x[3 * io + 0], x[3 * io + 1], x[3 * io + 2], box, pbc, dox, doy, doz);
-        host_mic(ox0, oy0, oz0, x[3 * ih1 + 0], x[3 * ih1 + 1], x[3 * ih1 + 2], box, pbc, dh1x, dh1y, dh1z);
-        host_mic(ox0, oy0, oz0, x[3 * ih2 + 0], x[3 * ih2 + 1], x[3 * ih2 + 2], box, pbc, dh2x, dh2y, dh2z);
-        const double oxp = ox0 + dox, oyp = oy0 + doy, ozp = oz0 + doz;
-        const double h1xp = ox0 + dh1x, h1yp = oy0 + dh1y, h1zp = oz0 + dh1z;
-        const double h2xp = ox0 + dh2x, h2yp = oy0 + dh2y, h2zp = oz0 + dh2z;
-
-        const double cm0x = (mo * ox0 + mh * (h1x0 + h2x0)) * inv_mtot;
-        const double cm0y = (mo * oy0 + mh * (h1y0 + h2y0)) * inv_mtot;
-        const double cm0z = (mo * oz0 + mh * (h1z0 + h2z0)) * inv_mtot;
-        const double cmpx = (mo * oxp + mh * (h1xp + h2xp)) * inv_mtot;
-        const double cmpy = (mo * oyp + mh * (h1yp + h2yp)) * inv_mtot;
-        const double cmpz = (mo * ozp + mh * (h1zp + h2zp)) * inv_mtot;
-
-        const double a0x = ox0 - cm0x, a0y = oy0 - cm0y, a0z = oz0 - cm0z;
-        const double b0x = h1x0 - cm0x, b0y = h1y0 - cm0y, b0z = h1z0 - cm0z;
-        const double c0x = h2x0 - cm0x, c0y = h2y0 - cm0y, c0z = h2z0 - cm0z;
-        const double apx = oxp - cmpx, apy = oyp - cmpy, apz = ozp - cmpz;
-        const double bpx = h1xp - cmpx, bpy = h1yp - cmpy, bpz = h1zp - cmpz;
-        const double cpx = h2xp - cmpx, cpy = h2yp - cmpy, cpz = h2zp - cmpz;
-
-        double ezx = d1y0 * d2z0 - d1z0 * d2y0;
-        double ezy = d1z0 * d2x0 - d1x0 * d2z0;
-        double ezz = d1x0 * d2y0 - d1y0 * d2x0;
-        const double inv_ez = 1.0 / std::sqrt(std::max(ezx * ezx + ezy * ezy + ezz * ezz, 1e-30));
-        ezx *= inv_ez; ezy *= inv_ez; ezz *= inv_ez;
-
-        const double adz = a0x * ezx + a0y * ezy + a0z * ezz;
-        double eyx = a0x - adz * ezx, eyy = a0y - adz * ezy, eyz = a0z - adz * ezz;
-        const double inv_ey = 1.0 / std::sqrt(std::max(eyx * eyx + eyy * eyy + eyz * eyz, 1e-30));
-        eyx *= inv_ey; eyy *= inv_ey; eyz *= inv_ey;
-
-        const double exx = eyy * ezz - eyz * ezy;
-        const double exy = eyz * ezx - eyx * ezz;
-        const double exz = eyx * ezy - eyy * ezx;
-
-        const double xo0 = a0x * exx + a0y * exy + a0z * exz, yo0 = a0x * eyx + a0y * eyy + a0z * eyz;
-        const double x10 = b0x * exx + b0y * exy + b0z * exz, y10 = b0x * eyx + b0y * eyy + b0z * eyz;
-        const double x20 = c0x * exx + c0y * exy + c0z * exz, y20 = c0x * eyx + c0y * eyy + c0z * eyz;
-
-        const double xop = apx * exx + apy * exy + apz * exz, yop = apx * eyx + apy * eyy + apz * eyz,
-                     zop = apx * ezx + apy * ezy + apz * ezz;
-        const double x1p = bpx * exx + bpy * exy + bpz * exz, y1p = bpx * eyx + bpy * eyy + bpz * eyz,
-                     z1p = bpx * ezx + bpy * ezy + bpz * ezz;
-        const double x2p = cpx * exx + cpy * exy + cpz * exz, y2p = cpx * eyx + cpy * eyy + cpz * eyz,
-                     z2p = cpx * ezx + cpy * ezy + cpz * ezz;
-
-        const double sin_psi = std::clamp((z1p - z2p) / (2.0 * rc), -1.0 + 1e-15, 1.0 - 1e-15);
-        const double cos_psi = std::sqrt(1.0 - sin_psi * sin_psi);
-        const double sin_phi = std::clamp(zop / (ra * cos_psi), -1.0 + 1e-15, 1.0 - 1e-15);
-        const double cos_phi = std::sqrt(1.0 - sin_phi * sin_phi);
-
-        const double uo = ra * sin_phi * sin_psi, vo = ra * cos_phi, zo = ra * sin_phi * cos_psi;
-        const double u1 = -rc * cos_psi - rb * sin_phi * sin_psi, v1 = -rb * cos_phi,
-                     z1 = rc * sin_psi - rb * sin_phi * cos_psi;
-        const double u2 = rc * cos_psi - rb * sin_phi * sin_psi, v2 = -rb * cos_phi,
-                     z2 = -rc * sin_psi - rb * sin_phi * cos_psi;
-
-        const double alpha_c =
-            mo * (xo0 * uo + yo0 * vo) + mh * (x10 * u1 + y10 * v1 + x20 * u2 + y20 * v2);
-        const double beta_c =
-            mo * (xo0 * vo - yo0 * uo) + mh * (x10 * v1 - y10 * u1 + x20 * v2 - y20 * u2);
-        const double gamma_c =
-            mo * (xo0 * yop - yo0 * xop) + mh * (x10 * y1p - y10 * x1p + x20 * y2p - y20 * x2p);
-        const double r_ab = std::sqrt(std::max(alpha_c * alpha_c + beta_c * beta_c, 1e-30));
-        const double theta =
-            std::asin(std::clamp(gamma_c / r_ab, -1.0, 1.0)) - std::atan2(beta_c, alpha_c);
-        const double ct = std::cos(theta), st = std::sin(theta);
-
-        const double xon = uo * ct - vo * st, yon = uo * st + vo * ct;
-        const double x1n = u1 * ct - v1 * st, y1n = u1 * st + v1 * ct;
-        const double x2n = u2 * ct - v2 * st, y2n = u2 * st + v2 * ct;
-
-        const double dxo = (cmpx + xon * exx + yon * eyx + zo * ezx) - oxp;
-        const double dyo = (cmpy + xon * exy + yon * eyy + zo * ezy) - oyp;
-        const double dzo = (cmpz + xon * exz + yon * eyz + zo * ezz) - ozp;
-        const double dx1 = (cmpx + x1n * exx + y1n * eyx + z1 * ezx) - h1xp;
-        const double dy1 = (cmpy + x1n * exy + y1n * eyy + z1 * ezy) - h1yp;
-        const double dz1 = (cmpz + x1n * exz + y1n * eyz + z1 * ezz) - h1zp;
-        const double dx2 = (cmpx + x2n * exx + y2n * eyx + z2 * ezx) - h2xp;
-        const double dy2 = (cmpy + x2n * exy + y2n * eyy + z2 * ezy) - h2yp;
-        const double dz2 = (cmpz + x2n * exz + y2n * eyz + z2 * ezz) - h2zp;
-
-        x[3 * io + 0] += dxo; x[3 * io + 1] += dyo; x[3 * io + 2] += dzo;
-        x[3 * ih1 + 0] += dx1; x[3 * ih1 + 1] += dy1; x[3 * ih1 + 2] += dz1;
-        x[3 * ih2 + 0] += dx2; x[3 * ih2 + 1] += dy2; x[3 * ih2 + 2] += dz2;
-
-        if (update_vel && dt_ps > 0.0) {
-          const double inv_dt = 1.0 / dt_ps;
-          v[3 * io + 0] += dxo * inv_dt; v[3 * io + 1] += dyo * inv_dt; v[3 * io + 2] += dzo * inv_dt;
-          v[3 * ih1 + 0] += dx1 * inv_dt; v[3 * ih1 + 1] += dy1 * inv_dt; v[3 * ih1 + 2] += dz1 * inv_dt;
-          v[3 * ih2 + 0] += dx2 * inv_dt; v[3 * ih2 + 1] += dy2 * inv_dt; v[3 * ih2 + 2] += dz2 * inv_dt;
-          if (need_v) {
-            const double fsc = 2.0 * kCpuMvv2e / (dt_ps * dt_ps);
-            const double fox = fsc * mo * dxo, foy = fsc * mo * dyo, foz = fsc * mo * dzo;
-            const double f1x = fsc * mh * dx1, f1y = fsc * mh * dy1, f1z = fsc * mh * dz1;
-            const double f2x = fsc * mh * dx2, f2y = fsc * mh * dy2, f2z = fsc * mh * dz2;
-            w0 += a0x * fox + b0x * f1x + c0x * f2x;
-            w1 += a0y * foy + b0y * f1y + c0y * f2y;
-            w2 += a0z * foz + b0z * f1z + c0z * f2z;
-            w3 += a0x * foy + b0x * f1y + c0x * f2y;
-            w4 += a0x * foz + b0x * f1z + c0x * f2z;
-            w5 += a0y * foz + b0y * f1z + c0y * f2z;
-          }
-        }
-      }
+      gmd::compiled_constraints::eval_rigid_triangle_pos_fp64(
+          n_settle, update_vel ? 1 : 0, dt_ps, 2.0 * kCpuMvv2e,
+          h6, hinv6, pbc_mask, nullptr,
+          settle_atoms.data(), settle_params.data(), mass.data(),
+          x_prev.data(), x.data(), v.data(), vir_out,
+          nullptr, 0.0, nullptr, 1);
     }
-
     if (n_clusters > 0) {
-      const double inv_dt = (update_vel && dt_ps > 0.0) ? (1.0 / dt_ps) : 0.0;
-      const double fsc = (update_vel && dt_ps > 0.0 && need_v) ? (2.0 * kCpuMvv2e / (dt_ps * dt_ps)) : 0.0;
-      #pragma omp parallel for num_threads(num_threads) reduction(+ : w0, w1, w2, w3, w4, w5) schedule(dynamic, 4)
-      for (int32_t cl = 0; cl < n_clusters; ++cl) {
-        const int32_t beg = cluster_ptr[cl], end = cluster_ptr[cl + 1];
-        const int32_t nit = (end - beg <= 1) ? 1 : 128;
-        for (int32_t it = 0; it < nit; ++it) {
-          bool done = true;
-          for (int32_t c = beg; c < end; ++c) {
-            const int32_t i = cluster_atoms[2 * c + 0], j = cluster_atoms[2 * c + 1];
-            const double dtgt = cluster_dists[c];
-            const double wi = inv_mass[i], wj = inv_mass[j], wsum = wi + wj;
-            if (wsum <= 0.0) continue;
-            double rx, ry, rz;
-            host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                     x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, rx, ry, rz);
-            const double diff = dtgt * dtgt - (rx * rx + ry * ry + rz * rz);
-            if (std::fabs(diff) <= 2.0 * dtgt * 1e-11) continue;
-            done = false;
-            double r0x, r0y, r0z;
-            host_mic(x_prev[3 * i + 0], x_prev[3 * i + 1], x_prev[3 * i + 2],
-                     x_prev[3 * j + 0], x_prev[3 * j + 1], x_prev[3 * j + 2], box, pbc, r0x, r0y, r0z);
-            const double a = std::max(r0x * r0x + r0y * r0y + r0z * r0z, 1e-30);
-            const double b = rx * r0x + ry * r0y + rz * r0z;
-            const double disc = b * b + a * diff;
-            const double gamma = (disc > 0.0 && b > 0.0)
-                                     ? ((-b + std::sqrt(disc)) / a)
-                                     : (diff / (2.0 * std::max(std::fabs(b), 1e-18)));
-            const double g = gamma / wsum;
-            const double dxi = -g * wi * r0x, dyi = -g * wi * r0y, dzi = -g * wi * r0z;
-            const double dxj = g * wj * r0x, dyj = g * wj * r0y, dzj = g * wj * r0z;
-            x[3 * i + 0] += dxi; x[3 * i + 1] += dyi; x[3 * i + 2] += dzi;
-            x[3 * j + 0] += dxj; x[3 * j + 1] += dyj; x[3 * j + 2] += dzj;
-            if (inv_dt > 0.0) {
-              v[3 * i + 0] += dxi * inv_dt; v[3 * i + 1] += dyi * inv_dt; v[3 * i + 2] += dzi * inv_dt;
-              v[3 * j + 0] += dxj * inv_dt; v[3 * j + 1] += dyj * inv_dt; v[3 * j + 2] += dzj * inv_dt;
-              if (fsc > 0.0) {
-                const double fg = fsc * g;
-                w0 += fg * r0x * r0x; w1 += fg * r0y * r0y; w2 += fg * r0z * r0z;
-                w3 += fg * r0x * r0y; w4 += fg * r0x * r0z; w5 += fg * r0y * r0z;
-              }
-            }
-          }
-          if (done) break;
-        }
-      }
-    }
-
-    if (need_v) {
-      cons_vir6[0] = w0; cons_vir6[1] = w1; cons_vir6[2] = w2;
-      cons_vir6[3] = w3; cons_vir6[4] = w4; cons_vir6[5] = w5;
+      gmd::compiled_constraints::eval_distance_graph_pos_fp64(
+          n_clusters, update_vel ? 1 : 0, dt_ps, 2.0 * kCpuMvv2e, 1e-11, 128,
+          h6, hinv6, pbc_mask, nullptr,
+          cluster_ptr.data(), cluster_atoms.data(), cluster_dists.data(),
+          inv_mass.data(), x_prev.data(), x.data(), v.data(), vir_out);
     }
   }
 
   void apply_velocity_constraints() {
     if (!has_constraints()) return;
+    const double* h6 = &cell.lx;
+    const double* hinv6 = &cell.inv_lx;
+    const int32_t pbc_mask = (pbc[0] ? 1 : 0) | (pbc[1] ? 2 : 0) | (pbc[2] ? 4 : 0);
 
     if (n_settle > 0) {
-      #pragma omp parallel for num_threads(num_threads) schedule(static)
-      for (int32_t s = 0; s < n_settle; ++s) {
-        const int32_t i0 = settle_atoms[3 * s + 0], i1 = settle_atoms[3 * s + 1], i2 = settle_atoms[3 * s + 2];
-        const double w0 = inv_mass[i0], w1 = inv_mass[i1], w2 = inv_mass[i2];
-        double e01x, e01y, e01z, e02x, e02y, e02z, e12x, e12y, e12z;
-        host_mic(x[3 * i0 + 0], x[3 * i0 + 1], x[3 * i0 + 2],
-                 x[3 * i1 + 0], x[3 * i1 + 1], x[3 * i1 + 2], box, pbc, e01x, e01y, e01z);
-        host_mic(x[3 * i0 + 0], x[3 * i0 + 1], x[3 * i0 + 2],
-                 x[3 * i2 + 0], x[3 * i2 + 1], x[3 * i2 + 2], box, pbc, e02x, e02y, e02z);
-        host_mic(x[3 * i1 + 0], x[3 * i1 + 1], x[3 * i1 + 2],
-                 x[3 * i2 + 0], x[3 * i2 + 1], x[3 * i2 + 2], box, pbc, e12x, e12y, e12z);
-        const double ir01 = 1.0 / std::sqrt(std::max(e01x * e01x + e01y * e01y + e01z * e01z, 1e-30));
-        const double ir02 = 1.0 / std::sqrt(std::max(e02x * e02x + e02y * e02y + e02z * e02z, 1e-30));
-        const double ir12 = 1.0 / std::sqrt(std::max(e12x * e12x + e12y * e12y + e12z * e12z, 1e-30));
-        e01x *= ir01; e01y *= ir01; e01z *= ir01;
-        e02x *= ir02; e02y *= ir02; e02z *= ir02;
-        e12x *= ir12; e12y *= ir12; e12z *= ir12;
-
-        const double v0x = v[3 * i0 + 0], v0y = v[3 * i0 + 1], v0z = v[3 * i0 + 2];
-        const double v1x = v[3 * i1 + 0], v1y = v[3 * i1 + 1], v1z = v[3 * i1 + 2];
-        const double v2x = v[3 * i2 + 0], v2y = v[3 * i2 + 1], v2z = v[3 * i2 + 2];
-
-        const double r0 = -((v1x - v0x) * e01x + (v1y - v0y) * e01y + (v1z - v0z) * e01z);
-        const double r1 = -((v2x - v0x) * e02x + (v2y - v0y) * e02y + (v2z - v0z) * e02z);
-        const double r2 = -((v2x - v1x) * e12x + (v2y - v1y) * e12y + (v2z - v1z) * e12z);
-
-        const double g00 = w0 + w1, g11 = w0 + w2, g22 = w1 + w2;
-        const double g01 = w0 * (e01x * e02x + e01y * e02y + e01z * e02z);
-        const double g02 = -w1 * (e01x * e12x + e01y * e12y + e01z * e12z);
-        const double g12 = w2 * (e02x * e12x + e02y * e12y + e02z * e12z);
-
-        const double c00 = g11 * g22 - g12 * g12, c01 = g02 * g12 - g01 * g22,
-                     c02 = g01 * g12 - g02 * g11;
-        const double c11 = g00 * g22 - g02 * g02, c12 = g01 * g02 - g00 * g12,
-                     c22 = g00 * g11 - g01 * g01;
-        const double det = g00 * c00 + g01 * c01 + g02 * c02;
-        if (std::fabs(det) <= 1e-30) continue;
-        const double idet = 1.0 / det;
-        const double mu01 = (c00 * r0 + c01 * r1 + c02 * r2) * idet;
-        const double mu02 = (c01 * r0 + c11 * r1 + c12 * r2) * idet;
-        const double mu12 = (c02 * r0 + c12 * r1 + c22 * r2) * idet;
-
-        v[3 * i0 + 0] = v0x - w0 * (mu01 * e01x + mu02 * e02x);
-        v[3 * i0 + 1] = v0y - w0 * (mu01 * e01y + mu02 * e02y);
-        v[3 * i0 + 2] = v0z - w0 * (mu01 * e01z + mu02 * e02z);
-        v[3 * i1 + 0] = v1x + w1 * (mu01 * e01x - mu12 * e12x);
-        v[3 * i1 + 1] = v1y + w1 * (mu01 * e01y - mu12 * e12y);
-        v[3 * i1 + 2] = v1z + w1 * (mu01 * e01z - mu12 * e12z);
-        v[3 * i2 + 0] = v2x + w2 * (mu02 * e02x + mu12 * e12x);
-        v[3 * i2 + 1] = v2y + w2 * (mu02 * e02y + mu12 * e12y);
-        v[3 * i2 + 2] = v2z + w2 * (mu02 * e02z + mu12 * e12z);
-      }
+      gmd::compiled_constraints::eval_rigid_triangle_vel_fp64(
+          n_settle, h6, hinv6, pbc_mask, nullptr,
+          settle_atoms.data(), inv_mass.data(), x.data(), v.data());
     }
-
     if (n_clusters > 0) {
-      #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 4)
-      for (int32_t cl = 0; cl < n_clusters; ++cl) {
-        const int32_t beg = cluster_ptr[cl], end = cluster_ptr[cl + 1];
-        const int32_t nit = (end - beg <= 1) ? 1 : 128;
-        for (int32_t it = 0; it < nit; ++it) {
-          bool done = true;
-          for (int32_t c = beg; c < end; ++c) {
-            const int32_t i = cluster_atoms[2 * c + 0], j = cluster_atoms[2 * c + 1];
-            const double dtgt = cluster_dists[c];
-            const double wi = inv_mass[i], wj = inv_mass[j], wsum = wi + wj;
-            if (wsum <= 0.0) continue;
-            double rx, ry, rz;
-            host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                     x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, rx, ry, rz);
-            const double r2 = std::max(rx * rx + ry * ry + rz * rz, 1e-30);
-            const double rv = rx * (v[3 * j + 0] - v[3 * i + 0]) +
-                              ry * (v[3 * j + 1] - v[3 * i + 1]) +
-                              rz * (v[3 * j + 2] - v[3 * i + 2]);
-            if (std::fabs(rv) <= 1e-11 * dtgt) continue;
-            done = false;
-            const double k = -rv / (wsum * r2);
-            v[3 * i + 0] -= wi * k * rx; v[3 * i + 1] -= wi * k * ry; v[3 * i + 2] -= wi * k * rz;
-            v[3 * j + 0] += wj * k * rx; v[3 * j + 1] += wj * k * ry; v[3 * j + 2] += wj * k * rz;
-          }
-          if (done) break;
-        }
-      }
+      gmd::compiled_constraints::eval_distance_graph_vel_fp64(
+          n_clusters, 1e-11, 128, h6, hinv6, pbc_mask, nullptr,
+          cluster_ptr.data(), cluster_atoms.data(), cluster_dists.data(),
+          inv_mass.data(), x.data(), v.data());
     }
   }
 

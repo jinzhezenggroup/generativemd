@@ -22,11 +22,22 @@ def generate_all_headers(out_dir: Path) -> dict[str, int]:
     if py_root not in sys.path:
         sys.path.insert(0, py_root)
 
+    from generative_compiler.tensor.constraint_kernel import (
+        ConstraintSuiteSpec,
+        emit_constraint_header,
+    )
     from generative_compiler.tensor.fused_loop import emit_fused_loop_header
     from generative_compiler.tensor.indexed_kernel import emit_indexed_stencil_header
+    from generative_compiler.tensor.particle_mesh import (
+        ParticleMeshSpec,
+        emit_particle_mesh_header,
+    )
 
     from generativemd._codegen.integrator_specs import all_integrator_loop_specs
-    from generativemd._codegen.topology_specs import all_bonded_stencil_specs
+    from generativemd._codegen.topology_specs import (
+        all_bonded_stencil_specs,
+        all_pme_excl_stencil_specs,
+    )
 
     stencil_hdr, _, n_sincos = emit_indexed_stencil_header(
         all_bonded_stencil_specs(),
@@ -37,6 +48,32 @@ def generate_all_headers(out_dir: Path) -> dict[str, int]:
         block_threads=128,
     )
     _write_if_changed(out_dir / "gmd_indexed_kernels.cuh", stencil_hdr)
+
+    pme_excl_hdr, _, _ = emit_indexed_stencil_header(
+        all_pme_excl_stencil_specs(),
+        namespace="gmd::compiled_pme_excl",
+        precisions=("fp64", "fp32_to_fp64", "fp32_accum_fp64"),
+        host_precisions=("fp64",),
+        symbol_prefix="gmd_pme_excl",
+        block_threads=128,
+    )
+    _write_if_changed(out_dir / "gmd_pme_excl.cuh", pme_excl_hdr)
+
+    pm_hdr = emit_particle_mesh_header(
+        ParticleMeshSpec(precisions=("fp64", "fp32"), block_threads=128),
+        namespace="gmd::compiled_pm",
+        symbol_prefix="gmd_pm",
+    )
+    _write_if_changed(out_dir / "gmd_particle_mesh.cuh", pm_hdr)
+
+    cons_hdr = emit_constraint_header(
+        ConstraintSuiteSpec(
+            precisions=("fp64", "fp32_local_frame"), block_threads=128
+        ),
+        namespace="gmd::compiled_constraints",
+        symbol_prefix="gmd_cons",
+    )
+    _write_if_changed(out_dir / "gmd_constraints.cuh", cons_hdr)
 
     loop_hdr, n_loop_sincos = emit_fused_loop_header(
         all_integrator_loop_specs(),
