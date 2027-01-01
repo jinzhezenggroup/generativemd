@@ -64,7 +64,28 @@ if(GMD_ENABLE_MPI)
   find_package(MPI QUIET COMPONENTS CXX)
 endif()
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(GMD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(GMD_GEN_HEADERS
+  "${GMD_GEN_DIR}/gmd_indexed_kernels.cuh"
+  "${GMD_GEN_DIR}/gmd_fused_loops.cuh"
+)
+add_custom_command(
+  OUTPUT ${GMD_GEN_HEADERS}
+  COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/compile_kernels.py"
+          --out-dir "${GMD_GEN_DIR}"
+  DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/compile_kernels.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/topology_specs.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/integrator_specs.py"
+  COMMENT "Generating TensorIR-compiled CUDA/C++17 headers via generative-compiler"
+  VERBATIM
+)
+add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS})
+
 set(GMD_INTERNAL_INCLUDE_DIRS
+  "${GMD_GEN_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/engine"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/parallel"
@@ -90,6 +111,7 @@ endif()
 
 # Shared GPU + Multi-Core OpenMP + Multi-GPU / Multi-Node DD core library (`libgmd_core.so`).
 add_library(gmd_core SHARED ${GMD_CORE_SOURCES})
+add_dependencies(gmd_core gmd_codegen)
 
 set_target_properties(gmd_core PROPERTIES
   POSITION_INDEPENDENT_CODE ON

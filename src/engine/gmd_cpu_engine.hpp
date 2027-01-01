@@ -29,6 +29,7 @@
 #include <random>
 #include <stdexcept>
 
+#include "gmd_indexed_kernels.cuh"
 #include "gmd_progress.hpp"
 #include <string>
 #include <vector>
@@ -1052,217 +1053,52 @@ struct CpuEngine {
             ? (std::sqrt(-std::log(1e-5)) / std::max(nb_rcut, 4.0))
             : coul_alpha;
 
+    const int32_t lat_pbc_mask =
+        (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+    const auto lat = gmd::compiled_stencils::make_lattice_host(
+        &cell.lx, &cell.inv_lx, lat_pbc_mask);
+
     #pragma omp parallel num_threads(num_threads) reduction(+ : pe, w0, w1, w2, w3, w4, w5)
     {
       const int tid = omp_get_thread_num();
       double* tf = tls_f[tid].data();
+      double pe_loc = 0.0;
+      double w_loc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+      double* w_ptr = need_v ? w_loc : nullptr;
 
-      // 1. Harmonic bonds
+      // 1. Harmonic bonds (TensorIR + AD compiled)
       #pragma omp for schedule(static) nowait
       for (int32_t b = 0; b < nb; ++b) {
-        const int32_t i = bond_atoms[2 * b + 0], j = bond_atoms[2 * b + 1];
-        const double k = bond_params[2 * b + 0], r0 = bond_params[2 * b + 1];
-        double dx, dy, dz;
-        host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                 x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, dx, dy, dz);
-        const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
-        const double dr = r - r0;
-        if (need_e) pe += 0.5 * k * dr * dr;
-        const double fr = -k * dr / r;
-        const double fjx = fr * dx, fjy = fr * dy, fjz = fr * dz;
-        tf[3 * i + 0] -= fjx;
-        tf[3 * i + 1] -= fjy;
-        tf[3 * i + 2] -= fjz;
-        tf[3 * j + 0] += fjx;
-        tf[3 * j + 1] += fjy;
-        tf[3 * j + 2] += fjz;
-        if (need_v) {
-          w0 += dx * fjx;
-          w1 += dy * fjy;
-          w2 += dz * fjz;
-          w3 += dx * fjy;
-          w4 += dx * fjz;
-          w5 += dy * fjz;
-        }
+        gmd::compiled_stencils::step_harmonic_bond_fp64(
+            b, lat, bond_atoms.data(), bond_params.data(), x.data(), tf, pe_loc, w_ptr);
       }
 
-      // 2. Harmonic angles
+      // 2. Harmonic angles (TensorIR + AD compiled)
       #pragma omp for schedule(static) nowait
       for (int32_t a = 0; a < na; ++a) {
-        const int32_t i = angle_atoms[3 * a + 0], j = angle_atoms[3 * a + 1], k = angle_atoms[3 * a + 2];
-        const double kt = angle_params[2 * a + 0], th0 = angle_params[2 * a + 1];
-        double ux, uy, uz, wx, wy, wz;
-        host_mic(x[3 * j + 0], x[3 * j + 1], x[3 * j + 2],
-                 x[3 * i + 0], x[3 * i + 1], x[3 * i + 2], box, pbc, ux, uy, uz);
-        host_mic(x[3 * j + 0], x[3 * j + 1], x[3 * j + 2],
-                 x[3 * k + 0], x[3 * k + 1], x[3 * k + 2], box, pbc, wx, wy, wz);
-        const double iru = 1.0 / std::sqrt(std::max(ux * ux + uy * uy + uz * uz, 1e-30));
-        const double irw = 1.0 / std::sqrt(std::max(wx * wx + wy * wy + wz * wz, 1e-30));
-        const double c = std::clamp((ux * wx + uy * wy + uz * wz) * iru * irw, -1.0, 1.0);
-        const double dth = std::acos(c) - th0;
-        if (need_e) pe += 0.5 * kt * dth * dth;
-        const double pre = kt * dth / std::max(std::sqrt(std::max(0.0, 1.0 - c * c)), 1e-12);
-        const double fix = pre * iru * (wx * irw - c * ux * iru);
-        const double fiy = pre * iru * (wy * irw - c * uy * iru);
-        const double fiz = pre * iru * (wz * irw - c * uz * iru);
-        const double fkx = pre * irw * (ux * iru - c * wx * irw);
-        const double fky = pre * irw * (uy * iru - c * wy * irw);
-        const double fkz = pre * irw * (uz * iru - c * wz * irw);
-        tf[3 * i + 0] += fix;
-        tf[3 * i + 1] += fiy;
-        tf[3 * i + 2] += fiz;
-        tf[3 * k + 0] += fkx;
-        tf[3 * k + 1] += fky;
-        tf[3 * k + 2] += fkz;
-        tf[3 * j + 0] -= (fix + fkx);
-        tf[3 * j + 1] -= (fiy + fky);
-        tf[3 * j + 2] -= (fiz + fkz);
-        if (need_v) {
-          w0 += ux * fix + wx * fkx;
-          w1 += uy * fiy + wy * fky;
-          w2 += uz * fiz + wz * fkz;
-          w3 += ux * fiy + wx * fky;
-          w4 += ux * fiz + wx * fkz;
-          w5 += uy * fiz + wy * fkz;
-        }
+        gmd::compiled_stencils::step_harmonic_angle_fp64(
+            a, lat, angle_atoms.data(), angle_params.data(), x.data(), tf, pe_loc, w_ptr);
       }
 
-      // 3. Periodic dihedrals
+      // 3. Periodic dihedrals (TensorIR + AD compiled)
       #pragma omp for schedule(static) nowait
       for (int32_t d = 0; d < nd; ++d) {
-        const int32_t i = dih_atoms[4 * d + 0], j = dih_atoms[4 * d + 1],
-                      k = dih_atoms[4 * d + 2], l = dih_atoms[4 * d + 3];
-        const double kp = dih_params[3 * d + 0], mult = dih_params[3 * d + 1],
-                     ph = dih_params[3 * d + 2];
-        double b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z;
-        host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                 x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, b1x, b1y, b1z);
-        host_mic(x[3 * j + 0], x[3 * j + 1], x[3 * j + 2],
-                 x[3 * k + 0], x[3 * k + 1], x[3 * k + 2], box, pbc, b2x, b2y, b2z);
-        host_mic(x[3 * k + 0], x[3 * k + 1], x[3 * k + 2],
-                 x[3 * l + 0], x[3 * l + 1], x[3 * l + 2], box, pbc, b3x, b3y, b3z);
-        const double mx = b1y * b2z - b1z * b2y, my = b1z * b2x - b1x * b2z,
-                     mz = b1x * b2y - b1y * b2x;
-        const double nx = b2y * b3z - b2z * b3y, ny = b2z * b3x - b2x * b3z,
-                     nz = b2x * b3y - b2y * b3x;
-        const double b2_sq = std::max(b2x * b2x + b2y * b2y + b2z * b2z, 1e-30);
-        const double b2_n = std::sqrt(b2_sq);
-        const double m_sq = std::max(mx * mx + my * my + mz * mz, 1e-30);
-        const double n_sq = std::max(nx * nx + ny * ny + nz * nz, 1e-30);
-        const double phi = std::atan2(b2_n * (b1x * nx + b1y * ny + b1z * nz),
-                                      mx * nx + my * ny + mz * nz);
-        const double arg = mult * phi - ph;
-        if (need_e) pe += kp * (1.0 + std::cos(arg));
-        const double ndedp = kp * mult * std::sin(arg);
-        const double sm = -b2_n / m_sq, sn = b2_n / n_sq;
-        const double gix = sm * mx, giy = sm * my, giz = sm * mz;
-        const double glx = sn * nx, gly = sn * ny, glz = sn * nz;
-        const double c12 = (b1x * b2x + b1y * b2y + b1z * b2z) / b2_sq;
-        const double c32 = (b3x * b2x + b3y * b2y + b3z * b2z) / b2_sq;
-        const double gjx = -(1.0 + c12) * gix + c32 * glx;
-        const double gjy = -(1.0 + c12) * giy + c32 * gly;
-        const double gjz = -(1.0 + c12) * giz + c32 * glz;
-        const double fix = ndedp * gix, fiy = ndedp * giy, fiz = ndedp * giz;
-        const double fjx = ndedp * gjx, fjy = ndedp * gjy, fjz = ndedp * gjz;
-        const double flx = ndedp * glx, fly = ndedp * gly, flz = ndedp * glz;
-        const double fkx = -(fix + fjx + flx), fky = -(fiy + fjy + fly),
-                     fkz = -(fiz + fjz + flz);
-        tf[3 * i + 0] += fix;
-        tf[3 * i + 1] += fiy;
-        tf[3 * i + 2] += fiz;
-        tf[3 * j + 0] += fjx;
-        tf[3 * j + 1] += fjy;
-        tf[3 * j + 2] += fjz;
-        tf[3 * k + 0] += fkx;
-        tf[3 * k + 1] += fky;
-        tf[3 * k + 2] += fkz;
-        tf[3 * l + 0] += flx;
-        tf[3 * l + 1] += fly;
-        tf[3 * l + 2] += flz;
-        if (need_v) {
-          const double rlx = b2x + b3x, rly = b2y + b3y, rlz = b2z + b3z;
-          w0 += (-b1x) * fix + b2x * fkx + rlx * flx;
-          w1 += (-b1y) * fiy + b2y * fky + rly * fly;
-          w2 += (-b1z) * fiz + b2z * fkz + rlz * flz;
-          w3 += (-b1x) * fiy + b2x * fky + rlx * fly;
-          w4 += (-b1x) * fiz + b2x * fkz + rlx * flz;
-          w5 += (-b1y) * fiz + b2y * fkz + rly * flz;
-        }
+        gmd::compiled_stencils::step_periodic_dihedral_fp64(
+            d, lat, dih_atoms.data(), dih_params.data(), x.data(), tf, pe_loc, w_ptr);
       }
 
-      // 3b. CHARMM Urey-Bradley 1-3 harmonic bonds
+      // 3b. CHARMM Urey-Bradley 1-3 harmonic bonds (TensorIR + AD compiled)
       #pragma omp for schedule(static) nowait
       for (int32_t b = 0; b < nub; ++b) {
-        const int32_t i = ub_atoms[2 * b + 0], j = ub_atoms[2 * b + 1];
-        const double k = ub_params[2 * b + 0], r0 = ub_params[2 * b + 1];
-        double dx, dy, dz;
-        host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                 x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, dx, dy, dz);
-        const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
-        const double dr = r - r0;
-        if (need_e) pe += 0.5 * k * dr * dr;
-        const double fr = -k * dr / r;
-        const double fjx = fr * dx, fjy = fr * dy, fjz = fr * dz;
-        tf[3 * i + 0] -= fjx; tf[3 * i + 1] -= fjy; tf[3 * i + 2] -= fjz;
-        tf[3 * j + 0] += fjx; tf[3 * j + 1] += fjy; tf[3 * j + 2] += fjz;
-        if (need_v) {
-          w0 += dx * fjx; w1 += dy * fjy; w2 += dz * fjz;
-          w3 += dx * fjy; w4 += dx * fjz; w5 += dy * fjz;
-        }
+        gmd::compiled_stencils::step_harmonic_bond_fp64(
+            b, lat, ub_atoms.data(), ub_params.data(), x.data(), tf, pe_loc, w_ptr);
       }
 
-      // 3c. CHARMM Harmonic Impropers: E = 0.5 * k * (psi - psi0)^2
+      // 3c. CHARMM Harmonic Impropers (TensorIR + AD compiled)
       #pragma omp for schedule(static) nowait
       for (int32_t d = 0; d < nimp; ++d) {
-        const int32_t i = imp_atoms[4 * d + 0], j = imp_atoms[4 * d + 1],
-                      k = imp_atoms[4 * d + 2], l = imp_atoms[4 * d + 3];
-        const double kpsi = imp_params[2 * d + 0], psi0 = imp_params[2 * d + 1];
-        double b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z;
-        host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                 x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, b1x, b1y, b1z);
-        host_mic(x[3 * j + 0], x[3 * j + 1], x[3 * j + 2],
-                 x[3 * k + 0], x[3 * k + 1], x[3 * k + 2], box, pbc, b2x, b2y, b2z);
-        host_mic(x[3 * k + 0], x[3 * k + 1], x[3 * k + 2],
-                 x[3 * l + 0], x[3 * l + 1], x[3 * l + 2], box, pbc, b3x, b3y, b3z);
-        const double mx = b1y * b2z - b1z * b2y, my = b1z * b2x - b1x * b2z,
-                     mz = b1x * b2y - b1y * b2x;
-        const double nx = b2y * b3z - b2z * b3y, ny = b2z * b3x - b2x * b3z,
-                     nz = b2x * b3y - b2y * b3x;
-        const double b2_sq = std::max(b2x * b2x + b2y * b2y + b2z * b2z, 1e-30);
-        const double b2_n = std::sqrt(b2_sq);
-        const double m_sq = std::max(mx * mx + my * my + mz * mz, 1e-30);
-        const double n_sq = std::max(nx * nx + ny * ny + nz * nz, 1e-30);
-        const double psi = std::atan2(b2_n * (b1x * nx + b1y * ny + b1z * nz),
-                                      mx * nx + my * ny + mz * nz);
-        const double dpsi = std::atan2(std::sin(psi - psi0), std::cos(psi - psi0));
-        if (need_e) pe += 0.5 * kpsi * dpsi * dpsi;
-        const double ndedp = -kpsi * dpsi;
-        const double sm = -b2_n / m_sq, sn = b2_n / n_sq;
-        const double gix = sm * mx, giy = sm * my, giz = sm * mz;
-        const double glx = sn * nx, gly = sn * ny, glz = sn * nz;
-        const double c12 = (b1x * b2x + b1y * b2y + b1z * b2z) / b2_sq;
-        const double c32 = (b3x * b2x + b3y * b2y + b3z * b2z) / b2_sq;
-        const double gjx = -(1.0 + c12) * gix + c32 * glx;
-        const double gjy = -(1.0 + c12) * giy + c32 * gly;
-        const double gjz = -(1.0 + c12) * giz + c32 * glz;
-        const double fix = ndedp * gix, fiy = ndedp * giy, fiz = ndedp * giz;
-        const double fjx = ndedp * gjx, fjy = ndedp * gjy, fjz = ndedp * gjz;
-        const double flx = ndedp * glx, fly = ndedp * gly, flz = ndedp * glz;
-        const double fkx = -(fix + fjx + flx), fky = -(fiy + fjy + fly),
-                     fkz = -(fiz + fjz + flz);
-        tf[3 * i + 0] += fix; tf[3 * i + 1] += fiy; tf[3 * i + 2] += fiz;
-        tf[3 * j + 0] += fjx; tf[3 * j + 1] += fjy; tf[3 * j + 2] += fjz;
-        tf[3 * k + 0] += fkx; tf[3 * k + 1] += fky; tf[3 * k + 2] += fkz;
-        tf[3 * l + 0] += flx; tf[3 * l + 1] += fly; tf[3 * l + 2] += flz;
-        if (need_v) {
-          const double rlx = b2x + b3x, rly = b2y + b3y, rlz = b2z + b3z;
-          w0 += (-b1x) * fix + b2x * fkx + rlx * flx;
-          w1 += (-b1y) * fiy + b2y * fky + rly * fly;
-          w2 += (-b1z) * fiz + b2z * fkz + rlz * flz;
-          w3 += (-b1x) * fiy + b2x * fky + rlx * fly;
-          w4 += (-b1x) * fiz + b2x * fkz + rlx * flz;
-          w5 += (-b1y) * fiz + b2y * fkz + rly * flz;
-        }
+        gmd::compiled_stencils::step_harmonic_improper_fp64(
+            d, lat, imp_atoms.data(), imp_params.data(), x.data(), tf, pe_loc, w_ptr);
       }
 
       // 3d. CHARMM 2D CMAP Backbone Grid Correction
@@ -1368,59 +1204,23 @@ struct CpuEngine {
         }
       }
 
-      // 3e. Class-II Quartic Bonds & Bond-Angle Cross Terms
+      // 3e. Class-II Quartic Bonds & Bond-Angle Cross Terms (TensorIR + AD compiled)
       #pragma omp for schedule(static) nowait
       for (int32_t b = 0; b < nqb; ++b) {
-        const int32_t i = qbond_atoms[2 * b + 0], j = qbond_atoms[2 * b + 1];
-        const double r0 = qbond_params[4 * b + 0], k2 = qbond_params[4 * b + 1],
-                     k3 = qbond_params[4 * b + 2], k4 = qbond_params[4 * b + 3];
-        double dx, dy, dz;
-        host_mic(x[3 * i + 0], x[3 * i + 1], x[3 * i + 2],
-                 x[3 * j + 0], x[3 * j + 1], x[3 * j + 2], box, pbc, dx, dy, dz);
-        const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
-        const double dr = r - r0, dr2 = dr * dr;
-        if (need_e) pe += dr2 * (k2 + k3 * dr + k4 * dr2);
-        const double fr = -dr * (2.0 * k2 + 3.0 * k3 * dr + 4.0 * k4 * dr2) / r;
-        const double fjx = fr * dx, fjy = fr * dy, fjz = fr * dz;
-        tf[3 * i + 0] -= fjx; tf[3 * i + 1] -= fjy; tf[3 * i + 2] -= fjz;
-        tf[3 * j + 0] += fjx; tf[3 * j + 1] += fjy; tf[3 * j + 2] += fjz;
-        if (need_v) {
-          w0 += dx * fjx; w1 += dy * fjy; w2 += dz * fjz;
-          w3 += dx * fjy; w4 += dx * fjz; w5 += dy * fjz;
-        }
+        gmd::compiled_stencils::step_quartic_bond_fp64(
+            b, lat, qbond_atoms.data(), qbond_params.data(), x.data(), tf, pe_loc, w_ptr);
       }
 
       #pragma omp for schedule(static) nowait
       for (int32_t a = 0; a < nba; ++a) {
-        const int32_t i = ba_atoms[3 * a + 0], j = ba_atoms[3 * a + 1], k = ba_atoms[3 * a + 2];
-        const double r10 = ba_params[5 * a + 0], r20 = ba_params[5 * a + 1],
-                     th0 = ba_params[5 * a + 2], k1 = ba_params[5 * a + 3], k2 = ba_params[5 * a + 4];
-        double ux, uy, uz, wx, wy, wz;
-        host_mic(x[3 * j + 0], x[3 * j + 1], x[3 * j + 2],
-                 x[3 * i + 0], x[3 * i + 1], x[3 * i + 2], box, pbc, ux, uy, uz);
-        host_mic(x[3 * j + 0], x[3 * j + 1], x[3 * j + 2],
-                 x[3 * k + 0], x[3 * k + 1], x[3 * k + 2], box, pbc, wx, wy, wz);
-        const double ru = std::sqrt(std::max(ux * ux + uy * uy + uz * uz, 1e-30));
-        const double rw = std::sqrt(std::max(wx * wx + wy * wy + wz * wz, 1e-30));
-        const double iru = 1.0 / ru, irw = 1.0 / rw;
-        const double c = std::clamp((ux * wx + uy * wy + uz * wz) * iru * irw, -1.0, 1.0);
-        const double dth = std::acos(c) - th0;
-        const double s_rad = k1 * (ru - r10) + k2 * (rw - r20);
-        if (need_e) pe += s_rad * dth;
-        const double pre = s_rad / std::max(std::sqrt(std::max(0.0, 1.0 - c * c)), 1e-12);
-        const double fix = pre * iru * (wx * irw - c * ux * iru) - (k1 * dth * iru) * ux;
-        const double fiy = pre * iru * (wy * irw - c * uy * iru) - (k1 * dth * iru) * uy;
-        const double fiz = pre * iru * (wz * irw - c * uz * iru) - (k1 * dth * iru) * uz;
-        const double fkx = pre * irw * (ux * iru - c * wx * irw) - (k2 * dth * irw) * wx;
-        const double fky = pre * irw * (uy * iru - c * wy * irw) - (k2 * dth * irw) * wy;
-        const double fkz = pre * irw * (uz * iru - c * wz * irw) - (k2 * dth * irw) * wz;
-        tf[3 * i + 0] += fix; tf[3 * i + 1] += fiy; tf[3 * i + 2] += fiz;
-        tf[3 * k + 0] += fkx; tf[3 * k + 1] += fky; tf[3 * k + 2] += fkz;
-        tf[3 * j + 0] -= (fix + fkx); tf[3 * j + 1] -= (fiy + fky); tf[3 * j + 2] -= (fiz + fkz);
-        if (need_v) {
-          w0 += ux * fix + wx * fkx; w1 += uy * fiy + wy * fky; w2 += uz * fiz + wz * fkz;
-          w3 += ux * fiy + wx * fky; w4 += ux * fiz + wx * fkz; w5 += uy * fiz + wy * fkz;
-        }
+        gmd::compiled_stencils::step_bond_angle_cross_fp64(
+            a, lat, ba_atoms.data(), ba_params.data(), x.data(), tf, pe_loc, w_ptr);
+      }
+
+      if (need_e) pe += pe_loc;
+      if (need_v) {
+        w0 += w_loc[0]; w1 += w_loc[1]; w2 += w_loc[2];
+        w3 += w_loc[3]; w4 += w_loc[4]; w5 += w_loc[5];
       }
 
       // 4. 1-4 scaled pairs
