@@ -26,6 +26,7 @@
 #include "gmd_progress.hpp"
 #ifdef GMD_HAS_CUDA
 #include <generativeqc/c_api/mlip_cuda.h>
+#include "gmd_fused_loops.cuh"
 #include "gmd_kernels.cuh"
 #include "gmd_pme.cuh"
 
@@ -2139,8 +2140,8 @@ struct gmd_dist_dd_t {
       if (nlocal > 0) {
         GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
         GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_ke, 0, 6 * sizeof(double), stream));
-        gmd::kinetic_tensor6_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-            nlocal, d_mass, d_v, d_ke);
+        GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_kinetic_tensor6(
+            nlocal, gmd::kMvv2e, d_mass, d_v, d_ke, stream));
         GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_ke, d_ke, 6 * sizeof(double),
                                           cudaMemcpyDeviceToHost, stream));
         GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
@@ -2179,8 +2180,8 @@ struct gmd_dist_dd_t {
       if (nlocal > 0) {
         GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
         GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_ke, 0, sizeof(double), stream));
-        gmd::kinetic_energy_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-            nlocal, d_mass, d_v, d_ke);
+        GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
+            nlocal, gmd::kMvv2e, d_mass, d_v, d_ke, stream));
         GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_ke, d_ke, sizeof(double),
                                           cudaMemcpyDeviceToHost, stream));
         GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
@@ -3363,10 +3364,11 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       if (handle->use_cuda) {
         if (handle->nlocal > 0) {
           GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
-          gmd::verlet_half1_kernel<<<(handle->nlocal + 255) / 256, 256, 0, handle->stream>>>(
-              handle->nlocal, dt_ps, half_dt_ftm2v, eff_half_skin_sq,
+          GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+              handle->nlocal, dt_ps, half_dt_ftm2v, eff_half_skin_sq, nullptr,
               handle->d_inv_mass, handle->d_f, handle->d_x_hold,
-              handle->d_x, handle->d_v, handle->d_need_rebuild);
+              handle->d_x, handle->d_v, nullptr, handle->d_need_rebuild, nullptr,
+              handle->stream));
           if (!local_rebuild && do_skin_check) {
             GMD_DIST_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
                                               sizeof(int32_t), cudaMemcpyDeviceToHost,
@@ -3428,8 +3430,9 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
         if (handle->nlocal > 0) {
           GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
           const int blk = (handle->nlocal + 255) / 256;
-          gmd::verlet_half2_kernel<<<blk, 256, 0, handle->stream>>>(
-              handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+          GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+              handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
+              handle->stream));
           if (use_langevin) {
             langevin_global_tag_kernel<<<blk, 256, 0, handle->stream>>>(
                 handle->nlocal, step_seed, lang_c1, lang_c2_base,
@@ -3484,8 +3487,8 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
         if (handle->use_cuda) {
           if (handle->nlocal > 0) {
             GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
-            gmd::scale_velocities_kernel<<<(handle->nlocal + 255) / 256, 256, 0, handle->stream>>>(
-                handle->nlocal, alpha, handle->d_v);
+            GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+                handle->nlocal, alpha, nullptr, handle->d_v, handle->stream));
           }
         } else
 #endif
@@ -3526,12 +3529,11 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           if (handle->use_cuda) {
             if (handle->nlocal > 0) {
               GMD_DIST_CUDA_TRY(cudaSetDevice(handle->device_id));
-              gmd::affine_scale_cell_kernel<<<(handle->nlocal + 255) / 256, 256, 0,
-                                              handle->stream>>>(
+              GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_affine_scale_cell(
                   handle->nlocal, handle->lo[0], handle->lo[1], handle->lo[2],
                   mu3[0], mu3[1], mu3[2], 0.0, 0.0, 0.0,
                   im0, im1, im2, 0.0, 0.0, 0.0,
-                  handle->d_x, handle->d_v);
+                  handle->d_x, handle->d_v, handle->stream));
             }
           } else
 #endif

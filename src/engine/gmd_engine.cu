@@ -18,6 +18,8 @@
 #include <generativeqc/c_api/mlip_cuda.h>
 #include <dlfcn.h>
 #ifdef GMD_HAS_CUDA
+#include "gmd_fused_loops.cuh"
+#include "gmd_indexed_kernels.cuh"
 #include "gmd_kernels.cuh"
 #include "gmd_nb_cluster.cuh"
 #include "gmd_nb_water.cuh"
@@ -25,6 +27,12 @@
 
 #include <cub/device/device_scan.cuh>
 #include <cuda_runtime.h>
+#include <cstddef>
+
+static_assert(
+    offsetof(gmd::GmdBox, hinv_yz) - offsetof(gmd::GmdBox, lx) == 11 * sizeof(double) &&
+        offsetof(gmd::GmdBox, inv_lx) - offsetof(gmd::GmdBox, lx) == 6 * sizeof(double),
+    "GmdBox H/H^-1 fields must remain 12 contiguous doubles for compiler bonded kernels");
 #endif
 
 #include <algorithm>
@@ -1419,53 +1427,66 @@ struct gmd_engine_t {
         }
       }
 
+      const double* cell_h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
+      const double* cell_hinv6 = (d_cell != nullptr) ? nullptr : &cell.inv_lx;
+      const double* d_cell_h12 = (d_cell != nullptr) ? &d_cell->lx : nullptr;
+      const int32_t pbc_mask =
+          (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+
       if (n_bonds > 0) {
         if (overlap_bonded) {
-          gmd::harmonic_bonds_spfp_kernel<<<(n_bonds + 127) / 128, 128, 0, b_stream>>>(
-              n_bonds, cell_arg, d_bond_atoms, d_bond_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
-              d_vir_ptr, d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_bond_fp32_accum_fp64(
+              n_bonds, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_bond_atoms, d_bond_params,
+              d_x, cluster_nb.d_f_f32, d_pe_ptr, d_vir_ptr, b_stream));
         } else {
-          gmd::harmonic_bonds_kernel<<<(n_bonds + 127) / 128, 128, 0, b_stream>>>(
-              n_bonds, cell_arg, d_bond_atoms, d_bond_params, d_x, d_f, d_pe_ptr, d_vir_ptr, d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_bond_fp64(
+              n_bonds, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_bond_atoms, d_bond_params,
+              d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
         }
       }
       if (n_angles > 0) {
         if (overlap_bonded) {
-          gmd::harmonic_angles_spfp_kernel<<<(n_angles + 127) / 128, 128, 0, b_stream>>>(
-              n_angles, cell_arg, d_angle_atoms, d_angle_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
-              d_vir_ptr, d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_angle_fp32_accum_fp64(
+              n_angles, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_angle_atoms, d_angle_params,
+              d_x, cluster_nb.d_f_f32, d_pe_ptr, d_vir_ptr, b_stream));
         } else {
-          gmd::harmonic_angles_kernel<<<(n_angles + 127) / 128, 128, 0, b_stream>>>(
-              n_angles, cell_arg, d_angle_atoms, d_angle_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-              d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_angle_fp64(
+              n_angles, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_angle_atoms, d_angle_params,
+              d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
         }
       }
       if (n_dihedrals > 0) {
         if (overlap_bonded) {
-          gmd::periodic_dihedrals_spfp_kernel<<<(n_dihedrals + 127) / 128, 128, 0, b_stream>>>(
-              n_dihedrals, cell_arg, d_dih_atoms, d_dih_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
-              d_vir_ptr, d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_periodic_dihedral_fp32_accum_fp64(
+              n_dihedrals, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_dih_atoms, d_dih_params,
+              d_x, cluster_nb.d_f_f32, d_pe_ptr, d_vir_ptr, b_stream));
         } else {
-          gmd::periodic_dihedrals_kernel<<<(n_dihedrals + 127) / 128, 128, 0, b_stream>>>(
-              n_dihedrals, cell_arg, d_dih_atoms, d_dih_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-              d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_periodic_dihedral_fp64(
+              n_dihedrals, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_dih_atoms, d_dih_params,
+              d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
         }
       }
       if (n_urey_bradley > 0) {
         if (overlap_bonded) {
-          gmd::harmonic_bonds_spfp_kernel<<<(n_urey_bradley + 127) / 128, 128, 0, b_stream>>>(
-              n_urey_bradley, cell_arg, d_ub_atoms, d_ub_params, d_x, cluster_nb.d_f_f32, d_pe_ptr,
-              d_vir_ptr, d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_bond_fp32_accum_fp64(
+              n_urey_bradley, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_ub_atoms, d_ub_params,
+              d_x, cluster_nb.d_f_f32, d_pe_ptr, d_vir_ptr, b_stream));
         } else {
-          gmd::harmonic_bonds_kernel<<<(n_urey_bradley + 127) / 128, 128, 0, b_stream>>>(
-              n_urey_bradley, cell_arg, d_ub_atoms, d_ub_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-              d_cell);
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_bond_fp64(
+              n_urey_bradley, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_ub_atoms, d_ub_params,
+              d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
         }
       }
       if (n_impropers > 0) {
-        gmd::harmonic_impropers_kernel<<<(n_impropers + 127) / 128, 128, 0, b_stream>>>(
-            n_impropers, cell_arg, d_imp_atoms, d_imp_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-            d_cell);
+        if (overlap_bonded) {
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_improper_fp32_accum_fp64(
+              n_impropers, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_imp_atoms, d_imp_params,
+              d_x, cluster_nb.d_f_f32, d_pe_ptr, d_vir_ptr, b_stream));
+        } else {
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_harmonic_improper_fp64(
+              n_impropers, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_imp_atoms, d_imp_params,
+              d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
+        }
       }
       if (n_cmaps > 0 && cmap_grid_dim >= 4) {
         gmd::cmap_torsions_kernel<<<(n_cmaps + 127) / 128, 128, 0, b_stream>>>(
@@ -1473,14 +1494,26 @@ struct gmd_engine_t {
             d_vir_ptr, d_cell);
       }
       if (n_quartic_bonds > 0) {
-        gmd::quartic_bonds_kernel<<<(n_quartic_bonds + 127) / 128, 128, 0, b_stream>>>(
-            n_quartic_bonds, cell_arg, d_qbond_atoms, d_qbond_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-            d_cell);
+        if (overlap_bonded) {
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_quartic_bond_fp32_accum_fp64(
+              n_quartic_bonds, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_qbond_atoms,
+              d_qbond_params, d_x, cluster_nb.d_f_f32, d_pe_ptr, d_vir_ptr, b_stream));
+        } else {
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_quartic_bond_fp64(
+              n_quartic_bonds, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_qbond_atoms,
+              d_qbond_params, d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
+        }
       }
       if (n_bond_angle_cross > 0) {
-        gmd::bond_angle_cross_kernel<<<(n_bond_angle_cross + 127) / 128, 128, 0, b_stream>>>(
-            n_bond_angle_cross, cell_arg, d_ba_atoms, d_ba_params, d_x, d_f, d_pe_ptr, d_vir_ptr,
-            d_cell);
+        if (overlap_bonded) {
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_bond_angle_cross_fp32_accum_fp64(
+              n_bond_angle_cross, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_ba_atoms,
+              d_ba_params, d_x, cluster_nb.d_f_f32, d_pe_ptr, d_vir_ptr, b_stream));
+        } else {
+          GMD_CUDA_TRY(gmd::compiled_stencils::launch_bond_angle_cross_fp64(
+              n_bond_angle_cross, cell_h6, cell_hinv6, pbc_mask, d_cell_h12, d_ba_atoms,
+              d_ba_params, d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
+        }
       }
       if (n_pairs14 > 0) {
         if (lj_form == GMD_LJ_9_6) {
@@ -1835,8 +1868,8 @@ struct gmd_engine_t {
 
   double compute_ke_sync() {
     GMD_CUDA_TRY(cudaMemsetAsync(d_ke, 0, sizeof(double), stream));
-    gmd::kinetic_energy_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-        nlocal, d_mass, d_v, d_ke);
+    GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
+        nlocal, gmd::kMvv2e, d_mass, d_v, d_ke, stream));
     GMD_CUDA_TRY(cudaMemcpyAsync(h_ke, d_ke, sizeof(double), cudaMemcpyDeviceToHost, stream));
     GMD_CUDA_TRY(cudaStreamSynchronize(stream));
     return *h_ke;
@@ -1844,8 +1877,8 @@ struct gmd_engine_t {
 
   void compute_ke_tensor6_sync(double out6[6]) {
     GMD_CUDA_TRY(cudaMemsetAsync(d_ke6, 0, 6 * sizeof(double), stream));
-    gmd::kinetic_tensor6_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-        nlocal, d_mass, d_v, d_ke6);
+    GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_tensor6(
+        nlocal, gmd::kMvv2e, d_mass, d_v, d_ke6, stream));
     GMD_CUDA_TRY(cudaMemcpyAsync(h_ke6, d_ke6, 6 * sizeof(double), cudaMemcpyDeviceToHost, stream));
     GMD_CUDA_TRY(cudaStreamSynchronize(stream));
     for (int c = 0; c < 6; ++c) out6[c] = h_ke6[c];
@@ -1903,8 +1936,8 @@ struct gmd_engine_t {
     const int64_t ndof = constrained_ndof();
     const double target_ke = 0.5 * static_cast<double>(ndof) * gmd::kBoltzEv * temp_k;
     if (ke > 0.0) {
-      gmd::scale_velocities_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-          nlocal, std::sqrt(target_ke / ke), d_v);
+      GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+          nlocal, std::sqrt(target_ke / ke), nullptr, d_v, stream));
       GMD_CUDA_TRY(cudaStreamSynchronize(stream));
     }
   }
@@ -3961,12 +3994,12 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
               cudaStreamBeginCapture(handle->stream, cudaStreamCaptureModeThreadLocal);
           if (cap_err == cudaSuccess) {
             try {
-              gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                  handle->nlocal, dt_ps, half_dt_ftm2v, 0.0,
+              GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+                  handle->nlocal, dt_ps, half_dt_ftm2v, 0.0, d_hs2_ptr,
                   handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
+                  has_cons ? handle->d_x_prev : nullptr,
                   has_cons ? nullptr : handle->d_need_rebuild,
-                  has_cons ? handle->d_x_prev : nullptr, d_hs2_ptr,
-                  use_csvr ? handle->d_ke : nullptr);
+                  use_csvr ? handle->d_ke : nullptr, handle->stream));
               if (has_cons) {
                 const bool skin_done = handle->apply_position_constraints(
                     /*update_vel=*/true, dt_ps, /*need_v=*/false, d_cell_ptr,
@@ -3982,35 +4015,62 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
               bool deferred_f32_merge = false;
               handle->evaluate_potential_pre_qmmm(/*ago=*/1, false, false, pe_cap, vir_cap,
                                                   img_cap, nullptr, d_cell_ptr,
-                                                  use_langevin ? nullptr : &deferred_f32_merge);
+                                                  &deferred_f32_merge);
               handle->evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap,
                                                    nullptr, d_cell_ptr);
               if (use_langevin) {
-                gmd::verlet_half2_langevin_dev_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                    handle->nlocal, half_dt_ftm2v, seed, handle->d_thermo_rng_step,
-                    lang_c1, lang_c2_base, handle->d_inv_mass, handle->d_f, handle->d_v);
+                if (deferred_f32_merge) {
+                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_langevin_dev(
+                      handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
+                      handle->d_thermo_rng_step, handle->cluster_nb.d_f_f32,
+                      handle->pme.d_f_pme_f32, handle->d_f, handle->d_inv_mass, handle->d_v,
+                      handle->stream));
+                } else {
+                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_langevin_dev(
+                      handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
+                      handle->d_thermo_rng_step, handle->d_inv_mass, handle->d_f, handle->d_v,
+                      handle->stream));
+                }
                 gmd::bump_u64_kernel<<<1, 1, 0, handle->stream>>>(handle->d_thermo_rng_step);
                 if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
               } else {
-                if (deferred_f32_merge) {
-                  gmd::verlet_half2_merge_two_f32_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                      handle->nlocal, half_dt_ftm2v, handle->d_inv_mass,
-                      handle->cluster_nb.d_f_f32, handle->pme.d_f_pme_f32,
-                      handle->d_f, handle->d_v);
+                const bool fuse_ke = use_csvr && !has_cons;
+                if (fuse_ke) {
+                  // d_ke was zeroed at t=0 by verlet_half1 (zero cudaMemsetAsync gap!).
+                  if (deferred_f32_merge) {
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_ke(
+                        handle->nlocal, half_dt_ftm2v, gmd::kMvv2e,
+                        handle->cluster_nb.d_f_f32, handle->pme.d_f_pme_f32,
+                        handle->d_f, handle->d_inv_mass, handle->d_v, handle->d_mass,
+                        handle->d_ke, handle->stream));
+                  } else {
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_ke(
+                        handle->nlocal, half_dt_ftm2v, gmd::kMvv2e, handle->d_inv_mass,
+                        handle->d_f, handle->d_v, handle->d_mass, handle->d_ke, handle->stream));
+                  }
+                } else if (deferred_f32_merge) {
+                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32(
+                      handle->nlocal, half_dt_ftm2v, handle->cluster_nb.d_f_f32,
+                      handle->pme.d_f_pme_f32, handle->d_f, handle->d_inv_mass, handle->d_v,
+                      handle->stream));
                 } else {
-                  gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                      handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+                      handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
+                      handle->stream));
                 }
                 if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
                 if (use_csvr) {
-                  // d_ke was zeroed at t=0 by verlet_half1_kernel (zero cudaMemsetAsync gap!).
-                  gmd::kinetic_energy_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                      handle->nlocal, handle->d_mass, handle->d_v, handle->d_ke);
+                  if (!fuse_ke) {
+                    // d_ke was zeroed at t=0 by verlet_half1 (zero cudaMemsetAsync gap!).
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
+                        handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v, handle->d_ke,
+                        handle->stream));
+                  }
                   gmd::compute_csvr_alpha_kernel<<<1, 1, 0, handle->stream>>>(
                       handle->d_ke, target_ke, ndof, dt_over_tau, seed,
                       handle->d_thermo_rng_step, handle->d_csvr_alpha);
-                  gmd::scale_velocities_dev_alpha_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                      handle->nlocal, handle->d_csvr_alpha, handle->d_v);
+                  GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+                      handle->nlocal, 1.0, handle->d_csvr_alpha, handle->d_v, handle->stream));
                 }
               }
             } catch (...) {
@@ -4068,11 +4128,12 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     whole_step_fallback:
 
       // A. Velocity Verlet first half-step (+ optional SETTLE / RATTLE position constraints).
-      gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
-          handle->nlocal, dt_ps, half_dt_ftm2v, eff_half_skin_sq,
+      GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+          handle->nlocal, dt_ps, half_dt_ftm2v, eff_half_skin_sq, nullptr,
           handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
+          has_cons ? handle->d_x_prev : nullptr,
           has_cons ? nullptr : handle->d_need_rebuild,
-          has_cons ? handle->d_x_prev : nullptr);
+          nullptr, handle->stream));
       if (has_cons) {
         const bool skin_done = handle->apply_position_constraints(
             /*update_vel=*/true, dt_ps, need_v, /*d_cell=*/nullptr,
@@ -4145,7 +4206,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             cudaMemsetAsync(handle->d_thermo_ev13, 0, 13 * sizeof(double), handle->stream));
         handle->evaluate_potential_async_ev(
             ago, need_e, need_v, handle->d_thermo_ev13, async_host_pe, async_host_vir6,
-            use_langevin ? nullptr : &fallback_deferred_f32_merge);
+            &fallback_deferred_f32_merge);
         if (need_v && has_cons) {
           gmd::add_vec6_kernel<<<1, 32, 0, handle->stream>>>(handle->d_cons_vir6,
                                                              handle->d_thermo_ev13 + 1);
@@ -4166,39 +4227,66 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
 
       // D & E. Velocity Verlet second half-step + optional thermostat (+ velocity projection).
       if (use_langevin) {
-        gmd::verlet_half2_langevin_dev_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, half_dt_ftm2v, seed, handle->d_thermo_rng_step,
-            lang_c1, lang_c2_base, handle->d_inv_mass, handle->d_f, handle->d_v);
+        if (fallback_deferred_f32_merge) {
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_langevin_dev(
+              handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
+              handle->d_thermo_rng_step, handle->cluster_nb.d_f_f32, handle->pme.d_f_pme_f32,
+              handle->d_f, handle->d_inv_mass, handle->d_v, handle->stream));
+        } else {
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_langevin_dev(
+              handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
+              handle->d_thermo_rng_step, handle->d_inv_mass, handle->d_f, handle->d_v,
+              handle->stream));
+        }
         gmd::bump_u64_kernel<<<1, 1, 0, handle->stream>>>(handle->d_thermo_rng_step);
         if (has_cons) handle->apply_velocity_constraints();
       } else {
-        if (fallback_deferred_f32_merge) {
-          gmd::verlet_half2_merge_two_f32_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              handle->nlocal, half_dt_ftm2v, handle->d_inv_mass,
-              handle->cluster_nb.d_f_f32, handle->pme.d_f_pme_f32,
-              handle->d_f, handle->d_v);
+        const bool fuse_ke = use_csvr && !has_cons;
+        if (fuse_ke) {
+          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_ke, 0, sizeof(double), handle->stream));
+          if (fallback_deferred_f32_merge) {
+            GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_ke(
+                handle->nlocal, half_dt_ftm2v, gmd::kMvv2e,
+                handle->cluster_nb.d_f_f32, handle->pme.d_f_pme_f32,
+                handle->d_f, handle->d_inv_mass, handle->d_v, handle->d_mass,
+                handle->d_ke, handle->stream));
+          } else {
+            GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_ke(
+                handle->nlocal, half_dt_ftm2v, gmd::kMvv2e, handle->d_inv_mass,
+                handle->d_f, handle->d_v, handle->d_mass, handle->d_ke, handle->stream));
+          }
+        } else if (fallback_deferred_f32_merge) {
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32(
+              handle->nlocal, half_dt_ftm2v, handle->cluster_nb.d_f_f32,
+              handle->pme.d_f_pme_f32, handle->d_f, handle->d_inv_mass, handle->d_v,
+              handle->stream));
         } else {
-          gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+              handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
+              handle->stream));
         }
         if (has_cons) handle->apply_velocity_constraints();
         if (use_csvr) {
-          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_ke, 0, sizeof(double), handle->stream));
-          gmd::kinetic_energy_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              handle->nlocal, handle->d_mass, handle->d_v, handle->d_ke);
+          if (!fuse_ke) {
+            GMD_CUDA_TRY(cudaMemsetAsync(handle->d_ke, 0, sizeof(double), handle->stream));
+            GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
+                handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v, handle->d_ke,
+                handle->stream));
+          }
           gmd::compute_csvr_alpha_kernel<<<1, 1, 0, handle->stream>>>(
               handle->d_ke, target_ke, ndof, dt_over_tau, seed,
               handle->d_thermo_rng_step, handle->d_csvr_alpha);
-          gmd::scale_velocities_dev_alpha_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              handle->nlocal, handle->d_csvr_alpha, handle->d_v);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+              handle->nlocal, 1.0, handle->d_csvr_alpha, handle->d_v, handle->stream));
         }
       }
 
       if (need_baro) {
         // Fuse PE + virial + constraint virial + KE tensor (+ skin rebuild flag) into ONE
         // single device-to-host readback and stream synchronization for the barostat step.
-        gmd::kinetic_tensor6_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, handle->d_mass, handle->d_v, handle->d_thermo_ev13 + 7);
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_tensor6(
+            handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v,
+            handle->d_thermo_ev13 + 7, handle->stream));
         double* h_baro_ev13 = handle->thermo_ring[0].h_ev13;
         GMD_CUDA_TRY(cudaMemcpyAsync(h_baro_ev13, handle->d_thermo_ev13, 13 * sizeof(double),
                                      cudaMemcpyDeviceToHost, handle->stream));
@@ -4221,11 +4309,11 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         handle->sync_arrays_from_cell();
         press_bar = bstep.press_iso_bar;
         for (int c = 0; c < 6; ++c) press6_bar[c] = bstep.press6_bar[c];
-        gmd::affine_scale_cell_kernel<<<blk_n, 256, 0, handle->stream>>>(
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_affine_scale_cell(
             handle->nlocal, handle->lo[0], handle->lo[1], handle->lo[2],
             bstep.m00, bstep.m11, bstep.m22, bstep.m01, bstep.m02, bstep.m12,
             bstep.im00, bstep.im11, bstep.im22, bstep.im10, bstep.im20, bstep.im21,
-            handle->d_x, handle->d_v);
+            handle->d_x, handle->d_v, handle->stream));
         if (has_cons) {
           handle->project_initial_positions();
           handle->apply_velocity_constraints();
@@ -4269,8 +4357,9 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       if (async_thermo) {
         // Compute kinetic tensor on GPU into d_thermo_ev13[7..12], copy all 13 doubles
         // asynchronously into the next pinned ring slot, and record a lightweight event.
-        gmd::kinetic_tensor6_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, handle->d_mass, handle->d_v, handle->d_thermo_ev13 + 7);
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_tensor6(
+            handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v,
+            handle->d_thermo_ev13 + 7, handle->stream));
         drain_thermo_ready();
         if (thermo_head - thermo_tail >= gmd_engine_t::kThermoRingSlots) {
           const auto& oldest = handle->thermo_ring[thermo_tail % gmd_engine_t::kThermoRingSlots];
@@ -5154,10 +5243,10 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
           t_prod_start = std::chrono::steady_clock::now();
         }
 
-        gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq,
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+            handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq, nullptr,
             handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
-            handle->d_need_rebuild);
+            nullptr, handle->d_need_rebuild, nullptr, handle->stream));
 
         bool do_rebuild = false;
         if (handle->skin <= 0.0) {
@@ -5183,8 +5272,9 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
 
         handle->evaluate_potential(ago, /*need_e=*/false, /*need_v=*/false, nullptr, nullptr);
 
-        gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+            handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
+            handle->stream));
 
         gmd::nemd_langevin_bath_kernel<<<blk_n, 256, 0, handle->stream>>>(
             handle->nlocal, ax, desc->dynamic_slabs, geom,
@@ -5446,7 +5536,6 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
       std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
       const double half_dt_ftm2v = 0.5 * dt_ps * gmd::kFtm2v;
       const double half_skin_sq = (0.5 * handle->skin) * (0.5 * handle->skin);
-      const int blk_n = (handle->nlocal + 255) / 256;
       const double dt_over_tau = (tau_fs > 0.0) ? (dt_fs / tau_fs) : 0.0;
       const double lang_c1 = use_langevin ? std::exp(-dt_over_tau) : 1.0;
       const double lang_c2_base =
@@ -5475,10 +5564,10 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
           t_prod_start = std::chrono::steady_clock::now();
         }
 
-        gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq,
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+            handle->nlocal, dt_ps, half_dt_ftm2v, half_skin_sq, nullptr,
             handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
-            handle->d_need_rebuild);
+            nullptr, handle->d_need_rebuild, nullptr, handle->stream));
 
         bool do_rebuild = false;
         if (handle->skin <= 0.0) {
@@ -5521,18 +5610,20 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
             handle->cell, desc->k_spring, tgt_now, d_tgt, slot,
             handle->d_x, handle->d_f, d_cum_work, d_cv_buf, d_tgt_buf, d_wrk_buf);
 
-        gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
-            handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+            handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
+            handle->stream));
 
         if (use_langevin) {
-          gmd::langevin_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              handle->nlocal, seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL),
-              lang_c1, lang_c2_base, handle->d_inv_mass, handle->d_v);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_langevin(
+              handle->nlocal, lang_c1, lang_c2_base,
+              seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL), nullptr,
+              handle->d_inv_mass, handle->d_v, handle->stream));
         } else if (use_csvr) {
           const double ke_now = handle->compute_ke_sync();
           const double alpha = bussi_csvr_alpha(ke_now, target_ke, ndof, dt_over_tau, rng);
-          gmd::scale_velocities_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              handle->nlocal, alpha, handle->d_v);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+              handle->nlocal, alpha, nullptr, handle->d_v, handle->stream));
         }
       }
 
@@ -5894,10 +5985,10 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
                                          static_cast<size_t>(n) * 3 * sizeof(double),
                                          cudaMemcpyDeviceToDevice, handle->stream));
           }
-          gmd::verlet_half1_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              n, dt_ps, half_dt_ftm2v, half_skin_sq, handle->d_inv_mass, handle->d_f,
-              handle->d_x_hold, handle->d_x, handle->d_v,
-              has_cons ? nullptr : handle->d_need_rebuild);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+              n, dt_ps, half_dt_ftm2v, half_skin_sq, nullptr, handle->d_inv_mass, handle->d_f,
+              handle->d_x_hold, handle->d_x, handle->d_v, nullptr,
+              has_cons ? nullptr : handle->d_need_rebuild, nullptr, handle->stream));
           if (has_cons) {
             handle->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
             gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
@@ -5930,19 +6021,21 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
                                   (do_sample && out_pot_ev != nullptr) || do_traj,
                                   pe_now, vbias_now);
 
-          gmd::verlet_half2_kernel<<<blk_n, 256, 0, handle->stream>>>(
-              n, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+              n, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v, handle->stream));
           if (has_cons) handle->apply_velocity_constraints();
 
           if (use_langevin) {
-            gmd::langevin_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                n, seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL),
-                lang_c1, lang_c2_base, handle->d_inv_mass, handle->d_v);
+            GMD_CUDA_TRY(gmd::compiled_loops::launch_langevin(
+                n, lang_c1, lang_c2_base,
+                seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL), nullptr,
+                handle->d_inv_mass, handle->d_v, handle->stream));
             if (has_cons) handle->apply_velocity_constraints();
           } else if (use_csvr) {
             const double alpha =
                 bussi_csvr_alpha(handle->compute_ke_sync(), target_ke, ndof, dt_over_tau, rng);
-            gmd::scale_velocities_kernel<<<blk_n, 256, 0, handle->stream>>>(n, alpha, handle->d_v);
+            GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+                n, alpha, nullptr, handle->d_v, handle->stream));
           }
         }
 #endif
@@ -6700,9 +6793,10 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
                                        static_cast<size_t>(h->nlocal) * 3 * sizeof(double),
                                        cudaMemcpyDeviceToDevice, h->stream));
         }
-        gmd::verlet_half1_kernel<<<w.blk_n, 256, 0, h->stream>>>(
-            h->nlocal, dt_ps, half_dt_ftm2v, w.half_skin_sq, h->d_inv_mass, h->d_f,
-            h->d_x_hold, h->d_x, h->d_v, has_cons ? nullptr : h->d_need_rebuild);
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+            h->nlocal, dt_ps, half_dt_ftm2v, w.half_skin_sq, nullptr, h->d_inv_mass, h->d_f,
+            h->d_x_hold, h->d_x, h->d_v, nullptr, has_cons ? nullptr : h->d_need_rebuild,
+            nullptr, h->stream));
         if (has_cons) {
           h->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
           gmd::check_skin_rebuild_kernel<<<w.blk_n, 256, 0, h->stream>>>(
@@ -6748,19 +6842,21 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
         h->evaluate_potential_post_qmmm(need_e, /*need_v=*/false, &qm_outputs[b], w.img_alpha,
                                         w.pe, w.vir6);
 
-        gmd::verlet_half2_kernel<<<w.blk_n, 256, 0, h->stream>>>(
-            h->nlocal, half_dt_ftm2v, h->d_inv_mass, h->d_f, h->d_v);
+        GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+            h->nlocal, half_dt_ftm2v, h->d_inv_mass, h->d_f, h->d_v, h->stream));
         if (has_cons) h->apply_velocity_constraints();
 
         if (use_langevin) {
-          gmd::langevin_kernel<<<w.blk_n, 256, 0, h->stream>>>(
-              h->nlocal, w.seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL),
-              w.lang_c1, w.lang_c2_base, h->d_inv_mass, h->d_v);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_langevin(
+              h->nlocal, w.lang_c1, w.lang_c2_base,
+              w.seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL), nullptr,
+              h->d_inv_mass, h->d_v, h->stream));
           if (has_cons) h->apply_velocity_constraints();
         } else if (use_csvr) {
           const double ke_now = h->compute_ke_sync();
           const double alpha = bussi_csvr_alpha(ke_now, w.target_ke, w.ndof, w.dt_over_tau, w.rng);
-          gmd::scale_velocities_kernel<<<w.blk_n, 256, 0, h->stream>>>(h->nlocal, alpha, h->d_v);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+              h->nlocal, alpha, nullptr, h->d_v, h->stream));
         }
 
         if (need_traj) {

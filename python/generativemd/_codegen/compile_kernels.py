@@ -1,0 +1,70 @@
+"""CMake build-time codegen driver for GenerativeMD TensorIR-compiled headers."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+
+def _write_if_changed(path: Path, content: str) -> bool:
+    """Write ``content`` only when changed to preserve incremental CMake timestamps."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and path.read_text(encoding="utf-8") == content:
+        return False
+    path.write_text(content, encoding="utf-8")
+    return True
+
+
+def generate_all_headers(out_dir: Path) -> dict[str, int]:
+    """Generate all build-time TensorIR-compiled CUDA/C++17 headers into ``out_dir``."""
+    py_root = str(Path(__file__).resolve().parents[2])
+    if py_root not in sys.path:
+        sys.path.insert(0, py_root)
+
+    from generative_compiler.tensor.fused_loop import emit_fused_loop_header
+    from generative_compiler.tensor.indexed_kernel import emit_indexed_stencil_header
+
+    from generativemd._codegen.integrator_specs import all_integrator_loop_specs
+    from generativemd._codegen.topology_specs import all_bonded_stencil_specs
+
+    stencil_hdr, _, n_sincos = emit_indexed_stencil_header(
+        all_bonded_stencil_specs(),
+        namespace="gmd::compiled_stencils",
+        precisions=("fp64", "fp32_accum_fp64"),
+        host_precisions=("fp64",),
+        symbol_prefix="gmd_stencil",
+        block_threads=128,
+    )
+    _write_if_changed(out_dir / "gmd_indexed_kernels.cuh", stencil_hdr)
+
+    loop_hdr, n_loop_sincos = emit_fused_loop_header(
+        all_integrator_loop_specs(),
+        namespace="gmd::compiled_loops",
+        symbol_prefix="gmd_loop",
+        block_threads=256,
+    )
+    _write_if_changed(out_dir / "gmd_fused_loops.cuh", loop_hdr)
+    return {"sincos_fused": n_sincos + n_loop_sincos}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point invoked by CMake ``add_custom_command``."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Build directory for generated headers (e.g. ${CMAKE_BINARY_DIR}/generated).",
+    )
+    args = parser.parse_args(argv)
+    stats = generate_all_headers(args.out_dir)
+    print(
+        f"[generativemd._codegen] generated headers in {args.out_dir} "
+        f"(sincos_fused={stats['sincos_fused']})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

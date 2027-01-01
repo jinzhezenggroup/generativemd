@@ -20,6 +20,7 @@
 #include <generativeqc/c_api/mlip_cuda.h>
 #include "gmd_cell.hpp"
 #include "gmd_formats.hpp"
+#include "gmd_fused_loops.cuh"
 #include "gmd_kernels.cuh"
 #include "gmd_progress.hpp"
 
@@ -1126,8 +1127,8 @@ struct gmd_dd_engine_t {
       if (dom.nlocal == 0) continue;
       GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
       GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_ke, 0, sizeof(double), dom.stream));
-      gmd::kinetic_energy_kernel<<<(dom.nlocal + 255) / 256, 256, 0, dom.stream>>>(
-          dom.nlocal, dom.d_mass, dom.d_v, dom.d_ke);
+      GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
+          dom.nlocal, gmd::kMvv2e, dom.d_mass, dom.d_v, dom.d_ke, dom.stream));
       GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_ke, dom.d_ke, sizeof(double),
                                       cudaMemcpyDeviceToHost, dom.stream));
       GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
@@ -1763,9 +1764,10 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
         auto& dom = *handle->doms[d];
         if (dom.nlocal == 0) continue;
         GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
-        gmd::verlet_half1_kernel<<<(dom.nlocal + 255) / 256, 256, 0, dom.stream>>>(
-            dom.nlocal, dt_ps, half_dt_ftm2v, half_skin_sq,
-            dom.d_inv_mass, dom.d_f, dom.d_x_hold, dom.d_x, dom.d_v, dom.d_need_rebuild);
+        GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+            dom.nlocal, dt_ps, half_dt_ftm2v, half_skin_sq, nullptr,
+            dom.d_inv_mass, dom.d_f, dom.d_x_hold, dom.d_x, dom.d_v,
+            nullptr, dom.d_need_rebuild, nullptr, dom.stream));
         if (step % check_every == 0) {
           GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_need_rebuild, dom.d_need_rebuild,
                                           sizeof(int32_t), cudaMemcpyDeviceToHost, dom.stream));
@@ -1796,15 +1798,15 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
         auto& dom = *handle->doms[d];
         if (dom.nlocal == 0) continue;
         GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
-        const int blk = (dom.nlocal + 255) / 256;
-        gmd::verlet_half2_kernel<<<blk, 256, 0, dom.stream>>>(
-            dom.nlocal, half_dt_ftm2v, dom.d_inv_mass, dom.d_f, dom.d_v);
+        GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+            dom.nlocal, half_dt_ftm2v, dom.d_inv_mass, dom.d_f, dom.d_v, dom.stream));
         if (use_langevin) {
           const uint64_t dom_seed =
               seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL) ^
               (static_cast<uint64_t>(d + 1) * 0x94d049bb133111ebULL);
-          gmd::langevin_kernel<<<blk, 256, 0, dom.stream>>>(
-              dom.nlocal, dom_seed, lang_c1, lang_c2_base, dom.d_inv_mass, dom.d_v);
+          GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_langevin(
+              dom.nlocal, lang_c1, lang_c2_base, dom_seed, nullptr,
+              dom.d_inv_mass, dom.d_v, dom.stream));
         }
       }
 
@@ -1816,8 +1818,8 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
           auto& dom = *handle->doms[d];
           if (dom.nlocal == 0) continue;
           GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
-          gmd::scale_velocities_kernel<<<(dom.nlocal + 255) / 256, 256, 0, dom.stream>>>(
-              dom.nlocal, alpha, dom.d_v);
+          GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+              dom.nlocal, alpha, nullptr, dom.d_v, dom.stream));
         }
       }
 
