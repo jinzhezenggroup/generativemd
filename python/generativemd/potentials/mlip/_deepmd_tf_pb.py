@@ -122,7 +122,7 @@ def _compute_smooth_weight(
     rmax: float,
 ) -> typing.Any:
     """Quintic C2 switching function ``1 - 10 u^3 + 15 u^4 - 6 u^5``."""
-    u = tr.clip((r - rmin) / (rmax - rmin), 0.0, 1.0)
+    u: typing.Any = tr.clip((r - rmin) / (rmax - rmin), 0.0, 1.0)
     u2 = u * u
     return u2 * u * (-6.0 * u2 + 15.0 * u - 10.0) + 1.0
 
@@ -1184,7 +1184,7 @@ def _make_deepmd_pb_custom_handlers(
 
         mask = d.nlist_mask  # (1, nloc, nnei) bool
         mask_f = tr.astype(mask, dt)
-        mask_f4 = tr.expand_dims(mask_f, axis=-1)
+        mask_f4: typing.Any = tr.expand_dims(mask_f, axis=-1)
 
         r2 = tr.sum(tr.square(diff), axis=-1, keepdims=True)
         r = tr.sqrt(r2 + (1.0 - mask_f4))

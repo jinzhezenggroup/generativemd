@@ -17,11 +17,12 @@ Implements traditional and differentiable physical force-field methods inspired 
 
 from __future__ import annotations
 
+import importlib
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -71,7 +72,7 @@ def load_dmff_xml(
     box: Sequence[float] | np.ndarray,
     atom_types: Sequence[str] | None = None,
     bonds: Sequence[tuple[int, int]] | None = None,
-    vsites: Sequence[dict[str, object]] | None = None,
+    vsites: Sequence[dict[str, Any]] | None = None,
     pbc: tuple[bool, bool, bool] = (True, True, True),
     nb_rcut_ang: float = 10.0,
     coul_method: str = "pme",
@@ -361,21 +362,21 @@ def load_dmff_xml(
     vsite_params_list: list[tuple[float, float]] = []
     for vs in vsites or ():
         kind = str(vs["type"]).lower()
-        iv = int(vs["site"])  # type: ignore[arg-type]
-        parents = [int(x) for x in vs["parents"]]  # type: ignore[attr-defined]
+        iv = int(vs["site"])
+        parents = [int(x) for x in vs["parents"]]
         masses[iv] = 0.0
         if kind in ("colinear", "1"):
             vsite_types_list.append(VSITE_COLINEAR)
             vsite_atoms_list.append((iv, parents[0], parents[1], 0))
-            vsite_params_list.append((float(vs["distance"]), 0.0))  # type: ignore[arg-type]
+            vsite_params_list.append((float(vs["distance"]), 0.0))
         elif kind in ("bisector", "2"):
             vsite_types_list.append(VSITE_BISECTOR)
             vsite_atoms_list.append((iv, parents[0], parents[1], parents[2]))
-            vsite_params_list.append((float(vs["distance"]), 0.0))  # type: ignore[arg-type]
+            vsite_params_list.append((float(vs["distance"]), 0.0))
         elif kind in ("linear3", "average3", "tip4p", "3"):
             vsite_types_list.append(VSITE_LINEAR3)
             vsite_atoms_list.append((iv, parents[0], parents[1], parents[2]))
-            vsite_params_list.append((float(vs["w1"]), float(vs["w2"])))  # type: ignore[arg-type]
+            vsite_params_list.append((float(vs["w1"]), float(vs["w2"])))
         else:
             raise ValueError(f"Unsupported virtual-site type: {kind!r}")
         # Exclude virtual site from interacting with its parent frame atoms
@@ -508,9 +509,7 @@ def solve_qeq(
 
     erf_fn: Callable[[np.ndarray], np.ndarray]
     try:
-        from scipy.special import erf as _erf
-
-        erf_fn = _erf
+        erf_fn = importlib.import_module("scipy.special").erf
     except ImportError:
         erf_fn = np.vectorize(math.erf, otypes=[np.float64])
 

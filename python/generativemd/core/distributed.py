@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from ..sampling.bias import BiasPotential
     from .parallel import RemdResult
     from .system import System
 
@@ -799,7 +800,7 @@ def run_distributed_remd(
     temperatures_k: Sequence[float] | float = (300.0, 350.0, 400.0, 450.0),
     *,
     comm: DistributedContext,
-    biases: Sequence[object] | object | None = None,
+    biases: Sequence[BiasPotential | None] | BiasPotential | None = None,
     exchange_mode: str = "auto",
     n_exchanges: int = 20,
     steps_per_exchange: int = 100,
@@ -824,7 +825,7 @@ def run_distributed_remd(
 
     temps, bias_list, mode_resolved = _normalize_remd_inputs(
         temperatures_k,
-        biases,  # type: ignore[arg-type]
+        biases,
         exchange_mode,
     )
     m_rep = int(temps.size)
@@ -867,7 +868,8 @@ def run_distributed_remd(
                     device_id=dev_ord,
                 )
                 if equil_steps > 0:
-                    if bias_list[slot] is None:
+                    slot_bias = bias_list[slot]
+                    if slot_bias is None:
                         local_sims[slot].run(equil_steps, init_temp=t_s)
                         local_sys[slot].positions = local_sims[slot].positions
                         local_sys[slot].velocities = local_sims[slot].velocities
@@ -875,7 +877,7 @@ def run_distributed_remd(
                         _propagate_biased_steps(
                             local_sims[slot],
                             local_sys[slot],
-                            bias_list[slot],  # type: ignore[arg-type]
+                            slot_bias,
                             steps=0,
                             warmup_steps=equil_steps,
                             temp=t_s,
@@ -900,7 +902,8 @@ def run_distributed_remd(
                 vb_loc = np.zeros(m_rep, dtype=np.float64)
                 kt_loc = np.zeros(m_rep, dtype=np.float64)
                 for slot in owned_walkers:
-                    if bias_list[slot] is None:
+                    slot_bias = bias_list[slot]
+                    if slot_bias is None:
                         sr = local_sims[slot].run(
                             steps_per_exchange, thermo=steps_per_exchange
                         )
@@ -913,7 +916,7 @@ def run_distributed_remd(
                         pe_f, vb_f, kt_f, _ = _propagate_biased_steps(
                             local_sims[slot],
                             local_sys[slot],
-                            bias_list[slot],  # type: ignore[arg-type]
+                            slot_bias,
                             steps=steps_per_exchange,
                             warmup_steps=0,
                             temp=float(temps[slot]),

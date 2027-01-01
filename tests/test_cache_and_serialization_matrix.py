@@ -6,6 +6,7 @@ models deterministically hit the disk cache without re-tracing.
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -109,6 +110,7 @@ def test_custom_potential_adversarial_cache_matrix(tmp_path: Path) -> None:
         )
         assert b_a1.so_path == b_a2.so_path
         assert b_a1.so_path != b_b.so_path
+        assert b_a1.so_path is not None
         assert "_v2_" in b_a1.so_path.parent.name
         assert state["traces"] == 2
 
@@ -331,7 +333,7 @@ def test_jax_potential_adversarial_cache_matrix(tmp_path: Path) -> None:
 
         # Optional Flax linen.Module hyperparameter sensitivity & identical-instance cache hit.
         try:
-            import flax.linen as nn
+            nn: Any = importlib.import_module("flax.linen")
             import jax
             import jax.numpy as jnp
         except ImportError:

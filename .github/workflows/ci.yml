@@ -35,7 +35,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "scikit-build-core>=0.10" ninja
-          python -m pip install --no-build-isolation ".[dev]"
+          python -m pip install --no-build-isolation ".[dev,docs]"
           gmd --version
 
       - name: Build coverage-instrumented CPU native core (Python 3.13)
@@ -56,6 +56,31 @@ jobs:
         run: |
           ruff check .
           ruff format --check .
+
+      - name: Ty static type check (100% coverage)
+        run: |
+          # Enforce strict import resolution across all non-optional-frontend
+          # packages, tools, docs, and examples (torch/jax are checked with
+          # full stubs in optional-frameworks-cpu), plus full-repo type
+          # checking across all 112 Python files.
+          ty check \
+            python/generativemd/__init__.py \
+            python/generativemd/catalog.py \
+            python/generativemd/cli.py \
+            python/generativemd/core/__init__.py \
+            python/generativemd/core/distributed.py \
+            python/generativemd/core/parallel.py \
+            python/generativemd/core/simulation.py \
+            python/generativemd/core/system.py \
+            python/generativemd/forcefields \
+            python/generativemd/io \
+            python/generativemd/potentials \
+            python/generativemd/sampling \
+            python/generativemd/workflows \
+            tools \
+            docs \
+            examples
+          ty check --ignore import-not-found
 
       - name: Check auto-generated README method catalog
         run: python -m generativemd.catalog --check-readme
@@ -128,9 +153,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "scikit-build-core>=0.10" ninja
-          python -m pip install --no-build-isolation ".[dev]"
+          python -m pip install --no-build-isolation ".[dev,docs]"
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
           python -m pip install "jax[cpu]>=0.4.28"
+
+      - name: Ty full-repo static type check (with PyTorch & JAX)
+        run: |
+          ty check python tools docs examples
+          ty check --ignore import-not-found
 
       - name: Run CPU PyTorch and JAX adapter & cache suites with coverage
         env:

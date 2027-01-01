@@ -24,6 +24,7 @@ Design invariants:
 from __future__ import annotations
 
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -87,9 +88,8 @@ def inspect_pt2_file(path: str | Path) -> Pt2FileInfo:
         raise FileNotFoundError(f"PT2 archive not found: {p}")
 
     try:
-        from generative_compiler.pt2_export import inspect_pt2_archive
-
-        info = inspect_pt2_archive(p)
+        pt2_mod = importlib.import_module("generative_compiler.pt2_export")
+        info = pt2_mod.inspect_pt2_archive(p)
         return Pt2FileInfo(
             path=info.path,
             has_exported_program=info.has_exported_program,

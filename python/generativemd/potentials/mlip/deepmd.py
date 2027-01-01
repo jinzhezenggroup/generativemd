@@ -185,7 +185,7 @@ def _patch_deepmd_trace_helpers(
     charge_idx: SymbolicArray | None = None,
     spin_idx: SymbolicArray | None = None,
     isolated_baseline: np.ndarray | None = None,
-) -> typing.Iterator[None]:
+) -> typing.Generator[None, None, None]:
     """Temporarily bridge non-Array-API Python/NumPy idioms in ``deepmd.dpmodel``.
 
     Contains zero descriptor or fitting equations: only maps scatter/softmax/

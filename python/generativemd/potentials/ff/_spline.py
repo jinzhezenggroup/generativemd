@@ -255,7 +255,7 @@ def trace_pairwise_potential(
         v_raw = v_raw_tr(tr, r, r2_s, pidx)
 
         if r_on is not None and r_on < rc:
-            u = tr.clip((r - float(r_on)) / float(rc - r_on), 0.0, 1.0)
+            u: typing.Any = tr.clip((r - float(r_on)) / float(rc - r_on), 0.0, 1.0)
             u2 = u * u
             sw = 1.0 - (u2 * u) * (10.0 - 15.0 * u + 6.0 * u2)
             v_edge = tr.where(r2 < rc2, v_raw * sw, 0.0)

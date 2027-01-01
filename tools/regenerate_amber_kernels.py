@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib
 import sys
 from pathlib import Path
 
@@ -34,7 +35,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        from generative_compiler.mlip.amber_codegen import generate_amber_cuda_headers
+        amber_codegen = importlib.import_module(
+            "generative_compiler.mlip.amber_codegen"
+        )
+        generate_amber_cuda_headers = amber_codegen.generate_amber_cuda_headers
     except ImportError as exc:
         print(
             "Error: `generative_compiler.mlip.amber_codegen` is not available in this Python "

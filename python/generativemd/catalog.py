@@ -28,6 +28,7 @@ import inspect
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 from . import potentials as _potentials_pkg
 from .core import simulation as _sim_mod
@@ -345,10 +346,11 @@ def discover_analyzers() -> tuple[AnalyzerCatalogEntry, ...]:
         )
         doc_en = _first_doc_line(inspect.getdoc(fn))
         doc_zh = _ANALYZER_ZH.get(key, doc_en)
+        fn_name = str(getattr(fn, "__name__", key))
         out.append(
             AnalyzerCatalogEntry(
                 key=key,
-                func_name=f"gmd.{fn.__name__}",
+                func_name=f"gmd.{fn_name}",
                 params=params,
                 summary_en=doc_en,
                 summary_zh=doc_zh,
@@ -590,7 +592,14 @@ def _sanitize_doc_for_myst(doc: str) -> str:
     return out
 
 
-def _ast_extract_potential_details(py_path: Path) -> dict[str, object]:
+class _PotentialDetails(TypedDict):
+    module_doc: str
+    presets: tuple[str, ...]
+    public_funcs: tuple[tuple[str, str, str], ...]
+    public_classes: tuple[tuple[str, str, tuple[str, ...]], ...]
+
+
+def _ast_extract_potential_details(py_path: Path) -> _PotentialDetails:
     """Extract rich documentation metadata from a potential module using AST only."""
     src = py_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(py_path))

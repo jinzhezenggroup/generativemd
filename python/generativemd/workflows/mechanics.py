@@ -177,7 +177,7 @@ def compute_eos_birch_murnaghan(
     g = vols ** (-2.0 / 3.0)
     poly = np.polyfit(g, enes, deg=3)
     # Refine V0 via dense grid minimum of cubic in g within scanned range, then exact BM fit in Eulerian strain f.
-    g_dense = np.linspace(float(g.min()) * 0.98, float(g.max()) * 1.02, 4000)
+    g_dense = np.linspace(float(np.min(g)) * 0.98, float(np.max(g)) * 1.02, 4000)
     g0 = float(g_dense[int(np.argmin(np.polyval(poly, g_dense)))])
     v0 = g0 ** (-1.5)
 

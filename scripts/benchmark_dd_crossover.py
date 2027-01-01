@@ -225,8 +225,8 @@ def _prepare_workload_artifact(
     so_path = bundle.so_path
     return bundle, {
         "workload": workload,
-        "artifact_path": str(so_path),
-        "artifact_sha256": _sha256_file(so_path),
+        "artifact_path": str(so_path) if so_path is not None else None,
+        "artifact_sha256": _sha256_file(so_path) if so_path is not None else None,
         "precision": precision,
         "compile_s": compile_s,
     }
@@ -364,7 +364,7 @@ def _brick2_worker(
         )
 
 
-def _summarize_repeats(values: list[float]) -> dict[str, float]:
+def _summarize_repeats(values: list[float]) -> dict[str, Any]:
     arr = sorted(float(v) for v in values)
     med = float(statistics.median(arr))
     q1 = float(np.percentile(arr, 25))
@@ -581,8 +581,9 @@ def _benchmark_single_mode(
                 system, potential_arg, device=device, threads=1, skin=0.0, seed=rep_seed
             )
         elif mode.startswith("slab"):
+            slab_devices = [int(d) for d in device_mapping]
             reb_mgr = gmd.DomainDecomposedSimulation(
-                system, potential_arg, devices=device_mapping, skin=0.0, seed=rep_seed
+                system, potential_arg, devices=slab_devices, skin=0.0, seed=rep_seed
             )
         else:
             reb_mgr = gmd.DistributedSimulation(
@@ -649,7 +650,7 @@ def analyze_crossover(raw: dict[str, Any]) -> dict[str, Any]:
     """Compute per-size latency deltas, strong scaling, and first measured crossover per workload."""
     analysis: dict[str, Any] = {}
     for wl_name, wl_data in raw.get("workloads", {}).items():
-        sizes_sorted = sorted(wl_data.get("sizes", {}).keys(), key=int)
+        sizes_sorted = sorted((str(k) for k in wl_data.get("sizes", {})), key=int)
         per_size: dict[str, Any] = {}
         first_crossover: dict[str, int | None] = {}
 

@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import math
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -157,7 +157,7 @@ def load_rebo_params(source: str | Path | REBOParams) -> REBOParams:
     data = json.loads(Path(source).read_text(encoding="utf-8"))
     base = _make_ch_params(include_lj=bool(data.get("include_lj", True)))
     if "rcut" in data:
-        return REBOParams(**{**base.__dict__, "rcut": float(data["rcut"])})
+        return replace(base, rcut=float(data["rcut"]))
     return base
 
 
@@ -235,7 +235,7 @@ def load_and_trace_rebo(
         inv_dw = tr.indexed_select(tr.asarray(inv_dw_t, dtype=dt), pidx)
 
         # Smooth C^1 cosine covalent cutoff f^c_ij(r) on [dmin, dmax]
-        u_cov = tr.clip((r - dmin_e) * inv_dw, 0.0, 1.0)
+        u_cov: typing.Any = tr.clip((r - dmin_e) * inv_dw, 0.0, 1.0)
         fc_cov = tr.where(r < dmax_e, 0.5 * (1.0 + tr.cos(math.pi * u_cov)), 0.0)
 
         # Real spherical-harmonic moments M_i = sum_k f^c_ik * Z_lm(u_ik)
@@ -295,7 +295,7 @@ def load_and_trace_rebo(
             sig2_e = tr.indexed_select(tr.asarray(sig2_t, dtype=dt), pidx)
             ljsh_e = tr.indexed_select(tr.asarray(ljsh_t, dtype=dt), pidx)
             # Smooth inner LJ onset above dmax so covalent r ~ 1.4 A never sees r^-12 divergence
-            u_in = tr.clip((r - dmax_e) / 0.80, 0.0, 1.0)
+            u_in: typing.Any = tr.clip((r - dmax_e) / 0.80, 0.0, 1.0)
             s_in = (u_in * u_in) * (3.0 - 2.0 * u_in)
             sr2 = sig2_e / tr.maximum(r2_s, 1.0)
             sr6 = sr2 * sr2 * sr2
@@ -341,9 +341,7 @@ def load_and_trace_rebo_cov(
     idx = [params.species.index(s) for s in sp]
     sub = np.ix_(idx, idx)
     rcut_cov = float(np.max(params.dmax[sub])) + 0.05
-    cov_params = REBOParams(
-        **{**params.__dict__, "include_lj": False, "rcut": rcut_cov}
-    )
+    cov_params = replace(params, include_lj=False, rcut=rcut_cov)
     return load_and_trace_rebo(
         cov_params,
         species=sp,

@@ -38,6 +38,7 @@ from generativemd.sampling import plumed as plumed_mod
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Any
 
 BOLTZ_EV = 8.617333262145179e-5
 EV_TO_KJ_MOL = plumed_mod.EV_TO_KJ_MOL
@@ -800,7 +801,7 @@ def test_plumed_missing_library_raises_helpful_errors(
     monkeypatch.setattr(plumed_mod, "_discover_plumed_library", lambda _p=None: None)
     real_import = builtins.__import__
 
-    def _block_plumed(name: str, *args: object, **kwargs: object) -> object:
+    def _block_plumed(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == "plumed":
             raise ImportError("mocked absent plumed")
         return real_import(name, *args, **kwargs)
@@ -982,6 +983,7 @@ def test_plumed_bias_c_abi_unit_conversions_and_integration(tmp_path: Path) -> N
         assert math.isclose(
             stats[3], u_in_ev * EV_TO_KJ_MOL, rel_tol=1e-12
         )  # energy eV -> kJ/mol
+        assert sys_d.masses is not None
         assert math.isclose(stats[4], float(sys_d.masses[0]), rel_tol=1e-12)  # mass amu
         assert math.isclose(stats[5], 0.45, rel_tol=1e-12)  # charge e
         assert math.isclose(stats[6], 0.0005, rel_tol=1e-12)  # dt 0.5 fs -> 0.0005 ps

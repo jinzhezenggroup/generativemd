@@ -536,6 +536,7 @@ def test_variable_cell_isotropic_pressure_relaxation_cpu(method: str) -> None:
             assert res.final_fmax_ev_ang < 1e-4
             assert abs(res.final_press_bar - p_target) < 1.0
             # Isotropic coupling keeps Lx == Ly == Lz
+            assert res.final_box_ang is not None
             assert res.final_box_ang[0] == pytest.approx(res.final_box_ang[1], rel=1e-9)
             assert res.final_box_ang[0] == pytest.approx(res.final_box_ang[2], rel=1e-9)
             vols.append(res.final_volume_ang3)
@@ -582,6 +583,8 @@ def test_variable_cell_selective_1d_z_preserves_vacuum_cpu() -> None:
         assert res.converged, (
             f"1D relax failed: fmax={res.final_fmax_ev_ang}, P6={res.final_press6_bar}"
         )
+        assert res.final_box_ang is not None
+        assert res.final_press6_bar is not None
         assert res.final_box_ang[0] == pytest.approx(25.0, abs=1e-12)
         assert res.final_box_ang[1] == pytest.approx(25.0, abs=1e-12)
         assert abs(res.final_box_ang[2] - n * dz0) > 0.3
@@ -620,6 +623,8 @@ def test_variable_cell_2d_xy_and_triclinic_cpu() -> None:
             steps=400,
         )
         assert res2.converged
+        assert res2.final_box_ang is not None
+        assert res2.final_press6_bar is not None
         assert res2.final_box_ang[2] == pytest.approx(24.0, abs=1e-12)
         assert res2.final_box_ang[0] == pytest.approx(res2.final_box_ang[1], rel=1e-9)
         assert abs(res2.final_press6_bar[0]) < 0.5
@@ -640,6 +645,8 @@ def test_variable_cell_2d_xy_and_triclinic_cpu() -> None:
         assert res_tri.converged, (
             f"Triclinic relax failed: fmax={res_tri.final_fmax_ev_ang}, P6={res_tri.final_press6_bar}"
         )
+        assert res_tri.final_tilt_ang is not None
+        assert res_tri.final_press6_bar is not None
         assert abs(res_tri.final_tilt_ang[0]) < 0.05
         assert np.max(np.abs(res_tri.final_press6_bar)) < 1.0
 
@@ -659,6 +666,8 @@ def test_variable_cell_2d_xy_and_triclinic_cpu() -> None:
             f"Anisotropic uniaxial stress relax failed: fmax={res_a.final_fmax_ev_ang}, "
             f"P6={res_a.final_press6_bar}"
         )
+        assert res_a.final_press6_bar is not None
+        assert res_a.final_box_ang is not None
         assert abs(res_a.final_press6_bar[0] - 1000.0) < 1.0
         assert abs(res_a.final_press6_bar[1]) < 1.0
         assert abs(res_a.final_press6_bar[2]) < 1.0
@@ -726,6 +735,7 @@ def test_minimize_validation_and_dist_dd_fail_closed() -> None:
         csys.box[a] = float(s.box[a])
         csys.pbc[a] = 1
     ctopo = _CTopologyDesc()
+    assert s.topology is not None
     _populate_c_topology(s.topology, ctopo)
     cpot = _CPotentialDesc()
     cpot.topology = ctypes.pointer(ctopo)
@@ -806,7 +816,7 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
 
     # Mock generative_compiler.mlip.cpu_export to verify end-to-end routing and distinct cache key
     calls: list[dict] = []
-    fake_cpu_export = types.ModuleType("generative_compiler.mlip.cpu_export")
+    fake_cpu_export: Any = types.ModuleType("generative_compiler.mlip.cpu_export")
 
     class _FakeArt:
         def __init__(self, so_path: Path) -> None:
@@ -823,7 +833,7 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
         calls.append(kwargs)
         return _FakeArt(so)
 
-    fake_cpu_export.compile_mlip_cpu_bundle = _fake_compile_cpu  # type: ignore[attr-defined]
+    fake_cpu_export.compile_mlip_cpu_bundle = _fake_compile_cpu
     monkeypatch.setitem(
         sys.modules, "generative_compiler.mlip.cpu_export", fake_cpu_export
     )

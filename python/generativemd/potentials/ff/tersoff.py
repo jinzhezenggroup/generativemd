@@ -215,7 +215,7 @@ def load_and_trace_tersoff(
         uy = g.edge_vec[:, 1] * inv_r
         uz = g.edge_vec[:, 2] * inv_r
 
-        r_clamped = tr.clip(r, r_lo, rcut)
+        r_clamped: typing.Any = tr.clip(r, r_lo, rcut)
         fc_mid = 0.5 - 0.5 * tr.sin(inv_2D_pi * (r_clamped - p.R))
         fc = tr.where(r <= r_lo, 1.0, tr.where(r < rcut, fc_mid, 0.0))
 

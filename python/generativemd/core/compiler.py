@@ -5,6 +5,7 @@ from __future__ import annotations
 import enum
 import functools
 import hashlib
+import importlib
 import inspect
 import json
 import os
@@ -961,7 +962,7 @@ def potential(
     skin: float = 1.0,
     include_topology: bool = True,
     force_recompile: bool = False,
-    **frontend_kwargs: object,
+    **frontend_kwargs: Any,
 ) -> PotentialBundle:
     """Load a precompiled ``.so`` potential or AOT-compile & disk-cache any potential.
 
@@ -996,7 +997,7 @@ def potential(
                 skin=skin,
                 include_topology=include_topology,
                 force_recompile=force_recompile,
-                **frontend_kwargs,  # type: ignore[arg-type]
+                **frontend_kwargs,
             )
         if (
             hasattr(spec, "apply")
@@ -1013,7 +1014,7 @@ def potential(
                 skin=skin,
                 include_topology=include_topology,
                 force_recompile=force_recompile,
-                **frontend_kwargs,  # type: ignore[arg-type]
+                **frontend_kwargs,
             )
 
     if spec is None or str(spec).lower() in ("topology", "mm", "classical"):
@@ -1113,7 +1114,8 @@ def potential(
 
             def _trace_pt2_ep() -> tuple[Any, Any]:
                 try:
-                    from generative_compiler.pt2_export import trace_pt2_edge_mlip
+                    pt2_mod = importlib.import_module("generative_compiler.pt2_export")
+                    trace_pt2_edge_mlip = pt2_mod.trace_pt2_edge_mlip
                 except ImportError as exc:
                     raise ImportError(
                         "Compiling a `torch.export.save` (.pt2/.pte) ExportedProgram requires a "
@@ -1125,7 +1127,7 @@ def potential(
                     rcut=float(rcut_kw) if rcut_kw is not None else None,
                     species=sp_tuple,
                     edge_dtype=edge_dt,
-                    custom_op_handlers=custom_ops_kw,  # type: ignore[arg-type]
+                    custom_op_handlers=custom_ops_kw,
                 )
 
             resolved_sp: tuple[str, ...]
@@ -1207,7 +1209,7 @@ def potential(
                 target=target,
                 species=tuple(species) if species is not None else None,
                 cache_dir=cache_dir,
-                libtorch_dir=libtorch_dir_arg,  # type: ignore[arg-type]
+                libtorch_dir=libtorch_dir_arg,
                 skin=skin,
                 include_topology=include_topology,
                 force_recompile=force_recompile,
@@ -1506,7 +1508,10 @@ def potential(
 
     if compile_target == "both":
         try:
-            from generative_compiler.mlip.universal_export import export_mlip_universal
+            univ_mod = importlib.import_module(
+                "generative_compiler.mlip.universal_export"
+            )
+            export_mlip_universal = univ_mod.export_mlip_universal
         except ImportError as exc:
             raise ImportError(
                 "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
@@ -1522,7 +1527,7 @@ def potential(
                 f"on PATH (got nvcc={nvcc_bin!r}); use `target='cpu'` on CPU-only machines."
             )
         out_dir.mkdir(parents=True, exist_ok=True)
-        univ_kwargs: dict[str, object] = {
+        univ_kwargs: dict[str, Any] = {
             "frontend": fe,
             "model_id": model_id,
             "precision_mode": precision,
@@ -1533,7 +1538,7 @@ def potential(
         }
         if sp_tuple is not None:
             univ_kwargs["species"] = sp_tuple
-        art = export_mlip_universal(src_target, str(out_dir), **univ_kwargs)  # type: ignore[arg-type]
+        art = export_mlip_universal(src_target, str(out_dir), **univ_kwargs)
         so_out = Path(art.so_path).resolve()
         w_cand = so_out.with_suffix(".weights.bin")
         return PotentialBundle(
@@ -1545,7 +1550,8 @@ def potential(
 
     if compile_target == "cpu":
         try:
-            from generative_compiler.mlip.cpu_export import export_mlip_cpu
+            cpu_mod = importlib.import_module("generative_compiler.mlip.cpu_export")
+            export_mlip_cpu = cpu_mod.export_mlip_cpu
         except ImportError as exc:
             raise ImportError(
                 "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
@@ -1554,7 +1560,7 @@ def potential(
             ) from exc
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        cpu_kwargs: dict[str, object] = {
+        cpu_kwargs: dict[str, Any] = {
             "frontend": fe,
             "model_id": model_id,
             "precision_mode": precision,
@@ -1564,7 +1570,7 @@ def potential(
         }
         if sp_tuple is not None:
             cpu_kwargs["species"] = sp_tuple
-        art = export_mlip_cpu(src_target, str(out_dir), **cpu_kwargs)  # type: ignore[arg-type]
+        art = export_mlip_cpu(src_target, str(out_dir), **cpu_kwargs)
         so_out = Path(art.so_path).resolve()
         w_cand = so_out.with_suffix(".weights.bin")
         return PotentialBundle(
@@ -1591,7 +1597,7 @@ def potential(
         ) from exc
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    kwargs: dict[str, object] = {
+    kwargs: dict[str, Any] = {
         "frontend": fe,
         "model_id": model_id,
         "precision_mode": precision,
@@ -1603,7 +1609,7 @@ def potential(
     if sp_tuple is not None:
         kwargs["species"] = sp_tuple
 
-    art = export_mlip_cuda(src_target, str(out_dir), **kwargs)  # type: ignore[arg-type]
+    art = export_mlip_cuda(src_target, str(out_dir), **kwargs)
     so_out = Path(art.so_path).resolve()
     w_cand = so_out.with_suffix(".weights.bin")
     return PotentialBundle(
@@ -1671,9 +1677,10 @@ def _compile_or_load_cached_bundle(
 
     if compile_target == "both":
         try:
-            from generative_compiler.mlip.universal_export import (
-                compile_mlip_universal_bundle,
+            univ_mod = importlib.import_module(
+                "generative_compiler.mlip.universal_export"
             )
+            compile_mlip_universal_bundle = univ_mod.compile_mlip_universal_bundle
         except ImportError as exc:
             raise ImportError(
                 "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
@@ -1701,7 +1708,8 @@ def _compile_or_load_cached_bundle(
         )
     elif compile_target == "cpu":
         try:
-            from generative_compiler.mlip.cpu_export import compile_mlip_cpu_bundle
+            cpu_mod = importlib.import_module("generative_compiler.mlip.cpu_export")
+            compile_mlip_cpu_bundle = cpu_mod.compile_mlip_cpu_bundle
         except ImportError as exc:
             raise ImportError(
                 "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "

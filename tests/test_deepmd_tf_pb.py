@@ -43,7 +43,9 @@ def test_missing_tf_graphdef_raises_upgrade_hint(
         load_and_trace_deepmd(pb)
 
 
-def _const(name: str, arr: np.ndarray | list | float | bool) -> typing.Any:
+def _const(
+    name: str, arr: np.ndarray | np.generic | list[typing.Any] | float | bool
+) -> typing.Any:
     return TfNodeDef(
         name=name,
         op="Const",
