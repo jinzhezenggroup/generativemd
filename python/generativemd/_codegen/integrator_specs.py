@@ -28,6 +28,7 @@ from generative_compiler.tensor.ir import (
     input_tensor,
     multiply,
     power,
+    sqrt,
 )
 from generative_compiler.tensor.program import Program
 from generative_compiler.tensor.types import TensorSpec
@@ -294,8 +295,69 @@ def _spec_affine_scale_cell() -> FusedLoopSpec:
     return fuse_loop_stages("affine_scale_cell", (stage,))
 
 
+def _spec_fire_metrics() -> FusedLoopSpec:
+    """FIRE minimizer metrics: ``P = sum(v.f)``, ``v2 = sum(|v|^2)``, ``f2 = sum(|f|^2)``, ``fmax = max(|f_i|)``."""
+    v0, v1, v2 = _in("v_0"), _in("v_1"), _in("v_2")
+    f0, f1, f2 = _in("f_0"), _in("f_1"), _in("f_2")
+    p_i = add(add(multiply(v0, f0), multiply(v1, f1)), multiply(v2, f2))
+    v2_i = add(add(multiply(v0, v0), multiply(v1, v1)), multiply(v2, v2))
+    f2_i = add(add(multiply(f0, f0), multiply(f1, f1)), multiply(f2, f2))
+    fmax_i = sqrt(f2_i)
+    stage = LoopStageSpec(
+        name="fire_metrics",
+        program=Program({"p_i": p_i, "v2_i": v2_i, "f2_i": f2_i, "fmax_i": fmax_i}),
+        buffers=(
+            BufferBinding("v", dtype="float64", components=3, access="readonly"),
+            BufferBinding("f", dtype="float64", components=3, access="readonly"),
+        ),
+        reductions=(
+            ReductionSpec("d_p_out", kind="sum", input_vars=("p_i",)),
+            ReductionSpec("d_v2_out", kind="sum", input_vars=("v2_i",)),
+            ReductionSpec("d_f2_out", kind="sum", input_vars=("f2_i",)),
+            ReductionSpec("d_fmax_out", kind="max_pos", input_vars=("fmax_i",)),
+        ),
+    )
+    return fuse_loop_stages("fire_metrics", (stage,))
+
+
+def _spec_fire_kick_unit_mass() -> FusedLoopSpec:
+    """FIRE unit-mass half-kick: ``v += half_dt_accel * f``."""
+    outs = {
+        f"v_{c}": add(_in(f"v_{c}"), multiply(_in("half_dt_accel"), _in(f"f_{c}")))
+        for c in range(3)
+    }
+    stage = LoopStageSpec(
+        name="fire_kick_unit_mass",
+        program=Program(outs),
+        buffers=(
+            BufferBinding("f", dtype="float64", components=3, access="readonly"),
+            BufferBinding("v", dtype="float64", components=3, access="readwrite"),
+        ),
+        scalars=(ScalarBinding("half_dt_accel", dtype="float64"),),
+    )
+    return fuse_loop_stages("fire_kick_unit_mass", (stage,))
+
+
+def _spec_scale_add_forces() -> FusedLoopSpec:
+    """Accumulate scaled force array: ``dst_f += scale * src_f``."""
+    outs = {
+        f"dst_f_{c}": add(_in(f"dst_f_{c}"), multiply(_in("scale"), _in(f"src_f_{c}")))
+        for c in range(3)
+    }
+    stage = LoopStageSpec(
+        name="scale_add_forces",
+        program=Program(outs),
+        buffers=(
+            BufferBinding("src_f", dtype="float64", components=3, access="readonly"),
+            BufferBinding("dst_f", dtype="float64", components=3, access="readwrite"),
+        ),
+        scalars=(ScalarBinding("scale", dtype="float64"),),
+    )
+    return fuse_loop_stages("scale_add_forces", (stage,))
+
+
 def all_integrator_loop_specs() -> Sequence[FusedLoopSpec]:
-    """Return all fused MD integrator/thermostat/barostat/kinetic loop specs."""
+    """Return all fused MD integrator/thermostat/barostat/kinetic/FIRE loop specs."""
     return (
         _spec_verlet_half1(),
         fuse_loop_stages("verlet_half2", (_stage_verlet_half2(),)),
@@ -330,4 +392,7 @@ def all_integrator_loop_specs() -> Sequence[FusedLoopSpec]:
         fuse_loop_stages("langevin", (_stage_langevin_ou(fast_fp32=False),)),
         _spec_scale_velocities(),
         _spec_affine_scale_cell(),
+        _spec_fire_metrics(),
+        _spec_fire_kick_unit_mass(),
+        _spec_scale_add_forces(),
     )

@@ -33,7 +33,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "scikit-build-core>=0.10" ninja
-          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@fd28355c82fe2c2d3b27fad2d1bf121c466865f4"
+          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@2af2f06448015a3086d3ae5fd5590e2c0a8ad14a"
           python -m pip install --no-build-isolation -e . -r docs/requirements.txt
 
       - name: Build HTML documentation (warnings treated as errors)

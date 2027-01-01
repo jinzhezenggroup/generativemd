@@ -8,6 +8,7 @@ scheduling, and CUDA hardware ``sincos``/``sincosf`` fusion.
 
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
@@ -16,11 +17,15 @@ from generative_compiler.tensor.ir import (
     Node,
     add,
     atan2,
+    compare,
     constant,
     cos,
+    divide,
+    erf,
     input_tensor,
     multiply,
     sin,
+    where,
 )
 from generative_compiler.tensor.program import Program
 from generative_compiler.tensor.types import TensorSpec
@@ -38,7 +43,7 @@ def _in(name: str, *, diff: bool = False) -> Node:
 
 
 def _c(val: float | Fraction) -> Node:
-    frac = val if isinstance(val, Fraction) else Fraction(str(val))
+    frac = val if isinstance(val, Fraction) else Fraction.from_float(float(val))
     return constant(frac, _SCALAR_CONST)
 
 
@@ -139,8 +144,102 @@ def harmonic_improper_spec() -> IndexedStencilSpec:
     )
 
 
+def pairs14_12_6_spec() -> IndexedStencilSpec:
+    """Scaled 1-4 Lennard-Jones 12-6 + Coulomb: ``4*eps*((sig/r)^12 - (sig/r)^6) + qq_scale*q0*q1/r``."""
+    r = _in("r", diff=True)
+    sig, eps, qq_scale = _in("sig"), _in("eps"), _in("qq_scale")
+    q0, q1 = _in("q_0"), _in("q_1")
+    sr = divide(sig, r)
+    sr2 = multiply(sr, sr)
+    sr6 = multiply(multiply(sr2, sr2), sr2)
+    sr12 = multiply(sr6, sr6)
+    e_lj = multiply(multiply(_c(4), eps), add(sr12, sr6, coefficients=(1, -1)))
+    e_coul = divide(multiply(qq_scale, multiply(q0, q1)), r)
+    return IndexedStencilSpec(
+        name="pairs14_12_6",
+        geometry="pair_distance",
+        param_names=("sig", "eps", "qq_scale"),
+        vertex_attr_names=("q",),
+        objective_program=Program({"value": add(e_lj, e_coul)}),
+        grad_sign=-1,
+    )
+
+
+def pairs14_9_6_spec() -> IndexedStencilSpec:
+    """Scaled 1-4 Class-II LJ 9-6 + Coulomb: ``eps*(2*(sig/r)^9 - 3*(sig/r)^6) + qq_scale*q0*q1/r``."""
+    r = _in("r", diff=True)
+    sig, eps, qq_scale = _in("sig"), _in("eps"), _in("qq_scale")
+    q0, q1 = _in("q_0"), _in("q_1")
+    sr = divide(sig, r)
+    sr3 = multiply(multiply(sr, sr), sr)
+    sr6 = multiply(sr3, sr3)
+    sr9 = multiply(sr6, sr3)
+    e_lj = multiply(eps, add(sr9, sr6, coefficients=(2, -3)))
+    e_coul = divide(multiply(qq_scale, multiply(q0, q1)), r)
+    return IndexedStencilSpec(
+        name="pairs14_9_6",
+        geometry="pair_distance",
+        param_names=("sig", "eps", "qq_scale"),
+        vertex_attr_names=("q",),
+        objective_program=Program({"value": add(e_lj, e_coul)}),
+        grad_sign=-1,
+    )
+
+
+def pme_excl_erf_spec() -> IndexedStencilSpec:
+    """PME excluded-pair reciprocal Gaussian subtraction: ``-k_coul * q0 * q1 * erf(beta * r) / r``.
+
+    Uses a cancellation-free 5-term Taylor series for ``beta * r < 0.15`` (e.g.
+    TIP4P O-M virtual sites) so both value and symbolic AD gradient remain
+    accurate to full FP32/FP64 precision with zero division by ``r^3``.
+    """
+    r = _in("r", diff=True)
+    q0, q1 = _in("q_0"), _in("q_1")
+    beta, k_coul = _in("beta"), _in("k_coul")
+    qq = multiply(k_coul, multiply(q0, q1))
+    br = multiply(beta, r)
+    br2 = multiply(br, br)
+    two_over_sqrt_pi = _c(2.0 / math.sqrt(math.pi))
+    poly_e = add(
+        _c(1),
+        multiply(
+            br2,
+            add(
+                _c(Fraction(-1, 3)),
+                multiply(
+                    br2,
+                    add(
+                        _c(Fraction(1, 10)),
+                        multiply(
+                            br2,
+                            add(
+                                _c(Fraction(-1, 42)),
+                                multiply(br2, _c(Fraction(1, 216))),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    val_small = multiply(
+        _c(-1), multiply(qq, multiply(two_over_sqrt_pi, multiply(beta, poly_e)))
+    )
+    val_large = multiply(_c(-1), divide(multiply(qq, erf(br)), r))
+    val = where(compare("less", br, _c(0.15)), val_small, val_large)
+    return IndexedStencilSpec(
+        name="pme_excl_erf",
+        geometry="pair_distance",
+        param_names=(),
+        vertex_attr_names=("q",),
+        uniform_names=("beta", "k_coul"),
+        objective_program=Program({"value": val}),
+        grad_sign=-1,
+    )
+
+
 def all_bonded_stencil_specs() -> Sequence[IndexedStencilSpec]:
-    """Return all 6 classical bonded TensorIR specs compiled into ``libgmd_core.so``."""
+    """Return all 8 classical bonded & 1-4 TensorIR specs compiled into ``libgmd_core.so``."""
     return (
         harmonic_bond_spec(),
         harmonic_angle_spec(),
@@ -148,4 +247,11 @@ def all_bonded_stencil_specs() -> Sequence[IndexedStencilSpec]:
         harmonic_improper_spec(),
         quartic_bond_spec(),
         bond_angle_cross_spec(),
+        pairs14_12_6_spec(),
+        pairs14_9_6_spec(),
     )
+
+
+def all_pme_excl_stencil_specs() -> Sequence[IndexedStencilSpec]:
+    """Return PME excluded-pair erf subtraction stencil compiled in all 3 precisions."""
+    return (pme_excl_erf_spec(),)

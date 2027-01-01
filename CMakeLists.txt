@@ -68,6 +68,9 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(GMD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(GMD_GEN_HEADERS
   "${GMD_GEN_DIR}/gmd_indexed_kernels.cuh"
+  "${GMD_GEN_DIR}/gmd_pme_excl.cuh"
+  "${GMD_GEN_DIR}/gmd_particle_mesh.cuh"
+  "${GMD_GEN_DIR}/gmd_constraints.cuh"
   "${GMD_GEN_DIR}/gmd_fused_loops.cuh"
 )
 add_custom_command(
