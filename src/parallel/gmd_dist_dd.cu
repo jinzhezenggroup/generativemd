@@ -70,37 +70,6 @@ thread_local std::string g_comm_last_error;
 thread_local std::string g_dist_dd_last_error;
 
 #ifdef GMD_HAS_CUDA
-// Pack shifted coordinates `d_x[d_idx[k]] + (sx, sy, sz)` contiguously on GPU.
-inline __global__ void dist_pack_pos_kernel(
-    int32_t count,
-    const double* __restrict__ d_x,
-    const int32_t* __restrict__ d_idx,
-    double sx,
-    double sy,
-    double sz,
-    double* __restrict__ d_out) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= count) return;
-  const int32_t src = d_idx[k];
-  d_out[3 * k + 0] = d_x[3 * src + 0] + sx;
-  d_out[3 * k + 1] = d_x[3 * src + 1] + sy;
-  d_out[3 * k + 2] = d_x[3 * src + 2] + sz;
-}
-
-// Scatter-add incoming reverse ghost forces directly into `d_f[d_idx[k]]` on GPU.
-inline __global__ void dist_scatter_add_force_kernel(
-    int32_t count,
-    const double* __restrict__ d_in_f,
-    const int32_t* __restrict__ d_idx,
-    double* __restrict__ d_f) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= count) return;
-  const int32_t dst = d_idx[k];
-  atomicAdd(d_f + 3 * dst + 0, d_in_f[3 * k + 0]);
-  atomicAdd(d_f + 3 * dst + 1, d_in_f[3 * k + 1]);
-  atomicAdd(d_f + 3 * dst + 2, d_in_f[3 * k + 2]);
-}
-
 // Tag-seeded Langevin thermostat kernel so stochastic thermal noise depends ONLY on
 // `(seed, step, global_atom_tag)` — making distributed trajectories invariant to brick count!
 inline __global__ void langevin_global_tag_kernel(
@@ -134,25 +103,6 @@ inline __global__ void langevin_global_tag_kernel(
   d_v[3 * i + 2] = c1 * d_v[3 * i + 2] + sd * g2;
 }
 #endif
-
-double dist_bussi_alpha(double ke,
-                        double ke_target,
-                        int64_t ndof,
-                        double dt_over_tau,
-                        std::mt19937_64& rng) {
-  if (ke <= 0.0 || dt_over_tau <= 0.0) return 1.0;
-  const double c = std::exp(-dt_over_tau);
-  std::normal_distribution<double> norm(0.0, 1.0);
-  const double r1 = norm(rng);
-  double r_sum_sq = 0.0;
-  if (ndof > 1) {
-    std::gamma_distribution<double> gam(0.5 * static_cast<double>(ndof - 1), 2.0);
-    r_sum_sq = gam(rng);
-  }
-  const double factor = (1.0 - c) * ke_target / (static_cast<double>(ndof) * ke);
-  const double ratio = c + factor * (r1 * r1 + r_sum_sq) + 2.0 * r1 * std::sqrt(c * factor);
-  return std::sqrt(std::max(ratio, 1e-12));
-}
 
 #ifdef GMD_HAS_CUDA
 struct DistLoadedModel {
@@ -665,70 +615,41 @@ struct gmd_dist_dd_t {
   void ensure_gpu_local_cap(int32_t req_local) {
     if (!use_cuda || req_local <= cap_local) return;
     GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    auto fr = [](auto*& p) {
-      if (p) cudaFree(p);
-      p = nullptr;
-    };
-    fr(d_v);
-    fr(d_x_hold);
-    fr(d_mass);
-    fr(d_inv_mass);
-    fr(d_halo_df);
-    fr(d_nlist_cnt);
-    fr(d_row_ptr);
     cap_local = req_local + req_local / 4 + 128;
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_v, static_cast<size_t>(cap_local) * 3 * sizeof(double)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_x_hold, static_cast<size_t>(cap_local) * 3 * sizeof(double)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_mass, static_cast<size_t>(cap_local) * sizeof(double)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_inv_mass, static_cast<size_t>(cap_local) * sizeof(double)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_halo_df, static_cast<size_t>(cap_local) * 3 * sizeof(double)));
-    GMD_DIST_CUDA_TRY(
-        cudaMalloc(&d_nlist_cnt, static_cast<size_t>(cap_local + 1) * sizeof(int32_t)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_row_ptr, static_cast<size_t>(cap_local + 1) * sizeof(int32_t)));
+    const size_t n = static_cast<size_t>(cap_local);
+    gmd::realloc_dev(d_v, n * 3, "dist.v");
+    gmd::realloc_dev(d_x_hold, n * 3, "dist.x_hold");
+    gmd::realloc_dev(d_mass, n, "dist.mass");
+    gmd::realloc_dev(d_inv_mass, n, "dist.inv_mass");
+    gmd::realloc_dev(d_halo_df, n * 3, "dist.halo_df");
+    gmd::realloc_dev(d_nlist_cnt, n + 1, "dist.nlist_cnt");
+    gmd::realloc_dev(d_row_ptr, n + 1, "dist.row_ptr");
   }
 
   void ensure_gpu_nall_cap(int32_t req_nall) {
     if (!use_cuda || req_nall <= cap_nall) return;
     GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    auto fr = [](auto*& p) {
-      if (p) cudaFree(p);
-      p = nullptr;
-    };
-    fr(d_x);
-    fr(d_f);
-    fr(d_sys_type);
-    fr(d_tag);
-    fr(d_atom_cell);
-    fr(d_cell_x4);
     cap_nall = req_nall + req_nall / 4 + 256;
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_x, static_cast<size_t>(cap_nall) * 3 * sizeof(double)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_f, static_cast<size_t>(cap_nall) * 3 * sizeof(double)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_sys_type, static_cast<size_t>(cap_nall) * sizeof(int32_t)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_tag, static_cast<size_t>(cap_nall) * sizeof(int32_t)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_atom_cell, static_cast<size_t>(cap_nall) * sizeof(int32_t)));
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_cell_x4, static_cast<size_t>(cap_nall) * sizeof(float4)));
+    const size_t n = static_cast<size_t>(cap_nall);
+    gmd::realloc_dev(d_x, n * 3, "dist.x");
+    gmd::realloc_dev(d_f, n * 3, "dist.f");
+    gmd::realloc_dev(d_sys_type, n, "dist.sys_type");
+    gmd::realloc_dev(d_tag, n, "dist.tag");
+    gmd::realloc_dev(d_atom_cell, n, "dist.atom_cell");
+    gmd::realloc_dev(d_cell_x4, n, "dist.cell_x4");
     if (!single_model_direct_types) {
-      for (auto& m : models) {
-        if (m.d_model_type) cudaFree(m.d_model_type);
-        GMD_DIST_CUDA_TRY(
-            cudaMalloc(&m.d_model_type, static_cast<size_t>(cap_nall) * sizeof(int32_t)));
-      }
+      for (auto& m : models) gmd::realloc_dev(m.d_model_type, n, "dist.model_type");
     }
   }
 
   void ensure_gpu_cell_cap(int32_t ncells) {
     if (!use_cuda || ncells <= cap_cells) return;
     GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    if (d_cell_counts) cudaFree(d_cell_counts);
-    if (d_cell_start) cudaFree(d_cell_start);
-    if (d_cell_write) cudaFree(d_cell_write);
     cap_cells = ncells + 64;
-    GMD_DIST_CUDA_TRY(
-        cudaMalloc(&d_cell_counts, static_cast<size_t>(cap_cells + 1) * sizeof(int32_t)));
-    GMD_DIST_CUDA_TRY(
-        cudaMalloc(&d_cell_start, static_cast<size_t>(cap_cells + 1) * sizeof(int32_t)));
-    GMD_DIST_CUDA_TRY(
-        cudaMalloc(&d_cell_write, static_cast<size_t>(cap_cells + 1) * sizeof(int32_t)));
+    const size_t c = static_cast<size_t>(cap_cells) + 1;
+    gmd::realloc_dev(d_cell_counts, c, "dist.cell_counts");
+    gmd::realloc_dev(d_cell_start, c, "dist.cell_start");
+    gmd::realloc_dev(d_cell_write, c, "dist.cell_write");
   }
 
   void ensure_gpu_cub_cap(int32_t max_items) {
@@ -737,8 +658,8 @@ struct gmd_dist_dd_t {
     GMD_DIST_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
         nullptr, need, static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), max_items));
     if (need > cub_tmp_bytes) {
-      if (d_cub_tmp) cudaFree(d_cub_tmp);
       cub_tmp_bytes = std::max<size_t>(need, 4096);
+      gmd::free_dev_ptr(d_cub_tmp);
       GMD_DIST_CUDA_TRY(cudaMalloc(&d_cub_tmp, cub_tmp_bytes));
     }
   }
@@ -746,39 +667,29 @@ struct gmd_dist_dd_t {
   void ensure_gpu_edge_cap(int32_t req_edges) {
     if (!use_cuda || req_edges <= cap_edges) return;
     GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    if (d_col_idx) cudaFree(d_col_idx);
     cap_edges = req_edges + req_edges / 4 + 1024;
-    GMD_DIST_CUDA_TRY(cudaMalloc(&d_col_idx, static_cast<size_t>(cap_edges) * sizeof(int32_t)));
+    gmd::realloc_dev(d_col_idx, static_cast<size_t>(cap_edges), "dist.col_idx");
   }
 
   void ensure_gpu_swap_caps(int32_t req_idx, int32_t req_dev_atoms, int32_t req_pin_atoms) {
     if (!use_cuda) return;
     GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
     if (req_idx > cap_swap_idx) {
-      if (d_swap_send_idx) cudaFree(d_swap_send_idx);
       cap_swap_idx = req_idx + req_idx / 4 + 256;
-      GMD_DIST_CUDA_TRY(
-          cudaMalloc(&d_swap_send_idx, static_cast<size_t>(cap_swap_idx) * sizeof(int32_t)));
+      gmd::realloc_dev(d_swap_send_idx, static_cast<size_t>(cap_swap_idx), "dist.swap_idx");
     }
     if (req_dev_atoms > cap_swap_atoms) {
-      if (d_swap_send_buf) cudaFree(d_swap_send_buf);
-      if (d_swap_recv_buf) cudaFree(d_swap_recv_buf);
       cap_swap_atoms = req_dev_atoms + req_dev_atoms / 4 + 128;
-      GMD_DIST_CUDA_TRY(
-          cudaMalloc(&d_swap_send_buf, static_cast<size_t>(cap_swap_atoms) * 3 * sizeof(double)));
-      GMD_DIST_CUDA_TRY(
-          cudaMalloc(&d_swap_recv_buf, static_cast<size_t>(cap_swap_atoms) * 3 * sizeof(double)));
+      const size_t n3 = static_cast<size_t>(cap_swap_atoms) * 3;
+      gmd::realloc_dev(d_swap_send_buf, n3, "dist.swap_send");
+      gmd::realloc_dev(d_swap_recv_buf, n3, "dist.swap_recv");
     }
     if (req_pin_atoms > cap_pin_atoms) {
-      if (h_pin_send_buf) cudaFreeHost(h_pin_send_buf);
-      if (h_pin_recv_buf) cudaFreeHost(h_pin_recv_buf);
+      gmd::free_host_all(h_pin_send_buf, h_pin_recv_buf);
       cap_pin_atoms = req_pin_atoms + req_pin_atoms / 4 + 128;
-      GMD_DIST_CUDA_TRY(cudaHostAlloc(&h_pin_send_buf,
-                                      static_cast<size_t>(cap_pin_atoms) * 3 * sizeof(double),
-                                      cudaHostAllocDefault));
-      GMD_DIST_CUDA_TRY(cudaHostAlloc(&h_pin_recv_buf,
-                                      static_cast<size_t>(cap_pin_atoms) * 3 * sizeof(double),
-                                      cudaHostAllocDefault));
+      const size_t bytes = static_cast<size_t>(cap_pin_atoms) * 3 * sizeof(double);
+      GMD_DIST_CUDA_TRY(cudaHostAlloc(&h_pin_send_buf, bytes, cudaHostAllocDefault));
+      GMD_DIST_CUDA_TRY(cudaHostAlloc(&h_pin_recv_buf, bytes, cudaHostAllocDefault));
     }
   }
 #endif
@@ -790,63 +701,16 @@ struct gmd_dist_dd_t {
     models.clear();
     if (use_cuda) {
       cudaSetDevice(device_id);
-      auto fr = [](auto*& p) {
-        if (p) cudaFree(p);
-        p = nullptr;
-      };
-      fr(d_swap_send_idx);
-      fr(d_swap_send_buf);
-      fr(d_swap_recv_buf);
-      fr(d_v);
-      fr(d_x_hold);
-      fr(d_mass);
-      fr(d_inv_mass);
-      fr(d_halo_df);
-      fr(d_nlist_cnt);
-      fr(d_row_ptr);
-      fr(d_map_array);
-      fr(d_x);
-      fr(d_f);
-      fr(d_sys_type);
-      fr(d_tag);
-      fr(d_atom_cell);
-      fr(d_cell_x4);
-      fr(d_cell_counts);
-      fr(d_cell_start);
-      fr(d_cell_write);
-      fr(d_col_idx);
-      fr(d_q);
-      fr(d_sigma);
-      fr(d_epsilon);
-      fr(d_excl_row_ptr);
-      fr(d_excl_col_idx);
-      fr(d_nb_csr_type);
-      fr(d_nb_csr_tab4);
+      gmd::free_dev_all(
+          d_swap_send_idx, d_swap_send_buf, d_swap_recv_buf, d_v, d_x_hold, d_mass, d_inv_mass,
+          d_halo_df, d_nlist_cnt, d_row_ptr, d_map_array, d_x, d_f, d_sys_type, d_tag, d_atom_cell,
+          d_cell_x4, d_cell_counts, d_cell_start, d_cell_write, d_col_idx, d_q, d_sigma, d_epsilon,
+          d_excl_row_ptr, d_excl_col_idx, d_nb_csr_type, d_nb_csr_tab4, d_cub_tmp, d_need_rebuild,
+          d_ke, d_topo_ev7, d_fire4);
       nb_csr_n_types = 0;
-      fr(d_cub_tmp);
-      fr(d_need_rebuild);
-      fr(d_ke);
-      fr(d_topo_ev7);
-      fr(d_fire4);
-
-      if (h_pin_send_buf) cudaFreeHost(h_pin_send_buf);
-      if (h_pin_recv_buf) cudaFreeHost(h_pin_recv_buf);
-      h_pin_send_buf = nullptr;
-      h_pin_recv_buf = nullptr;
-
-      if (h_need_rebuild) cudaFreeHost(h_need_rebuild);
-      if (h_scalar_i32) cudaFreeHost(h_scalar_i32);
-      if (h_ke) cudaFreeHost(h_ke);
-      if (h_topo_ev7) cudaFreeHost(h_topo_ev7);
-      if (h_fire4) cudaFreeHost(h_fire4);
-      h_need_rebuild = nullptr;
-      h_scalar_i32 = nullptr;
-      h_ke = nullptr;
-      h_topo_ev7 = nullptr;
-      h_fire4 = nullptr;
-
-      if (stream) cudaStreamDestroy(stream);
-      stream = nullptr;
+      gmd::free_host_all(h_pin_send_buf, h_pin_recv_buf, h_need_rebuild, h_scalar_i32, h_ke,
+                         h_topo_ev7, h_fire4);
+      gmd::destroy_streams_all(stream);
     }
 #endif
   }
@@ -1405,15 +1269,15 @@ struct gmd_dist_dd_t {
         const bool is_self = (sw.dst_rank == my_rank && sw.src_rank == my_rank);
         if (is_self) {
           if (n_send > 0) {
-            dist_pack_pos_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
-                n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, sw.shift[0], sw.shift[1],
+            gmd::gather_shifted_vec3_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
+                n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, nullptr, sw.shift[0], sw.shift[1],
                 sw.shift[2], d_x + static_cast<size_t>(sw.recv_start) * 3);
           }
           continue;
         }
         if (n_send > 0) {
-          dist_pack_pos_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
-              n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, sw.shift[0], sw.shift[1],
+          gmd::gather_shifted_vec3_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
+              n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, nullptr, sw.shift[0], sw.shift[1],
               sw.shift[2], d_swap_send_buf);
         }
         const size_t send_bytes = static_cast<size_t>(n_send) * 3 * sizeof(double);
@@ -1466,9 +1330,6 @@ struct gmd_dist_dd_t {
                              double& pe_acc,
                              double vir_acc[6]) {
     if (!has_bonded || nlocal == 0) return;
-    if (use_cuda) {
-      // Ensure h_x_all[0..nall) is fresh (already fresh on rebuild OR after exchange_forward_ghost_positions!)
-    }
 
     auto slot_of = [&](int32_t g) -> int32_t {
       const int32_t loc = h_map[g + 1];
@@ -1481,145 +1342,88 @@ struct gmd_dist_dd_t {
       return it->second;
     };
 
-    auto mic_slots = [&](int32_t sa, int32_t sb, double& dx, double& dy, double& dz) {
-      dx = h_x_all[3 * sb + 0] - h_x_all[3 * sa + 0];
-      dy = h_x_all[3 * sb + 1] - h_x_all[3 * sa + 1];
-      dz = h_x_all[3 * sb + 2] - h_x_all[3 * sa + 2];
-      if (pbc[0]) dx -= box[0] * std::nearbyint(dx / box[0]);
-      if (pbc[1]) dy -= box[1] * std::nearbyint(dy / box[1]);
-      if (pbc[2]) dz -= box[2] * std::nearbyint(dz / box[2]);
-    };
+    const auto box_b = gmd::GmdBox::ortho(lo, box, pbc);
+    const int32_t pbc_mask = (pbc[0] ? 1 : 0) | (pbc[1] ? 2 : 0) | (pbc[2] ? 4 : 0);
+    const auto lat = gmd::compiled_stencils::make_lattice_host(&box_b.lx, &box_b.inv_lx, pbc_mask);
 
-    auto add_owned_f = [&](int32_t g, double fx, double fy, double fz) -> int32_t {
-      const int32_t loc = h_map[g + 1];
-      if (loc >= 0) {
-        accum_df_local[3 * loc + 0] += fx;
-        accum_df_local[3 * loc + 1] += fy;
-        accum_df_local[3 * loc + 2] += fz;
-        return 1;
+    auto apply_owned_frac = [&](int32_t K, const int32_t* gids, const double* f_loc, double pe_loc,
+                                const double w_loc[6]) {
+      int32_t m_owned = 0;
+      for (int32_t v = 0; v < K; ++v) {
+        const int32_t loc = h_map[gids[v] + 1];
+        if (loc >= 0) {
+          accum_df_local[3 * loc + 0] += f_loc[3 * v + 0];
+          accum_df_local[3 * loc + 1] += f_loc[3 * v + 1];
+          accum_df_local[3 * loc + 2] += f_loc[3 * v + 2];
+          ++m_owned;
+        }
       }
-      return 0;
+      const double frac = static_cast<double>(m_owned) / static_cast<double>(K);
+      if (need_e) pe_acc += frac * pe_loc;
+      if (need_v) {
+        for (int c = 0; c < 6; ++c) vir_acc[c] += frac * w_loc[c];
+      }
     };
 
-    // 1. Harmonic bonds (K = 2 vertices)
+    const int32_t idx2[2] = {0, 1};
+    const int32_t idx3[3] = {0, 1, 2};
+    auto load_x = [&](int32_t K, const int32_t* gids, double* x_loc) {
+      for (int32_t v = 0; v < K; ++v) {
+        const int32_t s = slot_of(gids[v]);
+        x_loc[3 * v + 0] = h_x_all[3 * s + 0];
+        x_loc[3 * v + 1] = h_x_all[3 * s + 1];
+        x_loc[3 * v + 2] = h_x_all[3 * s + 2];
+      }
+    };
+
+    // 1. Harmonic bonds (TensorIR + AD compiled)
     for (int32_t bid : active_bonds) {
-      const int32_t ga = bond_atoms[2 * bid + 0], gb = bond_atoms[2 * bid + 1];
-      const double k = bond_params[2 * bid + 0], r0 = bond_params[2 * bid + 1];
-      double dx, dy, dz;
-      mic_slots(slot_of(ga), slot_of(gb), dx, dy, dz);
-      const double r = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1e-30));
-      const double dr = r - r0;
-      const double fr = -k * dr / r;
-      const double fjx = fr * dx, fjy = fr * dy, fjz = fr * dz;
-      int32_t m_owned = 0;
-      m_owned += add_owned_f(ga, -fjx, -fjy, -fjz);
-      m_owned += add_owned_f(gb, fjx, fjy, fjz);
-      const double frac = 0.5 * static_cast<double>(m_owned);
-      if (need_e) pe_acc += frac * (0.5 * k * dr * dr);
-      if (need_v) {
-        vir_acc[0] += frac * dx * fjx;
-        vir_acc[1] += frac * dy * fjy;
-        vir_acc[2] += frac * dz * fjz;
-        vir_acc[3] += frac * dx * fjy;
-        vir_acc[4] += frac * dx * fjz;
-        vir_acc[5] += frac * dy * fjz;
-      }
+      const int32_t gids[2] = {bond_atoms[2 * bid + 0], bond_atoms[2 * bid + 1]};
+      double x_loc[6], f_loc[6] = {}, pe_loc = 0.0, w_loc[6] = {};
+      load_x(2, gids, x_loc);
+      gmd::compiled_stencils::step_harmonic_bond_fp64(
+          0, lat, idx2, bond_params.data() + 2 * bid, x_loc, f_loc, pe_loc,
+          need_v ? w_loc : nullptr);
+      apply_owned_frac(2, gids, f_loc, pe_loc, w_loc);
     }
 
-    // 2. Harmonic angles (K = 3 vertices, gb is central vertex)
+    // 2. Harmonic angles (TensorIR + AD compiled)
     for (int32_t aid : active_angles) {
-      const int32_t ga = angle_atoms[3 * aid + 0];
-      const int32_t gb = angle_atoms[3 * aid + 1];
-      const int32_t gc = angle_atoms[3 * aid + 2];
-      const double k = angle_params[2 * aid + 0], th0 = angle_params[2 * aid + 1];
-      const int32_t sb = slot_of(gb);
-      double r1x, r1y, r1z, r2x, r2y, r2z;
-      mic_slots(sb, slot_of(ga), r1x, r1y, r1z);
-      mic_slots(sb, slot_of(gc), r2x, r2y, r2z);
-      const double d1 = std::sqrt(std::max(r1x * r1x + r1y * r1y + r1z * r1z, 1e-24));
-      const double d2 = std::sqrt(std::max(r2x * r2x + r2y * r2y + r2z * r2z, 1e-24));
-      const double inv_d1 = 1.0 / d1, inv_d2 = 1.0 / d2;
-      const double cos_th =
-          std::clamp((r1x * r2x + r1y * r2y + r1z * r2z) * inv_d1 * inv_d2, -0.999999999999,
-                     0.999999999999);
-      const double sin_th = std::sqrt(std::max(1.0 - cos_th * cos_th, 1e-18));
-      const double dth = std::acos(cos_th) - th0;
-      const double pref = k * dth / sin_th;
-
-      const double fax = pref * (r2x * inv_d1 * inv_d2 - cos_th * r1x * inv_d1 * inv_d1);
-      const double fay = pref * (r2y * inv_d1 * inv_d2 - cos_th * r1y * inv_d1 * inv_d1);
-      const double faz = pref * (r2z * inv_d1 * inv_d2 - cos_th * r1z * inv_d1 * inv_d1);
-      const double fcx = pref * (r1x * inv_d1 * inv_d2 - cos_th * r2x * inv_d2 * inv_d2);
-      const double fcy = pref * (r1y * inv_d1 * inv_d2 - cos_th * r2y * inv_d2 * inv_d2);
-      const double fcz = pref * (r1z * inv_d1 * inv_d2 - cos_th * r2z * inv_d2 * inv_d2);
-
-      int32_t m_owned = 0;
-      m_owned += add_owned_f(ga, fax, fay, faz);
-      m_owned += add_owned_f(gb, -(fax + fcx), -(fay + fcy), -(faz + fcz));
-      m_owned += add_owned_f(gc, fcx, fcy, fcz);
-      const double frac = static_cast<double>(m_owned) / 3.0;
-      if (need_e) pe_acc += frac * (0.5 * k * dth * dth);
-      if (need_v) {
-        vir_acc[0] += frac * (r1x * fax + r2x * fcx);
-        vir_acc[1] += frac * (r1y * fay + r2y * fcy);
-        vir_acc[2] += frac * (r1z * faz + r2z * fcz);
-        vir_acc[3] += frac * (r1x * fay + r2x * fcy);
-        vir_acc[4] += frac * (r1x * faz + r2x * fcz);
-        vir_acc[5] += frac * (r1y * faz + r2y * fcz);
-      }
+      const int32_t gids[3] = {angle_atoms[3 * aid + 0], angle_atoms[3 * aid + 1],
+                               angle_atoms[3 * aid + 2]};
+      double x_loc[9], f_loc[9] = {}, pe_loc = 0.0, w_loc[6] = {};
+      load_x(3, gids, x_loc);
+      gmd::compiled_stencils::step_harmonic_angle_fp64(
+          0, lat, idx3, angle_params.data() + 2 * aid, x_loc, f_loc, pe_loc,
+          need_v ? w_loc : nullptr);
+      apply_owned_frac(3, gids, f_loc, pe_loc, w_loc);
     }
 
-    // 3. Explicit 1-4 scaled LJ + Coulomb pairs (K = 2 vertices)
+    // 3. Explicit 1-4 scaled LJ + Coulomb pairs (TensorIR + AD compiled)
     for (int32_t pid : active_pairs14) {
-      const int32_t ga = pairs14_atoms[2 * pid + 0], gb = pairs14_atoms[2 * pid + 1];
+      const int32_t gids[2] = {pairs14_atoms[2 * pid + 0], pairs14_atoms[2 * pid + 1]};
       const double s_lj = pairs14_scales[2 * pid + 0], s_qq = pairs14_scales[2 * pid + 1];
-      double dx, dy, dz;
-      mic_slots(slot_of(ga), slot_of(gb), dx, dy, dz);
-      const double r2 = std::max(dx * dx + dy * dy + dz * dz, 1e-24);
-      const double inv_r2 = 1.0 / r2;
-      const double inv_r = std::sqrt(inv_r2);
-
       double sig = 0.0, eps = 0.0;
       if (n_lj_types > 0) {
-        const int32_t ta = h_atom_lj_type[ga], tb = h_atom_lj_type[gb];
+        const int32_t ta = h_atom_lj_type[gids[0]], tb = h_atom_lj_type[gids[1]];
         sig = h_lj_sig_tab[ta * n_lj_types + tb];
         eps = h_lj_eps_tab[ta * n_lj_types + tb];
       } else if (comb_rule == GMD_COMB_RULE_GEOMETRIC) {
-        sig = std::sqrt(h_sigma[ga] * h_sigma[gb]);
-        eps = std::sqrt(h_epsilon[ga] * h_epsilon[gb]);
+        sig = std::sqrt(h_sigma[gids[0]] * h_sigma[gids[1]]);
+        eps = std::sqrt(h_epsilon[gids[0]] * h_epsilon[gids[1]]);
       } else {
-        sig = 0.5 * (h_sigma[ga] + h_sigma[gb]);
-        eps = std::sqrt(h_epsilon[ga] * h_epsilon[gb]);
+        sig = 0.5 * (h_sigma[gids[0]] + h_sigma[gids[1]]);
+        eps = std::sqrt(h_epsilon[gids[0]] * h_epsilon[gids[1]]);
       }
       eps *= s_lj;
-
-      double e_pair = 0.0, f_over_r = 0.0;
-      if (eps > 0.0 && sig > 0.0) {
-        const double sr2 = (sig * sig) * inv_r2;
-        const double sr6 = sr2 * sr2 * sr2;
-        const double sr12 = sr6 * sr6;
-        e_pair += 4.0 * eps * (sr12 - sr6);
-        f_over_r += 24.0 * eps * (2.0 * sr12 - sr6) * inv_r2;
-      }
-      const double qq = s_qq * gmd::kCoulombEvAng * h_q[ga] * h_q[gb];
-      if (qq != 0.0) {
-        e_pair += qq * inv_r;
-        f_over_r += qq * inv_r * inv_r2;
-      }
-      const double fjx = f_over_r * dx, fjy = f_over_r * dy, fjz = f_over_r * dz;
-      int32_t m_owned = 0;
-      m_owned += add_owned_f(ga, -fjx, -fjy, -fjz);
-      m_owned += add_owned_f(gb, fjx, fjy, fjz);
-      const double frac = 0.5 * static_cast<double>(m_owned);
-      if (need_e) pe_acc += frac * e_pair;
-      if (need_v) {
-        vir_acc[0] += frac * dx * fjx;
-        vir_acc[1] += frac * dy * fjy;
-        vir_acc[2] += frac * dz * fjz;
-        vir_acc[3] += frac * dx * fjy;
-        vir_acc[4] += frac * dx * fjz;
-        vir_acc[5] += frac * dy * fjz;
-      }
+      if (eps <= 0.0 || sig <= 0.0) sig = eps = 0.0;
+      const double p14_p[3] = {sig, eps, s_qq * gmd::kCoulombEvAng};
+      const double q_loc[2] = {h_q[gids[0]], h_q[gids[1]]};
+      double x_loc[6], f_loc[6] = {}, pe_loc = 0.0, w_loc[6] = {};
+      load_x(2, gids, x_loc);
+      gmd::compiled_stencils::step_pairs14_12_6_fp64(
+          0, lat, idx2, p14_p, x_loc, q_loc, f_loc, pe_loc, need_v ? w_loc : nullptr);
+      apply_owned_frac(2, gids, f_loc, pe_loc, w_loc);
     }
   }
 
@@ -1737,8 +1541,8 @@ struct gmd_dist_dd_t {
               (n_send_back > 0) ? (d_f + static_cast<size_t>(sw.recv_start) * 3) : nullptr;
           if (is_self) {
             if (n_recv_back > 0) {
-              dist_scatter_add_force_kernel<<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
-                  n_recv_back, src_f_dev, d_swap_send_idx + sw.gpu_idx_offset, d_f);
+              gmd::scatter_add_vec3_kernel<true><<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
+                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, src_f_dev, d_f);
             }
             continue;
           }
@@ -1750,8 +1554,8 @@ struct gmd_dist_dd_t {
                                  n_recv_back > 0 ? d_swap_recv_buf : nullptr, recv_bytes,
                                  sw.dst_rank, 2500 + s_idx);
             if (n_recv_back > 0) {
-              dist_scatter_add_force_kernel<<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
-                  n_recv_back, d_swap_recv_buf, d_swap_send_idx + sw.gpu_idx_offset, d_f);
+              gmd::scatter_add_vec3_kernel<true><<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
+                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, d_swap_recv_buf, d_f);
             }
           } else {
             if (n_send_back > 0) {
@@ -1765,8 +1569,8 @@ struct gmd_dist_dd_t {
             if (n_recv_back > 0) {
               GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_swap_recv_buf, h_pin_recv_buf, recv_bytes,
                                                 cudaMemcpyHostToDevice, stream));
-              dist_scatter_add_force_kernel<<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
-                  n_recv_back, d_swap_recv_buf, d_swap_send_idx + sw.gpu_idx_offset, d_f);
+              gmd::scatter_add_vec3_kernel<true><<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
+                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, d_swap_recv_buf, d_f);
             }
           }
         }
@@ -1774,12 +1578,13 @@ struct gmd_dist_dd_t {
     } else
 #endif
     {
-      // OpenMP CPU local nonbonded CSR evaluation
+      // OpenMP CPU local nonbonded CSR evaluation (TensorIR-compiled pair kernel)
       std::fill(h_f_loc.begin(), h_f_loc.begin() + static_cast<size_t>(nlocal) * 3, 0.0);
       if (enable_nonbonded && nlocal > 0) {
         const double rcut2 = nb_rcut * nb_rcut;
-        const double inv_rc = 1.0 / nb_rcut;
-        const double inv_rc2 = inv_rc * inv_rc;
+        const double inv_rc = 1.0 / nb_rcut, inv_rc2 = inv_rc * inv_rc;
+        const double irc6 = inv_rc2 * inv_rc2 * inv_rc2, irc12 = irc6 * irc6;
+        const double sf_flag = disp_lrc ? 0.0 : 1.0;
         const double erfc_arc = (coul_method == GMD_COUL_PME) ? 0.0 : std::erfc(coul_alpha * nb_rcut);
         const double a_rc = (coul_method == GMD_COUL_PME) ? 0.0 : (erfc_arc * inv_rc);
         const double b_rc =
@@ -1821,10 +1626,6 @@ struct gmd_dist_dd_t {
               }
             }
 
-            const double r = std::sqrt(r2);
-            const double inv_r = 1.0 / r;
-            const double inv_r2 = inv_r * inv_r;
-
             double sig = 0.0, eps = 0.0;
             if (n_lj_types > 0) {
               const int32_t ti = h_atom_lj_type[gi], tj = h_atom_lj_type[gj];
@@ -1837,44 +1638,21 @@ struct gmd_dist_dd_t {
               sig = 0.5 * (h_sigma[gi] + h_sigma[gj]);
               eps = std::sqrt(h_epsilon[gi] * h_epsilon[gj]);
             }
+            double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+            if (eps > 0.0 && sig > 0.0) {
+              const double s2 = sig * sig, s6 = s2 * s2 * s2, s12 = s6 * s6;
+              t0 = 4.0 * eps * s6;
+              t1 = 4.0 * eps * s12;
+              t2 = t1 * irc12 - t0 * irc6;
+              t3 = (12.0 * t1 * irc12 - 6.0 * t0 * irc6) * inv_rc;
+            }
+            const double qq = gmd::kCoulombEvAng * qi * h_q[gj];
+            if (qq == 0.0 && t0 == 0.0 && t1 == 0.0) continue;
 
             double e_ij = 0.0, f_over_r = 0.0;
-            if (eps > 0.0 && sig > 0.0) {
-              const double sr2 = (sig * sig) * inv_r2;
-              const double sr6 = sr2 * sr2 * sr2;
-              const double sr12 = sr6 * sr6;
-              const double src2 = (sig * sig) * inv_rc2;
-              const double src6 = src2 * src2 * src2;
-              const double src12 = src6 * src6;
-              if (disp_lrc != 0) {
-                e_ij += 4.0 * eps * (sr12 - sr6 - src12 + src6);
-                f_over_r += 24.0 * eps * (2.0 * sr12 - sr6) * inv_r2;
-              } else {
-                const double u_rc = 4.0 * eps * (src12 - src6);
-                const double du_rc = -24.0 * eps * (2.0 * src12 - src6) * inv_rc;
-                e_ij += 4.0 * eps * (sr12 - sr6) - u_rc - (r - nb_rcut) * du_rc;
-                f_over_r += (24.0 * eps * (2.0 * sr12 - sr6) * inv_r + du_rc) * inv_r;
-              }
-            }
-
-            const double qq = gmd::kCoulombEvAng * qi * h_q[gj];
-            if (qq != 0.0) {
-              const double erfc_ar = std::erfc(coul_alpha * r);
-              const double exp_ar2 = std::exp(-coul_alpha * coul_alpha * r2);
-              if (coul_method == GMD_COUL_PME) {
-                e_ij += qq * erfc_ar * inv_r;
-                f_over_r += qq * (erfc_ar * inv_r2 +
-                                  gmd::kTwoOverSqrtPi * coul_alpha * exp_ar2 * inv_r) *
-                            inv_r;
-              } else {
-                e_ij += qq * (erfc_ar * inv_r - a_rc + B_rc_term(b_rc, r, nb_rcut));
-                f_over_r += qq * ((erfc_ar * inv_r2 +
-                                   gmd::kTwoOverSqrtPi * coul_alpha * exp_ar2 * inv_r) -
-                                  b_rc) *
-                            inv_r;
-              }
-            }
-
+            gmd::compiled_pairs::step_pair_nb_csr_lj12_fp64(
+                dx, dy, dz, t0, t1, t2, t3, qq, nb_rcut, coul_alpha, a_rc, b_rc, sf_flag,
+                e_ij, f_over_r);
             fix -= f_over_r * dx;
             fiy -= f_over_r * dy;
             fiz -= f_over_r * dz;
@@ -1991,10 +1769,6 @@ struct gmd_dist_dd_t {
         for (int c = 0; c < 6; ++c) out_vir6[c] = recv7[1 + c];
       }
     }
-  }
-
-  static double B_rc_term(double b_rc, double r, double rcut) {
-    return b_rc * (r - rcut);
   }
 
   void evaluate_pme_reciprocal_offload(bool need_e,
@@ -3498,7 +3272,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
         }
         double alpha = 1.0;
         if (is_root) {
-          alpha = dist_bussi_alpha(ke_now, target_ke, ndof, dt_over_tau, rng);
+          alpha = gmd::bussi_csvr_alpha(ke_now, target_ke, ndof, dt_over_tau, rng);
         }
         handle->comm->bcast_raw(&alpha, sizeof(double), /*root=*/0);
 #ifdef GMD_HAS_CUDA

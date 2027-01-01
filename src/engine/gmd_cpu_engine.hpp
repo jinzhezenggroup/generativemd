@@ -1598,22 +1598,6 @@ struct CpuEngine {
     return std::max(u, 1e-16);
   }
 
-  static double host_bussi_alpha(double ke, double ke_target, int64_t ndof, double dt_over_tau,
-                                 std::mt19937_64& rng) {
-    if (ke <= 0.0 || dt_over_tau <= 0.0) return 1.0;
-    const double c = std::exp(-dt_over_tau);
-    std::normal_distribution<double> norm(0.0, 1.0);
-    const double r1 = norm(rng);
-    double r_sum_sq = 0.0;
-    if (ndof > 1) {
-      std::gamma_distribution<double> gam(0.5 * static_cast<double>(ndof - 1), 2.0);
-      r_sum_sq = gam(rng);
-    }
-    const double factor = (1.0 - c) * ke_target / (static_cast<double>(ndof) * ke);
-    const double ratio = c + factor * (r1 * r1 + r_sum_sq) + 2.0 * r1 * std::sqrt(c * factor);
-    return std::sqrt(std::max(ratio, 1e-12));
-  }
-
   void compute_fire_metrics(double& P, double& v2, double& f2, double& fmax_out) const {
     double p_acc = 0.0, v2_acc = 0.0, f2_acc = 0.0, fm_acc = 0.0;
     #pragma omp parallel for num_threads(num_threads) \
@@ -2004,7 +1988,7 @@ struct CpuEngine {
         }
         if (has_constraints()) apply_velocity_constraints();
       } else if (use_csvr) {
-        const double alpha = host_bussi_alpha(compute_ke(), target_ke, ndof, dt_over_tau, rng);
+        const double alpha = gmd::bussi_csvr_alpha(compute_ke(), target_ke, ndof, dt_over_tau, rng);
         #pragma omp parallel for num_threads(num_threads) schedule(static)
         for (int32_t k = 0; k < 3 * n_atoms; ++k) v[k] *= alpha;
       }
