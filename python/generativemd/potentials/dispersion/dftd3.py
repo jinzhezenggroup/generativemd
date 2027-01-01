@@ -436,9 +436,10 @@ def _try_load_gqc_d3_tables(
     if local_bin.is_file():
         return _unpack_d3_production_bytes(local_bin.read_bytes(), z_list)
 
-    # 2. Optional external generative_compiler checkout fallback.
+    # 2. Optional external GenerativeQC checkout fallback (d3_production.bin
+    #    lives alongside generativeqc_compiler.common.d3_data).
     try:
-        d3_mod = importlib.import_module("generative_compiler.common.d3_data")
+        d3_mod = importlib.import_module("generativeqc_compiler.common.d3_data")
     except ImportError:
         return None
 
