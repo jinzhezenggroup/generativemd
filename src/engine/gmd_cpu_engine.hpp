@@ -33,6 +33,8 @@
 #include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
 #include "gmd_progress.hpp"
+#include "gmd_frame_pullback.cuh"
+#include "gmd_periodic_spline2d.cuh"
 #include "gmd_spatial_pairs.cuh"
 #include <string>
 #include <vector>
@@ -470,149 +472,19 @@ struct CpuEngine {
   }
 
   void place_virtual_sites() {
-    for (int32_t s = 0; s < n_vsites; ++s) {
-      const int32_t vt = vsite_types[s];
-      const int32_t iv = vsite_atoms[4 * s + 0];
-      const int32_t p0 = vsite_atoms[4 * s + 1];
-      const int32_t p1 = vsite_atoms[4 * s + 2];
-      const int32_t p2 = vsite_atoms[4 * s + 3];
-      const double w1 = vsite_params[2 * s + 0];
-      const double w2 = vsite_params[2 * s + 1];
-
-      const double x0 = x[3 * p0 + 0], y0 = x[3 * p0 + 1], z0 = x[3 * p0 + 2];
-      double u1x, u1y, u1z;
-      host_mic(x0, y0, z0, x[3 * p1 + 0], x[3 * p1 + 1], x[3 * p1 + 2], box, pbc, u1x, u1y, u1z);
-
-      if (vt == 1) {
-        // DMFF colinear along (p0 - p1): u = r_p0 - r_p1 = -u1
-        const double ux = -u1x, uy = -u1y, uz = -u1z;
-        const double inv_r = 1.0 / std::sqrt(std::max(ux * ux + uy * uy + uz * uz, 1e-30));
-        x[3 * iv + 0] = x0 + w1 * ux * inv_r;
-        x[3 * iv + 1] = y0 + w1 * uy * inv_r;
-        x[3 * iv + 2] = z0 + w1 * uz * inv_r;
-      } else if (vt == 2) {
-        // DMFF unit-bisector along norm(norm(p0-p1) + norm(p0-p2)) * d
-        double u2x, u2y, u2z;
-        host_mic(x0, y0, z0, x[3 * p2 + 0], x[3 * p2 + 1], x[3 * p2 + 2], box, pbc, u2x, u2y, u2z);
-        const double ir1 = 1.0 / std::sqrt(std::max(u1x * u1x + u1y * u1y + u1z * u1z, 1e-30));
-        const double ir2 = 1.0 / std::sqrt(std::max(u2x * u2x + u2y * u2y + u2z * u2z, 1e-30));
-        const double bx_v = -(u1x * ir1 + u2x * ir2);
-        const double by_v = -(u1y * ir1 + u2y * ir2);
-        const double bz_v = -(u1z * ir1 + u2z * ir2);
-        const double irb = 1.0 / std::sqrt(std::max(bx_v * bx_v + by_v * by_v + bz_v * bz_v, 1e-30));
-        x[3 * iv + 0] = x0 + w1 * bx_v * irb;
-        x[3 * iv + 1] = y0 + w1 * by_v * irb;
-        x[3 * iv + 2] = z0 + w1 * bz_v * irb;
-      } else {
-        // Linear 3-particle site (TIP4P / OPC water M-site): r_v = r_0 + w1*(r_1 - r_0) + w2*(r_2 - r_0)
-        double u2x, u2y, u2z;
-        host_mic(x0, y0, z0, x[3 * p2 + 0], x[3 * p2 + 1], x[3 * p2 + 2], box, pbc, u2x, u2y, u2z);
-        x[3 * iv + 0] = x0 + w1 * u1x + w2 * u2x;
-        x[3 * iv + 1] = y0 + w1 * u1y + w2 * u2y;
-        x[3 * iv + 2] = z0 + w1 * u1z + w2 * u2z;
-      }
-    }
+    if (n_vsites <= 0) return;
+    const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+    gmd::compiled_frames::eval_place_virtual_sites_fp64(
+        n_vsites, &cell.lx, &cell.inv_lx, pmask,
+        vsite_types.data(), vsite_atoms.data(), vsite_params.data(), x.data());
   }
 
   void redistribute_virtual_site_forces(double vir6[6]) {
-    for (int32_t s = 0; s < n_vsites; ++s) {
-      const int32_t vt = vsite_types[s];
-      const int32_t iv = vsite_atoms[4 * s + 0];
-      const int32_t p0 = vsite_atoms[4 * s + 1];
-      const int32_t p1 = vsite_atoms[4 * s + 2];
-      const int32_t p2 = vsite_atoms[4 * s + 3];
-      const double w1 = vsite_params[2 * s + 0];
-      const double w2 = vsite_params[2 * s + 1];
-
-      const double fvx = f[3 * iv + 0], fvy = f[3 * iv + 1], fvz = f[3 * iv + 2];
-      f[3 * iv + 0] = 0.0;
-      f[3 * iv + 1] = 0.0;
-      f[3 * iv + 2] = 0.0;
-
-      const double x0 = x[3 * p0 + 0], y0 = x[3 * p0 + 1], z0 = x[3 * p0 + 2];
-      double u1x, u1y, u1z;
-      host_mic(x0, y0, z0, x[3 * p1 + 0], x[3 * p1 + 1], x[3 * p1 + 2], box, pbc, u1x, u1y, u1z);
-
-      if (vt == 1) {
-        const double ux = -u1x, uy = -u1y, uz = -u1z;
-        const double r2 = std::max(ux * ux + uy * uy + uz * uz, 1e-30);
-        const double inv_r = 1.0 / std::sqrt(r2);
-        const double u_dot_f = (ux * fvx + uy * fvy + uz * fvz) / r2;
-        const double dfx = w1 * inv_r * (fvx - u_dot_f * ux);
-        const double dfy = w1 * inv_r * (fvy - u_dot_f * uy);
-        const double dfz = w1 * inv_r * (fvz - u_dot_f * uz);
-        f[3 * p0 + 0] += fvx + dfx;
-        f[3 * p0 + 1] += fvy + dfy;
-        f[3 * p0 + 2] += fvz + dfz;
-        f[3 * p1 + 0] -= dfx;
-        f[3 * p1 + 1] -= dfy;
-        f[3 * p1 + 2] -= dfz;
-        if (vir6) {
-          const double dvx = w1 * ux * inv_r, dvy = w1 * uy * inv_r, dvz = w1 * uz * inv_r;
-          vir6[0] -= dvx * fvx;
-          vir6[1] -= dvy * fvy;
-          vir6[2] -= dvz * fvz;
-          vir6[3] -= dvx * fvy;
-          vir6[4] -= dvx * fvz;
-          vir6[5] -= dvy * fvz;
-        }
-      } else if (vt == 2) {
-        double u2x, u2y, u2z;
-        host_mic(x0, y0, z0, x[3 * p2 + 0], x[3 * p2 + 1], x[3 * p2 + 2], box, pbc, u2x, u2y, u2z);
-        const double r1_2 = std::max(u1x * u1x + u1y * u1y + u1z * u1z, 1e-30);
-        const double r2_2 = std::max(u2x * u2x + u2y * u2y + u2z * u2z, 1e-30);
-        const double ir1 = 1.0 / std::sqrt(r1_2), ir2 = 1.0 / std::sqrt(r2_2);
-        const double bx_v = -(u1x * ir1 + u2x * ir2);
-        const double by_v = -(u1y * ir1 + u2y * ir2);
-        const double bz_v = -(u1z * ir1 + u2z * ir2);
-        const double rb2 = std::max(bx_v * bx_v + by_v * by_v + bz_v * bz_v, 1e-30);
-        const double irb = 1.0 / std::sqrt(rb2);
-        const double b_dot_f = (bx_v * fvx + by_v * fvy + bz_v * fvz) / rb2;
-        const double gbx = w1 * irb * (fvx - b_dot_f * bx_v);
-        const double gby = w1 * irb * (fvy - b_dot_f * by_v);
-        const double gbz = w1 * irb * (fvz - b_dot_f * bz_v);
-
-        const double u1_dot_gb = (u1x * gbx + u1y * gby + u1z * gbz) / r1_2;
-        const double f1x = -ir1 * (gbx - u1_dot_gb * u1x);
-        const double f1y = -ir1 * (gby - u1_dot_gb * u1y);
-        const double f1z = -ir1 * (gbz - u1_dot_gb * u1z);
-
-        const double u2_dot_gb = (u2x * gbx + u2y * gby + u2z * gbz) / r2_2;
-        const double f2x = -ir2 * (gbx - u2_dot_gb * u2x);
-        const double f2y = -ir2 * (gby - u2_dot_gb * u2y);
-        const double f2z = -ir2 * (gbz - u2_dot_gb * u2z);
-
-        f[3 * p1 + 0] += f1x;
-        f[3 * p1 + 1] += f1y;
-        f[3 * p1 + 2] += f1z;
-        f[3 * p2 + 0] += f2x;
-        f[3 * p2 + 1] += f2y;
-        f[3 * p2 + 2] += f2z;
-        f[3 * p0 + 0] += fvx - f1x - f2x;
-        f[3 * p0 + 1] += fvy - f1y - f2y;
-        f[3 * p0 + 2] += fvz - f1z - f2z;
-        if (vir6) {
-          const double dvx = w1 * bx_v * irb, dvy = w1 * by_v * irb, dvz = w1 * bz_v * irb;
-          vir6[0] -= dvx * fvx;
-          vir6[1] -= dvy * fvy;
-          vir6[2] -= dvz * fvz;
-          vir6[3] -= dvx * fvy;
-          vir6[4] -= dvx * fvz;
-          vir6[5] -= dvy * fvz;
-        }
-      } else {
-        const double w0 = 1.0 - w1 - w2;
-        f[3 * p0 + 0] += w0 * fvx;
-        f[3 * p0 + 1] += w0 * fvy;
-        f[3 * p0 + 2] += w0 * fvz;
-        f[3 * p1 + 0] += w1 * fvx;
-        f[3 * p1 + 1] += w1 * fvy;
-        f[3 * p1 + 2] += w1 * fvz;
-        f[3 * p2 + 0] += w2 * fvx;
-        f[3 * p2 + 1] += w2 * fvy;
-        f[3 * p2 + 2] += w2 * fvz;
-      }
-    }
+    if (n_vsites <= 0) return;
+    const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+    gmd::compiled_frames::eval_pullback_virtual_sites_fp64(
+        n_vsites, &cell.lx, &cell.inv_lx, pmask,
+        vsite_types.data(), vsite_atoms.data(), vsite_params.data(), x.data(), f.data(), vir6);
   }
 
   void rebuild_neighbors() {
@@ -1060,6 +932,8 @@ struct CpuEngine {
         (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
     const auto lat = gmd::compiled_stencils::make_lattice_host(
         &cell.lx, &cell.inv_lx, lat_pbc_mask);
+    const auto lat_sp2d = gmd::compiled_spline2d::gc_spatial_detail::make_lattice_host(
+        &cell.lx, &cell.inv_lx, lat_pbc_mask, nullptr);
 
     #pragma omp parallel num_threads(num_threads) reduction(+ : pe, w0, w1, w2, w3, w4, w5)
     {
@@ -1104,106 +978,13 @@ struct CpuEngine {
             d, lat, imp_atoms.data(), imp_params.data(), x.data(), tf, pe_loc, w_ptr);
       }
 
-      // 3d. CHARMM 2D CMAP Backbone Grid Correction
+      // 3d. CHARMM 2D CMAP Backbone Grid Correction (TensorIR compiled)
       if (cmap_grid_dim >= 4) {
         #pragma omp for schedule(static) nowait
         for (int32_t c = 0; c < ncmap; ++c) {
-          auto dih_eval = [&](int32_t ia, int32_t ja, int32_t ka, int32_t la,
-                              double b1[3], double b2[3], double b3[3],
-                              double gi[3], double gj[3], double gk[3], double gl[3]) {
-            host_mic(x[3 * ia + 0], x[3 * ia + 1], x[3 * ia + 2],
-                     x[3 * ja + 0], x[3 * ja + 1], x[3 * ja + 2], box, pbc, b1[0], b1[1], b1[2]);
-            host_mic(x[3 * ja + 0], x[3 * ja + 1], x[3 * ja + 2],
-                     x[3 * ka + 0], x[3 * ka + 1], x[3 * ka + 2], box, pbc, b2[0], b2[1], b2[2]);
-            host_mic(x[3 * ka + 0], x[3 * ka + 1], x[3 * ka + 2],
-                     x[3 * la + 0], x[3 * la + 1], x[3 * la + 2], box, pbc, b3[0], b3[1], b3[2]);
-            const double mx = b1[1] * b2[2] - b1[2] * b2[1];
-            const double my = b1[2] * b2[0] - b1[0] * b2[2];
-            const double mz = b1[0] * b2[1] - b1[1] * b2[0];
-            const double nx = b2[1] * b3[2] - b2[2] * b3[1];
-            const double ny = b2[2] * b3[0] - b2[0] * b3[2];
-            const double nz = b2[0] * b3[1] - b2[1] * b3[0];
-            const double b2_sq = std::max(b2[0] * b2[0] + b2[1] * b2[1] + b2[2] * b2[2], 1e-30);
-            const double b2_n = std::sqrt(b2_sq);
-            const double m_sq = std::max(mx * mx + my * my + mz * mz, 1e-30);
-            const double n_sq = std::max(nx * nx + ny * ny + nz * nz, 1e-30);
-            const double sm = -b2_n / m_sq, sn = b2_n / n_sq;
-            gi[0] = sm * mx; gi[1] = sm * my; gi[2] = sm * mz;
-            gl[0] = sn * nx; gl[1] = sn * ny; gl[2] = sn * nz;
-            const double c12 = (b1[0] * b2[0] + b1[1] * b2[1] + b1[2] * b2[2]) / b2_sq;
-            const double c32 = (b3[0] * b2[0] + b3[1] * b2[1] + b3[2] * b2[2]) / b2_sq;
-            for (int q = 0; q < 3; ++q) {
-              gj[q] = -(1.0 + c12) * gi[q] + c32 * gl[q];
-              gk[q] = -(gi[q] + gj[q] + gl[q]);
-            }
-            return std::atan2(b2_n * (b1[0] * nx + b1[1] * ny + b1[2] * nz),
-                              mx * nx + my * ny + mz * nz);
-          };
-
-          const int32_t i1 = cmap_atoms[9 * c + 0], j1 = cmap_atoms[9 * c + 1],
-                        k1 = cmap_atoms[9 * c + 2], l1 = cmap_atoms[9 * c + 3];
-          const int32_t i2 = cmap_atoms[9 * c + 4], j2 = cmap_atoms[9 * c + 5],
-                        k2 = cmap_atoms[9 * c + 6], l2 = cmap_atoms[9 * c + 7];
-          const int32_t map_id = cmap_atoms[9 * c + 8];
-          double a1[3], a2[3], a3[3], gi1[3], gj1[3], gk1[3], gl1[3];
-          double c1[3], c2[3], c3[3], gi2[3], gj2[3], gk2[3], gl2[3];
-          const double phi = dih_eval(i1, j1, k1, l1, a1, a2, a3, gi1, gj1, gk1, gl1);
-          const double psi = dih_eval(i2, j2, k2, l2, c1, c2, c3, gi2, gj2, gk2, gl2);
-
-          const double inv_step = static_cast<double>(cmap_grid_dim) / (2.0 * kCpuPi);
-          const double s_phi = (phi + kCpuPi) * inv_step;
-          const double s_psi = (psi + kCpuPi) * inv_step;
-          const int32_t p0 = static_cast<int32_t>(std::floor(s_phi));
-          const int32_t q0 = static_cast<int32_t>(std::floor(s_psi));
-          const double u = s_phi - static_cast<double>(p0);
-          const double v_f = s_psi - static_cast<double>(q0);
-          const double u2 = u * u, u3 = u2 * u, v2 = v_f * v_f, v3 = v2 * v_f;
-          const double wu[4] = {0.5 * (-u + 2.0 * u2 - u3), 0.5 * (2.0 - 5.0 * u2 + 3.0 * u3),
-                                0.5 * (u + 4.0 * u2 - 3.0 * u3), 0.5 * (-u2 + u3)};
-          const double dwu[4] = {0.5 * (-1.0 + 4.0 * u - 3.0 * u2), 0.5 * (-10.0 * u + 9.0 * u2),
-                                 0.5 * (1.0 + 8.0 * u - 9.0 * u2), 0.5 * (-2.0 * u + 3.0 * u2)};
-          const double wv[4] = {0.5 * (-v_f + 2.0 * v2 - v3), 0.5 * (2.0 - 5.0 * v2 + 3.0 * v3),
-                                0.5 * (v_f + 4.0 * v2 - 3.0 * v3), 0.5 * (-v2 + v3)};
-          const double dwv[4] = {0.5 * (-1.0 + 4.0 * v_f - 3.0 * v2), 0.5 * (-10.0 * v_f + 9.0 * v2),
-                                 0.5 * (1.0 + 8.0 * v_f - 9.0 * v2), 0.5 * (-2.0 * v_f + 3.0 * v2)};
-          const double* tab = cmap_tables.data() + static_cast<size_t>(map_id) * cmap_grid_dim * cmap_grid_dim;
-          double ec = 0.0, dedphi = 0.0, dedpsi = 0.0;
-          for (int a = 0; a < 4; ++a) {
-            int32_t ip = (p0 + a - 1) % cmap_grid_dim;
-            if (ip < 0) ip += cmap_grid_dim;
-            for (int b = 0; b < 4; ++b) {
-              int32_t iq = (q0 + b - 1) % cmap_grid_dim;
-              if (iq < 0) iq += cmap_grid_dim;
-              const double tv = tab[ip * cmap_grid_dim + iq];
-              ec += wu[a] * wv[b] * tv;
-              dedphi += dwu[a] * wv[b] * tv;
-              dedpsi += wu[a] * dwv[b] * tv;
-            }
-          }
-          if (need_e) pe += ec;
-          const double n1 = -dedphi * inv_step, n2 = -dedpsi * inv_step;
-          for (int q = 0; q < 3; ++q) {
-            tf[3 * i1 + q] += n1 * gi1[q]; tf[3 * j1 + q] += n1 * gj1[q];
-            tf[3 * k1 + q] += n1 * gk1[q]; tf[3 * l1 + q] += n1 * gl1[q];
-            tf[3 * i2 + q] += n2 * gi2[q]; tf[3 * j2 + q] += n2 * gj2[q];
-            tf[3 * k2 + q] += n2 * gk2[q]; tf[3 * l2 + q] += n2 * gl2[q];
-          }
-          if (need_v) {
-            const double rl1[3] = {a2[0] + a3[0], a2[1] + a3[1], a2[2] + a3[2]};
-            const double rl2[3] = {c2[0] + c3[0], c2[1] + c3[1], c2[2] + c3[2]};
-            w0 += n1 * (-a1[0] * gi1[0] + a2[0] * gk1[0] + rl1[0] * gl1[0]) +
-                  n2 * (-c1[0] * gi2[0] + c2[0] * gk2[0] + rl2[0] * gl2[0]);
-            w1 += n1 * (-a1[1] * gi1[1] + a2[1] * gk1[1] + rl1[1] * gl1[1]) +
-                  n2 * (-c1[1] * gi2[1] + c2[1] * gk2[1] + rl2[1] * gl2[1]);
-            w2 += n1 * (-a1[2] * gi1[2] + a2[2] * gk1[2] + rl1[2] * gl1[2]) +
-                  n2 * (-c1[2] * gi2[2] + c2[2] * gk2[2] + rl2[2] * gl2[2]);
-            w3 += n1 * (-a1[0] * gi1[1] + a2[0] * gk1[1] + rl1[0] * gl1[1]) +
-                  n2 * (-c1[0] * gi2[1] + c2[0] * gk2[1] + rl2[0] * gl2[1]);
-            w4 += n1 * (-a1[0] * gi1[2] + a2[0] * gk1[2] + rl1[0] * gl1[2]) +
-                  n2 * (-c1[0] * gi2[2] + c2[0] * gk2[2] + rl2[0] * gl2[2]);
-            w5 += n1 * (-a1[1] * gi1[2] + a2[1] * gk1[2] + rl1[1] * gl1[2]) +
-                  n2 * (-c1[1] * gi2[2] + c2[1] * gk2[2] + rl2[1] * gl2[2]);
-          }
+          gmd::compiled_spline2d::step_cmap_spline_fp64(
+              cmap_grid_dim, lat_sp2d, cmap_atoms.data() + 9 * c,
+              cmap_tables.data(), x.data(), tf, pe_loc, w_ptr);
         }
       }
 

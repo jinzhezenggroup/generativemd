@@ -73,6 +73,8 @@ set(GMD_GEN_HEADERS
   "${GMD_GEN_DIR}/gmd_constraints.cuh"
   "${GMD_GEN_DIR}/gmd_fused_loops.cuh"
   "${GMD_GEN_DIR}/gmd_spatial_pairs.cuh"
+  "${GMD_GEN_DIR}/gmd_frame_pullback.cuh"
+  "${GMD_GEN_DIR}/gmd_periodic_spline2d.cuh"
 )
 add_custom_command(
   OUTPUT ${GMD_GEN_HEADERS}
@@ -84,6 +86,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/topology_specs.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/integrator_specs.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/pair_specs.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/frame_specs.py"
   COMMENT "Generating TensorIR-compiled CUDA/C++17 headers via generative-compiler"
   VERBATIM
 )

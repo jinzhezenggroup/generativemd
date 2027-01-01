@@ -715,13 +715,13 @@ struct gmd_dd_engine_t {
         const float r_csr_sq = r_csr_f * r_csr_f;
         GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_nlist_cnt + dom.nlocal, 0, sizeof(int32_t), dom.stream));
         if (dom.nlocal <= 512) {
-          gmd::count_nlist_warp_kernel<1><<<dom.nlocal, 32, 0, dom.stream>>>(
+          gmd::nlist_warp_kernel<1, false><<<dom.nlocal, 32, 0, dom.stream>>>(
               dom.nlocal, dom.nc[0], dom.nc[1], dom.nc[2], r_csr_sq,
-              dom.d_x, dom.d_atom_cell, dom.d_cell_start, dom.d_cell_x4, dom.d_nlist_cnt);
+              dom.d_x, dom.d_atom_cell, dom.d_cell_start, dom.d_cell_x4, dom.d_nlist_cnt, nullptr);
         } else {
-          gmd::count_nlist_warp_kernel<4><<<(dom.nlocal + 3) / 4, 128, 0, dom.stream>>>(
+          gmd::nlist_warp_kernel<4, false><<<(dom.nlocal + 3) / 4, 128, 0, dom.stream>>>(
               dom.nlocal, dom.nc[0], dom.nc[1], dom.nc[2], r_csr_sq,
-              dom.d_x, dom.d_atom_cell, dom.d_cell_start, dom.d_cell_x4, dom.d_nlist_cnt);
+              dom.d_x, dom.d_atom_cell, dom.d_cell_start, dom.d_cell_x4, dom.d_nlist_cnt, nullptr);
         }
 
         tmp_bytes = dom.cub_tmp_bytes;
@@ -734,12 +734,12 @@ struct gmd_dd_engine_t {
         dom.ensure_edge_cap(dom.total_edges);
         if (dom.total_edges > 0) {
           if (dom.nlocal <= 512) {
-            gmd::fill_nlist_warp_kernel<1><<<dom.nlocal, 32, 0, dom.stream>>>(
+            gmd::nlist_warp_kernel<1, true><<<dom.nlocal, 32, 0, dom.stream>>>(
                 dom.nlocal, dom.nc[0], dom.nc[1], dom.nc[2], r_csr_sq,
                 dom.d_x, dom.d_atom_cell, dom.d_cell_start, dom.d_cell_x4,
                 dom.d_row_ptr, dom.d_col_idx);
           } else {
-            gmd::fill_nlist_warp_kernel<4><<<(dom.nlocal + 3) / 4, 128, 0, dom.stream>>>(
+            gmd::nlist_warp_kernel<4, true><<<(dom.nlocal + 3) / 4, 128, 0, dom.stream>>>(
                 dom.nlocal, dom.nc[0], dom.nc[1], dom.nc[2], r_csr_sq,
                 dom.d_x, dom.d_atom_cell, dom.d_cell_start, dom.d_cell_x4,
                 dom.d_row_ptr, dom.d_col_idx);
@@ -1114,8 +1114,8 @@ struct gmd_dd_engine_t {
         GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_halo_df, dom.h_halo_df.data(),
                                         static_cast<size_t>(n3) * sizeof(double),
                                         cudaMemcpyHostToDevice, dom.stream));
-        gmd::add_halo_forces_kernel<<<(n3 + 255) / 256, 256, 0, dom.stream>>>(
-            n3, dom.d_halo_df, dom.d_f);
+        GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_add_halo_forces(
+            dom.nlocal, dom.d_halo_df, dom.d_f, dom.stream));
         GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
       }
     }

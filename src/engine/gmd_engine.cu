@@ -19,11 +19,13 @@
 #include <dlfcn.h>
 #ifdef GMD_HAS_CUDA
 #include "gmd_constraints.cuh"
+#include "gmd_frame_pullback.cuh"
 #include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
 #include "gmd_kernels.cuh"
 #include "gmd_nb_cluster.cuh"
 #include "gmd_nb_water.cuh"
+#include "gmd_periodic_spline2d.cuh"
 #include "gmd_pme.cuh"
 #include "gmd_pme_excl.cuh"
 
@@ -696,9 +698,10 @@ struct gmd_engine_t {
     gmd::wrap_and_hold_kernel<<<blk_n, 256, 0, stream>>>(
         nlocal, cell, d_x, d_x_hold, d_tag);
     if (n_vsites > 0) {
-      gmd::place_vsites_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, /*update_hold=*/1, cell,
-          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_x_hold);
+      const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+      GMD_CUDA_TRY(gmd::compiled_frames::launch_place_virtual_sites(
+          n_vsites, /*update_hold=*/1, &cell.lx, &cell.inv_lx, pmask, nullptr,
+          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_x_hold, stream));
     }
     GMD_CUDA_TRY(cudaMemsetAsync(d_need_rebuild, 0, sizeof(int32_t), stream));
 
@@ -706,8 +709,9 @@ struct gmd_engine_t {
     int32_t nghost = 0;
     if (ghost_rcut > 0.0 && (n_img[0] > 0 || n_img[1] > 0 || n_img[2] > 0)) {
       GMD_CUDA_TRY(cudaMemsetAsync(d_ghost_counts + nlocal, 0, sizeof(int32_t), stream));
-      gmd::count_ghosts_kernel<<<blk_n, 256, 0, stream>>>(
-          nlocal, cell, n_img[0], n_img[1], n_img[2], r_list, d_x, d_ghost_counts);
+      gmd::ghosts_kernel<false><<<blk_n, 256, 0, stream>>>(
+          nlocal, cell, n_img[0], n_img[1], n_img[2], r_list, d_x,
+          nullptr, nullptr, d_ghost_counts, nullptr, nullptr);
 
       size_t tmp_bytes = cub_tmp_bytes;
       GMD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
@@ -722,7 +726,7 @@ struct gmd_engine_t {
       ensure_ghost_cap(nghost);
 
       if (nghost > 0) {
-        gmd::fill_ghosts_kernel<<<blk_n, 256, 0, stream>>>(
+        gmd::ghosts_kernel<true><<<blk_n, 256, 0, stream>>>(
             nlocal, cell, n_img[0], n_img[1], n_img[2], r_list,
             d_x, d_sys_type, d_tag, d_ghost_off, d_ghost_owner, d_ghost_shift);
       }
@@ -774,14 +778,14 @@ struct gmd_engine_t {
     const float r_csr_sq_f = r_csr_f * r_csr_f;
     GMD_CUDA_TRY(cudaMemsetAsync(d_nlist_cnt + nlocal, 0, sizeof(int32_t), stream));
     if (nlocal <= 512) {
-      gmd::count_nlist_warp_kernel<1><<<nlocal, 32, 0, stream>>>(
+      gmd::nlist_warp_kernel<1, false><<<nlocal, 32, 0, stream>>>(
           nlocal, nc[0], nc[1], nc[2], r_csr_sq_f,
-          d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt);
+          d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt, nullptr);
     } else {
       const int blk_w = (nlocal + 3) / 4;
-      gmd::count_nlist_warp_kernel<4><<<blk_w, 128, 0, stream>>>(
+      gmd::nlist_warp_kernel<4, false><<<blk_w, 128, 0, stream>>>(
           nlocal, nc[0], nc[1], nc[2], r_csr_sq_f,
-          d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt);
+          d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt, nullptr);
     }
 
     tmp_bytes = cub_tmp_bytes;
@@ -795,12 +799,12 @@ struct gmd_engine_t {
     ensure_edge_cap(total_edges);
     if (total_edges > 0) {
       if (nlocal <= 512) {
-        gmd::fill_nlist_warp_kernel<1><<<nlocal, 32, 0, stream>>>(
+        gmd::nlist_warp_kernel<1, true><<<nlocal, 32, 0, stream>>>(
             nlocal, nc[0], nc[1], nc[2], r_csr_sq_f,
             d_x, d_atom_cell, d_cell_start, d_cell_x4, d_row_ptr, d_col_idx);
       } else {
         const int blk_w = (nlocal + 3) / 4;
-        gmd::fill_nlist_warp_kernel<4><<<blk_w, 128, 0, stream>>>(
+        gmd::nlist_warp_kernel<4, true><<<blk_w, 128, 0, stream>>>(
             nlocal, nc[0], nc[1], nc[2], r_csr_sq_f,
             d_x, d_atom_cell, d_cell_start, d_cell_x4, d_row_ptr, d_col_idx);
       }
@@ -857,9 +861,13 @@ struct gmd_engine_t {
     }
     const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
     if (n_vsites > 0) {
-      gmd::place_vsites_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, /*update_hold=*/0, cell_arg,
-          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr, d_cell);
+      const double* cell_h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
+      const double* cell_hinv6 = (d_cell != nullptr) ? nullptr : &cell.inv_lx;
+      const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+      const double* d_cell_h12 = (d_cell != nullptr) ? &d_cell->lx : nullptr;
+      GMD_CUDA_TRY(gmd::compiled_frames::launch_place_virtual_sites(
+          n_vsites, /*update_hold=*/0, cell_h6, cell_hinv6, pmask, d_cell_h12,
+          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr, stream));
     }
     const int blk_all = (nall + 255) / 256;
     gmd::update_ghosts_and_zero_f_kernel<<<blk_all, 256, 0, stream>>>(
@@ -1022,9 +1030,10 @@ struct gmd_engine_t {
                                  cudaMemcpyDeviceToDevice, stream));
     apply_position_constraints(/*update_vel=*/false, 0.0, /*need_v=*/false);
     if (n_vsites > 0) {
-      gmd::place_vsites_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, /*update_hold=*/0, cell,
-          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr);
+      const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+      GMD_CUDA_TRY(gmd::compiled_frames::launch_place_virtual_sites(
+          n_vsites, /*update_hold=*/0, &cell.lx, &cell.inv_lx, pmask, nullptr,
+          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr, stream));
     }
   }
 
@@ -1176,8 +1185,8 @@ struct gmd_engine_t {
         const double rc_m2 = rc_m * rc_m;
         const int blk_h = (nhalo + 127) / 128;
         GMD_CUDA_TRY(cudaMemsetAsync(m.d_halo_cnt + nhalo, 0, sizeof(int32_t), stream));
-        gmd::dprc_halo_csr_count_kernel<<<blk_h, 128, 0, stream>>>(
-            nhalo, rc_m2, m.d_halo_x, m.d_halo_cnt);
+        gmd::dprc_halo_csr_kernel<false><<<blk_h, 128, 0, stream>>>(
+            nhalo, rc_m2, m.d_halo_x, m.d_halo_cnt, nullptr);
         ensure_cub_cap(nhalo + 1);
         size_t tmp_bytes = cub_tmp_bytes;
         GMD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
@@ -1198,7 +1207,7 @@ struct gmd_engine_t {
           m.cap_halo_edges = new_cap;
         }
         if (halo_edges > 0) {
-          gmd::dprc_halo_csr_fill_kernel<<<blk_h, 128, 0, stream>>>(
+          gmd::dprc_halo_csr_kernel<true><<<blk_h, 128, 0, stream>>>(
               nhalo, rc_m2, m.d_halo_x, m.d_halo_row_ptr, m.d_halo_col_idx);
         }
         GMD_CUDA_TRY(cudaMemsetAsync(m.d_halo_f, 0,
@@ -1501,9 +1510,9 @@ struct gmd_engine_t {
         }
       }
       if (n_cmaps > 0 && cmap_grid_dim >= 4) {
-        gmd::cmap_torsions_kernel<<<(n_cmaps + 127) / 128, 128, 0, b_stream>>>(
-            n_cmaps, cmap_grid_dim, cell_arg, d_cmap_atoms, d_cmap_tables, d_x, d_f, d_pe_ptr,
-            d_vir_ptr, d_cell);
+        GMD_CUDA_TRY(gmd::compiled_spline2d::launch_cmap_spline_fp64(
+            n_cmaps, cmap_grid_dim, cell_h6, cell_hinv6, pbc_mask, d_cell_h12,
+            d_cmap_atoms, d_cmap_tables, d_x, d_f, d_pe_ptr, d_vir_ptr, b_stream));
       }
       if (n_quartic_bonds > 0) {
         if (overlap_bonded) {
@@ -1605,10 +1614,9 @@ struct gmd_engine_t {
         }
         if (overlap_bonded && !overlap_pme_gather_f32) {
           GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
-          const int32_t n3 = nlocal * 3;
-          if (n3 > 0) {
-            gmd::add_f32_to_f64_kernel<<<(n3 + 255) / 256, 256, 0, stream>>>(
-                n3, cluster_nb.d_f_f32, d_f);
+          if (nlocal > 0) {
+            GMD_CUDA_TRY(gmd::compiled_loops::launch_merge_one_f32(
+                nlocal, cluster_nb.d_f_f32, d_f, stream));
           }
         }
         if (coul_method == GMD_COUL_PME) {
@@ -1623,10 +1631,9 @@ struct gmd_engine_t {
             if (out_deferred_f32_merge != nullptr) {
               *out_deferred_f32_merge = true;
             } else {
-              const int32_t n3 = nlocal * 3;
-              if (n3 > 0) {
-                gmd::add_two_f32_to_f64_kernel<<<(n3 + 255) / 256, 256, 0, stream>>>(
-                    n3, cluster_nb.d_f_f32, pme.d_f_pme_f32, d_f);
+              if (nlocal > 0) {
+                GMD_CUDA_TRY(gmd::compiled_loops::launch_merge_two_f32(
+                    nlocal, cluster_nb.d_f_f32, pme.d_f_pme_f32, d_f, stream));
               }
             }
             pme.compute_const_offsets(cell, pme_const_pe, pme_const_vir);
@@ -1684,10 +1691,13 @@ struct gmd_engine_t {
     if (n_vsites > 0) {
       double* ev7_target = (d_ev7_accum != nullptr) ? d_ev7_accum : d_topo_ev7;
       double* d_vir_ptr = (has_topology && need_v) ? (ev7_target + 1) : nullptr;
-      const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
-      gmd::redistribute_vsite_forces_kernel<<<(n_vsites + 127) / 128, 128, 0, stream>>>(
-          n_vsites, cell_arg, d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr,
-          d_cell);
+      const double* cell_h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
+      const double* cell_hinv6 = (d_cell != nullptr) ? nullptr : &cell.inv_lx;
+      const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
+      const double* d_cell_h12 = (d_cell != nullptr) ? &d_cell->lx : nullptr;
+      GMD_CUDA_TRY(gmd::compiled_frames::launch_pullback_virtual_sites(
+          n_vsites, cell_h6, cell_hinv6, pmask, d_cell_h12,
+          d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr, stream));
     }
     if (has_topology && (need_e || need_v) && d_ev7_accum == nullptr) {
       GMD_CUDA_TRY(cudaMemcpyAsync(h_topo_ev7, d_topo_ev7, 7 * sizeof(double),

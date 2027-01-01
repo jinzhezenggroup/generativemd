@@ -1248,13 +1248,13 @@ struct gmd_dist_dd_t {
         const float r_csr_sq = r_csr_f * r_csr_f;
         GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_nlist_cnt + nlocal, 0, sizeof(int32_t), stream));
         if (nlocal <= 512) {
-          gmd::count_nlist_warp_kernel<1><<<nlocal, 32, 0, stream>>>(
+          gmd::nlist_warp_kernel<1, false><<<nlocal, 32, 0, stream>>>(
               nlocal, nc[0], nc[1], nc[2], r_csr_sq,
-              d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt);
+              d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt, nullptr);
         } else {
-          gmd::count_nlist_warp_kernel<4><<<(nlocal + 3) / 4, 128, 0, stream>>>(
+          gmd::nlist_warp_kernel<4, false><<<(nlocal + 3) / 4, 128, 0, stream>>>(
               nlocal, nc[0], nc[1], nc[2], r_csr_sq,
-              d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt);
+              d_x, d_atom_cell, d_cell_start, d_cell_x4, d_nlist_cnt, nullptr);
         }
 
         tmp_bytes = cub_tmp_bytes;
@@ -1267,11 +1267,11 @@ struct gmd_dist_dd_t {
         ensure_gpu_edge_cap(total_edges);
         if (total_edges > 0) {
           if (nlocal <= 512) {
-            gmd::fill_nlist_warp_kernel<1><<<nlocal, 32, 0, stream>>>(
+            gmd::nlist_warp_kernel<1, true><<<nlocal, 32, 0, stream>>>(
                 nlocal, nc[0], nc[1], nc[2], r_csr_sq,
                 d_x, d_atom_cell, d_cell_start, d_cell_x4, d_row_ptr, d_col_idx);
           } else {
-            gmd::fill_nlist_warp_kernel<4><<<(nlocal + 3) / 4, 128, 0, stream>>>(
+            gmd::nlist_warp_kernel<4, true><<<(nlocal + 3) / 4, 128, 0, stream>>>(
                 nlocal, nc[0], nc[1], nc[2], r_csr_sq,
                 d_x, d_atom_cell, d_cell_start, d_cell_x4, d_row_ptr, d_col_idx);
           }
@@ -1956,7 +1956,8 @@ struct gmd_dist_dd_t {
           GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_halo_df, h_df_all.data(),
                                             static_cast<size_t>(n3) * sizeof(double),
                                             cudaMemcpyHostToDevice, stream));
-          gmd::add_halo_forces_kernel<<<(n3 + 255) / 256, 256, 0, stream>>>(n3, d_halo_df, d_f);
+          GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_add_halo_forces(
+              nlocal, d_halo_df, d_f, stream));
           GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
         } else
 #endif

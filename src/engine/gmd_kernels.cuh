@@ -228,55 +228,8 @@ __device__ __forceinline__ bool image_in_slab(double u, double L, int s, double 
   return ((L - u) + static_cast<double>(-s - 1) * L) < r_list;
 }
 
-inline __global__ void count_ghosts_kernel(
-    int32_t nlocal,
-    GmdBox cell,
-    int32_t nix, int32_t niy, int32_t niz,
-    double r_list,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_ghost_counts) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nlocal) return;
-
-  double ux, uy, uz, hx, hy, hz;
-  if (!cell.is_triclinic) {
-    ux = d_x[3 * i + 0] - cell.lo[0];
-    uy = d_x[3 * i + 1] - cell.lo[1];
-    uz = d_x[3 * i + 2] - cell.lo[2];
-    hx = cell.lx;
-    hy = cell.ly;
-    hz = cell.lz;
-  } else {
-    double sxf, syf, szf;
-    cell.cart_to_frac(d_x[3 * i + 0] - cell.lo[0],
-                      d_x[3 * i + 1] - cell.lo[1],
-                      d_x[3 * i + 2] - cell.lo[2],
-                      sxf, syf, szf);
-    hx = cell.h_perp[0];
-    hy = cell.h_perp[1];
-    hz = cell.h_perp[2];
-    ux = sxf * hx;
-    uy = syf * hy;
-    uz = szf * hz;
-  }
-  const double r_pad = r_list + 1e-6;
-
-  int32_t cnt = 0;
-  for (int sz = -niz; sz <= niz; ++sz) {
-    if (!image_in_slab(uz, hz, sz, r_pad)) continue;
-    for (int sy = -niy; sy <= niy; ++sy) {
-      if (!image_in_slab(uy, hy, sy, r_pad)) continue;
-      for (int sx = -nix; sx <= nix; ++sx) {
-        if (sx == 0 && sy == 0 && sz == 0) continue;
-        if (!image_in_slab(ux, hx, sx, r_pad)) continue;
-        ++cnt;
-      }
-    }
-  }
-  d_ghost_counts[i] = cnt;
-}
-
-inline __global__ void fill_ghosts_kernel(
+template <bool kFill>
+inline __global__ void ghosts_kernel(
     int32_t nlocal,
     GmdBox cell,
     int32_t nix, int32_t niy, int32_t niz,
@@ -284,37 +237,27 @@ inline __global__ void fill_ghosts_kernel(
     double* __restrict__ d_x,
     int32_t* __restrict__ d_sys_type,
     int32_t* __restrict__ d_tag,
-    const int32_t* __restrict__ d_ghost_offsets,
+    int32_t* __restrict__ d_ghost_counts_or_off,
     int32_t* __restrict__ d_ghost_owner,
     int4* __restrict__ d_ghost_shift) {
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nlocal) return;
 
-  const double xi = d_x[3 * i + 0];
-  const double yi = d_x[3 * i + 1];
-  const double zi = d_x[3 * i + 2];
+  const double xi = d_x[3 * i + 0], yi = d_x[3 * i + 1], zi = d_x[3 * i + 2];
   double ux, uy, uz, hx, hy, hz;
   if (!cell.is_triclinic) {
-    ux = xi - cell.lo[0];
-    uy = yi - cell.lo[1];
-    uz = zi - cell.lo[2];
-    hx = cell.lx;
-    hy = cell.ly;
-    hz = cell.lz;
+    ux = xi - cell.lo[0]; uy = yi - cell.lo[1]; uz = zi - cell.lo[2];
+    hx = cell.lx; hy = cell.ly; hz = cell.lz;
   } else {
     double sxf, syf, szf;
     cell.cart_to_frac(xi - cell.lo[0], yi - cell.lo[1], zi - cell.lo[2], sxf, syf, szf);
-    hx = cell.h_perp[0];
-    hy = cell.h_perp[1];
-    hz = cell.h_perp[2];
-    ux = sxf * hx;
-    uy = syf * hy;
-    uz = szf * hz;
+    hx = cell.h_perp[0]; hy = cell.h_perp[1]; hz = cell.h_perp[2];
+    ux = sxf * hx; uy = syf * hy; uz = szf * hz;
   }
   const double r_pad = r_list + 1e-6;
-  const int32_t ti = d_sys_type[i];
+  const int32_t ti = kFill ? d_sys_type[i] : 0;
+  int32_t pos = kFill ? d_ghost_counts_or_off[i] : 0;
 
-  int32_t off = d_ghost_offsets[i];
   for (int sz = -niz; sz <= niz; ++sz) {
     if (!image_in_slab(uz, hz, sz, r_pad)) continue;
     for (int sy = -niy; sy <= niy; ++sy) {
@@ -322,21 +265,24 @@ inline __global__ void fill_ghosts_kernel(
       for (int sx = -nix; sx <= nix; ++sx) {
         if (sx == 0 && sy == 0 && sz == 0) continue;
         if (!image_in_slab(ux, hx, sx, r_pad)) continue;
-        const int32_t g = nlocal + off;
-        d_ghost_owner[off] = i;
-        d_ghost_shift[off] = make_int4(sx, sy, sz, 0);
-        double shx, shy, shz;
-        cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
-                          static_cast<double>(sz), shx, shy, shz);
-        d_x[3 * g + 0] = xi + shx;
-        d_x[3 * g + 1] = yi + shy;
-        d_x[3 * g + 2] = zi + shz;
-        d_sys_type[g] = ti;
-        d_tag[g] = i + 1;
-        ++off;
+        if constexpr (kFill) {
+          const int32_t g = nlocal + pos;
+          d_ghost_owner[pos] = i;
+          d_ghost_shift[pos] = make_int4(sx, sy, sz, 0);
+          double shx, shy, shz;
+          cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
+                            static_cast<double>(sz), shx, shy, shz);
+          d_x[3 * g + 0] = xi + shx;
+          d_x[3 * g + 1] = yi + shy;
+          d_x[3 * g + 2] = zi + shz;
+          d_sys_type[g] = ti;
+          d_tag[g] = i + 1;
+        }
+        ++pos;
       }
     }
   }
+  if constexpr (!kFill) d_ghost_counts_or_off[i] = pos;
 }
 
 // Map system species indices [0..n_species-1] -> per-model type indices [0..model_n_types-1]
@@ -391,8 +337,8 @@ inline __global__ void scatter_cells_kernel(
       __int_as_float(a));
 }
 
-template <int kWarpsPerBlk>
-inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) count_nlist_warp_kernel(
+template <int kWarpsPerBlk, bool kFill>
+inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) nlist_warp_kernel(
     int32_t nlocal,
     int32_t ncx, int32_t ncy, int32_t ncz,
     float r_list_sq_f,
@@ -400,63 +346,7 @@ inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) count_nlist_warp_ker
     const int32_t* __restrict__ d_atom_cell,
     const int32_t* __restrict__ d_cell_start,
     const float4* __restrict__ d_cell_x4,
-    int32_t* __restrict__ d_counts) {
-  const int lane = threadIdx.x & 31;
-  const int warp_in_blk = (kWarpsPerBlk == 1) ? 0 : (threadIdx.x >> 5);
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * kWarpsPerBlk + warp_in_blk;
-  if (i >= nlocal) return;
-
-  const float xi = static_cast<float>(d_x[3 * i + 0]);
-  const float yi = static_cast<float>(d_x[3 * i + 1]);
-  const float zi = static_cast<float>(d_x[3 * i + 2]);
-  const int32_t cid = d_atom_cell[i];
-  const int32_t cx0 = cid % ncx;
-  const int32_t tmp = cid / ncx;
-  const int32_t cy0 = tmp % ncy;
-  const int32_t cz0 = tmp / ncy;
-
-  const int32_t xlo = max(0, cx0 - 1), xhi = min(ncx - 1, cx0 + 1);
-  const int32_t ylo = max(0, cy0 - 1), yhi = min(ncy - 1, cy0 + 1);
-  const int32_t zlo = max(0, cz0 - 1), zhi = min(ncz - 1, cz0 + 1);
-
-  int32_t cnt = 0;
-  for (int32_t cz = zlo; cz <= zhi; ++cz) {
-    for (int32_t cy = ylo; cy <= yhi; ++cy) {
-      const int32_t base = (cz * ncy + cy) * ncx;
-      const int32_t beg = d_cell_start[base + xlo];
-      const int32_t end = d_cell_start[base + xhi + 1];
-      for (int32_t k = beg + lane; k < end; k += 32) {
-        const float4 p = __ldg(d_cell_x4 + k);
-        const int32_t j = __float_as_int(p.w);
-        const float dx = p.x - xi;
-        const float dy = p.y - yi;
-        const float dz = p.z - zi;
-        const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-        if (j != i && r2 < r_list_sq_f) {
-          ++cnt;
-        }
-      }
-    }
-  }
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    cnt += __shfl_down_sync(0xFFFFFFFFu, cnt, offset);
-  }
-  if (lane == 0) {
-    d_counts[i] = cnt;
-  }
-}
-
-template <int kWarpsPerBlk>
-inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_nlist_warp_kernel(
-    int32_t nlocal,
-    int32_t ncx, int32_t ncy, int32_t ncz,
-    float r_list_sq_f,
-    const double* __restrict__ d_x,
-    const int32_t* __restrict__ d_atom_cell,
-    const int32_t* __restrict__ d_cell_start,
-    const float4* __restrict__ d_cell_x4,
-    const int32_t* __restrict__ d_row_ptr,
+    int32_t* __restrict__ d_counts_or_row_ptr,
     int32_t* __restrict__ d_col_idx) {
   const int lane = threadIdx.x & 31;
   const int warp_in_blk = (kWarpsPerBlk == 1) ? 0 : (threadIdx.x >> 5);
@@ -467,16 +357,12 @@ inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_nlist_warp_kern
   const float yi = static_cast<float>(d_x[3 * i + 1]);
   const float zi = static_cast<float>(d_x[3 * i + 2]);
   const int32_t cid = d_atom_cell[i];
-  const int32_t cx0 = cid % ncx;
-  const int32_t tmp = cid / ncx;
-  const int32_t cy0 = tmp % ncy;
-  const int32_t cz0 = tmp / ncy;
-
+  const int32_t cx0 = cid % ncx, tmp = cid / ncx, cy0 = tmp % ncy, cz0 = tmp / ncy;
   const int32_t xlo = max(0, cx0 - 1), xhi = min(ncx - 1, cx0 + 1);
   const int32_t ylo = max(0, cy0 - 1), yhi = min(ncy - 1, cy0 + 1);
   const int32_t zlo = max(0, cz0 - 1), zhi = min(ncz - 1, cz0 + 1);
 
-  int32_t write_pos = d_row_ptr[i];
+  int32_t acc = kFill ? d_counts_or_row_ptr[i] : 0;
   const uint32_t lane_mask_lt = (1u << lane) - 1u;
 
   for (int32_t cz = zlo; cz <= zhi; ++cz) {
@@ -491,19 +377,25 @@ inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) fill_nlist_warp_kern
         if (k < end) {
           const float4 p = __ldg(d_cell_x4 + k);
           j = __float_as_int(p.w);
-          const float dx = p.x - xi;
-          const float dy = p.y - yi;
-          const float dz = p.z - zi;
-          const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-          hit = (j != i && r2 < r_list_sq_f);
+          const float dx = p.x - xi, dy = p.y - yi, dz = p.z - zi;
+          hit = (j != i && fmaf(dx, dx, fmaf(dy, dy, dz * dz)) < r_list_sq_f);
         }
-        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
-        if (hit) {
-          d_col_idx[write_pos + __popc(mask & lane_mask_lt)] = j;
+        if constexpr (kFill) {
+          const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+          if (hit) d_col_idx[acc + __popc(mask & lane_mask_lt)] = j;
+          acc += __popc(mask);
+        } else {
+          if (hit) ++acc;
         }
-        write_pos += __popc(mask);
       }
     }
+  }
+  if constexpr (!kFill) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0) d_counts_or_row_ptr[i] = acc;
   }
 }
 
@@ -701,368 +593,9 @@ inline __global__ void compute_csvr_alpha_kernel(
 // python/generativemd/_codegen/topology_specs.py into ${CMAKE_BINARY_DIR}/generated/gmd_indexed_kernels.cuh.
 
 // Shared singularity-free Blondel-Karplus dihedral angle phi in [-pi, pi] and exact +grad(phi).
-__device__ __forceinline__ double dihedral_geom_dev(
-    int32_t i, int32_t j, int32_t k, int32_t l,
-    const GmdBox& cell,
-    const double* __restrict__ d_x,
-    double& b1x, double& b1y, double& b1z,
-    double& b2x, double& b2y, double& b2z,
-    double& b3x, double& b3y, double& b3z,
-    double& gix, double& giy, double& giz,
-    double& gjx, double& gjy, double& gjz,
-    double& gkx, double& gky, double& gkz,
-    double& glx, double& gly, double& glz) {
-  mic_delta(d_x[3 * i + 0], d_x[3 * i + 1], d_x[3 * i + 2],
-            d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-            cell, b1x, b1y, b1z);
-  mic_delta(d_x[3 * j + 0], d_x[3 * j + 1], d_x[3 * j + 2],
-            d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
-            cell, b2x, b2y, b2z);
-  mic_delta(d_x[3 * k + 0], d_x[3 * k + 1], d_x[3 * k + 2],
-            d_x[3 * l + 0], d_x[3 * l + 1], d_x[3 * l + 2],
-            cell, b3x, b3y, b3z);
+// CMAP 2D bicubic splines, virtual-site placement/pullback, and halo force merges
+// are compiled from TensorIR into gmd_periodic_spline2d.cuh, gmd_frame_pullback.cuh, and gmd_fused_loops.cuh.
 
-  const double mx = b1y * b2z - b1z * b2y;
-  const double my = b1z * b2x - b1x * b2z;
-  const double mz = b1x * b2y - b1y * b2x;
-  const double nx = b2y * b3z - b2z * b3y;
-  const double ny = b2z * b3x - b2x * b3z;
-  const double nz = b2x * b3y - b2y * b3x;
-
-  const double b2_sq = fmax(b2x * b2x + b2y * b2y + b2z * b2z, 1e-30);
-  const double b2_norm = sqrt(b2_sq);
-  const double inv_b2_sq = 1.0 / b2_sq;
-  const double m_sq = fmax(mx * mx + my * my + mz * mz, 1e-30);
-  const double n_sq = fmax(nx * nx + ny * ny + nz * nz, 1e-30);
-
-  const double phi = atan2(b2_norm * (b1x * nx + b1y * ny + b1z * nz),
-                           mx * nx + my * ny + mz * nz);
-  const double sm = -b2_norm / m_sq;
-  const double sn = b2_norm / n_sq;
-  gix = sm * mx;
-  giy = sm * my;
-  giz = sm * mz;
-  glx = sn * nx;
-  gly = sn * ny;
-  glz = sn * nz;
-  const double c12 = (b1x * b2x + b1y * b2y + b1z * b2z) * inv_b2_sq;
-  const double c32 = (b3x * b2x + b3y * b2y + b3z * b2z) * inv_b2_sq;
-  gjx = -(1.0 + c12) * gix + c32 * glx;
-  gjy = -(1.0 + c12) * giy + c32 * gly;
-  gjz = -(1.0 + c12) * giz + c32 * glz;
-  gkx = -(gix + gjx + glx);
-  gky = -(giy + gjy + gly);
-  gkz = -(giz + gjz + glz);
-  return phi;
-}
-
-// CHARMM 2D backbone CMAP torsion-torsion grid correction via C^1 periodic bicubic Catmull-Rom spline.
-inline __global__ void cmap_torsions_kernel(
-    int32_t n_cmaps,
-    int32_t grid_dim,
-    GmdBox cell,
-    const int32_t* __restrict__ d_cmap_atoms,
-    const double* __restrict__ d_cmap_tables,
-    const double* __restrict__ d_x,
-    double* __restrict__ d_f,
-    double* __restrict__ d_pe,
-    double* __restrict__ d_vir6,
-    const GmdBox* __restrict__ d_cell = nullptr) {
-  if (d_cell != nullptr) cell = *d_cell;
-  const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  double e = 0.0;
-  double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
-
-  if (c < n_cmaps && grid_dim >= 4) {
-    const int32_t i1 = d_cmap_atoms[9 * c + 0], j1 = d_cmap_atoms[9 * c + 1],
-                  k1 = d_cmap_atoms[9 * c + 2], l1 = d_cmap_atoms[9 * c + 3];
-    const int32_t i2 = d_cmap_atoms[9 * c + 4], j2 = d_cmap_atoms[9 * c + 5],
-                  k2 = d_cmap_atoms[9 * c + 6], l2 = d_cmap_atoms[9 * c + 7];
-    const int32_t map_id = d_cmap_atoms[9 * c + 8];
-
-    double a1x, a1y, a1z, a2x, a2y, a2z, a3x, a3y, a3z;
-    double gi1x, gi1y, gi1z, gj1x, gj1y, gj1z, gk1x, gk1y, gk1z, gl1x, gl1y, gl1z;
-    const double phi = dihedral_geom_dev(
-        i1, j1, k1, l1, cell, d_x,
-        a1x, a1y, a1z, a2x, a2y, a2z, a3x, a3y, a3z,
-        gi1x, gi1y, gi1z, gj1x, gj1y, gj1z, gk1x, gk1y, gk1z, gl1x, gl1y, gl1z);
-
-    double c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z;
-    double gi2x, gi2y, gi2z, gj2x, gj2y, gj2z, gk2x, gk2y, gk2z, gl2x, gl2y, gl2z;
-    const double psi = dihedral_geom_dev(
-        i2, j2, k2, l2, cell, d_x,
-        c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z,
-        gi2x, gi2y, gi2z, gj2x, gj2y, gj2z, gk2x, gk2y, gk2z, gl2x, gl2y, gl2z);
-
-    const double inv_step = static_cast<double>(grid_dim) / (2.0 * kPi);
-    const double s_phi = (phi + kPi) * inv_step;
-    const double s_psi = (psi + kPi) * inv_step;
-    const int32_t p0 = static_cast<int32_t>(floor(s_phi));
-    const int32_t q0 = static_cast<int32_t>(floor(s_psi));
-    const double u = s_phi - static_cast<double>(p0);
-    const double v = s_psi - static_cast<double>(q0);
-    const double u2 = u * u, u3 = u2 * u;
-    const double v2 = v * v, v3 = v2 * v;
-
-    const double wu[4] = {0.5 * (-u + 2.0 * u2 - u3), 0.5 * (2.0 - 5.0 * u2 + 3.0 * u3),
-                          0.5 * (u + 4.0 * u2 - 3.0 * u3), 0.5 * (-u2 + u3)};
-    const double dwu[4] = {0.5 * (-1.0 + 4.0 * u - 3.0 * u2), 0.5 * (-10.0 * u + 9.0 * u2),
-                           0.5 * (1.0 + 8.0 * u - 9.0 * u2), 0.5 * (-2.0 * u + 3.0 * u2)};
-    const double wv[4] = {0.5 * (-v + 2.0 * v2 - v3), 0.5 * (2.0 - 5.0 * v2 + 3.0 * v3),
-                          0.5 * (v + 4.0 * v2 - 3.0 * v3), 0.5 * (-v2 + v3)};
-    const double dwv[4] = {0.5 * (-1.0 + 4.0 * v - 3.0 * v2), 0.5 * (-10.0 * v + 9.0 * v2),
-                           0.5 * (1.0 + 8.0 * v - 9.0 * v2), 0.5 * (-2.0 * v + 3.0 * v2)};
-
-    const double* tab = d_cmap_tables + static_cast<size_t>(map_id) * grid_dim * grid_dim;
-    double dedphi = 0.0, dedpsi = 0.0;
-    for (int a = 0; a < 4; ++a) {
-      int32_t ip = (p0 + a - 1) % grid_dim;
-      if (ip < 0) ip += grid_dim;
-      for (int b = 0; b < 4; ++b) {
-        int32_t iq = (q0 + b - 1) % grid_dim;
-        if (iq < 0) iq += grid_dim;
-        const double tv = tab[ip * grid_dim + iq];
-        e += wu[a] * wv[b] * tv;
-        dedphi += dwu[a] * wv[b] * tv;
-        dedpsi += wu[a] * dwv[b] * tv;
-      }
-    }
-    const double neg_dedphi = -dedphi * inv_step;
-    const double neg_dedpsi = -dedpsi * inv_step;
-
-    const double fi1x = neg_dedphi * gi1x, fi1y = neg_dedphi * gi1y, fi1z = neg_dedphi * gi1z;
-    const double fj1x = neg_dedphi * gj1x, fj1y = neg_dedphi * gj1y, fj1z = neg_dedphi * gj1z;
-    const double fk1x = neg_dedphi * gk1x, fk1y = neg_dedphi * gk1y, fk1z = neg_dedphi * gk1z;
-    const double fl1x = neg_dedphi * gl1x, fl1y = neg_dedphi * gl1y, fl1z = neg_dedphi * gl1z;
-
-    const double fi2x = neg_dedpsi * gi2x, fi2y = neg_dedpsi * gi2y, fi2z = neg_dedpsi * gi2z;
-    const double fj2x = neg_dedpsi * gj2x, fj2y = neg_dedpsi * gj2y, fj2z = neg_dedpsi * gj2z;
-    const double fk2x = neg_dedpsi * gk2x, fk2y = neg_dedpsi * gk2y, fk2z = neg_dedpsi * gk2z;
-    const double fl2x = neg_dedpsi * gl2x, fl2y = neg_dedpsi * gl2y, fl2z = neg_dedpsi * gl2z;
-
-    atomicAdd(d_f + 3 * i1 + 0, fi1x); atomicAdd(d_f + 3 * i1 + 1, fi1y); atomicAdd(d_f + 3 * i1 + 2, fi1z);
-    atomicAdd(d_f + 3 * j1 + 0, fj1x); atomicAdd(d_f + 3 * j1 + 1, fj1y); atomicAdd(d_f + 3 * j1 + 2, fj1z);
-    atomicAdd(d_f + 3 * k1 + 0, fk1x); atomicAdd(d_f + 3 * k1 + 1, fk1y); atomicAdd(d_f + 3 * k1 + 2, fk1z);
-    atomicAdd(d_f + 3 * l1 + 0, fl1x); atomicAdd(d_f + 3 * l1 + 1, fl1y); atomicAdd(d_f + 3 * l1 + 2, fl1z);
-
-    atomicAdd(d_f + 3 * i2 + 0, fi2x); atomicAdd(d_f + 3 * i2 + 1, fi2y); atomicAdd(d_f + 3 * i2 + 2, fi2z);
-    atomicAdd(d_f + 3 * j2 + 0, fj2x); atomicAdd(d_f + 3 * j2 + 1, fj2y); atomicAdd(d_f + 3 * j2 + 2, fj2z);
-    atomicAdd(d_f + 3 * k2 + 0, fk2x); atomicAdd(d_f + 3 * k2 + 1, fk2y); atomicAdd(d_f + 3 * k2 + 2, fk2z);
-    atomicAdd(d_f + 3 * l2 + 0, fl2x); atomicAdd(d_f + 3 * l2 + 1, fl2y); atomicAdd(d_f + 3 * l2 + 2, fl2z);
-
-    if (d_vir6 != nullptr) {
-      const double rl1x = a2x + a3x, rl1y = a2y + a3y, rl1z = a2z + a3z;
-      const double rl2x = c2x + c3x, rl2y = c2y + c3y, rl2z = c2z + c3z;
-      wxx = (-a1x) * fi1x + a2x * fk1x + rl1x * fl1x + (-c1x) * fi2x + c2x * fk2x + rl2x * fl2x;
-      wyy = (-a1y) * fi1y + a2y * fk1y + rl1y * fl1y + (-c1y) * fi2y + c2y * fk2y + rl2y * fl2y;
-      wzz = (-a1z) * fi1z + a2z * fk1z + rl1z * fl1z + (-c1z) * fi2z + c2z * fk2z + rl2z * fl2z;
-      wxy = (-a1x) * fi1y + a2x * fk1y + rl1x * fl1y + (-c1x) * fi2y + c2x * fk2y + rl2x * fl2y;
-      wxz = (-a1x) * fi1z + a2x * fk1z + rl1x * fl1z + (-c1x) * fi2z + c2x * fk2z + rl2x * fl2z;
-      wyz = (-a1y) * fi1z + a2y * fk1z + rl1y * fl1z + (-c1y) * fi2z + c2y * fk2z + rl2y * fl2z;
-    }
-  }
-  if (d_pe != nullptr) accum_energy_warp(e, d_pe);
-  if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
-}
-
-// Place massless virtual sites from parent real atoms before ghost/force evaluation.
-inline __global__ void place_vsites_kernel(
-    int32_t n_vsites,
-    int32_t update_hold,
-    GmdBox cell,
-    const int32_t* __restrict__ d_vsite_types,
-    const int32_t* __restrict__ d_vsite_atoms,
-    const double* __restrict__ d_vsite_params,
-    double* __restrict__ d_x,
-    double* __restrict__ d_x_hold,
-    const GmdBox* __restrict__ d_cell = nullptr) {
-  if (d_cell != nullptr) cell = *d_cell;
-  const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (s >= n_vsites) return;
-
-  const int32_t vt = d_vsite_types[s];
-  const int32_t iv = d_vsite_atoms[4 * s + 0];
-  const int32_t p0 = d_vsite_atoms[4 * s + 1];
-  const int32_t p1 = d_vsite_atoms[4 * s + 2];
-  const int32_t p2 = d_vsite_atoms[4 * s + 3];
-  const double w1 = d_vsite_params[2 * s + 0];
-  const double w2 = d_vsite_params[2 * s + 1];
-
-  const double x0 = d_x[3 * p0 + 0], y0 = d_x[3 * p0 + 1], z0 = d_x[3 * p0 + 2];
-  double u1x, u1y, u1z;
-  mic_delta(x0, y0, z0, d_x[3 * p1 + 0], d_x[3 * p1 + 1], d_x[3 * p1 + 2],
-            cell, u1x, u1y, u1z);
-
-  double xv = x0, yv = y0, zv = z0;
-  if (vt == 1) {
-    // 2-body colinear along (p0 - p1) at distance w1
-    const double ux = -u1x, uy = -u1y, uz = -u1z;
-    const double inv_r = rsqrt(fmax(ux * ux + uy * uy + uz * uz, 1e-30));
-    xv = x0 + w1 * ux * inv_r;
-    yv = y0 + w1 * uy * inv_r;
-    zv = z0 + w1 * uz * inv_r;
-  } else if (vt == 2) {
-    // 3-body DMFF unit bisector of (p0-p1) and (p0-p2) at distance w1
-    double u2x, u2y, u2z;
-    mic_delta(x0, y0, z0, d_x[3 * p2 + 0], d_x[3 * p2 + 1], d_x[3 * p2 + 2],
-              cell, u2x, u2y, u2z);
-    const double ir1 = rsqrt(fmax(u1x * u1x + u1y * u1y + u1z * u1z, 1e-30));
-    const double ir2 = rsqrt(fmax(u2x * u2x + u2y * u2y + u2z * u2z, 1e-30));
-    const double bx_v = -(u1x * ir1 + u2x * ir2);
-    const double by_v = -(u1y * ir1 + u2y * ir2);
-    const double bz_v = -(u1z * ir1 + u2z * ir2);
-    const double irb = rsqrt(fmax(bx_v * bx_v + by_v * by_v + bz_v * bz_v, 1e-30));
-    xv = x0 + w1 * bx_v * irb;
-    yv = y0 + w1 * by_v * irb;
-    zv = z0 + w1 * bz_v * irb;
-  } else {
-    // 3-body linear site (TIP4P/OPC water M-site): r0 + w1*(r1-r0) + w2*(r2-r0)
-    double u2x, u2y, u2z;
-    mic_delta(x0, y0, z0, d_x[3 * p2 + 0], d_x[3 * p2 + 1], d_x[3 * p2 + 2],
-              cell, u2x, u2y, u2z);
-    xv = x0 + w1 * u1x + w2 * u2x;
-    yv = y0 + w1 * u1y + w2 * u2y;
-    zv = z0 + w1 * u1z + w2 * u2z;
-  }
-
-  d_x[3 * iv + 0] = xv;
-  d_x[3 * iv + 1] = yv;
-  d_x[3 * iv + 2] = zv;
-  if (update_hold && d_x_hold != nullptr) {
-    d_x_hold[3 * iv + 0] = xv;
-    d_x_hold[3 * iv + 1] = yv;
-    d_x_hold[3 * iv + 2] = zv;
-  }
-}
-
-// Project forces on virtual sites onto parent real atoms via exact chain-rule Jacobian.
-inline __global__ void redistribute_vsite_forces_kernel(
-    int32_t n_vsites,
-    GmdBox cell,
-    const int32_t* __restrict__ d_vsite_types,
-    const int32_t* __restrict__ d_vsite_atoms,
-    const double* __restrict__ d_vsite_params,
-    const double* __restrict__ d_x,
-    double* __restrict__ d_f,
-    double* __restrict__ d_vir6,
-    const GmdBox* __restrict__ d_cell = nullptr) {
-  if (d_cell != nullptr) cell = *d_cell;
-  const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  double wxx = 0.0, wyy = 0.0, wzz = 0.0, wxy = 0.0, wxz = 0.0, wyz = 0.0;
-
-  if (s < n_vsites) {
-    const int32_t vt = d_vsite_types[s];
-    const int32_t iv = d_vsite_atoms[4 * s + 0];
-    const int32_t p0 = d_vsite_atoms[4 * s + 1];
-    const int32_t p1 = d_vsite_atoms[4 * s + 2];
-    const int32_t p2 = d_vsite_atoms[4 * s + 3];
-    const double w1 = d_vsite_params[2 * s + 0];
-    const double w2 = d_vsite_params[2 * s + 1];
-
-    const double fvx = d_f[3 * iv + 0], fvy = d_f[3 * iv + 1], fvz = d_f[3 * iv + 2];
-    d_f[3 * iv + 0] = 0.0;
-    d_f[3 * iv + 1] = 0.0;
-    d_f[3 * iv + 2] = 0.0;
-
-    const double x0 = d_x[3 * p0 + 0], y0 = d_x[3 * p0 + 1], z0 = d_x[3 * p0 + 2];
-    double u1x, u1y, u1z;
-    mic_delta(x0, y0, z0, d_x[3 * p1 + 0], d_x[3 * p1 + 1], d_x[3 * p1 + 2],
-              cell, u1x, u1y, u1z);
-
-    if (vt == 1) {
-      const double ux = -u1x, uy = -u1y, uz = -u1z;
-      const double r2 = fmax(ux * ux + uy * uy + uz * uz, 1e-30);
-      const double inv_r = rsqrt(r2);
-      const double u_dot_f = (ux * fvx + uy * fvy + uz * fvz) / r2;
-      const double dfx = w1 * inv_r * (fvx - u_dot_f * ux);
-      const double dfy = w1 * inv_r * (fvy - u_dot_f * uy);
-      const double dfz = w1 * inv_r * (fvz - u_dot_f * uz);
-      atomicAdd(d_f + 3 * p0 + 0, fvx + dfx);
-      atomicAdd(d_f + 3 * p0 + 1, fvy + dfy);
-      atomicAdd(d_f + 3 * p0 + 2, fvz + dfz);
-      atomicAdd(d_f + 3 * p1 + 0, -dfx);
-      atomicAdd(d_f + 3 * p1 + 1, -dfy);
-      atomicAdd(d_f + 3 * p1 + 2, -dfz);
-      if (d_vir6 != nullptr) {
-        const double dvx = w1 * ux * inv_r, dvy = w1 * uy * inv_r, dvz = w1 * uz * inv_r;
-        wxx = -dvx * fvx;
-        wyy = -dvy * fvy;
-        wzz = -dvz * fvz;
-        wxy = -dvx * fvy;
-        wxz = -dvx * fvz;
-        wyz = -dvy * fvz;
-      }
-    } else if (vt == 2) {
-      double u2x, u2y, u2z;
-      mic_delta(x0, y0, z0, d_x[3 * p2 + 0], d_x[3 * p2 + 1], d_x[3 * p2 + 2],
-                cell, u2x, u2y, u2z);
-      const double r1_2 = fmax(u1x * u1x + u1y * u1y + u1z * u1z, 1e-30);
-      const double r2_2 = fmax(u2x * u2x + u2y * u2y + u2z * u2z, 1e-30);
-      const double ir1 = rsqrt(r1_2), ir2 = rsqrt(r2_2);
-      const double bx_v = -(u1x * ir1 + u2x * ir2);
-      const double by_v = -(u1y * ir1 + u2y * ir2);
-      const double bz_v = -(u1z * ir1 + u2z * ir2);
-      const double rb2 = fmax(bx_v * bx_v + by_v * by_v + bz_v * bz_v, 1e-30);
-      const double irb = rsqrt(rb2);
-      const double b_dot_f = (bx_v * fvx + by_v * fvy + bz_v * fvz) / rb2;
-      const double gbx = w1 * irb * (fvx - b_dot_f * bx_v);
-      const double gby = w1 * irb * (fvy - b_dot_f * by_v);
-      const double gbz = w1 * irb * (fvz - b_dot_f * bz_v);
-
-      const double u1_dot_gb = (u1x * gbx + u1y * gby + u1z * gbz) / r1_2;
-      const double f1x = -ir1 * (gbx - u1_dot_gb * u1x);
-      const double f1y = -ir1 * (gby - u1_dot_gb * u1y);
-      const double f1z = -ir1 * (gbz - u1_dot_gb * u1z);
-
-      const double u2_dot_gb = (u2x * gbx + u2y * gby + u2z * gbz) / r2_2;
-      const double f2x = -ir2 * (gbx - u2_dot_gb * u2x);
-      const double f2y = -ir2 * (gby - u2_dot_gb * u2y);
-      const double f2z = -ir2 * (gbz - u2_dot_gb * u2z);
-
-      atomicAdd(d_f + 3 * p1 + 0, f1x);
-      atomicAdd(d_f + 3 * p1 + 1, f1y);
-      atomicAdd(d_f + 3 * p1 + 2, f1z);
-      atomicAdd(d_f + 3 * p2 + 0, f2x);
-      atomicAdd(d_f + 3 * p2 + 1, f2y);
-      atomicAdd(d_f + 3 * p2 + 2, f2z);
-      atomicAdd(d_f + 3 * p0 + 0, fvx - f1x - f2x);
-      atomicAdd(d_f + 3 * p0 + 1, fvy - f1y - f2y);
-      atomicAdd(d_f + 3 * p0 + 2, fvz - f1z - f2z);
-      if (d_vir6 != nullptr) {
-        const double dvx = w1 * bx_v * irb, dvy = w1 * by_v * irb, dvz = w1 * bz_v * irb;
-        wxx = -dvx * fvx;
-        wyy = -dvy * fvy;
-        wzz = -dvz * fvz;
-        wxy = -dvx * fvy;
-        wxz = -dvx * fvz;
-        wyz = -dvy * fvz;
-      }
-    } else {
-      const double w0 = 1.0 - w1 - w2;
-      atomicAdd(d_f + 3 * p0 + 0, w0 * fvx);
-      atomicAdd(d_f + 3 * p0 + 1, w0 * fvy);
-      atomicAdd(d_f + 3 * p0 + 2, w0 * fvz);
-      atomicAdd(d_f + 3 * p1 + 0, w1 * fvx);
-      atomicAdd(d_f + 3 * p1 + 1, w1 * fvy);
-      atomicAdd(d_f + 3 * p1 + 2, w1 * fvz);
-      atomicAdd(d_f + 3 * p2 + 0, w2 * fvx);
-      atomicAdd(d_f + 3 * p2 + 1, w2 * fvy);
-      atomicAdd(d_f + 3 * p2 + 2, w2 * fvz);
-    }
-  }
-  if (d_vir6 != nullptr) accum_virial6_block(wxx, wyy, wzz, wxy, wxz, wyz, d_vir6);
-}
-
-// Add reverse-folded remote ghost forces onto owned local atoms in multi-GPU domain decomposition.
-inline __global__ void add_halo_forces_kernel(
-    int32_t n3,
-    const double* __restrict__ d_df,
-    double* __restrict__ d_f) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k < n3) d_f[k] += d_df[k];
-}
-
-// Add sparse collective-variable bias forces onto selected local atoms on GPU.
 inline __global__ void add_sparse_bias_forces_kernel(
     int32_t n_active,
     double force_scale,
@@ -1438,48 +971,28 @@ inline __global__ void dprc_select_halo_kernel(
 }
 
 // Build exact non-periodic CSR neighbor list over a compact unwrapped DPRc halo [0..nhalo).
-inline __global__ void dprc_halo_csr_count_kernel(
+template <bool kFill>
+inline __global__ void dprc_halo_csr_kernel(
     int32_t nhalo,
     double rcut_sq,
     const double* __restrict__ d_halo_x,
-    int32_t* __restrict__ d_counts) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nhalo) return;
-  const double xi = d_halo_x[3 * i + 0];
-  const double yi = d_halo_x[3 * i + 1];
-  const double zi = d_halo_x[3 * i + 2];
-  int32_t cnt = 0;
-  for (int32_t j = 0; j < nhalo; ++j) {
-    if (j == i) continue;
-    const double dx = d_halo_x[3 * j + 0] - xi;
-    const double dy = d_halo_x[3 * j + 1] - yi;
-    const double dz = d_halo_x[3 * j + 2] - zi;
-    if (dx * dx + dy * dy + dz * dz < rcut_sq) ++cnt;
-  }
-  d_counts[i] = cnt;
-}
-
-inline __global__ void dprc_halo_csr_fill_kernel(
-    int32_t nhalo,
-    double rcut_sq,
-    const double* __restrict__ d_halo_x,
-    const int32_t* __restrict__ d_row_ptr,
+    int32_t* __restrict__ d_counts_or_row_ptr,
     int32_t* __restrict__ d_col_idx) {
   const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nhalo) return;
-  const double xi = d_halo_x[3 * i + 0];
-  const double yi = d_halo_x[3 * i + 1];
-  const double zi = d_halo_x[3 * i + 2];
-  int32_t pos = d_row_ptr[i];
+  const double xi = d_halo_x[3 * i + 0], yi = d_halo_x[3 * i + 1], zi = d_halo_x[3 * i + 2];
+  int32_t pos = kFill ? d_counts_or_row_ptr[i] : 0;
   for (int32_t j = 0; j < nhalo; ++j) {
     if (j == i) continue;
     const double dx = d_halo_x[3 * j + 0] - xi;
     const double dy = d_halo_x[3 * j + 1] - yi;
     const double dz = d_halo_x[3 * j + 2] - zi;
     if (dx * dx + dy * dy + dz * dz < rcut_sq) {
-      d_col_idx[pos++] = j;
+      if constexpr (kFill) d_col_idx[pos] = j;
+      ++pos;
     }
   }
+  if constexpr (!kFill) d_counts_or_row_ptr[i] = pos;
 }
 
 inline __global__ void dprc_init_identity_tags_kernel(
