@@ -26,6 +26,7 @@ Supported DeePMD-kit TF model versions and architectures:
 
 from __future__ import annotations
 
+import importlib
 import math
 import typing
 from dataclasses import dataclass
@@ -45,17 +46,18 @@ if typing.TYPE_CHECKING:
         ArrayApiTracer,
         TracedMlipProgram,
     )
-    from generative_compiler.tf_graphdef import (
-        TfGraphDef,
-        TfGraphDefLowerer,
-        TfNodeDef,
-    )
+
+    # `generative_compiler.tf_graphdef` is an optional newer-compiler submodule
+    # loaded dynamically in `_require_tf_graphdef`.
+    TfGraphDef: typing.TypeAlias = typing.Any
+    TfGraphDefLowerer: typing.TypeAlias = typing.Any
+    TfNodeDef: typing.TypeAlias = typing.Any
 
 
 def _require_tf_graphdef(path: Path) -> typing.Any:
     """Import ``generative_compiler.tf_graphdef`` with an actionable upgrade error."""
     try:
-        import generative_compiler.tf_graphdef as tf_gd
+        tf_gd = importlib.import_module("generative_compiler.tf_graphdef")
     except ImportError as exc:
         dp_out = path.with_suffix(".dp")
         raise RuntimeError(

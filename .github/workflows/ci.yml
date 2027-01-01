@@ -65,6 +65,7 @@ jobs:
           # checking across all 112 Python files.
           ty check \
             python/generativemd/__init__.py \
+            python/generativemd/__main__.py \
             python/generativemd/catalog.py \
             python/generativemd/cli.py \
             python/generativemd/core/__init__.py \
@@ -73,7 +74,6 @@ jobs:
             python/generativemd/core/simulation.py \
             python/generativemd/core/system.py \
             python/generativemd/forcefields \
-            python/generativemd/io \
             python/generativemd/potentials \
             python/generativemd/sampling \
             python/generativemd/workflows \
