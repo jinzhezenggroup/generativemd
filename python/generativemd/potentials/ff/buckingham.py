@@ -19,10 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import MlipModelSpec
 
 from ._spline import trace_pairwise_potential
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 
 @dataclass(frozen=True)
@@ -30,12 +32,14 @@ class BuckinghamParams:
     """Multi-species Buckingham / Born-Mayer-Huggins parameters (eV, Angstrom)."""
 
     species: tuple[str, ...]
-    A: np.ndarray        # (P, P) in eV
-    rho: np.ndarray      # (P, P) in Angstrom (> 0)
-    C6: np.ndarray       # (P, P) in eV * A^6
-    C8: np.ndarray       # (P, P) in eV * A^8 (0 for plain Buckingham)
-    sigma0: np.ndarray   # (P, P) in Angstrom (0 for plain Buckingham, r_i+r_j for Tosi-Fumi)
-    r_damp: np.ndarray   # (P, P) short-range dispersion regularizer [Angstrom]
+    A: np.ndarray  # (P, P) in eV
+    rho: np.ndarray  # (P, P) in Angstrom (> 0)
+    C6: np.ndarray  # (P, P) in eV * A^6
+    C8: np.ndarray  # (P, P) in eV * A^8 (0 for plain Buckingham)
+    sigma0: (
+        np.ndarray
+    )  # (P, P) in Angstrom (0 for plain Buckingham, r_i+r_j for Tosi-Fumi)
+    r_damp: np.ndarray  # (P, P) short-range dispersion regularizer [Angstrom]
     rcut: float
     r_on: float | None = None
 
@@ -167,15 +171,19 @@ def load_and_trace_buckingham(
     def _v_raw_np(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
         r2 = np.maximum(r * r, 1e-12)
         r6 = r2 * r2 * r2
-        v_raw = (
-            float(a_eff_m[ti, tj]) * np.exp(-r * float(inv_rho_m[ti, tj]))
-            - float(c6_m[ti, tj]) / (r6 + float(rd6_m[ti, tj]))
-        )
+        v_raw = float(a_eff_m[ti, tj]) * np.exp(-r * float(inv_rho_m[ti, tj])) - float(
+            c6_m[ti, tj]
+        ) / (r6 + float(rd6_m[ti, tj]))
         if has_c8:
             v_raw = v_raw - float(c8_m[ti, tj]) / (r6 * r2 + float(rd8_m[ti, tj]))
         return v_raw
 
-    def _v_raw_tr(tr, r, r2_s, pidx):
+    def _v_raw_tr(
+        tr: typing.Any,
+        r: typing.Any,
+        r2_s: typing.Any,
+        pidx: list[tuple[int, typing.Any]],
+    ) -> typing.Any:
         a_e = tr.indexed_select(tr.asarray(a_t, dtype=edge_dtype), pidx)
         irho_e = tr.indexed_select(tr.asarray(irho_t, dtype=edge_dtype), pidx)
         c6_e = tr.indexed_select(tr.asarray(c6_t, dtype=edge_dtype), pidx)

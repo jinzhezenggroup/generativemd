@@ -14,11 +14,11 @@ import numpy as np
 OUT_DIR = Path(__file__).resolve().parents[1] / "docs" / "_static" / "benchmarks"
 
 # Clean, accessible colorblind-safe scientific palette
-C_PRIMARY = "#1D4ED8"    # GenerativeMD Royal Blue
-C_TEAL = "#0D9488"       # Secondary / WPE / Classical
-C_AMBER = "#D97706"      # Highlight / DPA4C-Mini
-C_SLATE = "#64748B"      # Native baseline gray
-C_RED = "#DC2626"        # Native bloat / baseline accent
+C_PRIMARY = "#1D4ED8"  # GenerativeMD Royal Blue
+C_TEAL = "#0D9488"  # Secondary / WPE / Classical
+C_AMBER = "#D97706"  # Highlight / DPA4C-Mini
+C_SLATE = "#64748B"  # Native baseline gray
+C_RED = "#DC2626"  # Native bloat / baseline accent
 C_BG = "#FFFFFF"
 C_GRID = "#E2E8F0"
 C_TEXT = "#0F172A"
@@ -67,10 +67,7 @@ def plot_speedup_and_footprint() -> None:
         "DPA4C-Air fp16\n(vs deepmd/kk .pt2)",
     ][::-1]
     speedups = [30.7, 26.6, 25.4, 13.0, 12.4, 9.6, 5.2, 4.4, 4.2, 3.6][::-1]
-    colors = [
-        C_PRIMARY if "deepmd/kk" in m or "WPE" in m else C_TEAL
-        for m in models
-    ]
+    colors = [C_PRIMARY if "deepmd/kk" in m or "WPE" in m else C_TEAL for m in models]
 
     y = np.arange(len(models))
     bars = ax1.barh(y, speedups, height=0.66, color=colors, edgecolor="none", zorder=3)
@@ -91,8 +88,18 @@ def plot_speedup_and_footprint() -> None:
 
     ax1.set_yticks(y)
     ax1.set_yticklabels(models, fontsize=8.5)
-    ax1.set_xlabel("Speedup over Fastest Native / Commercial Baseline (Higher is Better)", fontsize=9.5, fontweight="bold")
-    ax1.set_title("A. RTX 5090 Liquid-Water MLIP Speedup (Zero PyTorch / Kokkos)", fontsize=10.5, fontweight="bold", pad=10, loc="left")
+    ax1.set_xlabel(
+        "Speedup over Fastest Native / Commercial Baseline (Higher is Better)",
+        fontsize=9.5,
+        fontweight="bold",
+    )
+    ax1.set_title(
+        "A. RTX 5090 Liquid-Water MLIP Speedup (Zero PyTorch / Kokkos)",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=10,
+        loc="left",
+    )
     ax1.set_xlim(0, 36.0)
     ax1.grid(axis="x", zorder=0)
     ax1.spines["top"].set_visible(False)
@@ -103,7 +110,9 @@ def plot_speedup_and_footprint() -> None:
 
     ax1.legend(
         handles=[
-            Patch(facecolor=C_PRIMARY, label="vs. Compiled C++/CUDA Baseline (.pt2 / WPE)"),
+            Patch(
+                facecolor=C_PRIMARY, label="vs. Compiled C++/CUDA Baseline (.pt2 / WPE)"
+            ),
             Patch(facecolor=C_TEAL, label="vs. Native GPU Framework (PyTorch / GPUMD)"),
         ],
         loc="lower right",
@@ -121,21 +130,51 @@ def plot_speedup_and_footprint() -> None:
         "DPA4C-Mini\n(All 118 el)",
         "MACE-OFF23\n(E(3) GNN)",
     ]
-    native_mb = [192.0, 151.0, 151.0, 32.1, 48.0]  # WPE .so, .pt2, .pt2, .pt2, MACE ckpt+runtime subset
+    native_mb = [
+        192.0,
+        151.0,
+        151.0,
+        32.1,
+        48.0,
+    ]  # WPE .so, .pt2, .pt2, .pt2, MACE ckpt+runtime subset
     gmd_mb = [0.89, 2.25, 11.9, 3.0, 1.09]
     ratios = [n / g for n, g in zip(native_mb, gmd_mb, strict=True)]
 
     x = np.arange(len(fp_labels))
     w = 0.36
-    b1 = ax2.bar(x - w / 2, native_mb, width=w, color=C_SLATE, label="Native Package (.pt2 / WPE)", zorder=3)
-    b2 = ax2.bar(x + w / 2, gmd_mb, width=w, color=C_PRIMARY, label="GenerativeMD AOT Bundle", zorder=3)
+    b1 = ax2.bar(
+        x - w / 2,
+        native_mb,
+        width=w,
+        color=C_SLATE,
+        label="Native Package (.pt2 / WPE)",
+        zorder=3,
+    )
+    b2 = ax2.bar(
+        x + w / 2,
+        gmd_mb,
+        width=w,
+        color=C_PRIMARY,
+        label="GenerativeMD AOT Bundle",
+        zorder=3,
+    )
 
     ax2.set_yscale("log")
     ax2.set_ylim(0.4, 520.0)
     ax2.set_xticks(x)
     ax2.set_xticklabels(fp_labels, fontsize=8.3)
-    ax2.set_ylabel("Standalone Deployment Footprint (MB, log scale)", fontsize=9.3, fontweight="bold")
-    ax2.set_title("B. Artifact Size Reduction (Lower is Better)", fontsize=10.8, fontweight="bold", pad=10, loc="left")
+    ax2.set_ylabel(
+        "Standalone Deployment Footprint (MB, log scale)",
+        fontsize=9.3,
+        fontweight="bold",
+    )
+    ax2.set_title(
+        "B. Artifact Size Reduction (Lower is Better)",
+        fontsize=10.8,
+        fontweight="bold",
+        pad=10,
+        loc="left",
+    )
     ax2.grid(axis="y", which="major", zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
@@ -162,7 +201,13 @@ def plot_speedup_and_footprint() -> None:
             color=C_PRIMARY,
         )
 
-    ax2.legend(loc="upper right", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=8.2)
+    ax2.legend(
+        loc="upper right",
+        frameon=True,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=8.2,
+    )
     fig.suptitle(
         "GenerativeMD + GenerativeQC TensorIR — NVIDIA RTX 5090 (sm_120, CUDA 12.9, memcheck: 0 errors)",
         fontsize=11.5,
@@ -170,8 +215,14 @@ def plot_speedup_and_footprint() -> None:
         y=0.99,
     )
     fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(OUT_DIR / "rtx5090_mlip_speedup_and_footprint.svg", format="svg", bbox_inches="tight")
-    fig.savefig(OUT_DIR / "rtx5090_mlip_speedup_and_footprint.png", dpi=180, bbox_inches="tight")
+    fig.savefig(
+        OUT_DIR / "rtx5090_mlip_speedup_and_footprint.svg",
+        format="svg",
+        bbox_inches="tight",
+    )
+    fig.savefig(
+        OUT_DIR / "rtx5090_mlip_speedup_and_footprint.png", dpi=180, bbox_inches="tight"
+    )
     plt.close(fig)
 
 
@@ -187,34 +238,123 @@ def plot_scaling_and_classical_ff() -> None:
     # (N = 96, 1536, 6144, 24576, 65535; 1.0 g/cm^3, 300 K) and uniform dt = 1.0 fs.
     n_grid = np.array([96, 1536, 6144, 24576, 65535])
     dpa_mini = np.array([1040.0, 801.6, 412.8, 141.8, 62.54])  # 83.1 us/step @ N=96
-    nep_gmd = np.array([821.4, 665.6, 404.5, 162.7, 72.65])    # 105.2 us/step @ N=96
-    dpa_air = np.array([827.6, 597.0, 220.4, 75.4, 38.18])     # 104.4 us/step @ N=96
-    dpa_kk = np.array([233.0, 181.0, 96.8, 40.6, 19.04])       # 370.8 us/step @ N=96
-    nep_wpe = np.array([116.1, 69.28, 49.10, 22.15, 10.44])    # 744.2 us/step @ N=96
+    nep_gmd = np.array([821.4, 665.6, 404.5, 162.7, 72.65])  # 105.2 us/step @ N=96
+    dpa_air = np.array([827.6, 597.0, 220.4, 75.4, 38.18])  # 104.4 us/step @ N=96
+    dpa_kk = np.array([233.0, 181.0, 96.8, 40.6, 19.04])  # 370.8 us/step @ N=96
+    nep_wpe = np.array([116.1, 69.28, 49.10, 22.15, 10.44])  # 744.2 us/step @ N=96
 
-    ax1.loglog(n_grid, dpa_mini, "s-", color=C_AMBER, linewidth=2.3, markersize=6.2, label="DPA4C-Mini — GenerativeMD")
-    ax1.loglog(n_grid, nep_gmd, "o-", color=C_TEAL, linewidth=2.3, markersize=6.2, label="NEP89 — GenerativeMD")
-    ax1.loglog(n_grid, dpa_air, "D-", color=C_PRIMARY, linewidth=2.3, markersize=5.8, label="DPA4C-Air — GenerativeMD")
-    ax1.loglog(n_grid, dpa_kk, "D--", color=C_SLATE, linewidth=1.6, markersize=5.0, label="DPA4C-Air — LAMMPS deepmd/kk .pt2")
-    ax1.loglog(n_grid, nep_wpe, "o--", color=C_TEAL, alpha=0.55, linewidth=1.6, markersize=5.0, label="NEP89 — GPUMD-WPE")
+    ax1.loglog(
+        n_grid,
+        dpa_mini,
+        "s-",
+        color=C_AMBER,
+        linewidth=2.3,
+        markersize=6.2,
+        label="DPA4C-Mini — GenerativeMD",
+    )
+    ax1.loglog(
+        n_grid,
+        nep_gmd,
+        "o-",
+        color=C_TEAL,
+        linewidth=2.3,
+        markersize=6.2,
+        label="NEP89 — GenerativeMD",
+    )
+    ax1.loglog(
+        n_grid,
+        dpa_air,
+        "D-",
+        color=C_PRIMARY,
+        linewidth=2.3,
+        markersize=5.8,
+        label="DPA4C-Air — GenerativeMD",
+    )
+    ax1.loglog(
+        n_grid,
+        dpa_kk,
+        "D--",
+        color=C_SLATE,
+        linewidth=1.6,
+        markersize=5.0,
+        label="DPA4C-Air — LAMMPS deepmd/kk .pt2",
+    )
+    ax1.loglog(
+        n_grid,
+        nep_wpe,
+        "o--",
+        color=C_TEAL,
+        alpha=0.55,
+        linewidth=1.6,
+        markersize=5.0,
+        label="NEP89 — GPUMD-WPE",
+    )
 
     # Direct callouts (all on identical Liquid Water N grid, uniform dt = 1.0 fs)
-    ax1.annotate("1.04 µs/d\n(83 µs/step)", xy=(96, 1040.0), xytext=(155, 1320), fontsize=8.0, fontweight="bold", color=C_AMBER)
-    ax1.annotate("9.6× vs WPE", xy=(1536, 665.6), xytext=(2200, 1080), fontsize=8.0, fontweight="bold", color=C_TEAL)
-    ax1.annotate("3.55×", xy=(96, 827.6), xytext=(55, 420), fontsize=8.3, fontweight="bold", color=C_PRIMARY)
-    ax1.annotate("7.0× vs WPE", xy=(65535, 72.65), xytext=(25000, 330), fontsize=7.8, fontweight="bold", color=C_TEAL)
+    ax1.annotate(
+        "1.04 µs/d\n(83 µs/step)",
+        xy=(96, 1040.0),
+        xytext=(155, 1320),
+        fontsize=8.0,
+        fontweight="bold",
+        color=C_AMBER,
+    )
+    ax1.annotate(
+        "9.6× vs WPE",
+        xy=(1536, 665.6),
+        xytext=(2200, 1080),
+        fontsize=8.0,
+        fontweight="bold",
+        color=C_TEAL,
+    )
+    ax1.annotate(
+        "3.55×",
+        xy=(96, 827.6),
+        xytext=(55, 420),
+        fontsize=8.3,
+        fontweight="bold",
+        color=C_PRIMARY,
+    )
+    ax1.annotate(
+        "7.0× vs WPE",
+        xy=(65535, 72.65),
+        xytext=(25000, 330),
+        fontsize=7.8,
+        fontweight="bold",
+        color=C_TEAL,
+    )
 
     ax1.set_xticks(n_grid)
     ax1.get_xaxis().set_major_formatter(plt.FuncFormatter(lambda v, _: f"{int(v):,}"))
-    ax1.set_xlabel("System Size N (Identical Liquid Water Grid, log scale)", fontsize=9.3, fontweight="bold")
-    ax1.set_ylabel("Simulation Speed (ns/day at uniform Δt = 1.0 fs)", fontsize=9.3, fontweight="bold")
-    ax1.set_title("A. Liquid-Water Scaling (Identical H₂O Grid & Δt = 1.0 fs)", fontsize=10.2, fontweight="bold", pad=10, loc="left")
+    ax1.set_xlabel(
+        "System Size N (Identical Liquid Water Grid, log scale)",
+        fontsize=9.3,
+        fontweight="bold",
+    )
+    ax1.set_ylabel(
+        "Simulation Speed (ns/day at uniform Δt = 1.0 fs)",
+        fontsize=9.3,
+        fontweight="bold",
+    )
+    ax1.set_title(
+        "A. Liquid-Water Scaling (Identical H₂O Grid & Δt = 1.0 fs)",
+        fontsize=10.2,
+        fontweight="bold",
+        pad=10,
+        loc="left",
+    )
     ax1.set_xlim(60, 110000)
     ax1.set_ylim(7.0, 2800.0)
     ax1.grid(True, which="major", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
-    ax1.legend(loc="lower left", frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=7.6)
+    ax1.legend(
+        loc="lower left",
+        frameon=True,
+        facecolor="#F8FAFC",
+        edgecolor="#CBD5E1",
+        fontsize=7.6,
+    )
 
     # --- Panel B: Peak Million Atom-Steps/s across Classical/BioMM/Many-Body FFs & MLIPs ---
     ff_names = [
@@ -239,18 +379,20 @@ def plot_scaling_and_classical_ff() -> None:
         "47.5 M/s (FP32: 40.6 M/s)",
     ][::-1]
     bar_cols = [
-        C_AMBER,   # DPA4C-Mini
-        C_TEAL,    # Vashishta
-        C_TEAL,    # NEP89
-        C_PRIMARY, # DHFR
-        C_PRIMARY, # Water-32k
-        C_TEAL,    # LJ
-        C_PRIMARY, # ApoA1
-        C_TEAL,    # SW
+        C_AMBER,  # DPA4C-Mini
+        C_TEAL,  # Vashishta
+        C_TEAL,  # NEP89
+        C_PRIMARY,  # DHFR
+        C_PRIMARY,  # Water-32k
+        C_TEAL,  # LJ
+        C_PRIMARY,  # ApoA1
+        C_TEAL,  # SW
     ]
 
     y2 = np.arange(len(ff_names))
-    b_ff = ax2.barh(y2, mas_vals, height=0.64, color=bar_cols, edgecolor="none", zorder=3)
+    b_ff = ax2.barh(
+        y2, mas_vals, height=0.64, color=bar_cols, edgecolor="none", zorder=3
+    )
     for rect, val, note in zip(b_ff, mas_vals, notes, strict=True):
         ax2.text(
             val * 1.12,
@@ -269,8 +411,18 @@ def plot_scaling_and_classical_ff() -> None:
     ax2.set_xticks([10, 50, 100, 500, 1000])
     ax2.set_xticklabels(["10", "50", "100", "500", "1,000"], fontsize=8.5)
     ax2.minorticks_off()
-    ax2.set_xlabel("Sustained Throughput (Million atom-steps / sec, log scale)", fontsize=9.2, fontweight="bold")
-    ax2.set_title("B. Sustained Throughput: Classical / BioMM (vs OpenMM) & MLIPs", fontsize=10.1, fontweight="bold", pad=10, loc="left")
+    ax2.set_xlabel(
+        "Sustained Throughput (Million atom-steps / sec, log scale)",
+        fontsize=9.2,
+        fontweight="bold",
+    )
+    ax2.set_title(
+        "B. Sustained Throughput: Classical / BioMM (vs OpenMM) & MLIPs",
+        fontsize=10.1,
+        fontweight="bold",
+        pad=10,
+        loc="left",
+    )
     ax2.set_xlim(10.0, 26000.0)
     ax2.grid(axis="x", which="major", zorder=0)
     ax2.spines["top"].set_visible(False)
@@ -284,12 +436,22 @@ def plot_scaling_and_classical_ff() -> None:
         ha="right",
         va="bottom",
         fontsize=7.6,
-        bbox={"boxstyle": "round,pad=0.38", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"},
+        bbox={
+            "boxstyle": "round,pad=0.38",
+            "facecolor": "#F8FAFC",
+            "edgecolor": "#CBD5E1",
+        },
     )
 
     fig.tight_layout()
-    fig.savefig(OUT_DIR / "rtx5090_scaling_and_classical_ff.svg", format="svg", bbox_inches="tight")
-    fig.savefig(OUT_DIR / "rtx5090_scaling_and_classical_ff.png", dpi=180, bbox_inches="tight")
+    fig.savefig(
+        OUT_DIR / "rtx5090_scaling_and_classical_ff.svg",
+        format="svg",
+        bbox_inches="tight",
+    )
+    fig.savefig(
+        OUT_DIR / "rtx5090_scaling_and_classical_ff.png", dpi=180, bbox_inches="tight"
+    )
     plt.close(fig)
 
 

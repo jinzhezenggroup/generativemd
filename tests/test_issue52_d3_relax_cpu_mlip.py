@@ -20,11 +20,15 @@ import subprocess
 import sys
 import warnings
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
 import pytest
 from _capabilities import has_core_lib
+
+if TYPE_CHECKING:
+    from typing import Any
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -83,8 +87,10 @@ def _make_fcc_lj_system(
 def _analytical_d3_zero_energy(
     pos: np.ndarray,
     types: np.ndarray,
-    params,
-    tables: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    params: Any,
+    tables: tuple[
+        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+    ],
 ) -> float:
     """Independent pure-NumPy reference for Grimme D3(0) without switching taper."""
     BOHR_TO_ANG = 0.529177210903
@@ -128,7 +134,9 @@ def _analytical_d3_zero_energy(
                 for b in range(c6_ref.shape[1]):
                     if m_j[b] <= 0.0:
                         continue
-                    w = np.exp(-4.0 * ((cn[i] - cn_i_ref[a]) ** 2 + (cn[j] - cn_j_ref[b]) ** 2))
+                    w = np.exp(
+                        -4.0 * ((cn[i] - cn_i_ref[a]) ** 2 + (cn[j] - cn_j_ref[b]) ** 2)
+                    )
                     num += w * c6_ref[a, b]
                     den += w
             c6_ij = num / max(den, 1e-30)
@@ -136,15 +144,21 @@ def _analytical_d3_zero_energy(
             r0_ang = float(vdw_r0_ang[ti, tj])
             fd6 = 1.0 / (1.0 + 6.0 * (r_ang / (params.a1 * r0_ang)) ** (-14.0))
             fd8 = 1.0 / (1.0 + 6.0 * (r_ang / r0_ang) ** (-16.0))
-            e_pair_ev = -0.5 * c6_ij * (
-                params.s6 * fd6 / (r_ang**6)
-                + params.s8 * qq_ang2 * fd8 / (r_ang**8)
+            e_pair_ev = (
+                -0.5
+                * c6_ij
+                * (
+                    params.s6 * fd6 / (r_ang**6)
+                    + params.s8 * qq_ang2 * fd8 / (r_ang**8)
+                )
             )
             e_total_ev += e_pair_ev
     return float(e_total_ev)
 
 
-def _compile_mock_cpu_lj_so(tmp_path: Path, eps: float = 0.01032, sigma: float = 3.405, rcut: float = 8.5) -> Path:
+def _compile_mock_cpu_lj_so(
+    tmp_path: Path, eps: float = 0.01032, sigma: float = 3.405, rcut: float = 8.5
+) -> Path:
     """Compile a standalone zero-CUDA C++17 host MLIP .so implementing mlip_cuda.h."""
     cxx = shutil.which("g++") or shutil.which("c++")
     if cxx is None:
@@ -273,7 +287,17 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) {{ return ""; }}
         encoding="utf-8",
     )
     subprocess.run(
-        [cxx, "-O2", "-std=c++17", "-shared", "-fPIC", f"-I{inc_dir}", str(src), "-o", str(so)],
+        [
+            cxx,
+            "-O2",
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            f"-I{inc_dir}",
+            str(src),
+            "-o",
+            str(so),
+        ],
         check=True,
     )
     return so
@@ -284,7 +308,9 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) {{ return ""; }}
 # ===========================================================================
 
 
-def test_dftd3_bundled_tables_exact_without_gqc(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dftd3_bundled_tables_exact_without_gqc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Bundled d3_production.bin loads exact Grimme R0AB tables even without generative_compiler."""
     from generativemd.potentials.dispersion import dftd3
 
@@ -294,8 +320,8 @@ def test_dftd3_bundled_tables_exact_without_gqc(monkeypatch: pytest.MonkeyPatch)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         params = dftd3.load_d3_params("pbe", damping="zero")
-        rcov_ang, r4r2, cn_ref, ref_mask, c6_ref_ev, vdw_r0_ang = dftd3._build_d3_species_tables(
-            ("C", "H", "O")
+        rcov_ang, r4r2, cn_ref, ref_mask, c6_ref_ev, vdw_r0_ang = (
+            dftd3._build_d3_species_tables(("C", "H", "O"))
         )
 
     runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
@@ -358,7 +384,9 @@ def test_dftd3_r_cn_cut_and_unswitched_analytical_parity() -> None:
     )
     types = np.array([0, 0, 2, 1, 1], dtype=np.int64)
 
-    def _eval_traced_d3(xyz: np.ndarray, *, rcut: float, r_cn_cut: float, switching: bool):
+    def _eval_traced_d3(
+        xyz: np.ndarray, *, rcut: float, r_cn_cut: float, switching: bool
+    ) -> tuple[float, np.ndarray]:
         n = len(xyz)
         ev, dst, src, dte, ste = [], [], [], [], []
         for i in range(n):
@@ -435,9 +463,15 @@ def test_dftd3_r_cn_cut_and_unswitched_analytical_parity() -> None:
         r_near = rc_edge - 0.0005
         d_near = np.array([[0.0, 0.0, 0.0], [r_near, 0.0, 0.0]], dtype=np.float64)
         p_near = dftd3.load_d3_params(
-            "pbe", damping="zero", rcut=rc_edge, r_cn_cut=min(6.0, rc_edge), switching=False
+            "pbe",
+            damping="zero",
+            rcut=rc_edge,
+            r_cn_cut=min(6.0, rc_edge),
+            switching=False,
         )
-        e_n, f_n = _eval_traced_d3(d_near, rcut=rc_edge, r_cn_cut=p_near.r_cn_cut, switching=False)
+        e_n, f_n = _eval_traced_d3(
+            d_near, rcut=rc_edge, r_cn_cut=p_near.r_cn_cut, switching=False
+        )
         e_n_ref = _analytical_d3_zero_energy(d_near, types[:2], p_near, tables)
         assert e_n == pytest.approx(e_n_ref, rel=1e-7, abs=1e-10)
         h_n = 1e-5
@@ -462,9 +496,13 @@ def test_fixed_box_cg_lbfgs_fire_parity_cpu() -> None:
     base = _make_fcc_lj_system(a=5.45, n_rep=2, perturb=0.18)
     energies = {}
     for method in ("fire", "cg", "lbfgs"):
-        with gmd.Simulation(base.copy(), gmd.potential("topology"), device="cpu") as sim:
+        with gmd.Simulation(
+            base.copy(), gmd.potential("topology"), device="cpu"
+        ) as sim:
             res = sim.minimize(method=method, fmax=1e-5, steps=600, max_step=0.15)
-            assert res.converged, f"{method} failed to converge: fmax={res.final_fmax_ev_ang}"
+            assert res.converged, (
+                f"{method} failed to converge: fmax={res.final_fmax_ev_ang}"
+            )
             assert res.final_fmax_ev_ang < 1e-5
             energies[method] = res.final_pe_ev
     assert energies["cg"] == pytest.approx(energies["fire"], abs=1e-6)
@@ -541,7 +579,9 @@ def test_variable_cell_selective_1d_z_preserves_vacuum_cpu() -> None:
             pmax_bar=0.5,
             steps=400,
         )
-        assert res.converged, f"1D relax failed: fmax={res.final_fmax_ev_ang}, P6={res.final_press6_bar}"
+        assert res.converged, (
+            f"1D relax failed: fmax={res.final_fmax_ev_ang}, P6={res.final_press6_bar}"
+        )
         assert res.final_box_ang[0] == pytest.approx(25.0, abs=1e-12)
         assert res.final_box_ang[1] == pytest.approx(25.0, abs=1e-12)
         assert abs(res.final_box_ang[2] - n * dz0) > 0.3
@@ -603,7 +643,6 @@ def test_variable_cell_2d_xy_and_triclinic_cpu() -> None:
         assert abs(res_tri.final_tilt_ang[0]) < 0.05
         assert np.max(np.abs(res_tri.final_press6_bar)) < 1.0
 
-
     # Part C: Non-hydrostatic anisotropic uniaxial stress target (1000, 0, 0) bar converges
     # cleanly without O(|D - I| * |P_ext|) equilibrium stress bias!
     s_aniso = _make_fcc_lj_system(a=5.25, n_rep=2, perturb=0.03)
@@ -641,7 +680,9 @@ def test_minimize_validation_and_dist_dd_fail_closed() -> None:
         with pytest.raises(ValueError, match="lbfgs_memory"):
             sim.minimize(method="lbfgs", lbfgs_memory=0)
         # NumPy scalar target_pressure is accepted cleanly
-        res_np = sim.minimize(method="lbfgs", relax_cell="iso", target_pressure=np.float64(0.0), steps=5)
+        res_np = sim.minimize(
+            method="lbfgs", relax_cell="iso", target_pressure=np.float64(0.0), steps=5
+        )
         assert np.isfinite(res_np.final_pe_ev)
 
     # Non-periodic axis cannot be relaxed
@@ -697,7 +738,11 @@ def test_minimize_validation_and_dist_dd_fail_closed() -> None:
     handle = ctypes.c_void_p(None)
     assert (
         lib.gmd_dist_dd_create(
-            ctypes.byref(csys), ctypes.byref(cpot), None, ctypes.byref(ddd), ctypes.byref(handle)
+            ctypes.byref(csys),
+            ctypes.byref(cpot),
+            None,
+            ctypes.byref(ddd),
+            ctypes.byref(handle),
         )
         == 0
     )
@@ -764,11 +809,13 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
     fake_cpu_export = types.ModuleType("generative_compiler.mlip.cpu_export")
 
     class _FakeArt:
-        def __init__(self, so_path: Path):
+        def __init__(self, so_path: Path) -> None:
             self.so_path = so_path
             self.weights_path = None
 
-    def _fake_compile_cpu(traced, spec, out_dir, **kwargs):
+    def _fake_compile_cpu(
+        traced: Any, spec: Any, out_dir: str | Path, **kwargs: Any
+    ) -> _FakeArt:
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         so = out / f"{kwargs.get('model_id', 'model')}.so"
@@ -777,9 +824,11 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
         return _FakeArt(so)
 
     fake_cpu_export.compile_mlip_cpu_bundle = _fake_compile_cpu  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "generative_compiler.mlip.cpu_export", fake_cpu_export)
+    monkeypatch.setitem(
+        sys.modules, "generative_compiler.mlip.cpu_export", fake_cpu_export
+    )
 
-    def _energy_fn(r, xp):
+    def _energy_fn(r: Any, xp: Any) -> Any:
         return 0.1 * r * r
 
     pb_cpu = gmd.custom_potential(
@@ -796,19 +845,32 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
     assert "cpu" in str(pb_cpu.so_path.parent)
 
 
-def test_cli_compile_parses_target_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_cli_compile_parses_target_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """`gmd-py compile` accepts --target cpu|cuda|auto and --precision fp64."""
     from generativemd import cli
 
     captured: dict = {}
 
-    def _fake_potential(source, **kwargs):
+    def _fake_potential(source: str, **kwargs: Any) -> gmd.PotentialBundle:
         captured["source"] = source
         captured.update(kwargs)
         return gmd.PotentialBundle(so_paths=(tmp_path / "out.so",))
 
     monkeypatch.setattr(cli, "potential", _fake_potential)
-    rc = cli.main(["compile", "dftd3:pbe", "--species", "C,H", "--precision", "fp64", "--target", "cpu"])
+    rc = cli.main(
+        [
+            "compile",
+            "dftd3:pbe",
+            "--species",
+            "C,H",
+            "--precision",
+            "fp64",
+            "--target",
+            "cpu",
+        ]
+    )
     assert rc == 0
     assert captured["source"] == "dftd3:pbe"
     assert captured["precision"] == "fp64"
@@ -938,9 +1000,13 @@ def test_end_to_end_compiled_cpu_mlip_dftd3_and_lj(tmp_path: Path) -> None:
         box=(30.0, 30.0, 30.0),
         pbc=(False, False, False),
     )
-    params = dftd3.load_d3_params("pbe", damping="zero", rcut=8.0, r_cn_cut=6.0, switching=False)
+    params = dftd3.load_d3_params(
+        "pbe", damping="zero", rcut=8.0, r_cn_cut=6.0, switching=False
+    )
     tables = dftd3._build_d3_species_tables(("C", "H"))
-    e_ref = _analytical_d3_zero_energy(pos, np.array([0, 0, 1, 1], np.int64), params, tables)
+    e_ref = _analytical_d3_zero_energy(
+        pos, np.array([0, 0, 1, 1], np.int64), params, tables
+    )
 
     with gmd.Simulation(sys_d3, pot_d3, device="cpu") as sim:
         e_cpu, f_cpu, _ = sim.eval()
@@ -979,7 +1045,7 @@ def test_end_to_end_compiled_cpu_mlip_dftd3_and_lj(tmp_path: Path) -> None:
                 assert f_cpu[atom_i, axis] == pytest.approx(f_fd, rel=1e-6, abs=1e-7)
 
     # 2. Compile a custom FP64 LJ potential for CPU and run variable-cell L-BFGS + NVE
-    def _lj_fn(r, xp):
+    def _lj_fn(r: Any, xp: Any) -> Any:
         sr2 = (3.405 * 3.405) / (r * r + 1e-30)
         sr6 = sr2 * sr2 * sr2
         sr12 = sr6 * sr6

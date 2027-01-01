@@ -18,7 +18,9 @@ import generativemd as gmd
 import numpy as np
 
 
-def build_liquid_argon_fcc(nx: int = 2, ny: int = 2, nz: int = 4, a_ang: float = 5.75) -> gmd.System:
+def build_liquid_argon_fcc(
+    nx: int = 2, ny: int = 2, nz: int = 4, a_ang: float = 5.75
+) -> gmd.System:
     """Create a 64-atom FCC Argon cell at liquid density (~1.40 g/cm^3) with LJ parameters."""
     basis = np.array(
         [[0.0, 0.0, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]],
@@ -32,7 +34,9 @@ def build_liquid_argon_fcc(nx: int = 2, ny: int = 2, nz: int = 4, a_ang: float =
         for iz in range(nz)
         for b in basis
     ]
-    positions = np.asarray(pts, dtype=np.float64) + rng.normal(0.0, 0.08, size=(len(pts), 3))
+    positions = np.asarray(pts, dtype=np.float64) + rng.normal(
+        0.0, 0.08, size=(len(pts), 3)
+    )
     n_atoms = len(pts)
     topo = gmd.Topology(
         enable_nonbonded=True,
@@ -110,7 +114,9 @@ def main(device: str = "cpu", steps_prod: int = 300) -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="GenerativeMD Quickstart MD + Analysis Example")
+    parser = argparse.ArgumentParser(
+        description="GenerativeMD Quickstart MD + Analysis Example"
+    )
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--steps", type=int, default=300)
     args = parser.parse_args()

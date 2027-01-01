@@ -184,7 +184,9 @@ def _update_fingerprint(
         h.update(f"RANGE:{obj.start}:{obj.stop}:{obj.step};".encode())
         return
     if isinstance(obj, enum.Enum):
-        h.update(f"ENUM:{type(obj).__module__}.{type(obj).__qualname__}:{obj.name}:".encode())
+        h.update(
+            f"ENUM:{type(obj).__module__}.{type(obj).__qualname__}:{obj.name}:".encode()
+        )
         _update_fingerprint(h, obj.value, seen)
         return
     if isinstance(obj, types.ModuleType):
@@ -229,13 +231,17 @@ def _update_fingerprint(
             h.update(arr.tobytes())
             return
         if (
-            hasattr(obj, "__jax_array__") or type(obj).__module__.startswith(("jax.", "jaxlib."))
+            hasattr(obj, "__jax_array__")
+            or type(obj).__module__.startswith(("jax.", "jaxlib."))
         ) and (hasattr(obj, "__array__") or hasattr(obj, "__jax_array__")):
             arr = np.ascontiguousarray(np.asarray(obj))
             h.update(f"JAXARR:{arr.shape}:{arr.dtype.str}:".encode())
             h.update(arr.tobytes())
             return
-        if type(obj).__module__ == "torch.fx.graph" and type(obj).__qualname__ == "Graph":
+        if (
+            type(obj).__module__ == "torch.fx.graph"
+            and type(obj).__qualname__ == "Graph"
+        ):
             h.update(f"FXGRAPH:{obj};".encode())
             return
         if isinstance(obj, tuple):
@@ -366,7 +372,9 @@ def _update_fingerprint(
                 _update_fingerprint(h, mods_dict[k], seen)
             # Hash all remaining Python attributes (e.g. `self.scale`, cutoffs, activation functions,
             # static hyperparameters, or instance-overridden `forward`).
-            extra_keys = sorted(k for k in obj.__dict__ if k not in _TORCH_MODULE_IGNORED_ATTRS)
+            extra_keys = sorted(
+                k for k in obj.__dict__ if k not in _TORCH_MODULE_IGNORED_ATTRS
+            )
             h.update(f"TATTRS:{len(extra_keys)}:".encode())
             for k in extra_keys:
                 h.update(f"A:{k}:".encode())
@@ -487,7 +495,11 @@ class PotentialBundle:
         return self.so_paths[0] if self.so_paths else None
 
     def resolved_scales(self) -> tuple[float, ...]:
-        return self.scales if len(self.scales) == len(self.so_paths) else (1.0,) * len(self.so_paths)
+        return (
+            self.scales
+            if len(self.scales) == len(self.so_paths)
+            else (1.0,) * len(self.so_paths)
+        )
 
     def resolved_active_species(self) -> tuple[tuple[str, ...] | None, ...]:
         return (
@@ -527,15 +539,21 @@ class PotentialBundle:
     def _validate_spatial_dd(self) -> None:
         """Reject terms that the spatial DD model loaders would silently discard."""
         if self.qmmm is not None:
-            raise ValueError("Spatial domain decomposition does not support QM/MM embedding")
+            raise ValueError(
+                "Spatial domain decomposition does not support QM/MM embedding"
+            )
         if any(scale != 1.0 for scale in self.resolved_scales()):
             raise ValueError("Spatial domain decomposition requires unit model scale")
         if any(self.resolved_dprc_modes()):
             raise ValueError("Spatial domain decomposition does not support DPRc")
         if any(atoms is not None for atoms in self.resolved_active_atoms()):
-            raise ValueError("Spatial domain decomposition does not support atom subsets")
+            raise ValueError(
+                "Spatial domain decomposition does not support atom subsets"
+            )
         if any(species is not None for species in self.resolved_active_species()):
-            raise ValueError("Spatial domain decomposition does not support species subsets")
+            raise ValueError(
+                "Spatial domain decomposition does not support species subsets"
+            )
 
     def dprc(
         self,
@@ -571,7 +589,9 @@ class PotentialBundle:
 
     def on_species(self, species: str | list[str] | tuple[str, ...]) -> PotentialBundle:
         """Restrict all compiled sub-models in this bundle to atoms matching ``species``."""
-        sp_tuple = (species,) if isinstance(species, str) else tuple(str(s) for s in species)
+        sp_tuple = (
+            (species,) if isinstance(species, str) else tuple(str(s) for s in species)
+        )
         if not sp_tuple:
             raise ValueError("on_species(...) requires at least one element symbol")
         return PotentialBundle(
@@ -640,16 +660,21 @@ class PotentialBundle:
         if not isinstance(other, PotentialBundle):
             return NotImplemented
         if self.qmmm is not None and other.qmmm is not None:
-            raise ValueError("Cannot combine two PotentialBundles that both specify a QM/MM engine")
+            raise ValueError(
+                "Cannot combine two PotentialBundles that both specify a QM/MM engine"
+            )
         return PotentialBundle(
             so_paths=self.so_paths + other.so_paths,
             weights_paths=self.weights_paths + other.weights_paths,
             scales=self.resolved_scales() + other.resolved_scales(),
-            active_species=self.resolved_active_species() + other.resolved_active_species(),
+            active_species=self.resolved_active_species()
+            + other.resolved_active_species(),
             active_atoms=self.resolved_active_atoms() + other.resolved_active_atoms(),
             dprc_modes=self.resolved_dprc_modes() + other.resolved_dprc_modes(),
-            dprc_env_cutoffs=self.resolved_dprc_env_cutoffs() + other.resolved_dprc_env_cutoffs(),
-            dprc_atom_types=self.resolved_dprc_atom_types() + other.resolved_dprc_atom_types(),
+            dprc_env_cutoffs=self.resolved_dprc_env_cutoffs()
+            + other.resolved_dprc_env_cutoffs(),
+            dprc_atom_types=self.resolved_dprc_atom_types()
+            + other.resolved_dprc_atom_types(),
             qmmm=self.qmmm if self.qmmm is not None else other.qmmm,
             include_topology=self.include_topology or other.include_topology,
             skin_ang=max(self.skin_ang, other.skin_ang),
@@ -746,7 +771,9 @@ def qmmm(
         link_distance=float(link_distance),
         link_scale=float(link_scale),
     )
-    return PotentialBundle(qmmm=cfg, include_topology=bool(include_topology), skin_ang=float(skin))
+    return PotentialBundle(
+        qmmm=cfg, include_topology=bool(include_topology), skin_ang=float(skin)
+    )
 
 
 def hybrid(
@@ -851,7 +878,11 @@ VALID_COMPILE_TARGETS: tuple[str, ...] = ("cuda", "cpu", "both", "universal", "a
 
 def _resolve_compile_target(target: str | None) -> str:
     """Resolve compilation backend target (``'cuda'``, ``'cpu'``, or ``'both'``)."""
-    raw = target if target is not None else (os.environ.get("GMD_COMPILE_TARGET") or "cuda")
+    raw = (
+        target
+        if target is not None
+        else (os.environ.get("GMD_COMPILE_TARGET") or "cuda")
+    )
     t = str(raw).strip().lower()
     if t not in VALID_COMPILE_TARGETS:
         raise ValueError(
@@ -874,7 +905,9 @@ def _compiler_supports_fp64_cuda() -> bool | None:
     if supported is not None:
         return "fp64" in supported
     try:
-        src_lines = inspect.getsourcelines(emit_mod.emit_cuda_resident_dynamic_source)[0][:40]
+        src_lines = inspect.getsourcelines(emit_mod.emit_cuda_resident_dynamic_source)[
+            0
+        ][:40]
         header_src = "".join(src_lines)
     except (OSError, TypeError, AttributeError):
         return True
@@ -901,7 +934,11 @@ def _validate_precision(
         raise ValueError(
             f"Unsupported precision {precision!r}; expected one of {VALID_CUDA_PRECISIONS}"
         )
-    if prec == "fp64" and check_compiler_fp64 and _compiler_supports_fp64_cuda() is False:
+    if (
+        prec == "fp64"
+        and check_compiler_fp64
+        and _compiler_supports_fp64_cuda() is False
+    ):
         raise ValueError(
             "precision='fp64' is not supported by the installed `generative-compiler` "
             "version (cuda_resident_dynamic_emit does not yet accept gemm_precision='fp64'). "
@@ -944,7 +981,11 @@ def potential(
 
     # Auto-dispatch unmodified in-memory PyTorch nn.Module -> torch_potential(...)
     if spec is not None and not isinstance(spec, (str, Path)):
-        if hasattr(spec, "state_dict") and callable(spec.state_dict) and hasattr(spec, "forward"):
+        if (
+            hasattr(spec, "state_dict")
+            and callable(spec.state_dict)
+            and hasattr(spec, "forward")
+        ):
             return torch_potential(
                 spec,
                 species=species,
@@ -957,8 +998,10 @@ def potential(
                 force_recompile=force_recompile,
                 **frontend_kwargs,  # type: ignore[arg-type]
             )
-        if hasattr(spec, "apply") and callable(spec.apply) and (
-            "params" in frontend_kwargs or hasattr(spec, "params")
+        if (
+            hasattr(spec, "apply")
+            and callable(spec.apply)
+            and ("params" in frontend_kwargs or hasattr(spec, "params"))
         ):
             return jax_potential(
                 spec,
@@ -985,7 +1028,9 @@ def potential(
     p = Path(spec_str)
     if p.suffix.lower() == ".so":
         if not p.is_file():
-            raise FileNotFoundError(f"Precompiled potential shared library not found: {p}")
+            raise FileNotFoundError(
+                f"Precompiled potential shared library not found: {p}"
+            )
         wp = Path(weights_path).resolve() if weights_path is not None else None
         return PotentialBundle(
             so_paths=(p.resolve(),),
@@ -1004,7 +1049,11 @@ def potential(
     #   Tier 3: Pure AOTInductor (`data/aotinductor/model/*.wrapper.so`, e.g. `freeze_pt2.py`)
     #           -> lightweight cached C++17 AOTI adapter loading user `libtorch` via `dlopen`.
     fe_in = frontend.strip().lower() if frontend is not None else None
-    if p.suffix.lower() in (".pt2", ".pte") and p.is_file() and fe_in in (None, "deepmd", "pt2", "aoti"):
+    if (
+        p.suffix.lower() in (".pt2", ".pte")
+        and p.is_file()
+        and fe_in in (None, "deepmd", "pt2", "aoti")
+    ):
         pt2_backend = str(frontend_kwargs.pop("backend", "auto")).strip().lower()
         if pt2_backend not in ("auto", "compiler", "aoti"):
             raise ValueError(
@@ -1018,8 +1067,10 @@ def potential(
             pt2_backend = "aoti"
 
         # Tier 1: `torch.export.save` ExportedProgram (`models/model.json`) — zero PyTorch!
-        if pt2_info.has_exported_program and not pt2_info.has_deepmd_dpmodel and not (
-            pt2_backend == "aoti" and pt2_info.has_aoti
+        if (
+            pt2_info.has_exported_program
+            and not pt2_info.has_deepmd_dpmodel
+            and not (pt2_backend == "aoti" and pt2_info.has_aoti)
         ):
             if pt2_backend == "aoti":
                 raise ValueError(
@@ -1032,7 +1083,8 @@ def potential(
                 ("cpu",)
                 if compile_target == "cpu"
                 else tuple(
-                    str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
+                    str(a).removeprefix("sm_")
+                    for a in (cuda_archs or (detect_cuda_arch(),))
                 )
             )
             edge_dt = "float64" if precision == "fp64" else "float32"
@@ -1085,11 +1137,16 @@ def potential(
                     import zipfile
 
                     with zipfile.ZipFile(p, "r") as zf:
-                        meta_d = json.loads(zf.read(pt2_info.deepmd_metadata_entry).decode("utf-8"))
+                        meta_d = json.loads(
+                            zf.read(pt2_info.deepmd_metadata_entry).decode("utf-8")
+                        )
                         raw_sp = meta_d.get("type_map") or meta_d.get("species") or ()
                         resolved_sp = tuple(str(s) for s in raw_sp)
 
-            safe_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in p.stem) or "pt2"
+            safe_tag = (
+                "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in p.stem)
+                or "pt2"
+            )
             return _compile_or_load_cached_bundle(
                 kind="pt2_export",
                 tag=safe_tag,
@@ -1131,7 +1188,9 @@ def potential(
                     "`backend='aoti'` to execute it via GenerativeMD's AOTI adapter."
                 )
             use_aoti = True
-        elif pt2_info.has_deepmd_dpmodel and pt2_info.has_aoti and pt2_backend == "auto":
+        elif (
+            pt2_info.has_deepmd_dpmodel and pt2_info.has_aoti and pt2_backend == "auto"
+        ):
             import importlib.util as _ilu
 
             if _ilu.find_spec("deepmd") is None:
@@ -1168,7 +1227,9 @@ def potential(
     archs = (
         ("cpu",)
         if compile_target == "cpu"
-        else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+        else tuple(
+            str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
+        )
     )
     sp_tuple = tuple(species) if species is not None else None
 
@@ -1256,7 +1317,11 @@ def potential(
         active_rules = [
             rl
             for rl in vparams.triplets
-            if (rl.center in resolved_sp and rl.nbr1 in resolved_sp and rl.nbr2 in resolved_sp)
+            if (
+                rl.center in resolved_sp
+                and rl.nbr1 in resolved_sp
+                and rl.nbr2 in resolved_sp
+            )
         ]
         if active_rules:
             rcut_3b = max(max(float(rl.r0_1), float(rl.r0_2)) for rl in active_rules)
@@ -1330,7 +1395,11 @@ def potential(
         resolved_sp = (
             sp_tuple
             if sp_tuple is not None
-            else (("C",) if str(src_target).strip().lower() == "c_rebo" else rparams.species)
+            else (
+                ("C",)
+                if str(src_target).strip().lower() == "c_rebo"
+                else rparams.species
+            )
         )
         if rparams.include_lj:
             idx_r = [rparams.species.index(s) for s in resolved_sp]
@@ -1412,8 +1481,16 @@ def potential(
         default=str,
     )
     digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
-    root = Path(cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd"))
-    tgt_tag = "_cpu" if compile_target == "cpu" else ("_both" if compile_target == "both" else "")
+    root = Path(
+        cache_dir
+        or os.environ.get("GMD_CACHE_DIR")
+        or (Path.home() / ".cache" / "generativemd")
+    )
+    tgt_tag = (
+        "_cpu"
+        if compile_target == "cpu"
+        else ("_both" if compile_target == "both" else "")
+    )
     out_dir = root / f"{fe}{tgt_tag}_{precision}_{digest}"
     model_id = f"gmd_{fe}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
@@ -1505,7 +1582,7 @@ def potential(
             "(`generative-compiler`, Apache-2.0 WITH LLVM-exception) and `nvcc` on PATH "
             "(or pass `target='cpu'` on CPU-only machines without `nvcc`).\n"
             "  • Recommended one-command install:\n"
-            "      python -m pip install -e \".[compiler]\"\n"
+            '      python -m pip install -e ".[compiler]"\n'
             "  • Or install directly from PyPI:\n"
             "      python -m pip install generative-compiler\n"
             "  • Or clone into ~/.cache/generativemd via:\n"
@@ -1563,12 +1640,23 @@ def _compile_or_load_cached_bundle(
     }
     if bypass_cache:
         full_key["uncached_nonce"] = uuid.uuid4().hex
-    digest = hashlib.sha256(json.dumps(full_key, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(
+        json.dumps(full_key, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
     root = Path(
-        cache_dir or os.environ.get("GMD_CACHE_DIR") or (Path.home() / ".cache" / "generativemd")
+        cache_dir
+        or os.environ.get("GMD_CACHE_DIR")
+        or (Path.home() / ".cache" / "generativemd")
     )
-    tgt_tag = "_cpu" if compile_target == "cpu" else ("_both" if compile_target == "both" else "")
-    out_dir = root / f"{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{precision}_{digest}"
+    tgt_tag = (
+        "_cpu"
+        if compile_target == "cpu"
+        else ("_both" if compile_target == "both" else "")
+    )
+    out_dir = (
+        root
+        / f"{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{precision}_{digest}"
+    )
     model_id = f"gmd_{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
     cached_w = out_dir / f"{model_id}.weights.bin"
@@ -1754,19 +1842,33 @@ def custom_potential(
         raise ValueError(f"custom_potential requires rcut > 0, got {rc}")
     mode_l = str(mode).strip().lower()
     if mode_l not in ("pair", "pair_species", "graph"):
-        raise ValueError(f"Unknown custom_potential mode {mode!r} (expected 'pair', 'pair_species', or 'graph')")
+        raise ValueError(
+            f"Unknown custom_potential mode {mode!r} (expected 'pair', 'pair_species', or 'graph')"
+        )
     compile_target = _resolve_compile_target(target)
-    prec_norm = _validate_precision(precision, compile_target=compile_target, check_compiler_fp64=False)
+    prec_norm = _validate_precision(
+        precision, compile_target=compile_target, check_compiler_fp64=False
+    )
 
     def _compile_fn(user_fn: Callable[..., Any]) -> PotentialBundle:
         prec = _validate_precision(prec_norm, compile_target=compile_target)
         archs = (
             ("cpu",)
             if compile_target == "cpu"
-            else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+            else tuple(
+                str(a).removeprefix("sm_")
+                for a in (cuda_archs or (detect_cuda_arch(),))
+            )
         )
-        fn_tag = (name or getattr(user_fn, "__name__", "custom")).replace("<", "").replace(">", "")
-        fn_tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag) or "custom"
+        fn_tag = (
+            (name or getattr(user_fn, "__name__", "custom"))
+            .replace("<", "")
+            .replace(">", "")
+        )
+        fn_tag = (
+            "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag)
+            or "custom"
+        )
         edge_dt = "float64" if prec == "fp64" else "float32"
 
         def _trace_custom() -> tuple[Any, Any]:
@@ -1787,7 +1889,10 @@ def custom_potential(
                     v_raw = user_fn(r, g.dst_type_e, g.src_type_e, xp)
                 v_edge = xp.where(r2 < (rc * rc), v_raw, 0.0)
                 atom_e = xp.scatter_add(
-                    xp.zeros((g.n_atoms,), dtype=edge_dt), g.dst_idx, 0.5 * v_edge, axis=0
+                    xp.zeros((g.n_atoms,), dtype=edge_dt),
+                    g.dst_idx,
+                    0.5 * v_edge,
+                    axis=0,
                 )
                 return xp.sum(atom_e), atom_e
 
@@ -1917,10 +2022,15 @@ def torch_potential(
     archs = (
         ("cpu",)
         if compile_target == "cpu"
-        else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+        else tuple(
+            str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
+        )
     )
     tag_raw = name or inferred_arch
-    tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw)) or "torch_mlip"
+    tag = (
+        "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw))
+        or "torch_mlip"
+    )
 
     def _trace_torch() -> tuple[Any, Any]:
         from generative_compiler.torch_fx import trace_torch_edge_mlip
@@ -2064,10 +2174,15 @@ def jax_potential(
     archs = (
         ("cpu",)
         if compile_target == "cpu"
-        else tuple(str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),)))
+        else tuple(
+            str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
+        )
     )
     tag_raw = name or inferred_arch
-    tag = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw)) or "jax_mlip"
+    tag = (
+        "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw))
+        or "jax_mlip"
+    )
 
     def _trace_jax() -> tuple[Any, Any]:
         from generative_compiler.jax_jaxpr import trace_jax_edge_mlip
@@ -2140,16 +2255,29 @@ def setup_gqc_compiler(
     if src_dir is not None:
         gqc_root = Path(src_dir).expanduser().resolve()
     else:
-        data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        data_home = Path(
+            os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+        )
         gqc_root = (data_home / "generativemd" / "generative-compiler").resolve()
         if not (gqc_root / ".git").exists():
             gqc_root.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(
-                ["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(gqc_root)],
+                [
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    branch,
+                    repo_url,
+                    str(gqc_root),
+                ],
                 check=True,
             )
         elif update:
-            subprocess.run(["git", "-C", str(gqc_root), "pull", "--ff-only"], check=True)
+            subprocess.run(
+                ["git", "-C", str(gqc_root), "pull", "--ff-only"], check=True
+            )
 
     py_dir = gqc_root / "python"
     if not (py_dir / "generative_compiler").is_dir():

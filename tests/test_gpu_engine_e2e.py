@@ -6,12 +6,15 @@ Automatically skipped on CPU-only machines where `libgmd_core.so` or a CUDA GPU 
 from __future__ import annotations
 
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
 import pytest
 from test_formats_and_toml import _write_sample_amber, _write_sample_gromacs
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = pytest.mark.gpu
 
@@ -71,7 +74,9 @@ def test_gpu_topology_analytic_forces_and_virial_vs_finite_diff(tmp_path: Path) 
             sim.positions = xm
             em = sim.potential_energy
             w_fd = -(ep - em) / (2.0 * s_eps)
-            assert abs(vir_ana[a] - w_fd) < 1e-5, f"axis {a}: ana={vir_ana[a]} vs fd={w_fd}"
+            assert abs(vir_ana[a] - w_fd) < 1e-5, (
+                f"axis {a}: ana={vir_ana[a]} vs fd={w_fd}"
+            )
 
 
 def test_gpu_amber_fire_minimization_multistage_md_and_dcd(tmp_path: Path) -> None:
@@ -85,7 +90,9 @@ def test_gpu_amber_fire_minimization_multistage_md_and_dcd(tmp_path: Path) -> No
     dcd_path = tmp_path / "traj.dcd"
     xyz_traj = tmp_path / "traj.extxyz"
 
-    with gmd.Simulation(sys_amb, potential="topology", integrator=gmd.CSVR(temp=250.0, dt_fs=0.5)) as sim:
+    with gmd.Simulation(
+        sys_amb, potential="topology", integrator=gmd.CSVR(temp=250.0, dt_fs=0.5)
+    ) as sim:
         pe_init, f_init, _ = sim.eval()
         fmax_init = float(np.linalg.norm(f_init, axis=1).max())
         assert fmax_init > 0.5
@@ -95,7 +102,9 @@ def test_gpu_amber_fire_minimization_multistage_md_and_dcd(tmp_path: Path) -> No
         assert min_res.final_pe_ev < pe_init
         assert min_res.final_fmax_ev_ang <= 1e-2
 
-        nvt_res = sim.run(steps=60, integrator=gmd.CSVR(temp=250.0, dt_fs=0.5, tau_fs=25.0))
+        nvt_res = sim.run(
+            steps=60, integrator=gmd.CSVR(temp=250.0, dt_fs=0.5, tau_fs=25.0)
+        )
         assert nvt_res.steps_completed == 60
         assert nvt_res.final_temp_k > 10.0
 
@@ -157,7 +166,9 @@ def test_standalone_gmd_cli_toml_workflow(tmp_path: Path) -> None:
         "thermo_every = 10\n",
         encoding="utf-8",
     )
-    proc = subprocess.run([str(gmd_bin), "run", str(toml_p)], text=True, capture_output=True, check=True)
+    proc = subprocess.run(
+        [str(gmd_bin), "run", str(toml_p)], text=True, capture_output=True, check=True
+    )
     assert "FIRE minimize" in proc.stdout
     assert "Performance:" in proc.stdout
     coords, _ = gmd.read_dcd(tmp_path / "heat.dcd")
@@ -218,4 +229,3 @@ def test_aot_potential_compile_cache_and_hybrid_mm_mlip(tmp_path: Path) -> None:
         expected_bond_e = 0.5 * 10.0 * ((r_nn - 2.00) ** 2)
         assert abs((pe_h - pe_sw) - expected_bond_e) < 1e-8
         assert np.linalg.norm(f_h[0]) > 1.0
-

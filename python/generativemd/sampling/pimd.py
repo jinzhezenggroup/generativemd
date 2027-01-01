@@ -22,16 +22,18 @@ and multi-core OpenMP CPUs.
 from __future__ import annotations
 
 import ctypes
-from collections.abc import Sequence
 from ctypes import POINTER, c_char_p, c_double, c_int32, c_int64, c_uint64, c_void_p
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
     from ..core.distributed import DistributedContext
+    from ..core.system import System
 
 from ..core.compiler import PotentialBundle
 from ..core.compiler import potential as make_potential
@@ -45,7 +47,6 @@ from ..core.simulation import (
     _ptr_f64,
     _ptr_i32,
 )
-from ..core.system import System
 
 PIMD_MODE_MAP: dict[str, int] = {
     "pimd": 0,
@@ -133,9 +134,17 @@ def _get_pimd_lib() -> ctypes.CDLL:
         lib.gmd_pimd_run.restype = c_int32
         lib.gmd_pimd_get_centroid_positions.argtypes = [c_void_p, POINTER(c_double)]
         lib.gmd_pimd_get_centroid_positions.restype = c_int32
-        lib.gmd_pimd_get_bead_positions.argtypes = [c_void_p, c_int32, POINTER(c_double)]
+        lib.gmd_pimd_get_bead_positions.argtypes = [
+            c_void_p,
+            c_int32,
+            POINTER(c_double),
+        ]
         lib.gmd_pimd_get_bead_positions.restype = c_int32
-        lib.gmd_pimd_set_bead_positions.argtypes = [c_void_p, c_int32, POINTER(c_double)]
+        lib.gmd_pimd_set_bead_positions.argtypes = [
+            c_void_p,
+            c_int32,
+            POINTER(c_double),
+        ]
         lib.gmd_pimd_set_bead_positions.restype = c_int32
         lib.gmd_pimd_last_error.argtypes = [c_void_p]
         lib.gmd_pimd_last_error.restype = c_char_p
@@ -197,7 +206,9 @@ class PimdSimulation:
         self.n_beads = int(n_beads)
         self.mode = mode.strip().lower()
         if self.mode not in PIMD_MODE_MAP:
-            raise ValueError(f"Unknown PIMD mode {mode!r}; expected one of {sorted(PIMD_MODE_MAP)}")
+            raise ValueError(
+                f"Unknown PIMD mode {mode!r}; expected one of {sorted(PIMD_MODE_MAP)}"
+            )
         self.temp_k = float(temp)
         self.dt_fs = float(dt_fs)
 
@@ -221,7 +232,10 @@ class PimdSimulation:
             csys.pbc[a] = 1 if self.system.pbc[a] else 0
 
         so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]
-        w_bytes = [str(w).encode("utf-8") if w is not None else None for w in self.bundle.weights_paths]
+        w_bytes = [
+            str(w).encode("utf-8") if w is not None else None
+            for w in self.bundle.weights_paths
+        ]
         n_mod = len(so_bytes)
         c_models = (_CModelBundle * max(1, n_mod))()
         for m in range(n_mod):
@@ -294,20 +308,28 @@ class PimdSimulation:
     @property
     def centroid_positions(self) -> np.ndarray:
         out = np.empty((self.system.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_pimd_get_centroid_positions(self._handle, _ptr_f64(out)))
+        self._check_rc(
+            self._lib.gmd_pimd_get_centroid_positions(self._handle, _ptr_f64(out))
+        )
         return out
 
     def get_bead_positions(self, bead: int) -> np.ndarray:
         out = np.empty((self.system.n_atoms, 3), dtype=np.float64)
         self._check_rc(
-            self._lib.gmd_pimd_get_bead_positions(self._handle, int(bead), _ptr_f64(out))
+            self._lib.gmd_pimd_get_bead_positions(
+                self._handle, int(bead), _ptr_f64(out)
+            )
         )
         return out
 
     def set_bead_positions(self, bead: int, positions: np.ndarray) -> None:
-        arr = np.ascontiguousarray(positions, dtype=np.float64).reshape(self.system.n_atoms, 3)
+        arr = np.ascontiguousarray(positions, dtype=np.float64).reshape(
+            self.system.n_atoms, 3
+        )
         self._check_rc(
-            self._lib.gmd_pimd_set_bead_positions(self._handle, int(bead), _ptr_f64(arr))
+            self._lib.gmd_pimd_set_bead_positions(
+                self._handle, int(bead), _ptr_f64(arr)
+            )
         )
 
     def run(
@@ -329,7 +351,9 @@ class PimdSimulation:
         kpr_arr = np.zeros(max_s, dtype=np.float64)
         rg_arr = np.zeros(max_s, dtype=np.float64)
         ham_arr = np.zeros(max_s, dtype=np.float64)
-        traj_b = str(centroid_traj).encode("utf-8") if centroid_traj is not None else None
+        traj_b = (
+            str(centroid_traj).encode("utf-8") if centroid_traj is not None else None
+        )
         cr = _CPimdResult()
 
         rc = self._lib.gmd_pimd_run(
@@ -363,7 +387,9 @@ class PimdSimulation:
             mean_quantum_ke_prim_ev=float(cr.mean_quantum_ke_prim_ev),
             mean_quantum_total_ev=float(cr.mean_quantum_total_ev),
             mean_radius_of_gyration_ang=float(cr.mean_radius_of_gyration_ang),
-            rp_hamiltonian_drift_mev_per_atom=float(cr.rp_hamiltonian_drift_mev_per_atom),
+            rp_hamiltonian_drift_mev_per_atom=float(
+                cr.rp_hamiltonian_drift_mev_per_atom
+            ),
             times_ps=t_arr[:n_rec],
             potential_trace_ev=v_arr[:n_rec],
             ke_virial_trace_ev=kcv_arr[:n_rec],

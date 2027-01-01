@@ -15,12 +15,14 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
 )
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 
 def _natural_cubic_spline_coeffs(y: np.ndarray, dx: float) -> np.ndarray:
@@ -68,7 +70,7 @@ class EAMAlloyParams:
     nr: int
     dr: float
     rcut: float
-    F_tab: np.ndarray    # (P, nrho)
+    F_tab: np.ndarray  # (P, nrho)
     rho_tab: np.ndarray  # (P, nr)
     phi_tab: np.ndarray  # (P, P, nr) — true phi(r)
 
@@ -136,7 +138,7 @@ def make_sutton_chen_cu_eam() -> EAMAlloyParams:
     r = np.linspace(0.0, rcut, nr)
     r_safe = np.maximum(r, 0.5)
     u = np.clip((r - r_on) / (rcut - r_on), 0.0, 1.0)
-    sw = 1.0 - (u ** 3) * (10.0 - 15.0 * u + 6.0 * u * u)
+    sw = 1.0 - (u**3) * (10.0 - 15.0 * u + 6.0 * u * u)
 
     phi = eps * ((a0 / r_safe) ** n_exp) * sw
     rho = ((a0 / r_safe) ** m_exp) * sw
@@ -195,9 +197,15 @@ def load_and_trace_eam(
     for a in range(P):
         for b in range(P):
             c_rho = _natural_cubic_spline_coeffs(params.rho_tab[idx_map[b]], params.dr)
-            c_phi = _natural_cubic_spline_coeffs(0.5 * params.phi_tab[idx_map[a], idx_map[b]], params.dr)
-            pair_blocks.append(np.concatenate([np.stack([c_rho, c_phi], axis=1), zero_pad], axis=0))
-    rad_spline_np = np.ascontiguousarray(np.concatenate(pair_blocks, axis=0), dtype=np_dt)
+            c_phi = _natural_cubic_spline_coeffs(
+                0.5 * params.phi_tab[idx_map[a], idx_map[b]], params.dr
+            )
+            pair_blocks.append(
+                np.concatenate([np.stack([c_rho, c_phi], axis=1), zero_pad], axis=0)
+            )
+    rad_spline_np = np.ascontiguousarray(
+        np.concatenate(pair_blocks, axis=0), dtype=np_dt
+    )
     off_d_np = (np.arange(P, dtype=np.float64) * (P * r_stride)).astype(np_dt)
     off_s_np = (np.arange(P, dtype=np.float64) * r_stride).astype(np_dt)
     inv_dr_exact = Fraction(1) / Fraction(str(params.dr))
@@ -215,7 +223,7 @@ def load_and_trace_eam(
     inv_drho_exact = Fraction(1) / Fraction(str(params.drho))
     rho_hi = (n_rho_seg - 1e-4) * params.drho
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         n_a, n_e = g.n_atoms, g.n_edges
@@ -252,7 +260,9 @@ def load_and_trace_eam(
         rho_i = tr.clip(node_acc[:, 0, 0], 0.0, rho_hi)
         e_pair_i = node_acc[:, 0, 1]
 
-        rho_shifted = rho_i + tr.take(tr.asarray(off_rho_np, dtype=dt), g.dst_type, axis=0)
+        rho_shifted = rho_i + tr.take(
+            tr.asarray(off_rho_np, dtype=dt), g.dst_type, axis=0
+        )
         e_emb_i = tr.reshape(
             tr.cubic_spline_1d(
                 rho_shifted,

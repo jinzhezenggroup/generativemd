@@ -12,7 +12,6 @@ import numbers
 import os
 import shutil
 import sysconfig
-from collections.abc import Callable, Sequence
 from ctypes import (
     POINTER,
     c_char_p,
@@ -25,13 +24,16 @@ from ctypes import (
 )
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 
 from .compiler import PotentialBundle
 from .compiler import potential as make_potential
 from .system import System, Topology, canonicalize_cell, cell_from_box_tilt
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 BARO_ISOTROPIC = 0
 BARO_SEMIISOTROPIC = 1
@@ -439,7 +441,7 @@ def main_gmd_cli() -> None:
         import subprocess
 
         raise SystemExit(subprocess.call([str(bin_path), *sys.argv[1:]]))
-    os.execv(str(bin_path), [str(bin_path), *sys.argv[1:]])
+    os.execv(str(bin_path), [str(bin_path), *sys.argv[1:]])  # noqa: S606 - native gmd launcher
 
 
 def _core_has_cuda() -> bool:
@@ -507,7 +509,11 @@ def _load_core_lib() -> ctypes.CDLL:
         lib.gmd_has_cuda.argtypes = []
         lib.gmd_has_cuda.restype = c_int32
 
-    lib.gmd_engine_create.argtypes = [POINTER(_CSystemDesc), POINTER(_CPotentialDesc), POINTER(c_void_p)]
+    lib.gmd_engine_create.argtypes = [
+        POINTER(_CSystemDesc),
+        POINTER(_CPotentialDesc),
+        POINTER(c_void_p),
+    ]
     lib.gmd_engine_create.restype = c_int32
 
     lib.gmd_engine_create_ex.argtypes = [
@@ -545,7 +551,11 @@ def _load_core_lib() -> ctypes.CDLL:
         POINTER(c_double),
     ]
     lib.gmd_dd_engine_eval.restype = c_int32
-    lib.gmd_dd_engine_run_stage.argtypes = [c_void_p, POINTER(_CStageDesc), POINTER(_CStageResult)]
+    lib.gmd_dd_engine_run_stage.argtypes = [
+        c_void_p,
+        POINTER(_CStageDesc),
+        POINTER(_CStageResult),
+    ]
     lib.gmd_dd_engine_run_stage.restype = c_int32
     for fn_name in (
         "gmd_dd_engine_get_positions",
@@ -560,7 +570,12 @@ def _load_core_lib() -> ctypes.CDLL:
     lib.gmd_dd_engine_last_error.argtypes = [c_void_p]
     lib.gmd_dd_engine_last_error.restype = c_char_p
 
-    lib.gmd_engine_eval.argtypes = [c_void_p, POINTER(c_double), POINTER(c_double), POINTER(c_double)]
+    lib.gmd_engine_eval.argtypes = [
+        c_void_p,
+        POINTER(c_double),
+        POINTER(c_double),
+        POINTER(c_double),
+    ]
     lib.gmd_engine_eval.restype = c_int32
 
     lib.gmd_engine_batch_eval_qmmm.argtypes = [
@@ -579,7 +594,11 @@ def _load_core_lib() -> ctypes.CDLL:
     ]
     lib.gmd_engine_batch_run_stage_qmmm.restype = c_int32
 
-    lib.gmd_engine_run_stage.argtypes = [c_void_p, POINTER(_CStageDesc), POINTER(_CStageResult)]
+    lib.gmd_engine_run_stage.argtypes = [
+        c_void_p,
+        POINTER(_CStageDesc),
+        POINTER(_CStageResult),
+    ]
     lib.gmd_engine_run_stage.restype = c_int32
 
     lib.gmd_engine_run_nemd.argtypes = [
@@ -610,7 +629,11 @@ def _load_core_lib() -> ctypes.CDLL:
     lib.gmd_engine_n_atoms.argtypes = [c_void_p]
     lib.gmd_engine_n_atoms.restype = c_int32
 
-    for fn_name in ("gmd_engine_get_positions", "gmd_engine_get_velocities", "gmd_engine_get_forces"):
+    for fn_name in (
+        "gmd_engine_get_positions",
+        "gmd_engine_get_velocities",
+        "gmd_engine_get_forces",
+    ):
         fn = getattr(lib, fn_name)
         fn.argtypes = [c_void_p, POINTER(c_double)]
         fn.restype = c_int32
@@ -649,7 +672,9 @@ def _load_core_lib() -> ctypes.CDLL:
     lib.gmd_run_toml_file.restype = c_int32
 
     if lib.gmd_api_version() != 1:
-        raise RuntimeError(f"Incompatible libgmd_core.so ABI version: {lib.gmd_api_version()}")
+        raise RuntimeError(
+            f"Incompatible libgmd_core.so ABI version: {lib.gmd_api_version()}"
+        )
 
     _CORE_LIB = lib
     return lib
@@ -669,21 +694,27 @@ class Integrator:
     compressibility_bar_inv: float = 4.5e-5
     barostat_mode: str = "isotropic"
     press_target6_bar: tuple[float, float, float, float, float, float] | None = None
-    surface_tension: float = 0.0  # total box surface tension in mN/m (1 mN/m = 100 bar*A)
+    surface_tension: float = (
+        0.0  # total box surface tension in mN/m (1 mN/m = 100 bar*A)
+    )
 
 
 def NVE(*, dt_fs: float = 0.5) -> Integrator:
     return Integrator(ensemble="nve", dt_fs=dt_fs)
 
 
-def CSVR(*, temp: float = 300.0, dt_fs: float = 0.5, tau_fs: float = 100.0) -> Integrator:
+def CSVR(
+    *, temp: float = 300.0, dt_fs: float = 0.5, tau_fs: float = 100.0
+) -> Integrator:
     return Integrator(ensemble="nvt_csvr", dt_fs=dt_fs, temp_k=temp, tau_fs=tau_fs)
 
 
 NVT = CSVR
 
 
-def Langevin(*, temp: float = 300.0, dt_fs: float = 0.5, tau_fs: float = 100.0) -> Integrator:
+def Langevin(
+    *, temp: float = 300.0, dt_fs: float = 0.5, tau_fs: float = 100.0
+) -> Integrator:
     return Integrator(ensemble="nvt_langevin", dt_fs=dt_fs, temp_k=temp, tau_fs=tau_fs)
 
 
@@ -712,11 +743,17 @@ def CRescale(
         surface_tension: Optional total box surface tension ``gamma = L_z * (P_zz - P_xy)`` in
             ``mN/m`` (``1 mN/m = 100 bar*Angstrom``) for semi-isotropic interface/membrane runs.
     """
-    p_raw = pressure if pressure is not None else (press_bar if press_bar is not None else 1.0)
+    p_raw = (
+        pressure
+        if pressure is not None
+        else (press_bar if press_bar is not None else 1.0)
+    )
     mode_arg = coupling if coupling is not None else barostat_mode
 
     p_tensor: tuple[float, float, float, float, float, float] | None = None
-    inferred_mode = "semiisotropic" if abs(float(surface_tension)) > 0.0 else "isotropic"
+    inferred_mode = (
+        "semiisotropic" if abs(float(surface_tension)) > 0.0 else "isotropic"
+    )
     if isinstance(p_raw, (int, float, np.floating, np.integer)):
         p_scalar = float(p_raw)
     else:
@@ -742,7 +779,9 @@ def CRescale(
                 f"pressure must be scalar or length 2, 3, or 6; got length {p_arr.size}"
             )
 
-    mode_str = _normalize_barostat_mode(mode_arg if mode_arg is not None else inferred_mode)
+    mode_str = _normalize_barostat_mode(
+        mode_arg if mode_arg is not None else inferred_mode
+    )
     return Integrator(
         ensemble="npt_crescale",
         dt_fs=dt_fs,
@@ -882,7 +921,7 @@ def _prepare_progress_binding(
             )
             ret = progress_callback(py_ev)
             return 1 if ret is False else 0
-        except BaseException as exc:  # noqa: BLE001 - ctypes FFI boundary must capture & re-raise
+        except BaseException as exc:
             exc_box.append(exc)
             return 1
 
@@ -912,8 +951,16 @@ class StageResult:
     @property
     def final_cell(self) -> np.ndarray:
         """Return final ``(3, 3)`` row-vector cell matrix after the stage."""
-        b = self.final_box_ang if self.final_box_ang is not None else np.zeros(3, dtype=np.float64)
-        t = self.final_tilt_ang if self.final_tilt_ang is not None else np.zeros(3, dtype=np.float64)
+        b = (
+            self.final_box_ang
+            if self.final_box_ang is not None
+            else np.zeros(3, dtype=np.float64)
+        )
+        t = (
+            self.final_tilt_ang
+            if self.final_tilt_ang is not None
+            else np.zeros(3, dtype=np.float64)
+        )
         return cell_from_box_tilt(b, t)
 
     @classmethod
@@ -933,9 +980,15 @@ class StageResult:
             nve_drift_mev_per_atom=float(cr.nve_drift_mev_per_atom),
             virial6_ev=np.array([cr.virial6_ev[i] for i in range(6)], dtype=np.float64),
             converged=bool(cr.converged),
-            final_press6_bar=np.array([cr.final_press6_bar[i] for i in range(6)], dtype=np.float64),
-            final_box_ang=np.array([cr.final_box_ang[i] for i in range(3)], dtype=np.float64),
-            final_tilt_ang=np.array([cr.final_tilt_ang[i] for i in range(3)], dtype=np.float64),
+            final_press6_bar=np.array(
+                [cr.final_press6_bar[i] for i in range(6)], dtype=np.float64
+            ),
+            final_box_ang=np.array(
+                [cr.final_box_ang[i] for i in range(3)], dtype=np.float64
+            ),
+            final_tilt_ang=np.array(
+                [cr.final_tilt_ang[i] for i in range(3)], dtype=np.float64
+            ),
         )
 
 
@@ -1094,7 +1147,9 @@ class Simulation:
                 idx_list = list(act_at[m])  # type: ignore[arg-type]
             elif act_sp[m] is not None:
                 sp_set = set(act_sp[m])  # type: ignore[arg-type]
-                idx_list = [i for i, sym in enumerate(self.system.symbols) if sym in sp_set]
+                idx_list = [
+                    i for i, sym in enumerate(self.system.symbols) if sym in sp_set
+                ]
                 if not idx_list:
                     raise ValueError(
                         f"Hybrid sub-potential species filter {act_sp[m]!r} matched 0 atoms in system"
@@ -1118,6 +1173,7 @@ class Simulation:
         use_qmmm = self.bundle.qmmm is not None
         if use_qmmm and self.bundle.qmmm is not None:
             qc = self.bundle.qmmm
+
             def _b(s: str) -> bytes | None:
                 if not s:
                     return None
@@ -1146,7 +1202,9 @@ class Simulation:
             cqmmm.periodic = 1 if qc.periodic else 0
             cqmmm.image_alpha = float(qc.image_alpha)
             if len(qc.image_kmax) != 3:
-                raise ValueError(f"QMMMConfig.image_kmax must have 3 entries, got {len(qc.image_kmax)}")
+                raise ValueError(
+                    f"QMMMConfig.image_kmax must have 3 entries, got {len(qc.image_kmax)}"
+                )
             for d in range(3):
                 cqmmm.image_kmax[d] = int(qc.image_kmax[d])
             cqmmm.image_ksqmax = int(qc.image_ksqmax)
@@ -1192,7 +1250,10 @@ class Simulation:
 
         handle = c_void_p(None)
         rc = self._lib.gmd_engine_create_ex(
-            ctypes.byref(csys), ctypes.byref(cpot), ctypes.byref(copts), ctypes.byref(handle)
+            ctypes.byref(csys),
+            ctypes.byref(cpot),
+            ctypes.byref(copts),
+            ctypes.byref(handle),
         )
         if rc != 0 or not handle.value:
             err = self._lib.gmd_engine_last_error(None)
@@ -1233,7 +1294,9 @@ class Simulation:
     def n_atoms(self) -> int:
         return self.system.n_atoms
 
-    def eval(self, *, compute_virial: bool = True) -> tuple[float, np.ndarray, np.ndarray]:
+    def eval(
+        self, *, compute_virial: bool = True
+    ) -> tuple[float, np.ndarray, np.ndarray]:
         """Evaluate single-point `(potential_energy_ev, forces_N3_ev_ang, virial6_ev)` on GPU."""
         pe = c_double(0.0)
         forces = np.empty((self.n_atoms, 3), dtype=np.float64)
@@ -1250,7 +1313,9 @@ class Simulation:
     @property
     def potential_energy(self) -> float:
         pe = c_double(0.0)
-        self._check_rc(self._lib.gmd_engine_eval(self._handle, ctypes.byref(pe), None, None))
+        self._check_rc(
+            self._lib.gmd_engine_eval(self._handle, ctypes.byref(pe), None, None)
+        )
         return float(pe.value)
 
     @property
@@ -1286,16 +1351,22 @@ class Simulation:
     def box(self) -> np.ndarray:
         lo = np.empty(3, dtype=np.float64)
         bx = np.empty(3, dtype=np.float64)
-        self._check_rc(self._lib.gmd_engine_get_box(self._handle, _ptr_f64(lo), _ptr_f64(bx)))
+        self._check_rc(
+            self._lib.gmd_engine_get_box(self._handle, _ptr_f64(lo), _ptr_f64(bx))
+        )
         return bx
 
     @box.setter
     def box(self, new_box: np.ndarray | tuple[float, float, float]) -> None:
         lo = np.empty(3, dtype=np.float64)
         cur = np.empty(3, dtype=np.float64)
-        self._check_rc(self._lib.gmd_engine_get_box(self._handle, _ptr_f64(lo), _ptr_f64(cur)))
+        self._check_rc(
+            self._lib.gmd_engine_get_box(self._handle, _ptr_f64(lo), _ptr_f64(cur))
+        )
         bx = np.ascontiguousarray(new_box, dtype=np.float64).reshape(3)
-        self._check_rc(self._lib.gmd_engine_set_box(self._handle, _ptr_f64(lo), _ptr_f64(bx)))
+        self._check_rc(
+            self._lib.gmd_engine_set_box(self._handle, _ptr_f64(lo), _ptr_f64(bx))
+        )
 
     @property
     def tilt(self) -> np.ndarray:
@@ -1303,7 +1374,9 @@ class Simulation:
         bx = np.empty(3, dtype=np.float64)
         tl = np.empty(3, dtype=np.float64)
         self._check_rc(
-            self._lib.gmd_engine_get_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+            self._lib.gmd_engine_get_cell(
+                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl)
+            )
         )
         return tl
 
@@ -1319,7 +1392,9 @@ class Simulation:
         )
         tl = np.ascontiguousarray(new_tilt, dtype=np.float64).reshape(3)
         self._check_rc(
-            self._lib.gmd_engine_set_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+            self._lib.gmd_engine_set_cell(
+                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl)
+            )
         )
 
     @property
@@ -1329,7 +1404,9 @@ class Simulation:
         bx = np.empty(3, dtype=np.float64)
         tl = np.empty(3, dtype=np.float64)
         self._check_rc(
-            self._lib.gmd_engine_get_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+            self._lib.gmd_engine_get_cell(
+                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl)
+            )
         )
         return cell_from_box_tilt(bx, tl)
 
@@ -1349,7 +1426,9 @@ class Simulation:
             self.velocities = self.velocities @ rot.T
             lo = np.ascontiguousarray(rot @ lo, dtype=np.float64)
         self._check_rc(
-            self._lib.gmd_engine_set_cell(self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl))
+            self._lib.gmd_engine_set_cell(
+                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl)
+            )
         )
 
     def minimize(
@@ -1414,7 +1493,9 @@ class Simulation:
         if style_s in ("l-bfgs", "l_bfgs"):
             style_s = "lbfgs"
         if style_s not in ("fire", "cg", "lbfgs"):
-            raise ValueError(f"Unknown minimize method {method!r}; expected 'fire', 'cg', or 'lbfgs'")
+            raise ValueError(
+                f"Unknown minimize method {method!r}; expected 'fire', 'cg', or 'lbfgs'"
+            )
 
         mask6 = [0, 0, 0, 0, 0, 0]
         couple_id = 0
@@ -1463,7 +1544,9 @@ class Simulation:
             elif cp_s == "xy":
                 couple_id = 2
             else:
-                raise ValueError(f"Unknown couple mode {couple!r}; expected 'none', 'aniso', 'iso', or 'xy'")
+                raise ValueError(
+                    f"Unknown couple mode {couple!r}; expected 'none', 'aniso', 'iso', or 'xy'"
+                )
 
         if int(lbfgs_memory) < 1:
             raise ValueError(f"lbfgs_memory must be >= 1, got {lbfgs_memory}")
@@ -1489,7 +1572,9 @@ class Simulation:
                         f"system.pbc={pbc_flags} is non-periodic along that plane."
                     )
         sd = _CStageDesc()
-        min_name_b = (stage_name if stage_name is not None else "minimize").encode("utf-8")
+        min_name_b = (stage_name if stage_name is not None else "minimize").encode(
+            "utf-8"
+        )
         sd.name = min_name_b
         sd.ensemble = b"minimize"
         sd.steps = int(steps)
@@ -1540,7 +1625,9 @@ class Simulation:
         cr = _CStageResult()
         # Minimization zeroes (or overwrites with fictitious FIRE) velocities even if aborted.
         self._has_initialized_vel = False
-        rc = self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        rc = self._lib.gmd_engine_run_stage(
+            self._handle, ctypes.byref(sd), ctypes.byref(cr)
+        )
         if prog_exc:
             raise prog_exc[0]
         self._check_rc(rc)
@@ -1581,7 +1668,9 @@ class Simulation:
             self._has_initialized_vel = True
 
         ens_b = integ.ensemble.encode("utf-8")
-        name_b = (stage_name if stage_name is not None else "production").encode("utf-8")
+        name_b = (stage_name if stage_name is not None else "production").encode(
+            "utf-8"
+        )
         traj_b = str(traj).encode("utf-8") if traj is not None else None
         dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
 
@@ -1616,14 +1705,18 @@ class Simulation:
         sd.dump_forces_path = dump_b
         sd.verbose = 1 if verbose else 0
         prog_every, prog_cb, prog_exc = _prepare_progress_binding(
-            progress_every_steps, progress_callback, default_steps=max(int(steps), int(warmup))
+            progress_every_steps,
+            progress_callback,
+            default_steps=max(int(steps), int(warmup)),
         )
         sd.progress_every_steps = prog_every
         sd.progress_callback = prog_cb
         sd.progress_user_data = None
 
         cr = _CStageResult()
-        rc = self._lib.gmd_engine_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        rc = self._lib.gmd_engine_run_stage(
+            self._handle, ctypes.byref(sd), ctypes.byref(cr)
+        )
         if prog_exc:
             raise prog_exc[0]
         self._check_rc(rc)
@@ -1651,7 +1744,15 @@ class Simulation:
         verbose: bool = False,
         progress_every_steps: int | None = None,
         progress_callback: Callable[[ProgressEvent], Any] | None = None,
-    ) -> tuple[_CNemdResult, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[
+        _CNemdResult,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
         """Low-level GPU Dual-Bath NEMD driver returning raw C summary and profile arrays."""
         nd = _CNemdDesc()
         nd.axis = int(axis)

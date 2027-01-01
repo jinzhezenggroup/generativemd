@@ -49,7 +49,7 @@ class PotentialCatalogEntry:
     name: str
     module: str
     loader_fn: str
-    category: str          # "mlip" | "pairwise" | "manybody"
+    category: str  # "mlip" | "pairwise" | "manybody"
     presets: tuple[str, ...]
     input_spec_en: str
     input_spec_zh: str
@@ -254,16 +254,26 @@ def _ast_extract_presets_and_loader(py_path: Path) -> tuple[str, tuple[str, ...]
     for node in tree.body:
         target_name = ""
         val_node = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
             target_name = node.targets[0].id
             val_node = node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             target_name = node.target.id
             val_node = node.value
 
-        if target_name.endswith(("PRESETS", "_SPECS", "_TABLE")) and isinstance(val_node, ast.Dict):
+        if target_name.endswith(("PRESETS", "_SPECS", "_TABLE")) and isinstance(
+            val_node, ast.Dict
+        ):
             for k in val_node.keys:
-                if isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value not in presets:
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and k.value not in presets
+                ):
                     presets.append(k.value)
 
         if (
@@ -329,7 +339,9 @@ def discover_analyzers() -> tuple[AnalyzerCatalogEntry, ...]:
             continue
         sig = inspect.signature(fn)
         params = tuple(
-            p.name for i, p in enumerate(sig.parameters.values()) if i > 0 and p.name != "selector"
+            p.name
+            for i, p in enumerate(sig.parameters.values())
+            if i > 0 and p.name != "selector"
         )
         doc_en = _first_doc_line(inspect.getdoc(fn))
         doc_zh = _ANALYZER_ZH.get(key, doc_en)
@@ -352,7 +364,10 @@ def discover_cvs() -> tuple[ClassMethodCatalogEntry, ...]:
         if name.startswith("_") or name == "from_dict":
             continue
         sig = str(inspect.signature(member))
-        doc = _first_doc_line(inspect.getdoc(member)) or f"`CV.{name}` collective variable"
+        doc = (
+            _first_doc_line(inspect.getdoc(member))
+            or f"`CV.{name}` collective variable"
+        )
         out.append(
             ClassMethodCatalogEntry(
                 symbol=f"gmd.CV.{name}",
@@ -381,7 +396,11 @@ def discover_biases() -> tuple[ClassMethodCatalogEntry, ...]:
     _walk(_sampling_mod.BiasPotential)
     out: list[ClassMethodCatalogEntry] = []
     for cls in seen:
-        sig = str(inspect.signature(cls.__init__)).replace("(self, ", "(").replace("(self)", "()")
+        sig = (
+            str(inspect.signature(cls.__init__))
+            .replace("(self, ", "(")
+            .replace("(self)", "()")
+        )
         doc = _first_doc_line(inspect.getdoc(cls))
         out.append(
             ClassMethodCatalogEntry(
@@ -488,7 +507,9 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
         disp = ", ".join(f"`{p.name}`" for p in pots if p.category == "dispersion")
         an = ", ".join(f"`{a.key}`" for a in discover_analyzers())
         cvs = ", ".join(f"`{c.symbol.removeprefix('gmd.')}`" for c in discover_cvs())
-        biases = ", ".join(f"`{b.symbol.removeprefix('gmd.')}`" for b in discover_biases())
+        biases = ", ".join(
+            f"`{b.symbol.removeprefix('gmd.')}`" for b in discover_biases()
+        )
         cnt = catalog_counts()
         blocks.append(
             f"| Subsystem (Auto-Generated via `gmd-py sync-docs`) | Registered Modules & Symbols |\n"
@@ -498,7 +519,7 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
             f"| **Native Array-API MLIPs ({cnt['n_mlips']})** (`potentials.mlip`) | {mlips} *(unified `deepmd` supports DPA4C, DPA4, DPA-4.5, DPA3, `se_atten_v2`, `se_e2_a/r`, `se_e3`, incl. zero-TF `.pb`)* |\n"
             f"| **CSR-Fused Pairwise Potentials ({sum(1 for p in pots if p.category == 'pairwise')})** (`potentials.ff`) | {pairs} |\n"
             f"| **$O(E)$ Many-Body & Reactive FFs ({sum(1 for p in pots if p.category == 'manybody')})** (`potentials.ff`) | {many} |\n"
-            f"| **DFT Dispersion Overlays ({cnt['n_dispersion']})** (`potentials.dispersion`) | {disp} *(composable with any MLIP: `pot_mlip + gmd.potential(\"dftd3:pbe\")`)* |\n"
+            f'| **DFT Dispersion Overlays ({cnt["n_dispersion"]})** (`potentials.dispersion`) | {disp} *(composable with any MLIP: `pot_mlip + gmd.potential("dftd3:pbe")`)* |\n'
             f"| **Subwarp-CUDA MM, Constraints & Polarizable/FEP** | `SETTLE` & `RATTLE`, CHARMM (`Urey-Bradley`, Improper, 2D `CMAP`), Class-II (`9-6` LJ, 6th-power, quartic, cross), `cuFFT` PME, Virtual Sites, `NBFix`, `QEq` (`const_q`/`conp`), `Thole`, Softcore `FEP` + `BAR`/`MBAR` |\n"
             f"| **Collective Variables ({cnt['n_cvs']}) & Biases ({cnt['n_biases']})** (`sampling`) | {cvs} · {biases} |\n"
             f"| **Post-Processing Analyzers ({cnt['n_analyzers']})** (`workflows.analysis`) | {an} |"
@@ -506,7 +527,9 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
 
     if sec in ("analyzers", "all"):
         if sec == "all":
-            blocks.append("\n### Post-Processing Trajectory Analyzers (`generativemd.analysis`)\n")
+            blocks.append(
+                "\n### Post-Processing Trajectory Analyzers (`generativemd.analysis`)\n"
+            )
         ans = discover_analyzers()
         if zh:
             blocks.append(
@@ -515,7 +538,9 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
             )
             for a in ans:
                 p_txt = ", ".join(f"`{x}`" for x in a.params[:5]) if a.params else "—"
-                blocks.append(f"| `\"{a.key}\"` | `{a.func_name}` | {p_txt} | {a.summary_zh} |")
+                blocks.append(
+                    f'| `"{a.key}"` | `{a.func_name}` | {p_txt} | {a.summary_zh} |'
+                )
         else:
             blocks.append(
                 "| Registry Key (`gmd.analyze`) | Direct Function | Key Parameters | Observable & Description |\n"
@@ -523,27 +548,31 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
             )
             for a in ans:
                 p_txt = ", ".join(f"`{x}`" for x in a.params[:5]) if a.params else "—"
-                blocks.append(f"| `\"{a.key}\"` | `{a.func_name}` | {p_txt} | {a.summary_en} |")
+                blocks.append(
+                    f'| `"{a.key}"` | `{a.func_name}` | {p_txt} | {a.summary_en} |'
+                )
 
     if sec in ("sampling", "all"):
         if sec == "all":
-            blocks.append("\n### Collective Variables (`gmd.CV`) & Enhanced-Sampling Biases (`generativemd.sampling`)\n")
-        blocks.append(
-            "| Symbol | Signature | Summary |\n"
-            "| :--- | :--- | :--- |"
-        )
+            blocks.append(
+                "\n### Collective Variables (`gmd.CV`) & Enhanced-Sampling Biases (`generativemd.sampling`)\n"
+            )
+        blocks.append("| Symbol | Signature | Summary |\n| :--- | :--- | :--- |")
         for item in (*discover_cvs(), *discover_biases()):
-            blocks.append(f"| `{item.symbol}` | `{item.signature}` | {item.summary_en} |")
+            blocks.append(
+                f"| `{item.symbol}` | `{item.signature}` | {item.summary_en} |"
+            )
 
     if sec in ("integrators", "all"):
         if sec == "all":
             blocks.append("\n### Dynamical Integrators (`generativemd.simulation`)\n")
         blocks.append(
-            "| Class | Constructor Signature | Description |\n"
-            "| :--- | :--- | :--- |"
+            "| Class | Constructor Signature | Description |\n| :--- | :--- | :--- |"
         )
         for item in discover_integrators():
-            blocks.append(f"| `{item.symbol}` | `{item.signature}` | {item.summary_en} |")
+            blocks.append(
+                f"| `{item.symbol}` | `{item.signature}` | {item.summary_en} |"
+            )
 
     return "\n".join(blocks)
 
@@ -729,7 +758,7 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
             'base = gmd.potential("model.pt", species=["C", "H", "O"])\n'
             "pot = base + disp  # Hybrid MLIP + Dispersion\n\n"
             'sys = gmd.load("system.extxyz")\n'
-            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            'with gmd.Simulation(sys, pot, device="cuda") as sim:\n'
             "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=1.0, temp_k=300.0))\n"
         )
         toml_model = f"{entry.name}:{first_preset or 'pbe'}"
@@ -744,7 +773,7 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
             "import generativemd as gmd\n\n"
             f"pot = gmd.potential({spec_arg})\n"
             'sys = gmd.load("structure.extxyz")\n'
-            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            'with gmd.Simulation(sys, pot, device="cuda") as sim:\n'
             "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=1.0, temp_k=300.0))\n"
             '    print(f"{res.ns_per_day:.2f} ns/day")\n'
         )
@@ -756,16 +785,18 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
             "import generativemd as gmd\n\n"
             f"# Load user-trained weights saved via save_mlip_params_npz(...):\n"
             f"pot = gmd.potential({spec_arg})\n"
-            f'# For compiler/architecture benchmarking only (explicit opt-in to untrained random weights):\n'
+            f"# For compiler/architecture benchmarking only (explicit opt-in to untrained random weights):\n"
             f'# pot = gmd.potential("{entry.name}:{bench_preset}", species=["O", "H"], allow_random_weights=True)\n'
             'sys = gmd.load("water.extxyz")\n'
-            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            'with gmd.Simulation(sys, pot, device="cuda") as sim:\n'
             "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=0.5, temp_k=300.0))\n"
             '    print(f"{res.ns_per_day:.2f} ns/day")\n'
         )
     else:
         if first_preset is not None:
-            spec_arg = f'"{entry.name}:{first_preset}", species=["O", "H"], precision="fp32"'
+            spec_arg = (
+                f'"{entry.name}:{first_preset}", species=["O", "H"], precision="fp32"'
+            )
             toml_model = f"{entry.name}:{first_preset}"
         else:
             spec_arg = f'"model_checkpoint", frontend="{entry.name}", species=["O", "H"], precision="fp32"'
@@ -774,7 +805,7 @@ def render_potential_page_markdown(entry: PotentialCatalogEntry) -> str:
             "import generativemd as gmd\n\n"
             f"pot = gmd.potential({spec_arg})\n"
             'sys = gmd.load("water.extxyz")\n'
-            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:\n"
+            'with gmd.Simulation(sys, pot, device="cuda") as sim:\n'
             "    res = sim.run(steps=10_000, integrator=gmd.NVT(dt_fs=0.5, temp_k=300.0))\n"
             '    print(f"{res.ns_per_day:.2f} ns/day")\n'
         )
@@ -951,7 +982,7 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "",
             "Arbitrary PyTorch modules cannot be compiled without meeting the edge-graph tracing contract below:",
             "",
-            "1. **Input / output signature** (required for `adapter=\"callable\"`, handled automatically by built-in adapters where compatible):",
+            '1. **Input / output signature** (required for `adapter="callable"`, handled automatically by built-in adapters where compatible):',
             "   - **4-argument form**: `forward(edge_vec, dst_idx, src_idx, dst_type)`",
             "   - **6-argument form**: `forward(edge_vec, dst_idx, src_idx, dst_type, dst_type_e, src_type_e)`",
             "   - Tensor shapes: `edge_vec` `(E, 3)` displacement vectors $\\mathbf{r}_j - \\mathbf{r}_i$, `dst_idx` / `src_idx` `(E,)` `int64` atom indices, `dst_type` `(N,)` `int64` species indices (`0 .. n_species - 1`).",
@@ -971,13 +1002,13 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "",
             "## Built-In Thin Adapters (`generativemd.core.torch_adapters.TORCH_ADAPTERS`)",
             "",
-            f"Auto-detected by `adapter=\"auto\"` (also auto-dispatched when passing an `nn.Module` directly to `gmd.potential(model)`): {t_ad}.",
+            f'Auto-detected by `adapter="auto"` (also auto-dispatched when passing an `nn.Module` directly to `gmd.potential(model)`): {t_ad}.',
             "",
             "| Adapter | Upstream Package | Status & Notes |",
             "| :--- | :--- | :--- |",
             "| `mace` | `mace-torch` (`MACE`, `ScaleShiftMACE`) | **Direct module adapter**: auto-infers `rcut` and `species`, unscripts `e3nn`, bypasses internal `autograd.grad`. |",
             "| `nequip` / `allegro` | `nequip` / `allegro` (`SequentialGraphNetwork`) | **Graph-dict adapter**: passes `edge_vectors`, `edge_lengths`, `edge_index`, `atom_types`; pass explicit `rcut` and `species`. |",
-            "| `sevennet`, `orb`, `mattersim`, `pet`, `fairchem`, `torchani` | `sevenn`, `orb-models`, `mattersim`, `metatrain`, `fairchem-core`, `torchani` | **Generic graph-dict adapter**: works when the module accepts a plain dict of edge tensors; if a specific release expects a custom container class (e.g. `AtomicData`/`PyG Data`) or computes forces inside `forward`, wrap the inner energy layers in a ~10-line `edge_fn` and pass `adapter=\"callable\"`. |",
+            '| `sevennet`, `orb`, `mattersim`, `pet`, `fairchem`, `torchani` | `sevenn`, `orb-models`, `mattersim`, `metatrain`, `fairchem-core`, `torchani` | **Generic graph-dict adapter**: works when the module accepts a plain dict of edge tensors; if a specific release expects a custom container class (e.g. `AtomicData`/`PyG Data`) or computes forces inside `forward`, wrap the inner energy layers in a ~10-line `edge_fn` and pass `adapter="callable"`. |',
             "| `callable` | Any custom `torch.nn.Module` or function | Direct 4-arg or 6-arg edge-graph energy function. |",
             "",
             "## Concrete Software Examples",
@@ -985,20 +1016,20 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "### 1. `mace-torch` (`MACE-OFF23` / `MACE-MP-0`)",
             "",
             "```python",
-            "from mace.calculators import mace_off  # or mace_mp(model=\"medium\", default_dtype=\"float32\")",
+            'from mace.calculators import mace_off  # or mace_mp(model="medium", default_dtype="float32")',
             "import generativemd as gmd",
             "",
             "# Extract the underlying unmodified torch.nn.Module (disable cuEquivariance so pure PyTorch ops are traced)",
-            "calc = mace_off(model=\"small\", device=\"cpu\", default_dtype=\"float32\", enable_cueq=False)",
+            'calc = mace_off(model="small", device="cpu", default_dtype="float32", enable_cueq=False)',
             "mace_model = calc.models[0]",
             "",
             "# rcut and species are auto-inferred from mace_model; precision defaults to IEEE fp32",
-            "pot = gmd.potential(mace_model)  # equivalent to gmd.torch_potential(mace_model, precision=\"fp32\")",
+            'pot = gmd.potential(mace_model)  # equivalent to gmd.torch_potential(mace_model, precision="fp32")',
             "",
-            "sys = gmd.load(\"water.extxyz\")",
-            "with gmd.Simulation(sys, pot, device=\"cuda\") as sim:",
+            'sys = gmd.load("water.extxyz")',
+            'with gmd.Simulation(sys, pot, device="cuda") as sim:',
             "    res = sim.run(10_000, integrator=gmd.CSVR(temp=300.0, dt_fs=0.5, tau_fs=100.0))",
-            "    print(f\"MACE-OFF23 throughput: {res.ns_per_day:.2f} ns/day\")",
+            '    print(f"MACE-OFF23 throughput: {res.ns_per_day:.2f} ns/day")',
             "```",
             "",
             "### 2. `nequip` / `allegro` (`SequentialGraphNetwork`)",
@@ -1009,19 +1040,19 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "",
             "# Load an uncompiled/eager NequIP or Allegro SequentialGraphNetwork (energy-only head)",
             "# For checkpoints that wrap the network in ForceOutput, pass the inner energy module.",
-            "nequip_energy_model = torch.load(\"nequip_energy_module.pt\", map_location=\"cpu\")",
+            'nequip_energy_model = torch.load("nequip_energy_module.pt", map_location="cpu")',
             "pot = gmd.torch_potential(",
             "    nequip_energy_model,",
-            "    adapter=\"nequip\",          # or \"allegro\"",
+            '    adapter="nequip",          # or "allegro"',
             "    rcut=5.0,",
-            "    species=[\"O\", \"H\"],",
-            "    precision=\"fp32\",",
+            '    species=["O", "H"],',
+            '    precision="fp32",',
             ")",
             "```",
             "",
             "### 3. Wrapping Other Upstream PyTorch MLIPs (`sevenn`, `orb-models`, `mattersim`, `fairchem`, `torchani`)",
             "",
-            "When an upstream model expects a library-specific batch/graph object or computes forces inside its outer `forward`, wrap its pure-energy layers in a thin 4-argument function with `adapter=\"callable\"`:",
+            'When an upstream model expects a library-specific batch/graph object or computes forces inside its outer `forward`, wrap its pure-energy layers in a thin 4-argument function with `adapter="callable"`:',
             "",
             "```python",
             "import torch",
@@ -1038,10 +1069,10 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "",
             "pot = gmd.torch_potential(",
             "    upstream_energy_wrapper,",
-            "    adapter=\"callable\",",
+            '    adapter="callable",',
             "    rcut=5.0,",
-            "    species=[\"O\", \"H\"],",
-            "    precision=\"fp32\",",
+            '    species=["O", "H"],',
+            '    precision="fp32",',
             ")",
             "```",
             "",
@@ -1070,9 +1101,9 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "        return atom_e.sum(), atom_e",
             "",
             "model = SimpleEdgeMPNN(n_species=2, hidden=64, rcut=5.0)",
-            "pot_custom = gmd.potential(model, rcut=5.0, species=[\"O\", \"H\"], precision=\"fp32\")",
+            'pot_custom = gmd.potential(model, rcut=5.0, species=["O", "H"], precision="fp32")',
             "# Composes seamlessly with Grimme DFT-D3/D4, ZBL, and classical MM via `+`",
-            "pot_hybrid = pot_custom + gmd.potential(\"dftd3:pbe\", species=[\"O\", \"H\"], precision=\"fp32\")",
+            'pot_hybrid = pot_custom + gmd.potential("dftd3:pbe", species=["O", "H"], precision="fp32")',
             "```",
             "",
             "## Performance Verification (NVIDIA RTX 5090)",
@@ -1090,15 +1121,15 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "## Module & Graph Requirements",
             "",
             "1. **Input / output signature**:",
-            "   - **Flax Linen (`adapter=\"flax\"`)**: `module.apply(params, edge_vec, dst_idx, src_idx, dst_type)` (or 6-arg with `dst_type_e, src_type_e`) returning `total_energy` or `(total_energy, atom_energy)`.",
-            "   - **GRACE (`adapter=\"grace\"`)**: pure-JAX graph-dict forward accepting `{\"edge_vectors\", \"receivers\", \"senders\", \"atom_types\", \"n_atoms\"}`.",
-            "   - **Generic JAX callable (`adapter=\"callable\"`)**: `fn(params, edge_vec, dst_idx, src_idx, dst_type)` (or without `params` if closed over).",
+            '   - **Flax Linen (`adapter="flax"`)**: `module.apply(params, edge_vec, dst_idx, src_idx, dst_type)` (or 6-arg with `dst_type_e, src_type_e`) returning `total_energy` or `(total_energy, atom_energy)`.',
+            '   - **GRACE (`adapter="grace"`)**: pure-JAX graph-dict forward accepting `{"edge_vectors", "receivers", "senders", "atom_types", "n_atoms"}`.',
+            '   - **Generic JAX callable (`adapter="callable"`)**: `fn(params, edge_vec, dst_idx, src_idx, dst_type)` (or without `params` if closed over).',
             "2. **Pure energy forward only**: do not invoke `jax.grad` / `jax.value_and_grad` or neighbor-list construction inside the traced callable; forces and virials are derived symbolically by the compiler.",
             "3. **`jax.make_jaxpr` traceability**: use pure JAX primitives (`Dense`, `LayerNorm`, `jnp.where`, `one_hot`, `silu`/`tanh`, `jax.ops.segment_sum`, `lax.scan`) without Python data-dependent branches on traced values, NumPy escapes, or host callbacks; dynamic dimensions must scale with `(N, E)`.",
             "",
             "## Built-In Thin Adapters (`generativemd.core.jax_adapters.JAX_ADAPTERS`)",
             "",
-            f"Auto-detected by `adapter=\"auto\"` (also auto-dispatched when passing a Flax module + `params=...` to `gmd.potential(...)`): {j_ad}.",
+            f'Auto-detected by `adapter="auto"` (also auto-dispatched when passing a Flax module + `params=...` to `gmd.potential(...)`): {j_ad}.',
             "",
             "## Concrete Software Examples",
             "",
@@ -1132,7 +1163,7 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "    jnp.zeros((4,), dtype=jnp.int32),",
             "    jnp.zeros((2,), dtype=jnp.int32),",
             ")",
-            "pot_flax = gmd.potential(mod, params=variables, rcut=5.0, species=[\"H\", \"O\"], precision=\"fp32\")",
+            'pot_flax = gmd.potential(mod, params=variables, rcut=5.0, species=["H", "O"], precision="fp32")',
             "```",
             "",
             "### 2. GRACE (`grace-tensorpotential`)",
@@ -1145,10 +1176,10 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "pot_grace = gmd.jax_potential(",
             "    grace_model,",
             "    params=grace_params,",
-            "    adapter=\"grace\",",
+            '    adapter="grace",',
             "    rcut=6.0,",
-            "    species=[\"Li\", \"P\", \"S\"],",
-            "    precision=\"fp32\",",
+            '    species=["Li", "P", "S"],',
+            '    precision="fp32",',
             ")",
             "```",
             "",
@@ -1160,12 +1191,12 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
             "",
             "def jax_morse_energy(params, edge_vec, dst_idx, src_idx, dst_type):",
             "    r = jnp.linalg.norm(edge_vec, axis=-1)",
-            "    exp_term = jnp.exp(-params[\"alpha\"] * (r - params[\"r0\"]))",
-            "    pair_e = 0.5 * params[\"D\"] * ((1.0 - exp_term) ** 2 - 1.0)",
+            '    exp_term = jnp.exp(-params["alpha"] * (r - params["r0"]))',
+            '    pair_e = 0.5 * params["D"] * ((1.0 - exp_term) ** 2 - 1.0)',
             "    return jnp.sum(pair_e)",
             "",
-            "params = {\"D\": jnp.float32(0.34), \"alpha\": jnp.float32(1.36), \"r0\": jnp.float32(2.86)}",
-            "pot_jax = gmd.jax_potential(jax_morse_energy, params=params, rcut=5.5, species=[\"Cu\"], precision=\"fp32\")",
+            'params = {"D": jnp.float32(0.34), "alpha": jnp.float32(1.36), "r0": jnp.float32(2.86)}',
+            'pot_jax = gmd.jax_potential(jax_morse_energy, params=params, rcut=5.5, species=["Cu"], precision="fp32")',
             "```",
             "",
             "## Performance Verification (NVIDIA RTX 5090)",
@@ -1196,7 +1227,9 @@ def generate_potential_docs(out_dir: str | Path) -> list[Path]:
     return written
 
 
-def sync_readme_catalog(readme_path: str | Path | None = None, *, check_only: bool = False) -> bool:
+def sync_readme_catalog(
+    readme_path: str | Path | None = None, *, check_only: bool = False
+) -> bool:
     """Update (or verify when `check_only=True`) the auto-generated catalog block in `README.md`."""
     if readme_path is not None:
         path = Path(readme_path)
@@ -1227,17 +1260,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--section",
         default="all",
-        choices=("all", "potentials", "analyzers", "sampling", "integrators", "readme_potentials"),
+        choices=(
+            "all",
+            "potentials",
+            "analyzers",
+            "sampling",
+            "integrators",
+            "readme_potentials",
+        ),
     )
     parser.add_argument("--lang", default="en", choices=("en", "zh"))
-    parser.add_argument("--sync-readme", action="store_true", help="Update README.md catalog block in place")
-    parser.add_argument("--check-readme", action="store_true", help="Exit non-zero if README.md catalog drifted")
+    parser.add_argument(
+        "--sync-readme",
+        action="store_true",
+        help="Update README.md catalog block in place",
+    )
+    parser.add_argument(
+        "--check-readme",
+        action="store_true",
+        help="Exit non-zero if README.md catalog drifted",
+    )
     args = parser.parse_args(argv)
 
     if args.check_readme:
         ok = sync_readme_catalog(check_only=True)
         if not ok:
-            print("README.md catalog is out of sync; run `gmd-py sync-docs`.", file=sys.stderr)
+            print(
+                "README.md catalog is out of sync; run `gmd-py sync-docs`.",
+                file=sys.stderr,
+            )
             return 1
         print("README.md catalog is up to date.")
         return 0

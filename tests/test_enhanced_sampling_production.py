@@ -1,24 +1,24 @@
 """Production Enhanced-Sampling, OPES-Expanded, Biased REMD & PLUMED Verification Suite:
-  1. Lossless bit-for-bit `save()`/`load()` persistence (`.json` & `.npz`) and `freeze()`/`unfreeze()`
-     across `WellTemperedMetadynamics`, `Metadynamics`, `OPES`, `OPESExpanded` (`OPESMultithermal` &
-     `OPESMultiumbrella`), `ABF`, `GaMD`, `HarmonicRestraint`, `MovingRestraint`, `FlatBottomWall`,
-     and `CompositeBias` (including C++ -> Python state sync and selective component freezing).
-  2. `CV.energy()` + `WellTemperedMetadynamics` (WTE) analytical force-scaling `(1 + dV/dU) * F_0`
-     verified against central finite differences of `U(r) + V(U(r))`, plus algebraic & composite CVs.
-  3. Biased REMD (`run_replica_exchange_remd` & multi-process `run_distributed_remd`):
-     - Exact generalized Metropolis cross-bias `Delta` formula & non-depositing cross-evaluation
-     - Constant-temperature Umbrella Replica Exchange (`REUS`)
-     - Full 2-stage `PTWTE-WTM` workflow (manual `WTE -> save -> load+freeze -> WTM` & `run_ptwte_wtm`)
-     - `PT-OPES` and 2-process TCP distributed biased REMD
-  4. `OPESExpanded` / `OPESMultithermal` / `OPESMultiumbrella` / joint `multithermal_multiumbrella`:
-     - Analytical CV gradients & force-scaling vs central finite differences
-     - Iterative log-space `Delta F_k` convergence, `n_eff`, and exact canonical / multi-T reweighting
-       on analytical 1D/2D model potentials
-  5. Optional zero-bloat `PlumedBias`:
-     - Helpful `ImportError` / `FileNotFoundError` when PLUMED is absent
-     - Real compiled C-ABI `libplumedKernel.so` shim verifying exact CODATA `Å<->nm`, `eV<->kJ/mol`,
-       force & virial round-trips, `performCalcNoUpdate` freezing, `run_enhanced_md`, `CompositeBias`,
-       and biased `run_replica_exchange_remd`
+1. Lossless bit-for-bit `save()`/`load()` persistence (`.json` & `.npz`) and `freeze()`/`unfreeze()`
+   across `WellTemperedMetadynamics`, `Metadynamics`, `OPES`, `OPESExpanded` (`OPESMultithermal` &
+   `OPESMultiumbrella`), `ABF`, `GaMD`, `HarmonicRestraint`, `MovingRestraint`, `FlatBottomWall`,
+   and `CompositeBias` (including C++ -> Python state sync and selective component freezing).
+2. `CV.energy()` + `WellTemperedMetadynamics` (WTE) analytical force-scaling `(1 + dV/dU) * F_0`
+   verified against central finite differences of `U(r) + V(U(r))`, plus algebraic & composite CVs.
+3. Biased REMD (`run_replica_exchange_remd` & multi-process `run_distributed_remd`):
+   - Exact generalized Metropolis cross-bias `Delta` formula & non-depositing cross-evaluation
+   - Constant-temperature Umbrella Replica Exchange (`REUS`)
+   - Full 2-stage `PTWTE-WTM` workflow (manual `WTE -> save -> load+freeze -> WTM` & `run_ptwte_wtm`)
+   - `PT-OPES` and 2-process TCP distributed biased REMD
+4. `OPESExpanded` / `OPESMultithermal` / `OPESMultiumbrella` / joint `multithermal_multiumbrella`:
+   - Analytical CV gradients & force-scaling vs central finite differences
+   - Iterative log-space `Delta F_k` convergence, `n_eff`, and exact canonical / multi-T reweighting
+     on analytical 1D/2D model potentials
+5. Optional zero-bloat `PlumedBias`:
+   - Helpful `ImportError` / `FileNotFoundError` when PLUMED is absent
+   - Real compiled C-ABI `libplumedKernel.so` shim verifying exact CODATA `Å<->nm`, `eV<->kJ/mol`,
+     force & virial round-trips, `performCalcNoUpdate` freezing, `run_enhanced_md`, `CompositeBias`,
+     and biased `run_replica_exchange_remd`
 """
 
 from __future__ import annotations
@@ -29,12 +29,15 @@ import multiprocessing as mp
 import shutil
 import socket
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
 import pytest
 from generativemd.sampling import plumed as plumed_mod
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 BOLTZ_EV = 8.617333262145179e-5
 EV_TO_KJ_MOL = plumed_mod.EV_TO_KJ_MOL
@@ -47,7 +50,9 @@ def _has_core_lib() -> bool:
     return _find_core_lib() is not None
 
 
-def _make_diatomic(k_bond: float = 4.0, r0: float = 1.50, r_init: float = 1.55) -> gmd.System:
+def _make_diatomic(
+    k_bond: float = 4.0, r0: float = 1.50, r_init: float = 1.55
+) -> gmd.System:
     topo = gmd.Topology(
         bond_atoms=np.array([[0, 1]], dtype=np.int32),
         bond_params=np.array([[k_bond, r0]], dtype=np.float64),
@@ -55,7 +60,9 @@ def _make_diatomic(k_bond: float = 4.0, r0: float = 1.50, r_init: float = 1.55) 
     )
     return gmd.System(
         symbols=["C", "O"],
-        positions=np.array([[5.0, 5.0, 5.0], [5.0 + r_init, 5.0, 5.0]], dtype=np.float64),
+        positions=np.array(
+            [[5.0, 5.0, 5.0], [5.0 + r_init, 5.0, 5.0]], dtype=np.float64
+        ),
         box=(18.0, 18.0, 18.0),
         topology=topo,
     )
@@ -80,9 +87,18 @@ def test_bias_save_load_bit_for_bit_and_freezing(tmp_path: Path) -> None:
         u0, _, _ = sim.eval(compute_virial=False)
 
     # 1a. Native C++ runs sync state back onto Python objects and serialize bit-for-bit
-    wtm = gmd.WellTemperedMetadynamics(cv_r, sigma=0.06, height_ev=0.015, bias_factor=8.0, pace_steps=20)
+    wtm = gmd.WellTemperedMetadynamics(
+        cv_r, sigma=0.06, height_ev=0.015, bias_factor=8.0, pace_steps=20
+    )
     res_wtm = gmd.run_enhanced_md(
-        sys_d, "topology", wtm, steps=300, warmup_steps=50, temp=300.0, device="cpu", seed=11
+        sys_d,
+        "topology",
+        wtm,
+        steps=300,
+        warmup_steps=50,
+        temp=300.0,
+        device="cpu",
+        seed=11,
     )
     assert wtm.kernel_heights.size == res_wtm.kernel_heights.size >= 10
     assert np.array_equal(wtm.kernel_centers, res_wtm.kernel_centers)
@@ -90,37 +106,78 @@ def test_bias_save_load_bit_for_bit_and_freezing(tmp_path: Path) -> None:
 
     opes = gmd.OPES(cv_r, sigma=0.06, barrier_ev=0.25, bias_factor=8.0, pace_steps=25)
     gmd.run_enhanced_md(
-        sys_d, "topology", opes, steps=300, warmup_steps=50, temp=300.0, device="cpu", seed=12
+        sys_d,
+        "topology",
+        opes,
+        steps=300,
+        warmup_steps=50,
+        temp=300.0,
+        device="cpu",
+        seed=12,
     )
     assert opes.kernel_heights.size >= 10
 
     abf = gmd.ABF(cv_r, grid_min=1.25, grid_max=1.85, grid_bins=12, full_samples=20)
     gmd.run_enhanced_md(
-        sys_d, "topology", abf, steps=400, warmup_steps=50, temp=300.0, device="cpu", seed=13
+        sys_d,
+        "topology",
+        abf,
+        steps=400,
+        warmup_steps=50,
+        temp=300.0,
+        device="cpu",
+        seed=13,
     )
     assert np.any(abf.abf_counts > 0)
 
     gamd = gmd.GaMD(search_steps=120, monitor_cvs=[cv_r])
     gmd.run_enhanced_md(
-        sys_d, "topology", gamd, steps=300, warmup_steps=150, temp=300.0, device="cpu", seed=14
+        sys_d,
+        "topology",
+        gamd,
+        steps=300,
+        warmup_steps=150,
+        temp=300.0,
+        device="cpu",
+        seed=14,
     )
     assert gamd.gamd_active and gamd.gamd_k > 0.0
 
     # 1b. OPESExpanded (Multithermal & Multiumbrella) + static biases + CompositeBias
-    opes_mt = gmd.OPESMultithermal(temp_ref=300.0, temp_min=280.0, temp_max=500.0, n_steps=6, pace_steps=15)
+    opes_mt = gmd.OPESMultithermal(
+        temp_ref=300.0, temp_min=280.0, temp_max=500.0, n_steps=6, pace_steps=15
+    )
     gmd.run_enhanced_md(
-        sys_d, "topology", opes_mt, steps=200, warmup_steps=40, temp=300.0, device="cpu", seed=15
+        sys_d,
+        "topology",
+        opes_mt,
+        steps=200,
+        warmup_steps=40,
+        temp=300.0,
+        device="cpu",
+        seed=15,
     )
     assert opes_mt.n_updates >= 10 and opes_mt.n_eff > 1.0
 
-    opes_mu = gmd.OPESMultiumbrella(cv_r, centers=[1.40, 1.55, 1.70], sigma=0.08, temp_k=300.0, pace_steps=15)
+    opes_mu = gmd.OPESMultiumbrella(
+        cv_r, centers=[1.40, 1.55, 1.70], sigma=0.08, temp_k=300.0, pace_steps=15
+    )
     gmd.run_enhanced_md(
-        sys_d, "topology", opes_mu, steps=200, warmup_steps=40, temp=300.0, device="cpu", seed=16
+        sys_d,
+        "topology",
+        opes_mu,
+        steps=200,
+        warmup_steps=40,
+        temp=300.0,
+        device="cpu",
+        seed=16,
     )
     assert opes_mu.n_updates >= 10
 
     harm = gmd.HarmonicRestraint(cv_r, centers=1.52, k_spring=12.0)
-    mov = gmd.MovingRestraint(cv_r, target_start=1.45, target_end=1.75, k_spring=10.0, frozen_fraction=0.4)
+    mov = gmd.MovingRestraint(
+        cv_r, target_start=1.45, target_end=1.75, k_spring=10.0, frozen_fraction=0.4
+    )
     wall = gmd.FlatBottomWall(cv_r, k_spring=30.0, lower=1.20, upper=2.00)
     comp = wtm + wall + harm
 
@@ -146,17 +203,30 @@ def test_bias_save_load_bit_for_bit_and_freezing(tmp_path: Path) -> None:
 
         ev_orig = b_orig.evaluate(sys_d, potential_energy_ev=u0, temp_k=300.0)
         ev_load = b_loaded.evaluate(sys_d, potential_energy_ev=u0, temp_k=300.0)
-        assert ev_orig.bias_energy_ev == ev_load.bias_energy_ev, f"Energy mismatch for {label}"
-        assert ev_orig.force_scale == ev_load.force_scale, f"Force scale mismatch for {label}"
+        assert ev_orig.bias_energy_ev == ev_load.bias_energy_ev, (
+            f"Energy mismatch for {label}"
+        )
+        assert ev_orig.force_scale == ev_load.force_scale, (
+            f"Force scale mismatch for {label}"
+        )
         assert ev_orig.d_bias_d_u == ev_load.d_bias_d_u, f"dV/dU mismatch for {label}"
         assert np.array_equal(ev_orig.bias_forces_ev_ang, ev_load.bias_forces_ev_ang), (
             f"Forces mismatch for {label}"
         )
 
     # 1c. Freezing stops ALL deposits, unfreezing resumes deposition, selective CompositeBias works!
-    wte = gmd.WellTemperedMetadynamics(gmd.CV.energy(), sigma=0.05, height_ev=0.012, bias_factor=8.0, pace_steps=20)
+    wte = gmd.WellTemperedMetadynamics(
+        gmd.CV.energy(), sigma=0.05, height_ev=0.012, bias_factor=8.0, pace_steps=20
+    )
     gmd.run_enhanced_md(
-        sys_d, "topology", wte, steps=200, warmup_steps=30, temp=300.0, device="cpu", seed=21
+        sys_d,
+        "topology",
+        wte,
+        steps=200,
+        warmup_steps=30,
+        temp=300.0,
+        device="cpu",
+        seed=21,
     )
     n_wte_stage1 = int(wte.kernel_heights.size)
     assert n_wte_stage1 == 10
@@ -166,13 +236,22 @@ def test_bias_save_load_bit_for_bit_and_freezing(tmp_path: Path) -> None:
     assert isinstance(wte_loaded, gmd.WellTemperedMetadynamics)
     assert wte_loaded.frozen is True
 
-    wtm_stage2 = gmd.WellTemperedMetadynamics(cv_r, sigma=0.06, height_ev=0.012, bias_factor=8.0, pace_steps=25)
+    wtm_stage2 = gmd.WellTemperedMetadynamics(
+        cv_r, sigma=0.06, height_ev=0.012, bias_factor=8.0, pace_steps=25
+    )
     combo = wte_loaded + wtm_stage2
     assert combo.frozen is False
     assert combo[0].frozen is True and combo[1].frozen is False
 
     gmd.run_enhanced_md(
-        sys_d, "topology", combo, steps=200, warmup_steps=20, temp=300.0, device="cpu", seed=22
+        sys_d,
+        "topology",
+        combo,
+        steps=200,
+        warmup_steps=20,
+        temp=300.0,
+        device="cpu",
+        seed=22,
     )
     # Frozen WTE deposited ZERO new hills; active WTM deposited 8 new hills!
     assert wte_loaded.kernel_heights.size == n_wte_stage1
@@ -183,13 +262,27 @@ def test_bias_save_load_bit_for_bit_and_freezing(tmp_path: Path) -> None:
     combo.freeze()
     assert combo.frozen is True and wtm_stage2.frozen is True
     gmd.run_enhanced_md(
-        sys_d, "topology", combo, steps=100, warmup_steps=0, temp=300.0, device="cpu", seed=23
+        sys_d,
+        "topology",
+        combo,
+        steps=100,
+        warmup_steps=0,
+        temp=300.0,
+        device="cpu",
+        seed=23,
     )
     assert wtm_stage2.kernel_heights.size == 8  # still 8 while frozen!
 
     wtm_stage2.unfreeze()
     gmd.run_enhanced_md(
-        sys_d, "topology", wtm_stage2, steps=100, warmup_steps=0, temp=300.0, device="cpu", seed=24
+        sys_d,
+        "topology",
+        wtm_stage2,
+        steps=100,
+        warmup_steps=0,
+        temp=300.0,
+        device="cpu",
+        seed=24,
     )
     assert wtm_stage2.kernel_heights.size == 12  # resumed deposition!
 
@@ -198,7 +291,14 @@ def test_bias_save_load_bit_for_bit_and_freezing(tmp_path: Path) -> None:
     df_before = opes_mt.delta_f.copy()
     opes_mt.freeze()
     gmd.run_enhanced_md(
-        sys_d, "topology", opes_mt, steps=100, warmup_steps=0, temp=300.0, device="cpu", seed=25
+        sys_d,
+        "topology",
+        opes_mt,
+        steps=100,
+        warmup_steps=0,
+        temp=300.0,
+        device="cpu",
+        seed=25,
     )
     assert opes_mt.n_updates == n_up_before
     assert np.array_equal(opes_mt.delta_f, df_before)
@@ -216,7 +316,9 @@ def test_cv_energy_wte_force_scaling_finite_difference_parity() -> None:
     assert cv_u.is_energy and not cv_u.is_native_cpp
 
     # Populate WTE with realistic Gaussian hills around U(r)
-    wte = gmd.WellTemperedMetadynamics(cv_u, sigma=0.12, height_ev=0.04, bias_factor=10.0)
+    wte = gmd.WellTemperedMetadynamics(
+        cv_u, sigma=0.12, height_ev=0.04, bias_factor=10.0
+    )
     wte.kernel_centers = np.array([[0.05], [0.18], [0.31]], dtype=np.float64)
     wte.kernel_heights = np.array([0.035, 0.028, 0.021], dtype=np.float64)
 
@@ -229,7 +331,11 @@ def test_cv_energy_wte_force_scaling_finite_difference_parity() -> None:
     h = 1e-6
     with gmd.Simulation(sys_d, "topology", device="cpu") as sim:
         u0, f0, _ = sim.eval(compute_virial=False)
-        for label, bias_obj in (("wte", wte), ("composite_wte_harm", composite), ("mixed_cv", mixed_bias)):
+        for label, bias_obj in (
+            ("wte", wte),
+            ("composite_wte_harm", composite),
+            ("mixed_cv", mixed_bias),
+        ):
             ev = bias_obj.evaluate(sys_d, potential_energy_ev=u0, temp_k=300.0)
             f_eff_ana = ev.force_scale * f0 + ev.bias_forces_ev_ang
             for atom_i in range(sys_d.n_atoms):
@@ -273,8 +379,14 @@ def test_remd_generalized_metropolis_delta_exact() -> None:
     vj_i = 0.5 * k * (1.85 - 2.0) ** 2
     vj_j = 0.5 * k * (1.15 - 2.0) ** 2
     d_reus = gmd.remd_metropolis_delta(
-        beta_cold, beta_cold, u_i=0.5, u_j=0.9,
-        vi_on_i=vi_i, vi_on_j=vi_j, vj_on_i=vj_i, vj_on_j=vj_j,
+        beta_cold,
+        beta_cold,
+        u_i=0.5,
+        u_j=0.9,
+        vi_on_i=vi_i,
+        vi_on_j=vi_j,
+        vj_on_i=vj_i,
+        vj_on_j=vj_j,
     )
     expected_reus = beta_cold * ((vi_j - vi_i) + (vj_i - vj_j))
     assert d_reus < 0.0 and math.isclose(d_reus, expected_reus, rel_tol=1e-12)
@@ -283,8 +395,14 @@ def test_remd_generalized_metropolis_delta_exact() -> None:
     u_i, u_j = 0.42, 0.77
     vi_i, vi_j, vj_i, vj_j = 0.11, 0.25, 0.08, 0.19
     d_comb = gmd.remd_metropolis_delta(
-        beta_cold, beta_hot, u_i, u_j,
-        vi_on_i=vi_i, vi_on_j=vi_j, vj_on_i=vj_i, vj_on_j=vj_j,
+        beta_cold,
+        beta_hot,
+        u_i,
+        u_j,
+        vi_on_i=vi_i,
+        vi_on_j=vi_j,
+        vj_on_i=vj_i,
+        vj_on_j=vj_j,
     )
     log_p_old = -beta_cold * (u_i + vi_i) - beta_hot * (u_j + vj_j)
     log_p_new = -beta_cold * (u_j + vi_j) - beta_hot * (u_i + vj_i)
@@ -299,7 +417,9 @@ def test_biased_remd_reus_ptwte_wtm_and_pt_opes(tmp_path: Path) -> None:
 
     # 1. Constant-temperature REUS (4 overlapping harmonic windows at T = 300 K)
     centers = [1.40, 1.50, 1.60, 1.70]
-    reus_biases = [gmd.HarmonicRestraint(cv_r, centers=c, k_spring=12.0) for c in centers]
+    reus_biases = [
+        gmd.HarmonicRestraint(cv_r, centers=c, k_spring=12.0) for c in centers
+    ]
     res_reus = gmd.run_replica_exchange_remd(
         sys_d,
         "topology",
@@ -378,7 +498,8 @@ def _worker_distributed_biased_remd(rank: int, port: int, out_q: mp.Queue) -> No
     sys_d = _make_diatomic(k_bond=3.0, r0=1.50, r_init=1.52)
     cv_r = gmd.CV.distance(0, 1)
     reus_biases = [
-        gmd.HarmonicRestraint(cv_r, centers=c, k_spring=10.0) for c in (1.42, 1.54, 1.66)
+        gmd.HarmonicRestraint(cv_r, centers=c, k_spring=10.0)
+        for c in (1.42, 1.54, 1.66)
     ]
     with gmd.DistributedContext.init(
         "tcp",
@@ -400,7 +521,14 @@ def _worker_distributed_biased_remd(rank: int, port: int, out_q: mp.Queue) -> No
             comm=ctx,
             seed=404,
         )
-        out_q.put((rank, res.exchange_mode, res.acceptance_rates.copy(), len(res.final_systems)))
+        out_q.put(
+            (
+                rank,
+                res.exchange_mode,
+                res.acceptance_rates.copy(),
+                len(res.final_systems),
+            )
+        )
 
 
 @pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
@@ -409,13 +537,19 @@ def test_distributed_2proc_tcp_biased_reus_remd() -> None:
     port = _find_free_tcp_port()
     mp_ctx = mp.get_context("spawn")
     q = mp_ctx.Queue()
-    procs = [mp_ctx.Process(target=_worker_distributed_biased_remd, args=(r, port, q)) for r in range(2)]
+    procs = [
+        mp_ctx.Process(target=_worker_distributed_biased_remd, args=(r, port, q))
+        for r in range(2)
+    ]
     for p in procs:
         p.start()
     for p in procs:
         p.join(timeout=30)
         assert p.exitcode == 0
-    results = {rank: (mode, rates, n_sys) for rank, mode, rates, n_sys in (q.get(timeout=5) for _ in range(2))}
+    results = {
+        rank: (mode, rates, n_sys)
+        for rank, mode, rates, n_sys in (q.get(timeout=5) for _ in range(2))
+    }
     assert results[0][0] == "reus" and results[1][0] == "reus"
     assert results[0][2] == 3 and results[1][2] == 3
     assert np.allclose(results[0][1], results[1][1])
@@ -431,19 +565,30 @@ def test_opes_expanded_gradients_and_force_scaling_finite_difference() -> None:
     cv_r = gmd.CV.distance(0, 1)
 
     mt = gmd.OPESMultithermal(
-        temp_ref=300.0, temp_min=260.0, temp_max=550.0, n_steps=5,
+        temp_ref=300.0,
+        temp_min=260.0,
+        temp_max=550.0,
+        n_steps=5,
         initial_delta_f=[0.4, 0.1, 0.0, -0.2, -0.5],
     )
     mt._u_ref = 0.10
 
     mu = gmd.OPESMultiumbrella(
-        cv_r, centers=[1.40, 1.55, 1.70, 1.85], sigma=0.09, temp_k=300.0,
+        cv_r,
+        centers=[1.40, 1.55, 1.70, 1.85],
+        sigma=0.09,
+        temp_k=300.0,
         initial_delta_f=[0.2, 0.0, 0.35, 0.8],
     )
 
     joint = gmd.OPESExpanded.multithermal_multiumbrella(
-        cv_r, centers=[1.45, 1.65, 1.85], sigma=0.10,
-        temp_ref=300.0, temp_min=280.0, temp_max=480.0, n_temp_steps=3,
+        cv_r,
+        centers=[1.45, 1.65, 1.85],
+        sigma=0.10,
+        temp_ref=300.0,
+        temp_min=280.0,
+        temp_max=480.0,
+        n_temp_steps=3,
     )
     joint.delta_f = np.linspace(-0.3, 0.5, joint.n_states)
     joint._u_ref = 0.10
@@ -492,8 +637,12 @@ def test_opes_expanded_delta_f_convergence_and_canonical_reweighting() -> None:
     temps = np.array([300.0, 400.0, 520.0, 650.0], dtype=np.float64)
     k_ho = 4.0
     beta_ref = 1.0 / (BOLTZ_EV * t_ref)
-    mt = gmd.OPESMultithermal(temp_ref=t_ref, temp_min=300.0, temp_max=650.0, temperatures=temps, pace_steps=1)
-    dummy_sys = gmd.System(symbols=["H"], positions=np.array([[0.0, 0.0, 0.0]]), box=(10.0, 10.0, 10.0))
+    mt = gmd.OPESMultithermal(
+        temp_ref=t_ref, temp_min=300.0, temp_max=650.0, temperatures=temps, pace_steps=1
+    )
+    dummy_sys = gmd.System(
+        symbols=["H"], positions=np.array([[0.0, 0.0, 0.0]]), box=(10.0, 10.0, 10.0)
+    )
 
     # Overdamped Langevin / Metropolis-Hastings on U_eff(x) = U(x) + V_mt(U(x))
     x = 0.0
@@ -504,9 +653,15 @@ def test_opes_expanded_delta_f_convergence_and_canonical_reweighting() -> None:
     n_steps = 12_000
     for st in range(1, n_steps + 1):
         ev_cur = mt.evaluate_step(
-            step=st, in_prod=True, prod_step=st, total_prod_steps=n_steps,
-            system=dummy_sys, potential_energy_ev=u_cur, unbiased_forces=None,
-            temp_k=t_ref, allow_deposit=(st % 2 == 0),
+            step=st,
+            in_prod=True,
+            prod_step=st,
+            total_prod_steps=n_steps,
+            system=dummy_sys,
+            potential_energy_ev=u_cur,
+            unbiased_forces=None,
+            temp_k=t_ref,
+            allow_deposit=(st % 2 == 0),
         )
         x_prop = x + float(rng.normal(0.0, 0.14))
         u_prop = 0.5 * k_ho * x_prop * x_prop
@@ -554,23 +709,35 @@ def test_opes_expanded_delta_f_convergence_and_canonical_reweighting() -> None:
     u_grid = e_b * (s_grid**2 - 1.0) ** 2 + tilt * s_grid
     p_exact = np.exp(-beta_ref * u_grid)
     z0_exact = float(np.sum(p_exact))
-    df_wells_exact = -kbt * math.log(float(np.sum(p_exact[s_grid > 0])) / float(np.sum(p_exact[s_grid < 0])))
+    df_wells_exact = -kbt * math.log(
+        float(np.sum(p_exact[s_grid > 0])) / float(np.sum(p_exact[s_grid < 0]))
+    )
 
     cv_x = gmd.CV.custom(
-        lambda pos, _box: (float(pos[0, 0]), np.array([[1.0, 0.0, 0.0]], dtype=np.float64)),
+        lambda pos, _box: (
+            float(pos[0, 0]),
+            np.array([[1.0, 0.0, 0.0]], dtype=np.float64),
+        ),
         name="x_coord",
     )
     centers = np.linspace(-1.2, 1.2, 9)
     sigma_u = 0.25
     df_umbrella_exact = np.array(
         [
-            -math.log(float(np.sum(p_exact * np.exp(-0.5 * ((s_grid - c) / sigma_u) ** 2))) / z0_exact)
+            -math.log(
+                float(np.sum(p_exact * np.exp(-0.5 * ((s_grid - c) / sigma_u) ** 2)))
+                / z0_exact
+            )
             for c in centers
         ],
         dtype=np.float64,
     )
-    mu = gmd.OPESMultiumbrella(cv_x, centers=centers, sigma=sigma_u, temp_k=t_ref, pace_steps=1)
-    s_sys = gmd.System(symbols=["H"], positions=np.array([[-1.0, 0.0, 0.0]]), box=(10.0, 10.0, 10.0))
+    mu = gmd.OPESMultiumbrella(
+        cv_x, centers=centers, sigma=sigma_u, temp_k=t_ref, pace_steps=1
+    )
+    s_sys = gmd.System(
+        symbols=["H"], positions=np.array([[-1.0, 0.0, 0.0]]), box=(10.0, 10.0, 10.0)
+    )
 
     s_val = -1.0
     s_traj: list[float] = []
@@ -579,14 +746,22 @@ def test_opes_expanded_delta_f_convergence_and_canonical_reweighting() -> None:
     for st in range(1, n_dw + 1):
         s_sys.positions[0, 0] = s_val
         ev_cur = mu.evaluate_step(
-            step=st, in_prod=True, prod_step=st, total_prod_steps=n_dw,
-            system=s_sys, potential_energy_ev=u_dw(s_val), unbiased_forces=None,
-            temp_k=t_ref, allow_deposit=(st % 4 == 0),
+            step=st,
+            in_prod=True,
+            prod_step=st,
+            total_prod_steps=n_dw,
+            system=s_sys,
+            potential_energy_ev=u_dw(s_val),
+            unbiased_forces=None,
+            temp_k=t_ref,
+            allow_deposit=(st % 4 == 0),
         )
         s_prop = s_val + float(rng.normal(0.0, 0.30))
         s_sys.positions[0, 0] = s_prop
         v_prop = mu.potential(s_sys, potential_energy_ev=u_dw(s_prop), temp_k=t_ref)
-        d_eff = beta_ref * ((u_dw(s_prop) + v_prop) - (u_dw(s_val) + ev_cur.bias_energy_ev))
+        d_eff = beta_ref * (
+            (u_dw(s_prop) + v_prop) - (u_dw(s_val) + ev_cur.bias_energy_ev)
+        )
         if d_eff <= 0.0 or rng.random() < math.exp(max(-d_eff, -700.0)):
             s_val = s_prop
             v_now = v_prop
@@ -604,7 +779,9 @@ def test_opes_expanded_delta_f_convergence_and_canonical_reweighting() -> None:
         f"OPESMultiumbrella Delta F_k mismatch: {mu.delta_f} vs exact {df_umbrella_exact}"
     )
     w_dw = mu.reweighting_weights(v_arr_dw)
-    df_wells_est = -kbt * math.log(float(np.sum(w_dw[s_arr > 0])) / float(np.sum(w_dw[s_arr < 0])))
+    df_wells_est = -kbt * math.log(
+        float(np.sum(w_dw[s_arr > 0])) / float(np.sum(w_dw[s_arr < 0]))
+    )
     assert abs(df_wells_est - df_wells_exact) < 0.006, (
         f"OPESMultiumbrella reweighted dF={df_wells_est:.4f} eV vs exact {df_wells_exact:.4f} eV"
     )
@@ -763,7 +940,9 @@ void plumed_plumedmain_cmd(void* ptr, const char* key, const void* val) {
 """
 
 
-@pytest.mark.skipif(shutil.which("gcc") is None, reason="Requires gcc to compile C-ABI PLUMED shim")
+@pytest.mark.skipif(
+    shutil.which("gcc") is None, reason="Requires gcc to compile C-ABI PLUMED shim"
+)
 def test_plumed_bias_c_abi_unit_conversions_and_integration(tmp_path: Path) -> None:
     """Verify PlumedBias exact Å<->nm, eV<->kJ/mol, force & virial round-trips and MD/REMD integration."""
     c_file = tmp_path / "mock_plumed.c"
@@ -776,7 +955,9 @@ def test_plumed_bias_c_abi_unit_conversions_and_integration(tmp_path: Path) -> N
 
     sys_d = _make_diatomic(k_bond=4.0, r0=1.50, r_init=1.80)
     # Tilt bond slightly along (x, y) to verify off-diagonal virial symmetry too!
-    sys_d.positions[1] = sys_d.positions[0] + np.array([1.44, 1.08, 0.0], dtype=np.float64)  # r = 1.80 A
+    sys_d.positions[1] = sys_d.positions[0] + np.array(
+        [1.44, 1.08, 0.0], dtype=np.float64
+    )  # r = 1.80 A
     r_ang = 1.80
     r_nm = 0.180
     dr_nm = r_nm - 0.150  # 0.030 nm
@@ -791,12 +972,16 @@ def test_plumed_bias_c_abi_unit_conversions_and_integration(tmp_path: Path) -> N
         lib_path=so_file,
     ) as pb:
         # 1. Static evaluation uses `performCalcNoUpdate` (zero updates!)
-        ev_static = pb.evaluate(sys_d, potential_energy_ev=u_in_ev, temp_k=300.0, step=7)
+        ev_static = pb.evaluate(
+            sys_d, potential_energy_ev=u_in_ev, temp_k=300.0, step=7
+        )
         stats = np.zeros(8, dtype=np.float64)
         pb.cmd("getMockStats", stats)
         assert stats[0] == 0.0 and stats[1] == 1.0  # 0 calc, 1 performCalcNoUpdate
         assert math.isclose(stats[2], 18.0 * 0.1, rel_tol=1e-12)  # box 18 A -> 1.8 nm
-        assert math.isclose(stats[3], u_in_ev * EV_TO_KJ_MOL, rel_tol=1e-12)  # energy eV -> kJ/mol
+        assert math.isclose(
+            stats[3], u_in_ev * EV_TO_KJ_MOL, rel_tol=1e-12
+        )  # energy eV -> kJ/mol
         assert math.isclose(stats[4], float(sys_d.masses[0]), rel_tol=1e-12)  # mass amu
         assert math.isclose(stats[5], 0.45, rel_tol=1e-12)  # charge e
         assert math.isclose(stats[6], 0.0005, rel_tol=1e-12)  # dt 0.5 fs -> 0.0005 ps
@@ -809,8 +994,12 @@ def test_plumed_bias_c_abi_unit_conversions_and_integration(tmp_path: Path) -> N
         u_vec = (sys_d.positions[1] - sys_d.positions[0]) / r_ang
         # Force on atom 1 in kJ/(mol*nm) = -k_nm * dr_nm * u_vec -> convert to eV/A via * (KJ_MOL_TO_EV * 0.1)
         expected_f1_ev_ang = (-k_nm * dr_nm * u_vec) * (KJ_MOL_TO_EV * 0.1)
-        assert np.allclose(ev_static.bias_forces_ev_ang[1], expected_f1_ev_ang, rtol=1e-12, atol=1e-14)
-        assert np.allclose(ev_static.bias_forces_ev_ang[0], -expected_f1_ev_ang, rtol=1e-12, atol=1e-14)
+        assert np.allclose(
+            ev_static.bias_forces_ev_ang[1], expected_f1_ev_ang, rtol=1e-12, atol=1e-14
+        )
+        assert np.allclose(
+            ev_static.bias_forces_ev_ang[0], -expected_f1_ev_ang, rtol=1e-12, atol=1e-14
+        )
 
         # Verify analytical forces against central finite differences of PlumedBias.potential!
         h = 1e-6
@@ -830,15 +1019,31 @@ def test_plumed_bias_c_abi_unit_conversions_and_integration(tmp_path: Path) -> N
         f1_kj_nm = -k_nm * dr_nm * u_vec
         w_3x3_ev = np.outer(dr_vec_nm, f1_kj_nm) * KJ_MOL_TO_EV
         expected_voigt = np.array(
-            [w_3x3_ev[0, 0], w_3x3_ev[1, 1], w_3x3_ev[2, 2], w_3x3_ev[0, 1], w_3x3_ev[0, 2], w_3x3_ev[1, 2]]
+            [
+                w_3x3_ev[0, 0],
+                w_3x3_ev[1, 1],
+                w_3x3_ev[2, 2],
+                w_3x3_ev[0, 1],
+                w_3x3_ev[0, 2],
+                w_3x3_ev[1, 2],
+            ]
         )
         assert np.allclose(ev_static.virial_ev, expected_voigt, rtol=1e-12, atol=1e-14)
 
         # 3. End-to-end MD + CompositeBias + Biased REMD with PlumedBias
         if _has_core_lib():
-            combo = pb + gmd.FlatBottomWall(gmd.CV.distance(0, 1), k_spring=20.0, lower=1.1, upper=2.2)
+            combo = pb + gmd.FlatBottomWall(
+                gmd.CV.distance(0, 1), k_spring=20.0, lower=1.1, upper=2.2
+            )
             res_md = gmd.run_enhanced_md(
-                sys_d, "topology", combo, steps=80, warmup_steps=20, temp=300.0, device="cpu", seed=501
+                sys_d,
+                "topology",
+                combo,
+                steps=80,
+                warmup_steps=20,
+                temp=300.0,
+                device="cpu",
+                seed=501,
             )
             assert res_md.bias_potential_ev.size > 0
             pb.cmd("getMockStats", stats)

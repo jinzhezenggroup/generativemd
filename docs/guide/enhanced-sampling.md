@@ -16,25 +16,25 @@ from generativemd import CV
 cv_dist = CV.distance(0, 1)
 
 # 2. Bond angle theta_ijk [radian] (atom j is the central vertex)
-cv_ang  = CV.angle(0, 1, 2)
+cv_ang = CV.angle(0, 1, 2)
 
 # 3. Periodic torsion / dihedral angle phi_ijkl in [-pi, pi] [radian]
-cv_dih  = CV.dihedral(0, 1, 2, 3)
+cv_dih = CV.dihedral(0, 1, 2, 3)
 
 # 4. Smooth rational coordination number S_AB = sum_{i in A, j in B} [1-(r/r0)^n] / [1-(r/r0)^m]
-cv_cn   = CV.coordination(group_a=[0], group_b=[4, 5, 6, 7], r0=2.5, n=6, m=12)
+cv_cn = CV.coordination(group_a=[0], group_b=[4, 5, 6, 7], r0=2.5, n=6, m=12)
 
 # 5. Mass-weighted center-of-mass distance |R_A - R_B| [Angstrom]
-cv_com  = CV.com_distance(group_a=[0, 1, 2], group_b=[10, 11, 12])
+cv_com = CV.com_distance(group_a=[0, 1, 2], group_b=[10, 11, 12])
 
 # 6. Mass-weighted radius of gyration R_g [Angstrom]
-cv_rg   = CV.gyration_radius(atoms=range(20))
+cv_rg = CV.gyration_radius(atoms=range(20))
 
 # 7. Optimal quaternion Kabsch-aligned RMSD against a reference structure [Angstrom]
 cv_rmsd = CV.rmsd(reference=folded_ref_system, atoms=backbone_indices)
 
 # 8. Unbiased potential energy U(r) [eV] (Well-Tempered Ensemble / PT-WTE / PTWTE-WTM)
-cv_ene  = CV.energy()
+cv_ene = CV.energy()
 ```
 
 ### Algebraic Linear Combinations (`+`, `-`, `*`)
@@ -59,7 +59,10 @@ trace = np.array([cv_pt.evaluate(frame) for frame in trajectory])
 
 # Prototype any exotic analytical CV in Python via CV.custom(fn(positions_N3, box_3) -> (val, grad_N3))
 cv_z = CV.custom(
-    lambda pos, box: (float(pos[0, 2]), np.eye(len(pos))[0:1].T @ np.array([[0.0, 0.0, 1.0]])),
+    lambda pos, box: (
+        float(pos[0, 2]),
+        np.eye(len(pos))[0:1].T @ np.array([[0.0, 0.0, 1.0]]),
+    ),
     name="z_coord_atom0",
 )
 ```
@@ -100,13 +103,15 @@ from generativemd import CV
 
 cv_pt = CV.distance(0, 2) - CV.distance(1, 2)
 
-wtm  = gmd.WellTemperedMetadynamics(cv_pt, sigma=0.08, height_ev=0.025, bias_factor=12.0, pace_steps=100)
+wtm = gmd.WellTemperedMetadynamics(
+    cv_pt, sigma=0.08, height_ev=0.025, bias_factor=12.0, pace_steps=100
+)
 wall = gmd.FlatBottomWall(cv_pt, k_spring=40.0, lower=-1.8, upper=+1.8)
 
 res = gmd.run_enhanced_md(
     system,
     pot,
-    bias=wtm + wall,          # composable bias sum!
+    bias=wtm + wall,  # composable bias sum!
     steps=100_000,
     warmup_steps=2_000,
     temp=300.0,
@@ -144,7 +149,9 @@ centers, pmf_ev = res_abf.abf_bin_centers, res_abf.abf_pmf_ev
 When reaction coordinates are unknown a priori, `GaMD` collects unbiased potential energy statistics $(U_{\min}, U_{\max}, \bar{U}, \sigma_U)$ during `search_steps` and applies a smooth harmonic boost $\Delta V(U)$ below $E_{\text{thresh}}$ while keeping $\sigma_{\Delta V} \le \sigma_0$ for accurate cumulant reweighting:
 
 ```python
-gamd_bias = gmd.GaMD(sigma0_ev=0.15, search_steps=5_000, monitor_cvs=[CV.dihedral(4, 6, 8, 14)])
+gamd_bias = gmd.GaMD(
+    sigma0_ev=0.15, search_steps=5_000, monitor_cvs=[CV.dihedral(4, 6, 8, 14)]
+)
 res_gamd = gmd.run_enhanced_md(peptide_sys, pot, gamd_bias, steps=100_000, temp=300.0)
 
 xi_grid, pmf_gamd = gmd.reweight_cumulant_2nd_order(
@@ -162,7 +169,9 @@ cv_d = gmd.CV.distance(0, 1)
 
 # Multi-window Umbrella Sampling + automatic self-consistent log-space WHAM PMF
 wham = gmd.run_umbrella_pmf(
-    system, pot, cv_d,
+    system,
+    pot,
+    cv_d,
     centers=[1.5, 1.8, 2.1, 2.4, 2.7, 3.0],
     k_spring=20.0,
     temp=300.0,
@@ -173,9 +182,14 @@ print("Umbrella WHAM PMF [eV]:", wham.pmf_ev)
 
 # Constant-velocity Steered MD with cumulative Jarzynski work W(t)
 smd = gmd.run_steered_md(
-    system, pot, cv_d,
-    target_start=1.5, target_end=4.5, k_spring=30.0,
-    temp=300.0, production_steps=40_000,
+    system,
+    pot,
+    cv_d,
+    target_start=1.5,
+    target_end=4.5,
+    k_spring=30.0,
+    temp=300.0,
+    production_steps=40_000,
 )
 print("Total pulling work [eV]:", smd.cumulative_work_ev[-1])
 ```
@@ -188,30 +202,47 @@ print("Total pulling work [eV]:", smd.cumulative_work_ev[-1])
 
 ```python
 # Stage 1: accumulate bias and save lossless IEEE-754 checkpoint (.json or .npz)
-wte = gmd.WellTemperedMetadynamics(CV.energy(), sigma=0.08, height_ev=0.02, bias_factor=10.0)
+wte = gmd.WellTemperedMetadynamics(
+    CV.energy(), sigma=0.08, height_ev=0.02, bias_factor=10.0
+)
 gmd.run_enhanced_md(system, pot, wte, steps=20_000, temp=300.0)
 wte.save("wte_stage1.json")
 
 # Stage 2: reload, freeze WTE (zero new energy hills), and compose with an active CV bias
 wte_static = gmd.BiasPotential.load("wte_stage1.json").freeze()
-wtm_active = gmd.WellTemperedMetadynamics(CV.dihedral(4, 6, 8, 14), sigma=0.25, height_ev=0.02, bias_factor=10.0)
-res2 = gmd.run_enhanced_md(system, pot, wte_static + wtm_active, steps=50_000, temp=300.0)
+wtm_active = gmd.WellTemperedMetadynamics(
+    CV.dihedral(4, 6, 8, 14), sigma=0.25, height_ev=0.02, bias_factor=10.0
+)
+res2 = gmd.run_enhanced_md(
+    system, pot, wte_static + wtm_active, steps=50_000, temp=300.0
+)
 ```
 
 ### B. `OPES-Expanded`: `OPESMultithermal`, `OPESMultiumbrella` & Joint Expansions
 
 ```python
 # Single-replica multithermal sampling over [280 K, 600 K] (supersedes PT-WTE for small/medium systems)
-mt = gmd.OPESMultithermal(temp_ref=300.0, temp_min=280.0, temp_max=600.0, n_steps=12, pace_steps=50)
+mt = gmd.OPESMultithermal(
+    temp_ref=300.0, temp_min=280.0, temp_max=600.0, n_steps=12, pace_steps=50
+)
 res_mt = gmd.run_enhanced_md(system, pot, mt, steps=50_000, temp=300.0)
 weights_300k = mt.reweighting_weights(res_mt.bias_potential_ev)
-weights_450k = mt.reweight_to_temperature(res_mt.system_potential_ev, res_mt.bias_potential_ev, 450.0)
+weights_450k = mt.reweight_to_temperature(
+    res_mt.system_potential_ev, res_mt.bias_potential_ev, 450.0
+)
 
 # Multiumbrella or joint Multithermal-Multiumbrella expanded ensemble
-mu = gmd.OPESMultiumbrella(CV.distance(0, 1), centers=np.linspace(1.4, 2.8, 10), sigma=0.15, temp_k=300.0)
+mu = gmd.OPESMultiumbrella(
+    CV.distance(0, 1), centers=np.linspace(1.4, 2.8, 10), sigma=0.15, temp_k=300.0
+)
 joint = gmd.OPESExpanded.multithermal_multiumbrella(
-    CV.distance(0, 1), centers=[1.4, 1.8, 2.2, 2.6], sigma=0.2,
-    temp_ref=300.0, temp_min=300.0, temp_max=500.0, n_temp_steps=5,
+    CV.distance(0, 1),
+    centers=[1.4, 1.8, 2.2, 2.6],
+    sigma=0.2,
+    temp_ref=300.0,
+    temp_min=300.0,
+    temp_max=500.0,
+    n_temp_steps=5,
 )
 ```
 
@@ -224,14 +255,22 @@ with static (non-depositing) cross-evaluation:
 ```python
 # 1. Uniform-temperature Umbrella Replica Exchange (REUS)
 reus = gmd.run_replica_exchange_remd(
-    system, pot, temperatures_k=300.0,
-    biases=[gmd.HarmonicRestraint(CV.distance(0, 1), c, k_spring=25.0) for c in [1.4, 1.6, 1.8, 2.0]],
-    n_exchanges=200, steps_per_exchange=100,
+    system,
+    pot,
+    temperatures_k=300.0,
+    biases=[
+        gmd.HarmonicRestraint(CV.distance(0, 1), c, k_spring=25.0)
+        for c in [1.4, 1.6, 1.8, 2.0]
+    ],
+    n_exchanges=200,
+    steps_per_exchange=100,
 )
 
 # 2. Two-stage PTWTE-WTM (Stage 1 WTE -> save -> load+freeze -> Stage 2 WTM in biased REMD)
 ptwte = gmd.run_ptwte_wtm(
-    system, pot, cvs=CV.dihedral(4, 6, 8, 14),
+    system,
+    pot,
+    cvs=CV.dihedral(4, 6, 8, 14),
     temperatures_k=[300.0, 360.0, 430.0, 520.0],
     checkpoint_dir="./wte_checkpoints",
 )
@@ -244,7 +283,8 @@ When `libplumedKernel.so` (via `PLUMED_KERNEL` / `LD_LIBRARY_PATH` / `lib_path`)
 ```python
 plumed_bias = gmd.PlumedBias(
     "d: DISTANCE ATOMS=1,2\nMETAD ARG=d SIGMA=0.02 HEIGHT=1.5 PACE=100 BIASFACTOR=10 TEMP=300\n",
-    dt_fs=0.5, temp_k=300.0,
+    dt_fs=0.5,
+    temp_k=300.0,
 )
 res_plumed = gmd.run_enhanced_md(system, pot, plumed_bias, steps=10_000, temp=300.0)
 ```

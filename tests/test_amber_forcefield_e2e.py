@@ -9,7 +9,7 @@ PME + 1-4 SCEE/SCNB scaling, triclinic truncated-octahedron cells, SHAKE constra
 from __future__ import annotations
 
 import math
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
@@ -18,6 +18,9 @@ from generativemd.core.system import (
     COUL_PME,
     KCAL_MOL_TO_EV,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _fmt_ints(vals: list[int], per_line: int = 10) -> str:
@@ -84,7 +87,14 @@ def _write_amber_dipeptide_prmtop(
         lj_a.append(a_val)
         lj_b.append(b_val)
 
-    charges_e = [0.35, -0.40, 0.15, 0.45, -0.30, -0.25]  # neutral total charge (sum = 0)
+    charges_e = [
+        0.35,
+        -0.40,
+        0.15,
+        0.45,
+        -0.30,
+        -0.25,
+    ]  # neutral total charge (sum = 0)
     charges_amber = [q * AMBER_CHARGE_SCALE for q in charges_e]
     masses = [12.011, 14.007, 12.011, 12.011, 14.007, 15.999]
     atnums = [6, 7, 6, 6, 7, 8]
@@ -96,16 +106,41 @@ def _write_amber_dipeptide_prmtop(
     b_r0 = [1.34, 1.46]
 
     # Angles: (0,1,2), (1,2,3), (2,3,4)
-    angles_noh = [0 * 3, 1 * 3, 2 * 3, 1, 1 * 3, 2 * 3, 3 * 3, 2, 2 * 3, 3 * 3, 4 * 3, 1]
+    angles_noh = [
+        0 * 3,
+        1 * 3,
+        2 * 3,
+        1,
+        1 * 3,
+        2 * 3,
+        3 * 3,
+        2,
+        2 * 3,
+        3 * 3,
+        4 * 3,
+        1,
+    ]
     a_k = [70.0, 63.0]
     a_th0 = [math.radians(121.0), math.radians(111.0)]
 
     # Dihedrals: (0,1,2,3) proper with 1-4 scaling (SCEE=1.2, SCNB=2.0),
     #            (1,2,3,4) multi-term with negative k_raw on 2nd term to avoid double-counting 1-4
     dihs_noh = [
-        0 * 3, 1 * 3, 2 * 3, 3 * 3, 1,
-        1 * 3, 2 * 3, 3 * 3, 4 * 3, 1,
-        1 * 3, 2 * 3, -(3 * 3), 4 * 3, 2,
+        0 * 3,
+        1 * 3,
+        2 * 3,
+        3 * 3,
+        1,
+        1 * 3,
+        2 * 3,
+        3 * 3,
+        4 * 3,
+        1,
+        1 * 3,
+        2 * 3,
+        -(3 * 3),
+        4 * 3,
+        2,
     ]
     d_k = [1.4, 0.6]
     d_per = [2.0, 3.0]
@@ -117,15 +152,47 @@ def _write_amber_dipeptide_prmtop(
     excl_lists = [
         [2, 3, 4],  # atom 0 excludes 1, 2, 3 (1-based: 2, 3, 4)
         [3, 4, 5],  # atom 1 excludes 2, 3, 4
-        [4, 5],     # atom 2 excludes 3, 4
-        [5],        # atom 3 excludes 4
-        [0],        # atom 4 (sentinel 0)
-        [0],        # atom 5 (sentinel 0)
+        [4, 5],  # atom 2 excludes 3, 4
+        [5],  # atom 3 excludes 4
+        [0],  # atom 4 (sentinel 0)
+        [0],  # atom 5 (sentinel 0)
     ]
     n_excl = [len(lst) for lst in excl_lists]
     flat_excl = [x for lst in excl_lists for x in lst]
 
-    ptrs = [natom, ntypes, 0, 4, 0, 3, 0, 3, 0, 0, len(flat_excl), 2, 4, 3, 3, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ptrs = [
+        natom,
+        ntypes,
+        0,
+        4,
+        0,
+        3,
+        0,
+        3,
+        0,
+        0,
+        len(flat_excl),
+        2,
+        4,
+        3,
+        3,
+        2,
+        2,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
 
     lines = [
         "%VERSION  VERSION_STAMP = V0001.000  DATE = 12/27/26",
@@ -242,7 +309,11 @@ def _write_amber_dipeptide_prmtop(
             phi = -math.pi + 2.0 * math.pi * ip / grid_dim
             for iq in range(grid_dim):
                 psi = -math.pi + 2.0 * math.pi * iq / grid_dim
-                grid_vals.append(1.8 * math.cos(phi) - 1.2 * math.sin(psi) + 0.7 * math.cos(phi - psi))
+                grid_vals.append(
+                    1.8 * math.cos(phi)
+                    - 1.2 * math.sin(psi)
+                    + 0.7 * math.cos(phi - psi)
+                )
         lines.extend(
             [
                 f"%FLAG {cmap_prefix}COUNT",
@@ -313,7 +384,9 @@ def _central_fd_forces(sim: gmd.Simulation, h: float = 1e-5) -> np.ndarray:
     return f_fd
 
 
-def test_amber_ff19sb_nbfix_cmap_chamber_fd_forces_and_cpp_parity(tmp_path: Path) -> None:
+def test_amber_ff19sb_nbfix_cmap_chamber_fd_forces_and_cpp_parity(
+    tmp_path: Path,
+) -> None:
     """Verify AMBER prmtop NBFIX, CMAP (`CMAP_*` & `CHARMM_CMAP_*`), Chamber UB/impropers,
     triclinic truncated-octahedron box, PME, exact finite-difference forces, and C++ TOML parity.
     """
@@ -321,7 +394,11 @@ def test_amber_ff19sb_nbfix_cmap_chamber_fd_forces_and_cpp_parity(tmp_path: Path
     prm_nbfix = tmp_path / "ff19sb_nbfix.prmtop"
     crd_nbfix = tmp_path / "ff19sb_nbfix.inpcrd"
     info = _write_amber_dipeptide_prmtop(
-        prm_nbfix, crd_nbfix, with_nbfix=True, cmap_prefix="CMAP_", with_chamber_extras=False
+        prm_nbfix,
+        crd_nbfix,
+        with_nbfix=True,
+        cmap_prefix="CMAP_",
+        with_chamber_extras=False,
     )
     prm_lb = tmp_path / "ff19sb_lb.prmtop"
     crd_lb = tmp_path / "ff19sb_lb.inpcrd"
@@ -346,15 +423,21 @@ def test_amber_ff19sb_nbfix_cmap_chamber_fd_forces_and_cpp_parity(tmp_path: Path
     # Analytical delta-E between NBFIX and standard LB must match the (C, O) pairs (0-5, 2-5, 3-5)!
     sys_nbfix.topology.coul_method = COUL_PME
     sys_lb.topology.coul_method = COUL_PME
-    with gmd.Simulation(sys_nbfix, "topology", device="cpu", threads=2, skin=1.0) as sim_nb:
+    with gmd.Simulation(
+        sys_nbfix, "topology", device="cpu", threads=2, skin=1.0
+    ) as sim_nb:
         e_nb, f_nb, _ = sim_nb.eval(compute_virial=True)
         f_fd_nb = _central_fd_forces(sim_nb)
-    with gmd.Simulation(sys_lb, "topology", device="cpu", threads=2, skin=1.0) as sim_lb:
+    with gmd.Simulation(
+        sys_lb, "topology", device="cpu", threads=2, skin=1.0
+    ) as sim_lb:
         e_lb, _, _ = sim_lb.eval(compute_virial=False)
 
     # Exact finite-difference force accuracy across bonds + angles + dihedrals + 1-4 + NBFIX + CMAP + PME
     max_fd_err = float(np.max(np.abs(f_nb - f_fd_nb)))
-    assert max_fd_err < 2e-5, f"AMBER ff19SB+NBFIX+CMAP+PME FD force error too large: {max_fd_err}"
+    assert max_fd_err < 2e-5, (
+        f"AMBER ff19SB+NBFIX+CMAP+PME FD force error too large: {max_fd_err}"
+    )
 
     # Verify exact analytical force-shifted LJ energy difference from NBFIX override on all (C, O) pairs
     def _lj126_fshift(r: float, sig: float, eps: float, rc: float) -> float:
@@ -370,9 +453,9 @@ def test_amber_ff19sb_nbfix_cmap_chamber_fd_forces_and_cpp_parity(tmp_path: Path
     pos_nb = sys_nbfix.positions
     for c_idx in (0, 2, 3):  # all C atoms (type 1) interacting with O atom 5 (type 3)
         r_co = float(np.linalg.norm(pos_nb[c_idx] - pos_nb[5]))
-        expected_de += _lj126_fshift(r_co, info["nbfix_sig_co"], info["nbfix_eps_co_ev"], rcut) - _lj126_fshift(
-            r_co, info["lb_sig_co"], info["lb_eps_co_ev"], rcut
-        )
+        expected_de += _lj126_fshift(
+            r_co, info["nbfix_sig_co"], info["nbfix_eps_co_ev"], rcut
+        ) - _lj126_fshift(r_co, info["lb_sig_co"], info["lb_eps_co_ev"], rcut)
     assert abs((e_nb - e_lb) - expected_de) < 1e-8, (
         f"NBFIX delta-E mismatch: got {e_nb - e_lb:.9f} eV vs analytical {expected_de:.9f} eV"
     )
@@ -393,7 +476,9 @@ def test_amber_ff19sb_nbfix_cmap_chamber_fd_forces_and_cpp_parity(tmp_path: Path
     assert sys_ch.topology.n_urey_bradley == 1
     assert sys_ch.topology.n_impropers == 1
     assert sys_ch.topology.n_cmaps == 1
-    with gmd.Simulation(sys_ch, "topology", device="cpu", threads=2, skin=1.0) as sim_ch:
+    with gmd.Simulation(
+        sys_ch, "topology", device="cpu", threads=2, skin=1.0
+    ) as sim_ch:
         e_ch, f_ch, _ = sim_ch.eval(compute_virial=False)
         f_fd_ch = _central_fd_forces(sim_ch)
     assert float(np.max(np.abs(f_ch - f_fd_ch))) < 2e-5
@@ -459,12 +544,46 @@ def test_amber_gaff_organic_molecule_shake_and_nvt_md(tmp_path: Path) -> None:
     nbidx = [p2i[(t1, t2)] for t1 in range(1, 4) for t2 in range(1, 4)]
     lj_a, lj_b = [], []
     for t1, t2 in pairs:
-        a_v, b_v = _lj_ab(0.5 * (diag_sig[t1] + diag_sig[t2]), math.sqrt(diag_eps[t1] * diag_eps[t2]))
+        a_v, b_v = _lj_ab(
+            0.5 * (diag_sig[t1] + diag_sig[t2]), math.sqrt(diag_eps[t1] * diag_eps[t2])
+        )
         lj_a.append(a_v)
         lj_b.append(b_v)
 
     charges_amber = [q * AMBER_CHARGE_SCALE for q in (0.10, 0.20, -0.68, 0.38)]
-    ptrs = [natom, ntypes, 1, 2, 1, 1, 1, 0, 0, 0, 7, 1, 2, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ptrs = [
+        natom,
+        ntypes,
+        1,
+        2,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        7,
+        1,
+        2,
+        1,
+        1,
+        2,
+        2,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
     prm.write_text(
         "\n".join(
             [
@@ -537,7 +656,9 @@ def test_amber_gaff_organic_molecule_shake_and_nvt_md(tmp_path: Path) -> None:
                 _fmt_ints([0 * 3, 1 * 3, 2 * 3, 1]),
                 "%FLAG DIHEDRALS_INC_HYDROGEN",
                 "%FORMAT(10I8)",
-                _fmt_ints([0 * 3, 1 * 3, 2 * 3, 3 * 3, 1, 0 * 3, 1 * 3, -(2 * 3), 3 * 3, 2]),
+                _fmt_ints(
+                    [0 * 3, 1 * 3, 2 * 3, 3 * 3, 1, 0 * 3, 1 * 3, -(2 * 3), 3 * 3, 2]
+                ),
                 "%FLAG EXCLUDED_ATOMS_LIST",
                 "%FORMAT(10I8)",
                 _fmt_ints([2, 3, 4, 3, 4, 4, 0]),
@@ -587,9 +708,17 @@ def test_amber_gaff_organic_molecule_shake_and_nvt_md(tmp_path: Path) -> None:
     # Enable RATTLE/SHAKE constraint on the O-H bond (atoms 2-3, d = 0.974 A) and run 200-step NVT MD
     sys_gaff.topology.constraint_atoms = np.array([[2, 3]], dtype=np.int32)
     sys_gaff.topology.constraint_dists = np.array([0.974], dtype=np.float64)
-    with gmd.Simulation(sys_gaff, "topology", device="cpu", threads=2, skin=1.0, seed=7) as sim_c:
-        res = sim_c.run(200, integrator=gmd.Langevin(temp=300.0, tau_fs=50.0, dt_fs=1.0), init_temp=300.0)
+    with gmd.Simulation(
+        sys_gaff, "topology", device="cpu", threads=2, skin=1.0, seed=7
+    ) as sim_c:
+        res = sim_c.run(
+            200,
+            integrator=gmd.Langevin(temp=300.0, tau_fs=50.0, dt_fs=1.0),
+            init_temp=300.0,
+        )
         pos_f = sim_c.positions
     r_oh = float(np.linalg.norm(pos_f[2] - pos_f[3]))
     assert math.isfinite(res.final_pe_ev)
-    assert abs(r_oh - 0.974) < 1e-5, f"O-H SHAKE constraint drifted: r_OH = {r_oh:.6f} A"
+    assert abs(r_oh - 0.974) < 1e-5, (
+        f"O-H SHAKE constraint drifted: r_OH = {r_oh:.6f} A"
+    )

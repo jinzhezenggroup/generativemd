@@ -25,21 +25,23 @@ res = gmd.compute_thermal_conductivity_nemd(
     pot,
     axis="z",
     geometry="symmetric_periodic",  # or "fixed_ends" for nanowires / heterostructures
-    dynamic_slabs=False,            # False for solids, True for diffusing liquids
+    dynamic_slabs=False,  # False for solids, True for diffusing liquids
     temp=300.0,
-    delta_temp=60.0,                # T_hot = 330 K, T_cold = 270 K
+    delta_temp=60.0,  # T_hot = 330 K, T_cold = 270 K
     equil_steps=20_000,
-    warmup_steps=50_000,            # establish steady-state linear dT/dz
+    warmup_steps=50_000,  # establish steady-state linear dT/dz
     production_steps=200_000,
     dt_fs=1.0,
     tau_fs=50.0,
     n_bins=24,
     n_jackknife_blocks=5,
-    progress_every_steps=10_000,    # optional: flushed stdout progress/ETA every 10k steps
+    progress_every_steps=10_000,  # optional: flushed stdout progress/ETA every 10k steps
 )
 
 print(f"kappa = {res.kappa_w_mk:.2f} +- {res.kappa_stderr_w_mk:.2f} W/(m*K)")
-print(f"Heat flux = {res.heat_flux_w_m2:.3e} W/m^2 | Bath imbalance = {res.energy_imbalance_ratio:.4f}")
+print(
+    f"Heat flux = {res.heat_flux_w_m2:.3e} W/m^2 | Bath imbalance = {res.energy_imbalance_ratio:.4f}"
+)
 ```
 
 For long HPC/Slurm runs, pass `progress_every_steps` (and optionally `progress_callback`) to either `Simulation.run(...)` or `compute_thermal_conductivity_nemd(...)`. Quiet execution remains the default (`progress_every_steps=None`). When enabled, GenerativeMD synchronizes the GPU stream at each reporting interval and emits structured :class:`~generativemd.ProgressEvent` records across `"equilibration"`, `"warmup"`, and `"production"` stages with completed/total steps, elapsed wall time, throughput (`steps_per_second`, `ns_per_day`), and `eta_seconds`:
@@ -50,9 +52,11 @@ from pathlib import Path
 
 status_path = Path("nemd_status.json")
 
+
 def on_progress(ev: gmd.ProgressEvent) -> None:
     print(ev.format_line(), flush=True)
     status_path.write_text(json.dumps(ev.to_dict(), indent=2), encoding="utf-8")
+
 
 res = gmd.compute_thermal_conductivity_nemd(
     sys,
@@ -96,7 +100,7 @@ $$\kappa_{\alpha\alpha}(t) = \frac{1}{k_B T^2 V} \int_0^t \langle J_\alpha(0)\, 
 
 ```python
 gk = gmd.compute_thermal_conductivity_green_kubo(
-    heat_currents_ev_ang_ps,   # shape (n_frames, 3)
+    heat_currents_ev_ang_ps,  # shape (n_frames, 3)
     dt_ps=0.005,
     temp_k=300.0,
     volume_ang3=sys.volume,
@@ -121,19 +125,27 @@ el = gmd.compute_elastic_constants(
     pot,
     strain=2e-3,
     relax_initial=True,
-    relax_internal=True,   # essential for non-centrosymmetric / diamond sublattices!
+    relax_internal=True,  # essential for non-centrosymmetric / diamond sublattices!
     fmax=1e-4,
 )
-print(f"C11 = {el.c11_gpa:.1f} GPa, C12 = {el.c12_gpa:.1f} GPa, B_V = {el.bulk_modulus_voigt_gpa:.1f} GPa")
+print(
+    f"C11 = {el.c11_gpa:.1f} GPa, C12 = {el.c12_gpa:.1f} GPa, B_V = {el.bulk_modulus_voigt_gpa:.1f} GPa"
+)
 
 # 2. Third-order Birch-Murnaghan Equation of State (V0, E0, B0, B0')
 eos = gmd.compute_eos_birch_murnaghan(unit_cell, pot)
-print(f"V0 = {eos.v0_ang3:.2f} A^3, B0 = {eos.b0_gpa:.1f} GPa, B0' = {eos.b0_prime:.2f}")
+print(
+    f"V0 = {eos.v0_ang3:.2f} A^3, B0 = {eos.b0_gpa:.1f} GPa, B0' = {eos.b0_prime:.2f}"
+)
 
 # 3. Finite-displacement harmonic phonons & quantum vibrational free energy at 300 K
 vib = gmd.compute_vibrational_thermodynamics(unit_cell, pot, temp_k=300.0)
-print(f"ZPE = {vib.zpe_ev:.4f} eV | F_vib(300K) = {vib.helmholtz_free_energy_vib_ev:.4f} eV")
-print(f"C_V(300K) = {vib.heat_capacity_cv_j_mol_k:.2f} J/(mol*K) | Imaginary modes = {vib.n_imaginary_modes}")
+print(
+    f"ZPE = {vib.zpe_ev:.4f} eV | F_vib(300K) = {vib.helmholtz_free_energy_vib_ev:.4f} eV"
+)
+print(
+    f"C_V(300K) = {vib.heat_capacity_cv_j_mol_k:.2f} J/(mol*K) | Imaginary modes = {vib.n_imaginary_modes}"
+)
 ```
 
 ---
@@ -157,8 +169,12 @@ neb = gmd.run_cineb(
 )
 
 print(f"Converged: {neb.converged} in {neb.steps} steps")
-print(f"Forward barrier: {neb.barrier_forward_ev:.3f} eV ({neb.barrier_forward_kcal_mol:.2f} kcal/mol)")
-print(f"Reverse barrier: {neb.barrier_reverse_ev:.3f} eV ({neb.barrier_reverse_kcal_mol:.2f} kcal/mol)")
+print(
+    f"Forward barrier: {neb.barrier_forward_ev:.3f} eV ({neb.barrier_forward_kcal_mol:.2f} kcal/mol)"
+)
+print(
+    f"Reverse barrier: {neb.barrier_reverse_ev:.3f} eV ({neb.barrier_reverse_kcal_mol:.2f} kcal/mol)"
+)
 neb.write_path_extxyz("minimum_energy_path.extxyz")
 ```
 
@@ -171,14 +187,18 @@ Close the **DP-GEN active-learning loop** directly on GPU across $K \ge 2$ indep
 $$\sigma_{F,i} = \sqrt{\frac{1}{K} \sum_{k=1}^{K} \left\|\mathbf{F}_i^{(k)} - \langle \mathbf{F}_i \rangle\right\|^2}, \qquad \text{max\_devi\_f} = \max_{1 \le i \le N} \sigma_{F,i}$$
 
 ```python
-committee = gmd.CommitteeEvaluator(["model_0.so", "model_1.so", "model_2.so", "model_3.so"])
+committee = gmd.CommitteeEvaluator(
+    ["model_0.so", "model_1.so", "model_2.so", "model_3.so"]
+)
 
 frames = gmd.read_trajectory_extxyz("exploration_600K.extxyz")
 sel = committee.screen_trajectory(
     frames,
-    lo_sigma=0.05,        # < 0.05 eV/A: already accurate
-    hi_sigma=0.25,        # [0.05, 0.25) eV/A: select for DFT single-point labeling!
+    lo_sigma=0.05,  # < 0.05 eV/A: already accurate
+    hi_sigma=0.25,  # [0.05, 0.25) eV/A: select for DFT single-point labeling!
     max_candidates=50,
 )
-print(f"Accurate: {len(sel.accurate_indices)}, DFT Candidates: {len(sel.candidate_systems)}, Failed: {len(sel.failed_indices)}")
+print(
+    f"Accurate: {len(sel.accurate_indices)}, DFT Candidates: {len(sel.candidate_systems)}, Failed: {len(sel.failed_indices)}"
+)
 ```

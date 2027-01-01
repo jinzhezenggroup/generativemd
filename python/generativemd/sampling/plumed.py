@@ -25,12 +25,14 @@ import os
 import sys
 from ctypes import c_char_p, c_double, c_int32, c_void_p
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 
-from ..core.system import System
 from .bias import BOLTZ_EV, BiasEvaluation, BiasPotential
+
+if TYPE_CHECKING:
+    from ..core.system import System
 
 # Exact SI 2019 / CODATA 2018 unit conversion constants
 _E_CHARGE_C = 1.602176634e-19
@@ -72,7 +74,12 @@ def _discover_plumed_library(lib_path: str | Path | None = None) -> Path | None:
             Path("/usr/lib/x86_64-linux-gnu"),
         ]
     )
-    lib_names = ("libplumedKernel.so", "libplumed.so", "libplumedKernel.dylib", "libplumed.dylib")
+    lib_names = (
+        "libplumedKernel.so",
+        "libplumed.so",
+        "libplumedKernel.dylib",
+        "libplumed.dylib",
+    )
     for directory in search_dirs:
         if not directory.is_dir():
             continue
@@ -282,7 +289,9 @@ class PlumedBias(BiasPotential):
         log_path = self.log_file
         if self.replica_id is not None and log_path:
             p_log = Path(log_path)
-            log_path = str(p_log.with_name(f"{p_log.stem}.r{self.replica_id}{p_log.suffix}"))
+            log_path = str(
+                p_log.with_name(f"{p_log.stem}.r{self.replica_id}{p_log.suffix}")
+            )
         self._backend.cmd("setLogFile", log_path.encode("utf-8"))
 
         if self.mpi_comm is not None:
@@ -307,7 +316,9 @@ class PlumedBias(BiasPotential):
             self._backend.cmd("init", None)
         else:
             self._backend.cmd("init", None)
-            self._backend.cmd("readInputLines", str(self.script_or_path).encode("utf-8"))
+            self._backend.cmd(
+                "readInputLines", str(self.script_or_path).encode("utf-8")
+            )
 
         self._initialized_natoms = int(n_atoms)
 
@@ -353,7 +364,9 @@ class PlumedBias(BiasPotential):
         self._backend.cmd("setMasses", masses_amu)
         self._backend.cmd("setCharges", charges_e)
         if potential_energy_ev is not None:
-            self._backend.cmd("setEnergy", c_double(float(potential_energy_ev) * EV_TO_KJ_MOL))
+            self._backend.cmd(
+                "setEnergy", c_double(float(potential_energy_ev) * EV_TO_KJ_MOL)
+            )
         self._backend.cmd("setForces", forces_kj_nm)
         self._backend.cmd("setVirial", virial_kj)
 

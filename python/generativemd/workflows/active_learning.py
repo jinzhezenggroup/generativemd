@@ -9,14 +9,18 @@ candidate configurations ``lo_sigma <= max_devi_f < hi_sigma`` for DFT labeling.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..core.compiler import PotentialBundle
 from ..core.compiler import potential as make_potential
 from ..core.simulation import Simulation
-from ..core.system import System
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from ..core.system import System
 
 
 @dataclass(frozen=True)
@@ -25,7 +29,7 @@ class ModelDeviation:
 
     mean_energy_ev: float
     std_energy_per_atom_ev: float
-    mean_forces_ev_ang: np.ndarray      # (N, 3)
+    mean_forces_ev_ang: np.ndarray  # (N, 3)
     atom_force_devi_ev_ang: np.ndarray  # (N,)
     max_devi_f: float
     min_devi_f: float

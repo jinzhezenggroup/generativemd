@@ -37,7 +37,14 @@ def _mod_prefix(obj: Any) -> str:
 def _is_mace_module(obj: Any) -> bool:
     return _mod_prefix(obj).startswith("mace.") and all(
         hasattr(obj, attr)
-        for attr in ("node_embedding", "spherical_harmonics", "radial_embedding", "interactions", "products", "readouts")
+        for attr in (
+            "node_embedding",
+            "spherical_harmonics",
+            "radial_embedding",
+            "interactions",
+            "products",
+            "readouts",
+        )
     )
 
 
@@ -48,7 +55,9 @@ def _is_nequip_or_allegro(obj: Any) -> str | None:
     if mod.startswith("nequip.") and hasattr(obj, "forward"):
         # Allegro models are often wrapped in nequip.nn.SequentialGraphNetwork.
         name = type(obj).__name__.lower()
-        if "allegro" in name or any("allegro" in type(m).__module__ for m in obj.modules()):
+        if "allegro" in name or any(
+            "allegro" in type(m).__module__ for m in obj.modules()
+        ):
             return "allegro"
         return "nequip"
     return None
@@ -80,7 +89,9 @@ def _is_torchani_module(obj: Any) -> bool:
     return _mod_prefix(obj).startswith("torchani.") and hasattr(obj, "forward")
 
 
-def _prepare_torch_module(model: Any, *, edge_dtype: str, unscript: bool = False) -> Any:
+def _prepare_torch_module(
+    model: Any, *, edge_dtype: str, unscript: bool = False
+) -> Any:
     import torch
 
     torch_dt = torch.float64 if edge_dtype == "float64" else torch.float32
@@ -134,7 +145,10 @@ def _adapt_mace(
         node_e0 = clean_model.atomic_energies_fn(node_attrs).squeeze(-1)
         inter_es = []
         for interaction, product, readout in zip(
-            clean_model.interactions, clean_model.products, clean_model.readouts, strict=True
+            clean_model.interactions,
+            clean_model.products,
+            clean_model.readouts,
+            strict=True,
         ):
             node_feats, sc = interaction(
                 node_attrs=node_attrs,
@@ -174,7 +188,9 @@ def _adapt_nequip_family(
     if rcut is None:
         inferred = getattr(model, "r_max", None) or getattr(model, "cutoff", None)
         if inferred is None:
-            raise ValueError(f"{kind} adapter requires explicit `rcut` when not embedded on the module")
+            raise ValueError(
+                f"{kind} adapter requires explicit `rcut` when not embedded on the module"
+            )
         rcut = float(inferred)
     if not species:
         raise ValueError(f"{kind} adapter requires explicit `species` sequence")
@@ -216,7 +232,9 @@ def _adapt_graph_dict_module(
                 rcut = float(val.item() if hasattr(val, "item") else val)
                 break
     if rcut is None or float(rcut) <= 0.0:
-        raise ValueError(f"{kind} adapter requires positive `rcut` when not embedded on the module")
+        raise ValueError(
+            f"{kind} adapter requires positive `rcut` when not embedded on the module"
+        )
     if not species:
         raise ValueError(f"{kind} adapter requires a non-empty `species` sequence")
 
@@ -238,7 +256,12 @@ def _adapt_graph_dict_module(
         }
         out = clean_model(data)
         if isinstance(out, dict):
-            for key in ("atomic_energy", "atomic_energies", "node_energy", "per_atom_energy"):
+            for key in (
+                "atomic_energy",
+                "atomic_energies",
+                "node_energy",
+                "per_atom_energy",
+            ):
                 if key in out:
                     atom_e = out[key].squeeze(-1)
                     return atom_e.sum(), atom_e
@@ -269,7 +292,9 @@ def adapt_torch_mlip(
     mode = str(adapter).strip().lower()
 
     if mode == "mace" or (mode == "auto" and _is_mace_module(model_or_fn)):
-        return _adapt_mace(model_or_fn, rcut=rcut, species=sp_tuple, edge_dtype=edge_dtype)
+        return _adapt_mace(
+            model_or_fn, rcut=rcut, species=sp_tuple, edge_dtype=edge_dtype
+        )
 
     if mode in ("nequip", "allegro"):
         return _adapt_nequip_family(
@@ -305,9 +330,13 @@ def adapt_torch_mlip(
             f"Unknown PyTorch MLIP adapter {adapter!r}; expected 'auto' or one of {TORCH_ADAPTERS}"
         )
     if rcut is None or float(rcut) <= 0.0:
-        raise ValueError("torch_potential requires positive `rcut` for generic PyTorch models/functions")
+        raise ValueError(
+            "torch_potential requires positive `rcut` for generic PyTorch models/functions"
+        )
     if not sp_tuple:
-        raise ValueError("torch_potential requires a non-empty `species` sequence for generic PyTorch models/functions")
+        raise ValueError(
+            "torch_potential requires a non-empty `species` sequence for generic PyTorch models/functions"
+        )
 
     arch_name = getattr(model_or_fn, "__name__", None) or type(model_or_fn).__name__
     arch = f"torch-fx-{''.join(c if c.isalnum() or c == '_' else '_' for c in str(arch_name).lower())}"

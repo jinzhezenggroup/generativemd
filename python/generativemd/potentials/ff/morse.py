@@ -16,10 +16,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
-from generative_compiler.mlip.spec import MlipModelSpec
 
 from ._spline import trace_pairwise_potential
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 
 @dataclass(frozen=True)
@@ -27,9 +29,9 @@ class MorseParams:
     """Multi-species Morse parameters (units: eV, 1/Angstrom, Angstrom)."""
 
     species: tuple[str, ...]
-    d0: np.ndarray     # (P, P) well depth in eV
+    d0: np.ndarray  # (P, P) well depth in eV
     alpha: np.ndarray  # (P, P) stiffness in 1/Angstrom
-    r0: np.ndarray     # (P, P) equilibrium distance in Angstrom
+    r0: np.ndarray  # (P, P) equilibrium distance in Angstrom
     rcut: float
     r_on: float | None = None
 
@@ -132,7 +134,12 @@ def load_and_trace_morse(
         ex = np.exp(-float(al_m[ti, tj]) * (r - float(r0_m[ti, tj])))
         return float(d0_m[ti, tj]) * (ex * ex - 2.0 * ex)
 
-    def _v_raw_tr(tr, r, _r2_s, pidx):
+    def _v_raw_tr(
+        tr: typing.Any,
+        r: typing.Any,
+        _r2_s: typing.Any,
+        pidx: list[tuple[int, typing.Any]],
+    ) -> typing.Any:
         d0_e = tr.indexed_select(tr.asarray(d0_t, dtype=edge_dtype), pidx)
         al_e = tr.indexed_select(tr.asarray(al_t, dtype=edge_dtype), pidx)
         r0_e = tr.indexed_select(tr.asarray(r0_t, dtype=edge_dtype), pidx)

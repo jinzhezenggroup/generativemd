@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -32,24 +31,27 @@ from generative_compiler.mlip.spec import (
 
 from ._spline import build_pair_hermite_spline
 
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+
 
 @dataclass(frozen=True)
 class MEAMElementParams:
     """Single-element Baskes (1992) MEAM parameter set (eV, Angstrom)."""
 
     symbol: str
-    ec: float       # Cohesive energy E_c [eV]
-    re: float       # Equilibrium nearest-neighbor distance r_e [Angstrom]
-    alpha: float    # Rose EOS dimensionless bulk-modulus parameter alpha
-    A: float        # Embedding prefactor A
-    beta0: float    # s-like atomic density decay
-    beta1: float    # p-like atomic density decay
-    beta2: float    # d-like atomic density decay
-    beta3: float    # f-like atomic density decay
-    t1: float       # l=1 angular weight
-    t2: float       # l=2 angular weight
-    t3: float       # l=3 angular weight
-    z_ref: float    # Reference coordination Z (12 for FCC, 8 for BCC, 4 for diamond)
+    ec: float  # Cohesive energy E_c [eV]
+    re: float  # Equilibrium nearest-neighbor distance r_e [Angstrom]
+    alpha: float  # Rose EOS dimensionless bulk-modulus parameter alpha
+    A: float  # Embedding prefactor A
+    beta0: float  # s-like atomic density decay
+    beta1: float  # p-like atomic density decay
+    beta2: float  # d-like atomic density decay
+    beta3: float  # f-like atomic density decay
+    t1: float  # l=1 angular weight
+    t2: float  # l=2 angular weight
+    t3: float  # l=3 angular weight
+    z_ref: float  # Reference coordination Z (12 for FCC, 8 for BCC, 4 for diamond)
     rho0: float = 1.0
 
 
@@ -71,9 +73,19 @@ MEAM_PRESETS: dict[str, MEAMParams] = {
     "si": MEAMParams(
         elements=(
             MEAMElementParams(
-                symbol="Si", ec=4.63, re=2.35, alpha=4.87, A=1.00,
-                beta0=4.4, beta1=5.5, beta2=5.5, beta3=5.5,
-                t1=3.13, t2=4.47, t3=-1.80, z_ref=4.0,
+                symbol="Si",
+                ec=4.63,
+                re=2.35,
+                alpha=4.87,
+                A=1.00,
+                beta0=4.4,
+                beta1=5.5,
+                beta2=5.5,
+                beta3=5.5,
+                t1=3.13,
+                t2=4.47,
+                t3=-1.80,
+                z_ref=4.0,
             ),
         ),
         rcut=4.2,
@@ -82,9 +94,19 @@ MEAM_PRESETS: dict[str, MEAMParams] = {
     "cu": MEAMParams(
         elements=(
             MEAMElementParams(
-                symbol="Cu", ec=3.54, re=2.56, alpha=5.11, A=1.07,
-                beta0=3.63, beta1=2.20, beta2=6.00, beta3=2.20,
-                t1=3.14, t2=2.49, t3=2.95, z_ref=12.0,
+                symbol="Cu",
+                ec=3.54,
+                re=2.56,
+                alpha=5.11,
+                A=1.07,
+                beta0=3.63,
+                beta1=2.20,
+                beta2=6.00,
+                beta3=2.20,
+                t1=3.14,
+                t2=2.49,
+                t3=2.95,
+                z_ref=12.0,
             ),
         ),
         rcut=4.5,
@@ -93,9 +115,19 @@ MEAM_PRESETS: dict[str, MEAMParams] = {
     "ni": MEAMParams(
         elements=(
             MEAMElementParams(
-                symbol="Ni", ec=4.45, re=2.49, alpha=4.99, A=1.10,
-                beta0=2.45, beta1=1.50, beta2=6.00, beta3=1.50,
-                t1=3.57, t2=1.60, t3=3.70, z_ref=12.0,
+                symbol="Ni",
+                ec=4.45,
+                re=2.49,
+                alpha=4.99,
+                A=1.10,
+                beta0=2.45,
+                beta1=1.50,
+                beta2=6.00,
+                beta3=1.50,
+                t1=3.57,
+                t2=1.60,
+                t3=3.70,
+                z_ref=12.0,
             ),
         ),
         rcut=4.5,
@@ -104,9 +136,19 @@ MEAM_PRESETS: dict[str, MEAMParams] = {
     "fe": MEAMParams(
         elements=(
             MEAMElementParams(
-                symbol="Fe", ec=4.29, re=2.48, alpha=5.07, A=0.56,
-                beta0=4.15, beta1=1.00, beta2=1.00, beta3=1.00,
-                t1=2.60, t2=1.80, t3=-7.20, z_ref=8.0,
+                symbol="Fe",
+                ec=4.29,
+                re=2.48,
+                alpha=5.07,
+                A=0.56,
+                beta0=4.15,
+                beta1=1.00,
+                beta2=1.00,
+                beta3=1.00,
+                t1=2.60,
+                t2=1.80,
+                t3=-7.20,
+                z_ref=8.0,
             ),
         ),
         rcut=4.3,
@@ -238,7 +280,7 @@ def load_and_trace_meam(
         dtype=np.int64,
     )
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         n_a, n_e = g.n_atoms, g.n_edges
@@ -262,13 +304,24 @@ def load_and_trace_meam(
         b20 = tr.stack(
             [
                 ones_e,
-                ux, uy, uz,
-                ux2, uy2, uz2,
-                (s2 * ux) * uy, (s2 * ux) * uz, (s2 * uy) * uz,
-                ux2 * ux, uy2 * uy, uz2 * uz,
-                (s3 * ux2) * uy, (s3 * ux2) * uz,
-                (s3 * uy2) * ux, (s3 * uy2) * uz,
-                (s3 * uz2) * ux, (s3 * uz2) * uy,
+                ux,
+                uy,
+                uz,
+                ux2,
+                uy2,
+                uz2,
+                (s2 * ux) * uy,
+                (s2 * ux) * uz,
+                (s2 * uy) * uz,
+                ux2 * ux,
+                uy2 * uy,
+                uz2 * uz,
+                (s3 * ux2) * uy,
+                (s3 * ux2) * uz,
+                (s3 * uy2) * ux,
+                (s3 * uy2) * uz,
+                (s3 * uz2) * ux,
+                (s3 * uz2) * uy,
                 (s6 * ux) * uy * uz,
             ],
             axis=-1,
@@ -296,12 +349,12 @@ def load_and_trace_meam(
         rho1_sq = tr.sum(m_acc[:, 1:4, 0] * m_acc[:, 1:4, 0], axis=-1)
         # Exact identity: ux^2 + uy^2 + uz^2 == 1 -> sum_j w2 == acc[4]+acc[5]+acc[6]
         tr_w2 = m_acc[:, 4, 0] + m_acc[:, 5, 0] + m_acc[:, 6, 0]
-        rho2_sq = tr.sum(m_acc[:, 4:10, 0] * m_acc[:, 4:10, 0], axis=-1) - (1.0 / 3.0) * (
-            tr_w2 * tr_w2
-        )
-        rho3_sq = tr.sum(m_acc[:, 10:20, 0] * m_acc[:, 10:20, 0], axis=-1) - 0.6 * tr.sum(
-            m_acc[:, 1:4, 1] * m_acc[:, 1:4, 1], axis=-1
-        )
+        rho2_sq = tr.sum(m_acc[:, 4:10, 0] * m_acc[:, 4:10, 0], axis=-1) - (
+            1.0 / 3.0
+        ) * (tr_w2 * tr_w2)
+        rho3_sq = tr.sum(
+            m_acc[:, 10:20, 0] * m_acc[:, 10:20, 0], axis=-1
+        ) - 0.6 * tr.sum(m_acc[:, 1:4, 1] * m_acc[:, 1:4, 1], axis=-1)
 
         t1_i = tr.take(tr.asarray(t1_n, dtype=dt), g.dst_type, axis=0)
         t2_i = tr.take(tr.asarray(t2_n, dtype=dt), g.dst_type, axis=0)
@@ -316,7 +369,9 @@ def load_and_trace_meam(
         g_shape = 2.0 / (1.0 + tr.exp(tr.clip(-gamma_i, -40.0, 40.0)))
         rhobar_norm = (rho0_i * g_shape) / zrho0_i
         rho_safe = tr.maximum(rhobar_norm, 1e-20)
-        e_emb_i = tr.where(rhobar_norm > 1e-18, aec_i * rho_safe * tr.log(rho_safe), 0.0)
+        e_emb_i = tr.where(
+            rhobar_norm > 1e-18, aec_i * rho_safe * tr.log(rho_safe), 0.0
+        )
 
         atom_e = e_pair_i + e_emb_i
         return tr.sum(atom_e), atom_e

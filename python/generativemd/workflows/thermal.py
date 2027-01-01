@@ -14,16 +14,19 @@ AMBER/GROMACS/LAMMPS topology:
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ..core.compiler import PotentialBundle
 from ..core.simulation import CSVR, ProgressEvent, Simulation
-from ..core.system import System
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from ..core.compiler import PotentialBundle
+    from ..core.system import System
 
 # 1 eV / (ps * Angstrom * K) = 1602.176634 W / (m * K)
 EV_PS_ANG_K_TO_W_MK = 1602.176634
@@ -57,9 +60,9 @@ class GreenKuboThermalResult:
     """Green-Kubo Equilibrium MD heat-current autocorrelation and running kappa(t)."""
 
     lag_times_ps: np.ndarray
-    hcacf_ev2_ang2_ps2: np.ndarray      # (M, 3) along x, y, z
-    running_kappa_w_mk: np.ndarray      # (M, 3) along x, y, z
-    kappa_xyz_w_mk: np.ndarray          # (3,) plateau average
+    hcacf_ev2_ang2_ps2: np.ndarray  # (M, 3) along x, y, z
+    running_kappa_w_mk: np.ndarray  # (M, 3) along x, y, z
+    kappa_xyz_w_mk: np.ndarray  # (3,) plateau average
     kappa_isotropic_w_mk: float
 
 
@@ -132,7 +135,9 @@ def compute_thermal_conductivity_nemd(
     t_hot = float(temp) + 0.5 * float(delta_temp)
     t_cold = float(temp) - 0.5 * float(delta_temp)
     if t_cold <= 0.0:
-        raise ValueError(f"Cold bath temperature must be positive (got T_cold={t_cold} K)")
+        raise ValueError(
+            f"Cold bath temperature must be positive (got T_cold={t_cold} K)"
+        )
 
     with Simulation(
         system,
@@ -249,7 +254,11 @@ def compute_thermal_conductivity_green_kubo(
     if j_ts.ndim != 2 or j_ts.shape[1] != 3:
         raise ValueError(f"Expected heat_current shape (T, 3), got {j_ts.shape}")
     n_t = j_ts.shape[0]
-    m_lag = int(min(n_t // 2, round(max_corr_ps / dt_ps))) if max_corr_ps is not None else (n_t // 2)
+    m_lag = (
+        int(min(n_t // 2, round(max_corr_ps / dt_ps)))
+        if max_corr_ps is not None
+        else (n_t // 2)
+    )
     m_lag = max(2, m_lag)
 
     # Zero-padded Wiener-Khinchin FFT autocorrelation per Cartesian axis.
@@ -263,7 +272,9 @@ def compute_thermal_conductivity_green_kubo(
     lags = np.arange(m_lag, dtype=np.float64) * float(dt_ps)
     cum_int = np.zeros_like(hcacf)
     cum_int[1:] = np.cumsum(0.5 * (hcacf[:-1] + hcacf[1:]) * float(dt_ps), axis=0)
-    prefactor = EV_PS_ANG_K_TO_W_MK / (BOLTZ_EV * (float(temp_k) ** 2) * float(volume_ang3))
+    prefactor = EV_PS_ANG_K_TO_W_MK / (
+        BOLTZ_EV * (float(temp_k) ** 2) * float(volume_ang3)
+    )
     running_kappa = cum_int * prefactor
 
     i0 = max(1, int(m_lag * plateau_window_frac[0]))

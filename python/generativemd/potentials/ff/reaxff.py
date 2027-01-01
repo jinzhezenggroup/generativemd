@@ -14,10 +14,8 @@ from __future__ import annotations
 
 import typing
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -26,6 +24,11 @@ from generative_compiler.mlip.spec import (
 
 from .._basis import _real_sph_harm_basis, _stack_channels
 from ._spline import build_pair_hermite_spline, trace_csr_fused_pair_potential
+
+if typing.TYPE_CHECKING:
+    from pathlib import Path
+
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 # Uncorrected sigma bond order BO'_{ij} smoothly switches to exact 0 on [4.5, 5.0] A.
 REAXFF_BO_RCUT = 5.0
@@ -100,7 +103,9 @@ def make_cho_reaxff_preset() -> ReaxFFParams:
         gamma_w=np.full((P, P), 2.5, dtype=np.float64),
         p_val1=np.array([0.85, 0.0, 0.70], dtype=np.float64),
         p_val2=np.array([2.5, 1.0, 2.2], dtype=np.float64),
-        theta0_rad=np.array([np.deg2rad(109.47), np.pi, np.deg2rad(104.52)], dtype=np.float64),
+        theta0_rad=np.array(
+            [np.deg2rad(109.47), np.pi, np.deg2rad(104.52)], dtype=np.float64
+        ),
     )
 
 
@@ -130,7 +135,9 @@ def _resolve_reaxff_params(
     elif str(source).strip().lower() == "cho":
         p = make_cho_reaxff_preset()
     else:
-        raise ValueError(f"Unknown ReaxFF preset '{source}'; pass 'cho' or a ReaxFFParams object")
+        raise ValueError(
+            f"Unknown ReaxFF preset '{source}'; pass 'cho' or a ReaxFFParams object"
+        )
     sp = tuple(species) if species is not None else p.species
     idx = [p.species.index(s) for s in sp]
     return p, sp, idx
@@ -149,7 +156,9 @@ def _eval_reax_bo_curve(
     p_bo2 = float(p.p_bo2[idx[ti], idx[tj]])
     u_bo = np.clip((r_pts - 4.5) / 0.5, 0.0, 1.0)
     sw_bo = 1.0 - (u_bo**3) * (10.0 - 15.0 * u_bo + 6.0 * u_bo * u_bo)
-    rr_pow = np.exp(np.clip(p_bo2 * np.log(np.maximum(r_pts / r_sig, 1e-12)), -40.0, 20.0))
+    rr_pow = np.exp(
+        np.clip(p_bo2 * np.log(np.maximum(r_pts / r_sig, 1e-12)), -40.0, 20.0)
+    )
     return np.exp(np.maximum(p_bo1 * rr_pow, -60.0)) * sw_bo
 
 
@@ -238,16 +247,24 @@ def _trace_reaxff_core(
     ang_self_a = np.zeros(P, dtype=np.float64)
     for a in range(P):
         sa = idx[a]
-        al = _reax_angle_legendre_coeffs(float(p.p_val2[sa]), float(p.theta0_rad[sa]), lmax)
-        ang_w_mat[a] = np.concatenate([np.full(2 * l + 1, al[l]) for l in range(lmax + 1)])
-        ang_self_a[a] = 1.0 - np.exp(-float(p.p_val2[sa]) * (float(p.theta0_rad[sa]) ** 2))
+        al = _reax_angle_legendre_coeffs(
+            float(p.p_val2[sa]), float(p.theta0_rad[sa]), lmax
+        )
+        ang_w_mat[a] = np.concatenate(
+            [np.full(2 * l + 1, al[l]) for l in range(lmax + 1)]
+        )
+        ang_self_a[a] = 1.0 - np.exp(
+            -float(p.p_val2[sa]) * (float(p.theta0_rad[sa]) ** 2)
+        )
     ang_w_mat = ang_w_mat.astype(np_dt)
     ang_self_a = ang_self_a.astype(np_dt)
 
     De_p = _pair(p.De_sigma)
     p_be1_p = _pair(p.p_be1)
     p_be2_p = _pair(p.p_be2)
-    ovun1_De_p = (p.p_ovun1[np.ix_(idx, idx)] * p.De_sigma[np.ix_(idx, idx)]).astype(np_dt)
+    ovun1_De_p = (p.p_ovun1[np.ix_(idx, idx)] * p.De_sigma[np.ix_(idx, idx)]).astype(
+        np_dt
+    )
 
     if include_vdw:
 
@@ -274,7 +291,7 @@ def _trace_reaxff_core(
         r_core=0.35,
     )
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         assert g.src_idx is not None, "ReaxFF requires include_src_idx=True"
         dt = edge_dtype
@@ -315,7 +332,9 @@ def _trace_reaxff_core(
 
         # 2. Symmetric bond-order correction BO_{ij} (1-exp log-sum-exp for f3)
         val_i = tr.take(t_val, g.dst_type, axis=0)
-        bo_sum_p = tr.scatter_add(tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, bo_p, axis=0)
+        bo_sum_p = tr.scatter_add(
+            tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, bo_p, axis=0
+        )
         delta_p = bo_sum_p - val_i
 
         dp_i = tr.take(delta_p, g.dst_idx, axis=0)
@@ -385,7 +404,9 @@ def _trace_reaxff_core(
         ang_w_i = tr.take(t_ang_w, g.dst_type, axis=0)
         ang_self_i = tr.take(t_ang_self, g.dst_type, axis=0)
         pval1_i = tr.take(t_pval1, g.dst_type, axis=0)
-        e_val_i = 0.5 * pval1_i * (tr.sum((M_i * M_i) * ang_w_i, axis=-1) - D_i * ang_self_i)
+        e_val_i = (
+            0.5 * pval1_i * (tr.sum((M_i * M_i) * ang_w_i, axis=-1) - D_i * ang_self_i)
+        )
 
         atom_e = e_pair_i + e_lp_i + e_over_i + e_under_i + e_val_i
         total_e = tr.sum(atom_e)

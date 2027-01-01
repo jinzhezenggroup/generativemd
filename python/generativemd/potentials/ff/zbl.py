@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -27,22 +26,131 @@ from generative_compiler.mlip.spec import (
 
 from ._spline import trace_csr_fused_pair_potential
 
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+
 BOHR_ANG = 0.529177210903
 COULOMB_EV_ANG = 14.39964547842567
 
 _ELEMENTS_118 = (
-    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
-    "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
-    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
-    "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
-    "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
-    "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
-    "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
-    "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
-    "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
-    "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm",
-    "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds",
-    "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
+    "H",
+    "He",
+    "Li",
+    "Be",
+    "B",
+    "C",
+    "N",
+    "O",
+    "F",
+    "Ne",
+    "Na",
+    "Mg",
+    "Al",
+    "Si",
+    "P",
+    "S",
+    "Cl",
+    "Ar",
+    "K",
+    "Ca",
+    "Sc",
+    "Ti",
+    "V",
+    "Cr",
+    "Mn",
+    "Fe",
+    "Co",
+    "Ni",
+    "Cu",
+    "Zn",
+    "Ga",
+    "Ge",
+    "As",
+    "Se",
+    "Br",
+    "Kr",
+    "Rb",
+    "Sr",
+    "Y",
+    "Zr",
+    "Nb",
+    "Mo",
+    "Tc",
+    "Ru",
+    "Rh",
+    "Pd",
+    "Ag",
+    "Cd",
+    "In",
+    "Sn",
+    "Sb",
+    "Te",
+    "I",
+    "Xe",
+    "Cs",
+    "Ba",
+    "La",
+    "Ce",
+    "Pr",
+    "Nd",
+    "Pm",
+    "Sm",
+    "Eu",
+    "Gd",
+    "Tb",
+    "Dy",
+    "Ho",
+    "Er",
+    "Tm",
+    "Yb",
+    "Lu",
+    "Hf",
+    "Ta",
+    "W",
+    "Re",
+    "Os",
+    "Ir",
+    "Pt",
+    "Au",
+    "Hg",
+    "Tl",
+    "Pb",
+    "Bi",
+    "Po",
+    "At",
+    "Rn",
+    "Fr",
+    "Ra",
+    "Ac",
+    "Th",
+    "Pa",
+    "U",
+    "Np",
+    "Pu",
+    "Am",
+    "Cm",
+    "Bk",
+    "Cf",
+    "Es",
+    "Fm",
+    "Md",
+    "No",
+    "Lr",
+    "Rf",
+    "Db",
+    "Sg",
+    "Bh",
+    "Hs",
+    "Mt",
+    "Ds",
+    "Rg",
+    "Cn",
+    "Nh",
+    "Fl",
+    "Mc",
+    "Lv",
+    "Ts",
+    "Og",
 )
 ATOMIC_NUMBER: dict[str, int] = {sym: idx + 1 for idx, sym in enumerate(_ELEMENTS_118)}
 
@@ -62,19 +170,28 @@ class ZBLParams:
 
 ZBL_PRESETS: dict[str, ZBLParams] = {
     "si": ZBLParams(species=("Si",), atomic_numbers=(14.0,), r_inner=1.5, rcut=2.5),
-    "w_he": ZBLParams(species=("W", "He"), atomic_numbers=(74.0, 2.0), r_inner=1.8, rcut=3.0),
+    "w_he": ZBLParams(
+        species=("W", "He"), atomic_numbers=(74.0, 2.0), r_inner=1.8, rcut=3.0
+    ),
     "fe": ZBLParams(species=("Fe",), atomic_numbers=(26.0,), r_inner=1.6, rcut=2.6),
-    "water": ZBLParams(species=("O", "H"), atomic_numbers=(8.0, 1.0), r_inner=0.9, rcut=1.6),
+    "water": ZBLParams(
+        species=("O", "H"), atomic_numbers=(8.0, 1.0), r_inner=0.9, rcut=1.6
+    ),
 }
 
 
-def _zbl_raw_e_d1_d2(r: float, z_prod_ke: float, inv_a: float) -> tuple[float, float, float]:
+def _zbl_raw_e_d1_d2(
+    r: float, z_prod_ke: float, inv_a: float
+) -> tuple[float, float, float]:
     """Evaluate raw ZBL (V, V', V'') at scalar distance ``r`` for switching coefficients."""
     x = r * inv_a
     phi = sum(c * np.exp(-d * x) for c, d in zip(_ZBL_C, _ZBL_D, strict=True))
-    dphi_dr = sum(-c * d * inv_a * np.exp(-d * x) for c, d in zip(_ZBL_C, _ZBL_D, strict=True))
+    dphi_dr = sum(
+        -c * d * inv_a * np.exp(-d * x) for c, d in zip(_ZBL_C, _ZBL_D, strict=True)
+    )
     d2phi_dr2 = sum(
-        c * (d * inv_a) ** 2 * np.exp(-d * x) for c, d in zip(_ZBL_C, _ZBL_D, strict=True)
+        c * (d * inv_a) ** 2 * np.exp(-d * x)
+        for c, d in zip(_ZBL_C, _ZBL_D, strict=True)
     )
     inv_r = 1.0 / r
     pref = z_prod_ke * inv_r
@@ -115,7 +232,9 @@ def load_zbl_params(
             zs_auto = tuple(float(ATOMIC_NUMBER[s]) for s in sp_auto)
             r_in = ZBL_PRESETS[key].r_inner if key in ZBL_PRESETS else 1.5
             r_c = ZBL_PRESETS[key].rcut if key in ZBL_PRESETS else 2.5
-            return ZBLParams(species=sp_auto, atomic_numbers=zs_auto, r_inner=r_in, rcut=r_c)
+            return ZBLParams(
+                species=sp_auto, atomic_numbers=zs_auto, r_inner=r_in, rcut=r_c
+            )
 
     if species is not None:
         sp_req = tuple(species)
@@ -177,6 +296,7 @@ def load_and_trace_zbl(
             sw_c0[i, j] = c_val
 
     if csr_spline_fusion:
+
         def _pair_edge_e(ti: int, tj: int, r: np.ndarray) -> np.ndarray:
             rs = np.maximum(r, 1e-8)
             x = rs * float(inv_a_mat[ti, tj])
@@ -211,7 +331,7 @@ def load_and_trace_zbl(
     sw_b4_t = sw_b4.astype(np_dt)
     sw_c0_t = sw_c0.astype(np_dt)
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         pair_idx = [(0, g.dst_type_e), (1, g.src_type_e)]

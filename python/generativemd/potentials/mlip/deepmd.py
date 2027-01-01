@@ -767,7 +767,10 @@ def _trace_dpmodel_universal(
                 # is applied at graph-build time in DeePMD-kit rather than inside
                 # forward_common_atomic_graph, so fold it into ng.edge_mask here.
                 pair_excl = getattr(am, "pair_excl", None)
-                if pair_excl is not None and len(getattr(pair_excl, "exclude_types", ())) > 0:
+                if (
+                    pair_excl is not None
+                    and len(getattr(pair_excl, "exclude_types", ())) > 0
+                ):
                     edge_mask = pair_excl.build_edge_exclude_mask(edge_index, atype_n)
                 else:
                     edge_mask = tr.ones((g.n_edges,), dtype="bool")
@@ -1002,7 +1005,11 @@ def _load_pt2_embedded_dpmodel(path: Path) -> dict[str, typing.Any] | None:
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names = zf.namelist()
-            for cand in ("model/extra/model.json", "extra/model.json", "extra_files/model.json"):
+            for cand in (
+                "model/extra/model.json",
+                "extra/model.json",
+                "extra_files/model.json",
+            ):
                 if cand in names:
                     return json.loads(zf.read(cand).decode("utf-8"))
             matches = [

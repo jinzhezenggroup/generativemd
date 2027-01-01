@@ -9,6 +9,9 @@ import numpy as np
 import pytest
 from generativemd.potentials.mlip.deepmd import load_and_trace_deepmd
 
+if typing.TYPE_CHECKING:
+    from pathlib import Path
+
 try:
     from generative_compiler.tensor.native_jit import compile_and_load
     from generative_compiler.tf_graphdef import (
@@ -29,7 +32,9 @@ _requires_tf_graphdef = pytest.mark.skipif(
 )
 
 
-def test_missing_tf_graphdef_raises_upgrade_hint(tmp_path, monkeypatch) -> None:
+def test_missing_tf_graphdef_raises_upgrade_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Older generative-compiler without tf_graphdef raises an actionable upgrade hint."""
     monkeypatch.setitem(sys.modules, "generative_compiler.tf_graphdef", None)
     pb = tmp_path / "model.pb"
@@ -47,11 +52,13 @@ def _const(name: str, arr: np.ndarray | list | float | bool) -> typing.Any:
 
 
 def _ph(name: str, dt: typing.Any) -> typing.Any:
-    return TfNodeDef(name=name, op="Placeholder", attrs={"dtype": TfAttrValue("type", int(dt))})
+    return TfNodeDef(
+        name=name, op="Placeholder", attrs={"dtype": TfAttrValue("type", int(dt))}
+    )
 
 
 def _make_minimal_mixed_pb(
-    tmp_path,
+    tmp_path: Path,
     *,
     compressed: bool = False,
     with_zbl: bool = False,
@@ -80,7 +87,15 @@ def _make_minimal_mixed_pb(
         TfNodeDef(
             "env",
             "ProdEnvMatAMix",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut_r": TfAttrValue("f", 4.0),
                 "rcut_r_smth": TfAttrValue("f", 0.5),
@@ -137,7 +152,10 @@ def _make_minimal_mixed_pb(
                     "desc_3d",
                     "BatchMatMulV2",
                     inputs=("em", "g3"),
-                    attrs={"adj_x": TfAttrValue("b", True), "adj_y": TfAttrValue("b", False)},
+                    attrs={
+                        "adj_x": TfAttrValue("b", True),
+                        "adj_y": TfAttrValue("b", False),
+                    },
                 ),
             ]
         )
@@ -182,7 +200,15 @@ def _make_minimal_mixed_pb(
                 TfNodeDef(
                     "pt",
                     "PairTab",
-                    inputs=("pt_info", "pt_data", "t_type", "env:2", "env:3", "t_natoms", "sw:0"),
+                    inputs=(
+                        "pt_info",
+                        "pt_data",
+                        "t_type",
+                        "env:2",
+                        "env:3",
+                        "t_natoms",
+                        "sw:0",
+                    ),
                     attrs={
                         "sel_a": TfAttrValue("list_i", (nsel,)),
                         "sel_r": TfAttrValue("list_i", (0,)),
@@ -205,7 +231,10 @@ def _make_minimal_mixed_pb(
         ]
     )
 
-    pb_path = tmp_path / f"model_{'comp' if compressed else 'uncomp'}{'_zbl' if with_zbl else ''}.pb"
+    pb_path = (
+        tmp_path
+        / f"model_{'comp' if compressed else 'uncomp'}{'_zbl' if with_zbl else ''}.pb"
+    )
     pb_path.write_bytes(encode_graph_def(TfGraphDef(nodes=tuple(nodes))))
     return pb_path, w_fit
 
@@ -220,7 +249,10 @@ def _make_minimal_mixed_pb(
     ],
 )
 def test_load_and_trace_deepmd_tf_pb_zero_tf_and_ad_forces(
-    tmp_path, monkeypatch, compressed: bool, with_zbl: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    compressed: bool,
+    with_zbl: bool,
 ) -> None:
     """Load frozen .pb via load_and_trace_deepmd with TF/protobuf blocked and check AD forces."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
@@ -263,7 +295,7 @@ def test_load_and_trace_deepmd_tf_pb_zero_tf_and_ad_forces(
         dtype=bool,
     )
 
-    def _run(c: np.ndarray):
+    def _run(c: np.ndarray) -> dict[str, typing.Any]:
         feeds = {
             "extended_coord": c,
             "extended_atype": atype,
@@ -296,7 +328,9 @@ def test_load_and_trace_deepmd_tf_pb_zero_tf_and_ad_forces(
 
 
 @_requires_tf_graphdef
-def test_per_type_slice_concat_and_v012_legacy_pb(tmp_path, monkeypatch) -> None:
+def test_per_type_slice_concat_and_v012_legacy_pb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify v0.12 (DescrptNorot + energy_test) & per-type Slice(natoms[2+t])/ConcatV2 rewrite."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
     monkeypatch.setitem(sys.modules, "google", None)
@@ -321,7 +355,15 @@ def test_per_type_slice_concat_and_v012_legacy_pb(tmp_path, monkeypatch) -> None
         TfNodeDef(
             "env",
             "DescrptNorot",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut_r": TfAttrValue("f", 4.0),
                 "rcut_r_smth": TfAttrValue("f", 0.5),
@@ -421,11 +463,15 @@ def test_per_type_slice_concat_and_v012_legacy_pb(tmp_path, monkeypatch) -> None
     )
     ae = np.asarray(out["atom_energy"]).reshape(-1)
     assert np.all(np.isfinite(ae))
-    assert float(np.asarray(out["energy"]).reshape(-1)[0]) == pytest.approx(float(ae.sum()))
+    assert float(np.asarray(out["energy"]).reshape(-1)[0]) == pytest.approx(
+        float(ae.sum())
+    )
 
 
 @_requires_tf_graphdef
-def test_radial_tabulate_se_r_and_se_t_pb(tmp_path, monkeypatch) -> None:
+def test_radial_tabulate_se_r_and_se_t_pb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify ProdEnvMatR + TabulateFusionSeR and TabulateFusionSeT lower cleanly."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
     monkeypatch.setitem(sys.modules, "google", None)
@@ -447,7 +493,15 @@ def test_radial_tabulate_se_r_and_se_t_pb(tmp_path, monkeypatch) -> None:
         TfNodeDef(
             "env",
             "DescrptSeR",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut": TfAttrValue("f", 4.0),
                 "rcut_smth": TfAttrValue("f", 0.5),
@@ -473,14 +527,16 @@ def test_radial_tabulate_se_r_and_se_t_pb(tmp_path, monkeypatch) -> None:
     )
     pb = tmp_path / "se_r_comp.pb"
     pb.write_bytes(encode_graph_def(TfGraphDef(nodes=nodes)))
-    traced, spec = load_and_trace_deepmd(pb, edge_dtype="float64", trace_n_atoms=5, trace_n_all=7)
+    traced, spec = load_and_trace_deepmd(
+        pb, edge_dtype="float64", trace_n_atoms=5, trace_n_all=7
+    )
     assert spec.architecture == "deepmd-tf-se_e2_r-compressed"
     assert spec.extra_metadata["nlist_sel"] == [3]
     assert traced.program is not None
 
 
 @_requires_tf_graphdef
-def test_unknown_custom_op_pb_preflight_lists_missing_op(tmp_path) -> None:
+def test_unknown_custom_op_pb_preflight_lists_missing_op(tmp_path: Path) -> None:
     """Unsupported custom ops inside a mixed-type .pb are reported upfront."""
     graph = TfGraphDef(
         nodes=(
@@ -490,7 +546,10 @@ def test_unknown_custom_op_pb_preflight_lists_missing_op(tmp_path) -> None:
                 "env",
                 "ProdEnvMatAMix",
                 inputs=("t_coord",),
-                attrs={"rcut_r": TfAttrValue("f", 4.0), "sel_a": TfAttrValue("list_i", (4,))},
+                attrs={
+                    "rcut_r": TfAttrValue("f", 4.0),
+                    "sel_a": TfAttrValue("list_i", (4,)),
+                },
             ),
             TfNodeDef("weird", "ExoticCustomOp", inputs=("env:0",)),
             TfNodeDef("o_atom_energy", "Identity", inputs=("weird",)),
@@ -505,7 +564,7 @@ def test_unknown_custom_op_pb_preflight_lists_missing_op(tmp_path) -> None:
 
 @_requires_tf_graphdef
 def test_se_atten_padded_type_embed_and_davg_numerical_parity(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify ProdEnvMatAMix masks padded neighbor types to `ntypes` in one-side & two-side Gather."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
@@ -536,7 +595,15 @@ def test_se_atten_padded_type_embed_and_davg_numerical_parity(
         TfNodeDef(
             "env",
             "ProdEnvMatAMix",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut_r": TfAttrValue("f", rc),
                 "rcut_r_smth": TfAttrValue("f", rs),
@@ -668,7 +735,9 @@ def test_se_atten_padded_type_embed_and_davg_numerical_parity(
 
 
 @_requires_tf_graphdef
-def test_v012_2d_mul_slicing_and_non_atom_axis_slice(tmp_path, monkeypatch) -> None:
+def test_v012_2d_mul_slicing_and_non_atom_axis_slice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify v0.12 flattened 2D Mul(natoms[2+t], ndescrpt) slicing and non-axis-1 Slice preservation."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
     monkeypatch.setitem(sys.modules, "google", None)
@@ -694,7 +763,15 @@ def test_v012_2d_mul_slicing_and_non_atom_axis_slice(tmp_path, monkeypatch) -> N
         TfNodeDef(
             "env",
             "DescrptNorot",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut_r": TfAttrValue("f", 4.0),
                 "rcut_r_smth": TfAttrValue("f", 0.5),
@@ -822,7 +899,7 @@ def test_v012_2d_mul_slicing_and_non_atom_axis_slice(tmp_path, monkeypatch) -> N
 
 @_requires_tf_graphdef
 def test_fparam_dynamic_n_embed_atom_type_and_aparam_rejection(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify numb_fparam > 1 dynamic-N Tile, embed_atom_type rewrite, and aparam/unknown-ph rejection."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
@@ -845,7 +922,15 @@ def test_fparam_dynamic_n_embed_atom_type_and_aparam_rejection(
         TfNodeDef(
             "env",
             "DescrptSeR",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut": TfAttrValue("f", 4.0),
                 "rcut_smth": TfAttrValue("f", 0.0),  # Tests rcut_smth == 0.0!
@@ -967,7 +1052,10 @@ def test_fparam_dynamic_n_embed_atom_type_and_aparam_rejection(
                 "env",
                 "ProdEnvMatAMix",
                 inputs=("t_coord",),
-                attrs={"rcut_r": TfAttrValue("f", 4.0), "sel_a": TfAttrValue("list_i", (2,))},
+                attrs={
+                    "rcut_r": TfAttrValue("f", 4.0),
+                    "sel_a": TfAttrValue("list_i", (2,)),
+                },
             ),
             TfNodeDef("o_atom_energy", "AddV2", inputs=("env:0", "t_aparam")),
             TfNodeDef("o_energy", "Identity", inputs=("o_atom_energy",)),
@@ -987,7 +1075,10 @@ def test_fparam_dynamic_n_embed_atom_type_and_aparam_rejection(
                 "env",
                 "ProdEnvMatAMix",
                 inputs=("t_coord",),
-                attrs={"rcut_r": TfAttrValue("f", 4.0), "sel_a": TfAttrValue("list_i", (2,))},
+                attrs={
+                    "rcut_r": TfAttrValue("f", 4.0),
+                    "sel_a": TfAttrValue("list_i", (2,)),
+                },
             ),
             TfNodeDef("o_atom_energy", "AddV2", inputs=("env:0", "t_efield")),
             TfNodeDef("o_energy", "Identity", inputs=("o_atom_energy",)),
@@ -1000,7 +1091,7 @@ def test_fparam_dynamic_n_embed_atom_type_and_aparam_rejection(
 
 @_requires_tf_graphdef
 def test_tabulate_fusion_se_t_and_soft_min_fp32_stability(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify TabulateFusionSeT three-region quintic spline (with float-boundary rounding) and FP32 SoftMinSwitch."""
     monkeypatch.setitem(sys.modules, "tensorflow", None)
@@ -1037,7 +1128,9 @@ def test_tabulate_fusion_se_t_and_soft_min_fp32_stability(
         tbl[row, 1, 2] = -0.15 * x0
         tbl[row, 1, 3] = -0.05
     tbl_flat = tbl.reshape(n_rows, n_out * 6)
-    tbl_info = np.array([lower, upper, max_val, stride0, stride1, -1.0], dtype=np.float64)
+    tbl_info = np.array(
+        [lower, upper, max_val, stride0, stride1, -1.0], dtype=np.float64
+    )
 
     nodes = (
         _ph("t_coord", TfDataType.DT_DOUBLE),
@@ -1051,7 +1144,15 @@ def test_tabulate_fusion_se_t_and_soft_min_fp32_stability(
         TfNodeDef(
             "env",
             "ProdEnvMatA",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut_r": TfAttrValue("f", 4.0),
                 "rcut_r_smth": TfAttrValue("f", 0.5),
@@ -1065,7 +1166,12 @@ def test_tabulate_fusion_se_t_and_soft_min_fp32_stability(
         _const("sz_xyz", np.array([-1, nsel, 3], dtype=np.int32)),
         TfNodeDef("xyz", "Slice", inputs=("em4", "b_xyz", "sz_xyz")),
         # Pairwise dot products: (nloc, nsel, nsel) in [-1, 1]
-        TfNodeDef("dots", "BatchMatMulV2", inputs=("xyz", "xyz"), attrs={"adj_y": TfAttrValue("b", True)}),
+        TfNodeDef(
+            "dots",
+            "BatchMatMulV2",
+            inputs=("xyz", "xyz"),
+            attrs={"adj_y": TfAttrValue("b", True)},
+        ),
         _const("sh_pair", np.array([-1, nsel * nsel], dtype=np.int32)),
         TfNodeDef("dots_2d", "Reshape", inputs=("dots", "sh_pair")),
         _const("tab", tbl_flat),
@@ -1146,7 +1252,15 @@ def test_tabulate_fusion_se_t_and_soft_min_fp32_stability(
         TfNodeDef(
             "env",
             "ProdEnvMatA",
-            inputs=("t_coord", "t_type", "t_natoms", "t_box", "t_mesh", "t_avg", "t_std"),
+            inputs=(
+                "t_coord",
+                "t_type",
+                "t_natoms",
+                "t_box",
+                "t_mesh",
+                "t_avg",
+                "t_std",
+            ),
             attrs={
                 "rcut_r": TfAttrValue("f", 4.0),
                 "rcut_r_smth": TfAttrValue("f", 0.5),
@@ -1182,7 +1296,9 @@ def test_tabulate_fusion_se_t_and_soft_min_fp32_stability(
         symbol_order=tr_sw.symbol_order,
         index_target_symbols=tr_sw.index_target_symbols,
     )
-    c_sw = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=np.float32)
+    c_sw = np.array(
+        [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=np.float32
+    )
     f_sw = {
         "extended_coord": c_sw,
         "extended_atype": atype,
@@ -1195,7 +1311,11 @@ def test_tabulate_fusion_se_t_and_soft_min_fp32_stability(
     sw_val_0 = float(
         np.asarray(
             run_sw.run(
-                {k: v for k, v in f_sw.items() if k in run_sw.manifest["dynamic_inputs"]}
+                {
+                    k: v
+                    for k, v in f_sw.items()
+                    if k in run_sw.manifest["dynamic_inputs"]
+                }
             )["atom_energy"]
         ).reshape(-1)[0]
     )

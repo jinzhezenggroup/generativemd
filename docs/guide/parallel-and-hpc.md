@@ -79,9 +79,11 @@ Run dozens of independent simulations (e.g., high-throughput materials screening
 ```python
 pool = gmd.ReplicaPool(max_workers=8, devices=[0, 1, 2, 3], backend="cuda")
 
+
 def relax_and_score(idx: int, sim: gmd.Simulation) -> float:
     sim.minimize(fmax=0.02, steps=500)
     return sim.potential_energy
+
 
 energies = pool.map_replicas(candidate_systems, pot, relax_and_score)
 ```
@@ -136,9 +138,9 @@ with gmd.DistributedContext.init("auto") as ctx:  # auto-detects MPI or TCP!
         sys,
         pot,
         comm=ctx,
-        grid=None,         # auto minimal-surface 3D factorization (or explicit e.g. (2, 2, 4))
-        halo_layers=1,     # set to L for L-layer message-passing GNNs!
-        device="cuda",     # auto-binds device_id = ctx.local_rank % n_gpus
+        grid=None,  # auto minimal-surface 3D factorization (or explicit e.g. (2, 2, 4))
+        halo_layers=1,  # set to L for L-layer message-passing GNNs!
+        device="cuda",  # auto-binds device_id = ctx.local_rank % n_gpus
         skin=1.0,
     ) as dsim:
         if ctx.is_root:
@@ -149,7 +151,7 @@ with gmd.DistributedContext.init("auto") as ctx:  # auto-detects MPI or TCP!
             50_000,
             integrator=gmd.Langevin(temp=300.0, dt_fs=0.5, tau_fs=100.0),
             thermo=500,
-            traj="water_1M.dcd",   # written cleanly by root rank 0 only!
+            traj="water_1M.dcd",  # written cleanly by root rank 0 only!
             traj_every=200,
         )
 ```
@@ -169,18 +171,31 @@ Every ensemble/quantum/free-energy solver in `GenerativeMD` accepts `comm=ctx` d
 ```python
 with gmd.DistributedContext.init("auto") as ctx:
     # A. Multi-Node 32-Bead Quantum PIMD (e.g. 8 GPUs -> 4 beads per GPU!)
-    pimd_res = gmd.run_pimd(sys, pot, n_beads=32, mode="trpmd", temp=300.0,
-                            production_steps=50_000, comm=ctx)
+    pimd_res = gmd.run_pimd(
+        sys,
+        pot,
+        n_beads=32,
+        mode="trpmd",
+        temp=300.0,
+        production_steps=50_000,
+        comm=ctx,
+    )
 
     # B. Multi-Node Multiple-Walkers Well-Tempered Metadynamics or ABF
     cv = gmd.CV.dihedral(4, 6, 8, 14)
-    bias = gmd.WellTemperedMetadynamics(cv, sigma=0.25, height_ev=0.02, bias_factor=10.0)
+    bias = gmd.WellTemperedMetadynamics(
+        cv, sigma=0.25, height_ev=0.02, bias_factor=10.0
+    )
     enh_res = gmd.run_enhanced_md(sys, pot, bias, steps=100_000, temp=300.0, comm=ctx)
 
     # C. Multi-Node Temperature-Exchange REMD (O(M) scalar network traffic!)
     remd_res = gmd.run_replica_exchange_remd(
-        sys, pot, temperatures_k=[280, 310, 345, 385, 430, 480, 535, 600],
-        n_exchanges=500, steps_per_exchange=500, comm=ctx,
+        sys,
+        pot,
+        temperatures_k=[280, 310, 345, 385, 430, 480, 535, 600],
+        n_exchanges=500,
+        steps_per_exchange=500,
+        comm=ctx,
     )
 
     # D. Multi-Node Climbing-Image NEB across reaction path images
@@ -195,5 +210,7 @@ On large multi-node allocations (e.g. `64 GPUs = 8 walkers × 8 spatial bricks/w
 with gmd.DistributedContext.init("mpi") as world:
     replica_comm, spatial_comm = world.split_2d(n_replicas=8)
     with replica_comm, spatial_comm:
-        print(f"World rank {world.rank} -> Walker {replica_comm.rank}, Brick {spatial_comm.rank}")
+        print(
+            f"World rank {world.rank} -> Walker {replica_comm.rank}, Brick {spatial_comm.rank}"
+        )
 ```

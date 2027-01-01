@@ -1,18 +1,18 @@
 """Comprehensive Multi-Process / Multi-Node Distributed Verification Suite:
-  1. Zero-Dependency TCP 4-process mesh: collectives (`allreduce_sum`, `allreduce_max`,
-     `allgather`, `bcast`), full-duplex large-payload P2P `sendrecv` (256 KB deadlock-free),
-     and 2D `ReplicaGroup x SpatialGroup` orthogonal communicator split (`split_2d`).
-  2. Multi-Node 3D Brick Spatial Domain Decomposition (`2 x 2 x 1` bricks via TCP):
-     Exact single-point energy, `N x 3` force, and 6-component virial parity (`< 1e-8`) on
-     charged bonded + angle + 1-4 + NBFix + LRC + PME topology, dynamic 3-axis atom migration
-     under NVE (`< 0.05 meV/atom`), and distributed global FIRE 2.0 minimization.
-  3. Native MPI (`mpirun -np 4`) 3D Brick GPU MLIP Domain Decomposition + Zero-Python HPC CLI:
-     Compiled Stillinger-Weber Si many-body `.so` across `2 x 2 x 1` MPI GPU bricks matching
-     1-GPU energy/forces/virial to `< 1e-10` (IEEE-754 machine precision!) + `mpirun -np 4 gmd run`.
-  4. Multi-Node Ring-Polymer Quantum Dynamics (`PimdSimulation(..., comm=ctx)`):
-     16-bead `RPMD` distributed across 4 processes (4 beads/process) matching 1-process 16-bead
-     `RPMD` bit-for-bit (`< 1e-11`) in centroid trajectory, `<V>`, `<K_cv>`, and conserved `H_P`.
-  5. Multi-Node Multiple-Walkers `WT-MetaD` & `ABF`, Temperature-Exchange `REMD`, and `CI-NEB`.
+1. Zero-Dependency TCP 4-process mesh: collectives (`allreduce_sum`, `allreduce_max`,
+   `allgather`, `bcast`), full-duplex large-payload P2P `sendrecv` (256 KB deadlock-free),
+   and 2D `ReplicaGroup x SpatialGroup` orthogonal communicator split (`split_2d`).
+2. Multi-Node 3D Brick Spatial Domain Decomposition (`2 x 2 x 1` bricks via TCP):
+   Exact single-point energy, `N x 3` force, and 6-component virial parity (`< 1e-8`) on
+   charged bonded + angle + 1-4 + NBFix + LRC + PME topology, dynamic 3-axis atom migration
+   under NVE (`< 0.05 meV/atom`), and distributed global FIRE 2.0 minimization.
+3. Native MPI (`mpirun -np 4`) 3D Brick GPU MLIP Domain Decomposition + Zero-Python HPC CLI:
+   Compiled Stillinger-Weber Si many-body `.so` across `2 x 2 x 1` MPI GPU bricks matching
+   1-GPU energy/forces/virial to `< 1e-10` (IEEE-754 machine precision!) + `mpirun -np 4 gmd run`.
+4. Multi-Node Ring-Polymer Quantum Dynamics (`PimdSimulation(..., comm=ctx)`):
+   16-bead `RPMD` distributed across 4 processes (4 beads/process) matching 1-process 16-bead
+   `RPMD` bit-for-bit (`< 1e-11`) in centroid trajectory, `<V>`, `<K_cv>`, and conserved `H_P`.
+5. Multi-Node Multiple-Walkers `WT-MetaD` & `ABF`, Temperature-Exchange `REMD`, and `CI-NEB`.
 """
 
 from __future__ import annotations
@@ -30,12 +30,6 @@ from pathlib import Path
 import generativemd as gmd
 import numpy as np
 import pytest
-
-
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
 from _capabilities import (
     has_core_lib as _has_core_lib,
 )
@@ -48,6 +42,10 @@ from _capabilities import (
 from _capabilities import (
     has_mpirun as _has_mpirun,
 )
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
 
 
 def _find_free_tcp_port() -> int:
@@ -85,7 +83,9 @@ def _build_charged_molecular_fluid(n_dimers: int = 32) -> gmd.System:
             for iz in range(n_side):
                 if mol_count >= n_dimers:
                     break
-                c0 = np.array([(ix + 0.5) * spacing, (iy + 0.5) * spacing, (iz + 0.5) * spacing])
+                c0 = np.array(
+                    [(ix + 0.5) * spacing, (iy + 0.5) * spacing, (iz + 0.5) * spacing]
+                )
                 c0 += rng.uniform(-0.15, 0.15, size=3)
                 base = len(symbols)
                 # O - H1 - H2 water-like flexible triatomic
@@ -98,7 +98,9 @@ def _build_charged_molecular_fluid(n_dimers: int = 32) -> gmd.System:
                 bond_params.extend([[18.0, 0.96], [18.0, 0.96]])
                 angle_atoms.append([base + 1, base, base + 2])
                 angle_params.append([2.2, 1.824])
-                excl_pairs.extend([[base, base + 1], [base, base + 2], [base + 1, base + 2]])
+                excl_pairs.extend(
+                    [[base, base + 1], [base, base + 2], [base + 1, base + 2]]
+                )
 
                 charges.extend([-0.82, 0.41, 0.41])
                 sigma.extend([3.166, 0.40, 0.40])
@@ -137,7 +139,9 @@ def _build_charged_molecular_fluid(n_dimers: int = 32) -> gmd.System:
     )
 
 
-def _worker_tcp_collectives_and_split(rank: int, world_size: int, port: int, out_q: mp.Queue) -> None:
+def _worker_tcp_collectives_and_split(
+    rank: int, world_size: int, port: int, out_q: mp.Queue
+) -> None:
     with gmd.DistributedContext.init(
         "tcp",
         rank=rank,
@@ -151,9 +155,13 @@ def _worker_tcp_collectives_and_split(rank: int, world_size: int, port: int, out
         assert ctx.size == world_size
 
         # 1. Float64 & Int64 Allreduce + Allgather + Bcast
-        s_f = ctx.allreduce_sum(np.array([rank + 1.0, 10.0 * (rank + 1)], dtype=np.float64))
+        s_f = ctx.allreduce_sum(
+            np.array([rank + 1.0, 10.0 * (rank + 1)], dtype=np.float64)
+        )
         s_i = ctx.allreduce_sum(np.array([rank + 1, 100], dtype=np.int64))
-        m_f = ctx.allreduce_max(np.array([float(rank * 7), -float(rank)], dtype=np.float64))
+        m_f = ctx.allreduce_max(
+            np.array([float(rank * 7), -float(rank)], dtype=np.float64)
+        )
         ag = ctx.allgather(np.array([float(rank), float(rank**2)], dtype=np.float64))
         bc = ctx.bcast(np.array([42.5, -17.25] if rank == 0 else [0.0, 0.0]), root=0)
 
@@ -166,7 +174,9 @@ def _worker_tcp_collectives_and_split(rank: int, world_size: int, port: int, out
         # 2. Large full-duplex bidirectional P2P sendrecv (32,768 float64 = 256 KB > socket buffer!)
         partner = rank ^ 1  # (0<->1) and (2<->3) simultaneous bidirectional exchange!
         tx_big = np.full(32768, float(rank + 100), dtype=np.float64)
-        rx_big = ctx.sendrecv(tx_big, dst_rank=partner, recv_shape=32768, src_rank=partner, tag=77)
+        rx_big = ctx.sendrecv(
+            tx_big, dst_rank=partner, recv_shape=32768, src_rank=partner, tag=77
+        )
         assert np.allclose(rx_big, float(partner + 100))
 
         # 3. 2D Orthogonal `ReplicaGroup x SpatialGroup` split (`2 replicas x 2 spatial domains`)
@@ -265,7 +275,9 @@ def _worker_tcp_3d_brick_cpu(
 
 @pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
 @pytest.mark.parametrize("tilt", [(4.0, 0.0, 0.0), (0.0, -2.0, 0.0), (0.0, 0.0, 1.0)])
-def test_domain_decomposition_rejects_tilted_cells(tilt: tuple[float, float, float]) -> None:
+def test_domain_decomposition_rejects_tilted_cells(
+    tilt: tuple[float, float, float],
+) -> None:
 
     # For xy=4 the bond across the y boundary is at equilibrium. Ignoring
     # the tilt changes its length from 1 to sqrt(17) Angstrom.
@@ -310,7 +322,17 @@ def test_tcp_4proc_3d_brick_dd_cpu_and_pme_parity() -> None:
     procs = [
         mp_ctx.Process(
             target=_worker_tcp_3d_brick_cpu,
-            args=(r, 4, port, ref_pe, ref_forces, ref_vir, ref_sr.final_pe_ev, ref_final_pos, q),
+            args=(
+                r,
+                4,
+                port,
+                ref_pe,
+                ref_forces,
+                ref_vir,
+                ref_sr.final_pe_ev,
+                ref_final_pos,
+                q,
+            ),
         )
         for r in range(4)
     ]
@@ -392,7 +414,14 @@ def _worker_distributed_pimd_and_multiwalker(
         # 50 steps / pace 10 = 5 deposition events * 4 walkers = 20 shared Gaussian hills!
         assert mres.kernel_heights.shape == (20,)
 
-        abf = gmd.ABF(cv_r, grid_min=0.60, grid_max=0.95, grid_bins=14, full_samples=20, pace_steps=10)
+        abf = gmd.ABF(
+            cv_r,
+            grid_min=0.60,
+            grid_max=0.95,
+            grid_bins=14,
+            full_samples=20,
+            pace_steps=10,
+        )
         ares = gmd.run_enhanced_md(
             h2,
             None,
@@ -423,7 +452,9 @@ def _worker_distributed_pimd_and_multiwalker(
             comm=ctx,
             seed=2468,
         )
-        assert remd_res.mean_potential_energies[-1] > remd_res.mean_potential_energies[0]
+        assert (
+            remd_res.mean_potential_energies[-1] > remd_res.mean_potential_energies[0]
+        )
         assert len(remd_res.final_systems) == 4
 
         # 4. 4-Rank Multi-Node CI-NEB across 2D double-well bond isomerization
@@ -537,7 +568,14 @@ def test_mpi_4rank_cpu_3d_brick_dd_pimd_and_toml_cli(tmp_path: Path) -> None:
 
     ref_npz = tmp_path / "ref_cpu.npz"
     out_json = tmp_path / "mpi_cpu_res.json"
-    np.savez(ref_npz, pe=ref_pe, forces=ref_f, vir=ref_vir, final_pe=ref_sr.final_pe_ev, final_pos=ref_pos)
+    np.savez(
+        ref_npz,
+        pe=ref_pe,
+        forces=ref_f,
+        vir=ref_vir,
+        final_pe=ref_sr.final_pe_ev,
+        final_pos=ref_pos,
+    )
 
     mpi_script = tmp_path / "run_mpi_cpu_check.py"
     mpi_script.write_text(
@@ -636,7 +674,9 @@ def test_mpi_4rank_cpu_3d_brick_dd_pimd_and_toml_cli(tmp_path: Path) -> None:
         for iy in range(4):
             for iz in range(4):
                 q_val = 0.25 if ((ix + iy + iz) % 2 == 0) else -0.25
-                lines.append(f"{aid} 1 {q_val} {ix*4.0+1.5:.3f} {iy*4.0+1.5:.3f} {iz*4.0+1.5:.3f}")
+                lines.append(
+                    f"{aid} 1 {q_val} {ix * 4.0 + 1.5:.3f} {iy * 4.0 + 1.5:.3f} {iz * 4.0 + 1.5:.3f}"
+                )
                 aid += 1
     lmp_data.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -646,7 +686,9 @@ def test_mpi_4rank_cpu_3d_brick_dd_pimd_and_toml_cli(tmp_path: Path) -> None:
     gro_lines = ["Ar 64", "   64"]
     for idx in range(64):
         ix, iy, iz = idx // 16, (idx // 4) % 4, idx % 4
-        gro_lines.append(f"{idx+1:5d}AR      AR{idx+1:5d}{0.4*ix+0.15:8.3f}{0.4*iy+0.15:8.3f}{0.4*iz+0.15:8.3f}")
+        gro_lines.append(
+            f"{idx + 1:5d}AR      AR{idx + 1:5d}{0.4 * ix + 0.15:8.3f}{0.4 * iy + 0.15:8.3f}{0.4 * iz + 0.15:8.3f}"
+        )
     gro_lines.append("   1.60000   1.60000   1.60000")
     gro_path.write_text("\n".join(gro_lines) + "\n", encoding="utf-8")
     top_path.write_text(
@@ -767,7 +809,9 @@ def test_mpi_4rank_gpu_mlip_3d_brick_dd_and_toml_cli(tmp_path: Path) -> None:
     si_sys.write_extxyz(xyz_path)
     si_reloaded = gmd.read_extxyz(xyz_path)
 
-    sw_pot = gmd.potential("si", frontend="sw", precision="fp32", skin=0.8, cache_dir=tmp_path / "sw_cache")
+    sw_pot = gmd.potential(
+        "si", frontend="sw", precision="fp32", skin=0.8, cache_dir=tmp_path / "sw_cache"
+    )
     so_path = str(sw_pot.so_paths[0])
 
     # 1-GPU reference single-point evaluation on exact reloaded coordinates
@@ -921,7 +965,9 @@ def _worker_tcp_2proc_crescale(
             master_addr="127.0.0.1",
             master_port=port,
         ) as ctx,
-        gmd.DistributedSimulation(s, comm=ctx, grid=(2, 1, 1), device="cpu", threads=1, seed=42) as dd,
+        gmd.DistributedSimulation(
+            s, comm=ctx, grid=(2, 1, 1), device="cpu", threads=1, seed=42
+        ) as dd,
     ):
         res = dd.run(
             10,
@@ -930,11 +976,20 @@ def _worker_tcp_2proc_crescale(
             traj_every=10,
             seed=42,
         )
-        out_q.put((rank, res.final_box_ang.copy(), dd.positions.copy(), float(res.final_volume_ang3)))
+        out_q.put(
+            (
+                rank,
+                res.final_box_ang.copy(),
+                dd.positions.copy(),
+                float(res.final_volume_ang3),
+            )
+        )
 
 
 @pytest.mark.skipif(not _has_core_lib(), reason="Requires built libgmd_core.so")
-def test_distributed_crescale_anisotropic_final_box_and_rejection(tmp_path: Path) -> None:
+def test_distributed_crescale_anisotropic_final_box_and_rejection(
+    tmp_path: Path,
+) -> None:
     """Verify DistDD anisotropic/semiisotropic C-rescale, final_box_ang, and state-safe rejections."""
     from generativemd.core.simulation import _core_has_cuda
 
@@ -953,10 +1008,14 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(tmp_path: Path
     # must match the trajectory frame cell for NVE, isotropic NPT, semiisotropic NPT, and anisotropic NPT.
     with gmd.DistributedSimulation(s, device="cpu", threads=1, seed=42) as dd_nve:
         traj_nve = tmp_path / "nve.extxyz"
-        r_nve = dd_nve.run(4, integrator=gmd.NVE(dt_fs=0.2), traj=traj_nve, traj_every=4)
+        r_nve = dd_nve.run(
+            4, integrator=gmd.NVE(dt_fs=0.2), traj=traj_nve, traj_every=4
+        )
         np.testing.assert_allclose(r_nve.final_box_ang, [10.0, 10.0, 10.0], atol=1e-12)
         np.testing.assert_allclose(
-            r_nve.final_box_ang, gmd.read_trajectory_extxyz(traj_nve)[-1].box, atol=1e-12
+            r_nve.final_box_ang,
+            gmd.read_trajectory_extxyz(traj_nve)[-1].box,
+            atol=1e-12,
         )
 
     pos_runs: list[np.ndarray] = []
@@ -998,7 +1057,8 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(tmp_path: Path
         q = mp_ctx.Queue()
         procs = [
             mp_ctx.Process(
-                target=_worker_tcp_2proc_crescale, args=(r, 2, port, target, str(traj_m), q)
+                target=_worker_tcp_2proc_crescale,
+                args=(r, 2, port, target, str(traj_m), q),
             )
             for r in range(2)
         ]
@@ -1007,11 +1067,16 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(tmp_path: Path
         for p in procs:
             p.join(timeout=30)
             assert p.exitcode == 0
-        out = {rk: (bx, pos, vol) for rk, bx, pos, vol in (q.get(timeout=5) for _ in range(2))}
+        out = {
+            rk: (bx, pos, vol)
+            for rk, bx, pos, vol in (q.get(timeout=5) for _ in range(2))
+        }
         np.testing.assert_allclose(out[0][0], out[1][0], atol=1e-12)
         np.testing.assert_allclose(out[0][0], box_runs[idx], atol=1e-10)
         np.testing.assert_allclose(out[0][1], pos_runs[idx], atol=1e-10)
-        np.testing.assert_allclose(out[0][0], gmd.read_trajectory_extxyz(traj_m)[-1].box, atol=1e-10)
+        np.testing.assert_allclose(
+            out[0][0], gmd.read_trajectory_extxyz(traj_m)[-1].box, atol=1e-10
+        )
         multi_boxes.append(out[0][0])
         multi_pos.append(out[0][1])
     assert float(np.max(np.abs(multi_pos[0] - multi_pos[1]))) > 1e-3
@@ -1024,9 +1089,18 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(tmp_path: Path
         pe0, f0, _ = dd.eval(compute_virial=True)
         for bad_integ, match_re in (
             (gmd.CRescale(pressure=(1.0, 1.0, 1.0, 10.0, 0.0, 0.0)), "triclinic"),
-            (gmd.CRescale(pressure=(1001.0, -999.0, 1.0), coupling="isotropic"), "Isotropic"),
-            (gmd.CRescale(pressure=(1001.0, -999.0, 1.0), coupling="semiisotropic"), "P_xx"),
-            (gmd.CRescale(pressure=1.0, coupling="isotropic", surface_tension=20.0), "surface tension"),
+            (
+                gmd.CRescale(pressure=(1001.0, -999.0, 1.0), coupling="isotropic"),
+                "Isotropic",
+            ),
+            (
+                gmd.CRescale(pressure=(1001.0, -999.0, 1.0), coupling="semiisotropic"),
+                "P_xx",
+            ),
+            (
+                gmd.CRescale(pressure=1.0, coupling="isotropic", surface_tension=20.0),
+                "surface tension",
+            ),
             (gmd.Integrator(ensemble="invalid_ens"), "Unsupported"),
         ):
             with pytest.raises(RuntimeError, match=match_re):
@@ -1047,7 +1121,9 @@ def test_distributed_crescale_anisotropic_final_box_and_rejection(tmp_path: Path
         if has_usable_gpu:
             with gmd.DomainDecomposedSimulation(s, devices=[0]) as slab:
                 r_slab = slab.run(3, integrator=gmd.NVE(dt_fs=0.2))
-                np.testing.assert_allclose(r_slab.final_box_ang, [10.0, 10.0, 10.0], atol=1e-12)
+                np.testing.assert_allclose(
+                    r_slab.final_box_ang, [10.0, 10.0, 10.0], atol=1e-12
+                )
                 sx0 = slab.positions.copy()
                 sv0 = slab.velocities.copy()
                 for bad_integ in (

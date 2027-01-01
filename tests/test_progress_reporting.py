@@ -93,7 +93,9 @@ def test_progress_validation_errors() -> None:
     ) as sim:
         with pytest.raises(ValueError, match="progress_every_steps must be >= 0"):
             sim.run(steps=5, progress_every_steps=-1)
-        with pytest.raises(TypeError, match="progress_every_steps must be an int or None"):
+        with pytest.raises(
+            TypeError, match="progress_every_steps must be an int or None"
+        ):
             sim.run(steps=5, progress_every_steps=True)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="progress_callback must be callable"):
             sim.run(steps=5, progress_every_steps=2, progress_callback=123)  # type: ignore[arg-type]
@@ -247,7 +249,12 @@ def test_distributed_simulation_progress_loopback() -> None:
             progress_every_steps=3,
             progress_callback=events.append,
         )
-    assert [e.stage for e in events] == ["warmup", "production", "production", "production"]
+    assert [e.stage for e in events] == [
+        "warmup",
+        "production",
+        "production",
+        "production",
+    ]
     assert [e.step for e in events] == [3, 3, 6, 9]
 
 
@@ -271,7 +278,11 @@ def _dist_tcp_rank0_only_worker(rank: int, port: int, out_q: mp.Queue) -> None:
             threads=1,
         ) as dsim,
     ):
-        cb = (lambda ev: events.append((ev.stage, ev.step, ev.total_steps))) if rank == 0 else None
+        cb = (
+            (lambda ev: events.append((ev.stage, ev.step, ev.total_steps)))
+            if rank == 0
+            else None
+        )
         dsim.run(
             steps=6,
             warmup=2,
@@ -292,13 +303,16 @@ def test_distributed_rank0_only_progress_no_deadlock() -> None:
     ctx = mp.get_context("spawn")
     out_q: mp.Queue = ctx.Queue()
     procs = [
-        ctx.Process(target=_dist_tcp_rank0_only_worker, args=(r, port, out_q)) for r in range(2)
+        ctx.Process(target=_dist_tcp_rank0_only_worker, args=(r, port, out_q))
+        for r in range(2)
     ]
     for p in procs:
         p.start()
     for p in procs:
         p.join(timeout=30.0)
-        assert not p.is_alive(), "Multi-rank DistributedSimulation deadlocked on rank-0-only progress"
+        assert not p.is_alive(), (
+            "Multi-rank DistributedSimulation deadlocked on rank-0-only progress"
+        )
         assert p.exitcode == 0
 
     results = dict(out_q.get(timeout=5.0) for _ in range(2))
@@ -324,7 +338,9 @@ def test_minimize_abort_clears_fire_velocities_cpu() -> None:
                 fmax=1e-8,
                 steps=20,
                 progress_every_steps=2,
-                progress_callback=lambda _ev: (_ for _ in ()).throw(RuntimeError("abort-fire")),
+                progress_callback=lambda _ev: (_ for _ in ()).throw(
+                    RuntimeError("abort-fire")
+                ),
             )
         assert np.allclose(sim.velocities, 0.0)
 
@@ -375,7 +391,17 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) { return ""; }
         encoding="utf-8",
     )
     subprocess.run(
-        [cxx, "-O2", "-std=c++17", "-shared", "-fPIC", f"-I{inc_dir}", str(src), "-o", str(so)],
+        [
+            cxx,
+            "-O2",
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            f"-I{inc_dir}",
+            str(src),
+            "-o",
+            str(so),
+        ],
         check=True,
     )
     xyz_path = tmp_path / "ar.extxyz"
@@ -542,12 +568,27 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t) {
         encoding="utf-8",
     )
     subprocess.run(
-        [cxx, "-O2", "-std=c++17", "-shared", "-fPIC", f"-I{inc_dir}", str(src), "-o", str(so)],
+        [
+            cxx,
+            "-O2",
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            f"-I{inc_dir}",
+            str(src),
+            "-o",
+            str(so),
+        ],
         check=True,
     )
     sys_ar = _make_lj_argon(2, 2, 2)
-    sys_no_topo = gmd.System(symbols=sys_ar.symbols, positions=sys_ar.positions, box=sys_ar.box)
-    with gmd.Simulation(sys_no_topo, so, device="cuda") as sim, pytest.raises(RuntimeError) as excinfo:
+    sys_no_topo = gmd.System(
+        symbols=sys_ar.symbols, positions=sys_ar.positions, box=sys_ar.box
+    )
+    with (
+        gmd.Simulation(sys_no_topo, so, device="cuda") as sim,
+        pytest.raises(RuntimeError) as excinfo,
+    ):
         sim.eval()
     msg = str(excinfo.value)
     assert "cuda_prepare(full) failed" in msg

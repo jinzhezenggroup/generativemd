@@ -19,9 +19,9 @@ from __future__ import annotations
 
 import math
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -36,6 +36,9 @@ from ..core.system import (
     _build_graph_exclusions,
     element_mass,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 COULOMB_EV_ANG = 14.39964547842567
 TWO_OVER_SQRT_PI = 2.0 / math.sqrt(math.pi)
@@ -102,7 +105,12 @@ def load_dmff_xml(
         raise ValueError("`atom_types` length must match `symbols`")
     aclasses = [type_to_class.get(t, t) for t in atypes]
     masses = np.array(
-        [type_to_mass.get(atypes[i], element_mass(type_to_elem.get(atypes[i], syms[i]))) for i in range(n_atoms)],
+        [
+            type_to_mass.get(
+                atypes[i], element_mass(type_to_elem.get(atypes[i], syms[i]))
+            )
+            for i in range(n_atoms)
+        ],
         dtype=np.float64,
     )
 
@@ -128,7 +136,9 @@ def load_dmff_xml(
                     _matches(t1, c1, j) and _matches(t2, c2, i)
                 ):
                     r0_ang = float(bd.attrib["length"]) * 10.0  # nm -> Angstrom
-                    k_ev_ang2 = float(bd.attrib["k"]) * KJ_MOL_TO_EV / 100.0  # kJ/(mol*nm^2) -> eV/A^2
+                    k_ev_ang2 = (
+                        float(bd.attrib["k"]) * KJ_MOL_TO_EV / 100.0
+                    )  # kJ/(mol*nm^2) -> eV/A^2
                     bond_atoms_out.append((i, j))
                     bond_params_out.append((k_ev_ang2, r0_ang))
                     break
@@ -183,8 +193,12 @@ def load_dmff_xml(
                     if l_at in (j, i):
                         continue
                     for pd in pdefs:
-                        t1, t2, t3, t4 = (pd.attrib.get(f"type{m}", "") for m in range(1, 5))
-                        c1, c2, c3, c4 = (pd.attrib.get(f"class{m}", "") for m in range(1, 5))
+                        t1, t2, t3, t4 = (
+                            pd.attrib.get(f"type{m}", "") for m in range(1, 5)
+                        )
+                        c1, c2, c3, c4 = (
+                            pd.attrib.get(f"class{m}", "") for m in range(1, 5)
+                        )
                         fwd = (
                             _matches(t1, c1, i)
                             and _matches(t2, c2, j)
@@ -219,9 +233,13 @@ def load_dmff_xml(
             if vals:
                 dim = round(math.sqrt(len(vals)))
                 if dim * dim != len(vals):
-                    raise ValueError(f"<CMAPTorsionForce><Map> length {len(vals)} is not square")
+                    raise ValueError(
+                        f"<CMAPTorsionForce><Map> length {len(vals)} is not square"
+                    )
                 # OpenMM stores phi fastest or psi fastest; reshape (dim, dim)
-                cmap_tables_list.append(np.array(vals, dtype=np.float64).reshape(dim, dim))
+                cmap_tables_list.append(
+                    np.array(vals, dtype=np.float64).reshape(dim, dim)
+                )
         tdefs = cmap_node.findall("./Torsion")
         if cmap_tables_list and tdefs:
             # Match 5-atom backbone chains (i-j-k-l-m) -> phi=(i,j,k,l), psi=(j,k,l,m)
@@ -237,9 +255,17 @@ def load_dmff_xml(
                                 continue
                             chain = (i, j, k, l_at, m_at)
                             for td in tdefs:
-                                ts = [td.attrib.get(f"type{ idx }", "") for idx in range(1, 6)]
-                                cs = [td.attrib.get(f"class{ idx }", "") for idx in range(1, 6)]
-                                if all(_matches(ts[p], cs[p], chain[p]) for p in range(5)):
+                                ts = [
+                                    td.attrib.get(f"type{idx}", "")
+                                    for idx in range(1, 6)
+                                ]
+                                cs = [
+                                    td.attrib.get(f"class{idx}", "")
+                                    for idx in range(1, 6)
+                                ]
+                                if all(
+                                    _matches(ts[p], cs[p], chain[p]) for p in range(5)
+                                ):
                                     mid = int(td.attrib["map"])
                                     cmap_atoms_list.append(
                                         (i, j, k, l_at, j, k, l_at, m_at, mid)
@@ -305,8 +331,16 @@ def load_dmff_xml(
                 t2 = nbf.attrib.get("type2") or nbf.attrib.get("class2", "")
                 sig_ov = float(nbf.attrib["sigma"]) * 10.0
                 eps_ov = float(nbf.attrib["epsilon"]) * KJ_MOL_TO_EV
-                ids1 = [t_to_id[t] for t in unique_types if t == t1 or type_to_class.get(t, t) == t1]
-                ids2 = [t_to_id[t] for t in unique_types if t == t2 or type_to_class.get(t, t) == t2]
+                ids1 = [
+                    t_to_id[t]
+                    for t in unique_types
+                    if t == t1 or type_to_class.get(t, t) == t1
+                ]
+                ids2 = [
+                    t_to_id[t]
+                    for t in unique_types
+                    if t == t2 or type_to_class.get(t, t) == t2
+                ]
                 for i1 in ids1:
                     for i2 in ids2:
                         lj_sig_tab[i1, i2] = sig_ov
@@ -357,7 +391,9 @@ def load_dmff_xml(
     )
     p14_keys = sorted(p14_map.keys())
     p14_atoms_arr = (
-        np.array(p14_keys, dtype=np.int32) if p14_keys else np.zeros((0, 2), dtype=np.int32)
+        np.array(p14_keys, dtype=np.int32)
+        if p14_keys
+        else np.zeros((0, 2), dtype=np.int32)
     )
     p14_scales_arr = (
         np.array([p14_map[k] for k in p14_keys], dtype=np.float64)
@@ -435,10 +471,12 @@ def load_dmff_xml(
 class QEqResult:
     """Equilibrated atomic charges, variational electrostatic energy, and conservative forces."""
 
-    charges: np.ndarray            # (N,) equilibrated atomic partial charges [e]
-    chemical_potential_ev: float   # Global chemical potential mu [eV/e] (0 in pure CONP mode)
-    energy_ev: float               # Variational QEq electrostatic + electrode energy [eV]
-    forces_ev_ang: np.ndarray      # (N, 3) exact analytical Hellmann-Feynman forces [eV/A]
+    charges: np.ndarray  # (N,) equilibrated atomic partial charges [e]
+    chemical_potential_ev: (
+        float  # Global chemical potential mu [eV/e] (0 in pure CONP mode)
+    )
+    energy_ev: float  # Variational QEq electrostatic + electrode energy [eV]
+    forces_ev_ang: np.ndarray  # (N, 3) exact analytical Hellmann-Feynman forces [eV/A]
 
 
 def solve_qeq(
@@ -493,7 +531,9 @@ def solve_qeq(
 
     phi_ext = np.zeros(n, dtype=np.float64)
     if electrode_potential_v is not None:
-        phi_ext = np.broadcast_to(np.asarray(electrode_potential_v, dtype=np.float64), (n,)).copy()
+        phi_ext = np.broadcast_to(
+            np.asarray(electrode_potential_v, dtype=np.float64), (n,)
+        ).copy()
 
     rhs_eff = -(chi - phi_ext)
 
@@ -560,10 +600,10 @@ class TholePolarizableResult:
     """Self-consistent induced dipoles, permanent+polarization energy, and analytical forces."""
 
     induced_dipoles_e_ang: np.ndarray  # (N, 3) converged induced dipoles [e * Angstrom]
-    perm_energy_ev: float              # Permanent charge-charge electrostatic energy [eV]
-    pol_energy_ev: float               # Polarization induction energy -0.5 * mu . E0 [eV]
-    total_energy_ev: float             # perm_energy_ev + pol_energy_ev [eV]
-    forces_ev_ang: np.ndarray          # (N, 3) exact variational conservative forces [eV/A]
+    perm_energy_ev: float  # Permanent charge-charge electrostatic energy [eV]
+    pol_energy_ev: float  # Polarization induction energy -0.5 * mu . E0 [eV]
+    total_energy_ev: float  # perm_energy_ev + pol_energy_ev [eV]
+    forces_ev_ang: np.ndarray  # (N, 3) exact variational conservative forces [eV/A]
 
 
 def eval_thole_polarizable(
@@ -768,7 +808,9 @@ class ForceFieldOptimizer:
         e_sq = 0.0
         f_sq = 0.0
         f_cnt = 0
-        for pos, e_ref, f_ref in zip(positions_list, ref_energies_ev, ref_forces_list, strict=True):
+        for pos, e_ref, f_ref in zip(
+            positions_list, ref_energies_ev, ref_forces_list, strict=True
+        ):
             e_pred, f_pred = self.evaluator_fn(theta, pos)
             de = e_pred - float(e_ref)
             df = (f_pred - np.asarray(f_ref, dtype=np.float64)).reshape(-1)
@@ -818,8 +860,12 @@ class ForceFieldOptimizer:
                 tm = theta.copy()
                 tp[k] += h
                 tm[k] -= h
-                rp, _, _ = self.residual_vector(tp, positions_list, ref_energies_ev, ref_forces_list)
-                rm, _, _ = self.residual_vector(tm, positions_list, ref_energies_ev, ref_forces_list)
+                rp, _, _ = self.residual_vector(
+                    tp, positions_list, ref_energies_ev, ref_forces_list
+                )
+                rm, _, _ = self.residual_vector(
+                    tm, positions_list, ref_energies_ev, ref_forces_list
+                )
                 jac[:, k] = (rp - rm) / (2.0 * h)
 
             grad = jac.T @ r_vec

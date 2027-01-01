@@ -10,6 +10,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
@@ -19,6 +20,9 @@ from generativemd.potentials.mlip._pt2_aoti import (
     build_aoti_pt2_bundle,
     inspect_pt2_file,
 )
+
+if TYPE_CHECKING:
+    from importlib.machinery import ModuleSpec
 
 
 def _build_synthetic_aoti_pt2(
@@ -237,7 +241,9 @@ def test_pt2_classification_security_and_error_guards(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Unsupported .pt2/.pte backend"):
         gmd.potential(cuda_aoti, backend="invalid", cache_dir=tmp_path)
     with pytest.raises(TypeError, match="Unexpected keyword argument"):
-        gmd.potential(cuda_aoti, backend="aoti", target="cuda", bogus_kw=1, cache_dir=tmp_path)
+        gmd.potential(
+            cuda_aoti, backend="aoti", target="cuda", bogus_kw=1, cache_dir=tmp_path
+        )
 
     # Unsupported non-dense lower_input_kind and dim_aparam > 0 fail cleanly
     canon_aoti = tmp_path / "canonical.pt2"
@@ -316,7 +322,9 @@ def test_pt2_classification_security_and_error_guards(tmp_path: Path) -> None:
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = (
-        f"{repo_py}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_py
+        f"{repo_py}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else repo_py
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -356,9 +364,9 @@ def test_tier1_exported_program_pt2_pte_and_custom_op_cache_separation(
                 [r, self.emb(dst_type)[dst_idx] + self.emb(dst_type)[src_idx]], dim=-1
             )
             e_edge = self.fc2(torch.tanh(self.fc1(feat))).squeeze(-1) * env.squeeze(-1)
-            atom_e = torch.zeros(
-                (dst_type.shape[0],), dtype=edge_vec.dtype
-            ).index_add(0, dst_idx, e_edge)
+            atom_e = torch.zeros((dst_type.shape[0],), dtype=edge_vec.dtype).index_add(
+                0, dst_idx, e_edge
+            )
             return atom_e.sum(), atom_e
 
     mod = PairMLIP().eval().double()
@@ -428,8 +436,9 @@ def test_tier1_exported_program_pt2_pte_and_custom_op_cache_separation(
         precision="fp64",
         cache_dir=tmp_path,
         custom_op_handlers={
-            "aten.tanh": lambda low, node, args, by_name: low.as_symbolic(by_name["self"])
-            * 0.5
+            "aten.tanh": lambda low, node, args, by_name: (
+                low.as_symbolic(by_name["self"]) * 0.5
+            )
         },
     )
     assert pot_custom.so_path != pot_base.so_path
@@ -519,7 +528,10 @@ def test_tier3_pure_aoti_pbc_ghosts_forces_virial_per_type_excl_and_tier2_fallba
             ("spin_multiplicity", ctypes.c_double),
         ]
 
-    lib.gqc_mlip_cuda_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.gqc_mlip_cuda_create.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
     lib.gqc_mlip_cuda_eval_host.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(HostView),
@@ -536,7 +548,12 @@ def test_tier3_pure_aoti_pbc_ghosts_forces_virial_per_type_excl_and_tier2_fallba
     et0 = ctypes.c_double(99.0)
     v0 = (ctypes.c_double * 6)(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
     hv_zero = HostView(nlocal=0, nall=0, inum=0)
-    assert lib.gqc_mlip_cuda_eval_host(h, ctypes.byref(hv_zero), None, None, ctypes.byref(et0), v0) == 0
+    assert (
+        lib.gqc_mlip_cuda_eval_host(
+            h, ctypes.byref(hv_zero), None, None, ctypes.byref(et0), v0
+        )
+        == 0
+    )
     assert et0.value == 0.0 and all(x == 0.0 for x in v0)
 
     # Non-periodic 3-atom water with zero-initialized unit scales -> tests 0.0->1.0 default AND virial FD!
@@ -545,7 +562,11 @@ def test_tier3_pure_aoti_pbc_ghosts_forces_virial_per_type_excl_and_tier2_fallba
     wown = np.array([0, 1, 2], dtype=np.int32)
     wil = np.array([0, 1, 2], dtype=np.int32)
     wnn = np.array([2, 2, 2], dtype=np.int32)
-    rows = [np.array([1, 2], dtype=np.int32), np.array([0, 2], dtype=np.int32), np.array([0, 1], dtype=np.int32)]
+    rows = [
+        np.array([1, 2], dtype=np.int32),
+        np.array([0, 2], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+    ]
     fn_ptrs = (ctypes.c_void_p * 3)(*[r.ctypes.data for r in rows])
 
     def _eval_w(coords: np.ndarray) -> tuple[float, np.ndarray]:
@@ -554,13 +575,25 @@ def test_tier3_pure_aoti_pbc_ghosts_forces_virial_per_type_excl_and_tier2_fallba
         et = ctypes.c_double(0.0)
         vir = (ctypes.c_double * 6)()
         hv = HostView(
-            nlocal=3, nall=3, inum=3,
-            ilist=wil.ctypes.data, numneigh=wnn.ctypes.data, firstneigh=ctypes.addressof(fn_ptrs),
-            x=c_arr.ctypes.data, type=wtyp.ctypes.data, ghost_owner=wown.ctypes.data,
-            compute_energy=1, compute_virial=1,
+            nlocal=3,
+            nall=3,
+            inum=3,
+            ilist=wil.ctypes.data,
+            numneigh=wnn.ctypes.data,
+            firstneigh=ctypes.addressof(fn_ptrs),
+            x=c_arr.ctypes.data,
+            type=wtyp.ctypes.data,
+            ghost_owner=wown.ctypes.data,
+            compute_energy=1,
+            compute_virial=1,
             # Intentionally 0.0 to verify default -> 1.0!
         )
-        assert lib.gqc_mlip_cuda_eval_host(h, ctypes.byref(hv), f_buf.ctypes.data, None, ctypes.byref(et), vir) == 0
+        assert (
+            lib.gqc_mlip_cuda_eval_host(
+                h, ctypes.byref(hv), f_buf.ctypes.data, None, ctypes.byref(et), vir
+            )
+            == 0
+        )
         return et.value, np.array(list(vir), dtype=np.float64)
 
     _, vir6 = _eval_w(wpos)
@@ -602,7 +635,7 @@ def test_tier3_pure_aoti_pbc_ghosts_forces_virial_per_type_excl_and_tier2_fallba
     assert inspect_pt2_file(hybrid_pt2).kind == "deepmd_pt2_hybrid"
     orig_find_spec = importlib.util.find_spec
 
-    def _fake_find_spec(name: str, package: str | None = None):
+    def _fake_find_spec(name: str, package: str | None = None) -> ModuleSpec | None:
         if name == "deepmd":
             return None
         return orig_find_spec(name, package)
@@ -630,7 +663,14 @@ def test_tier3_real_deepmd_pt2_stripped_pure_aoti(
     if fixture_dir_env:
         src = Path(fixture_dir_env) / fixture_name
     else:
-        src = Path(__file__).resolve().parents[2] / "deepmd-kit" / "source" / "tests" / "infer" / fixture_name
+        src = (
+            Path(__file__).resolve().parents[2]
+            / "deepmd-kit"
+            / "source"
+            / "tests"
+            / "infer"
+            / fixture_name
+        )
     if not src.is_file():
         pytest.skip(f"Local DeePMD test fixture not present: {src}")
 

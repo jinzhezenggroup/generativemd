@@ -149,14 +149,20 @@ pot = gmd.potential("DPA4C-Air.pt", species=["O", "H"], precision="fp32")
 # 3. GPU 常驻多阶段模拟（底层在 C++/CUDA 内核连续推进，每步零 Python 开销）
 with gmd.Simulation(sys, pot, device="cuda", skin=1.0) as sim:
     sim.minimize(fmax=0.03, steps=500)
-    sim.run(steps=10_000, integrator=gmd.NVT(temp=300.0, dt_fs=0.5, tau_fs=50.0), init_temp=300.0)
+    sim.run(
+        steps=10_000,
+        integrator=gmd.NVT(temp=300.0, dt_fs=0.5, tau_fs=50.0),
+        init_temp=300.0,
+    )
     res = sim.run(
         steps=20_000,
         integrator=gmd.NVE(dt_fs=0.5),
         traj="water_prod.extxyz",
         traj_every=50,
     )
-    print(f"性能: {res.ns_per_day:.2f} ns/day | NVE 能量漂移: {res.nve_drift_mev_per_atom:.4f} meV/atom")
+    print(
+        f"性能: {res.ns_per_day:.2f} ns/day | NVE 能量漂移: {res.nve_drift_mev_per_atom:.4f} meV/atom"
+    )
 
 # 4. 一次遍历轨迹，同时计算多种结构与动力学性质
 obs = gmd.analyze(
@@ -165,7 +171,11 @@ obs = gmd.analyze(
     analyzers={
         "rdf": {"pair": ("O", "O"), "r_max": 8.0, "n_bins": 160},
         "sq": {"q_max": 12.0},
-        "hbonds": {"donor_species": ("O",), "hydrogen_species": "H", "acceptor_species": ("O",)},
+        "hbonds": {
+            "donor_species": ("O",),
+            "hydrogen_species": "H",
+            "acceptor_species": ("O",),
+        },
         "msd": {"species": "O"},
     },
 )
@@ -284,19 +294,30 @@ print("氧原子自扩散系数 D [cm^2/s]:", obs["msd"].diffusion_cm2_s)
 from mace.calculators import mace_off
 import generativemd as gmd
 
-mace_model = mace_off(model="small", device="cpu", default_dtype="float32", enable_cueq=False).models[0]
-pot_mace = gmd.potential(mace_model)  # 自动识别为 PyTorch MACE，默认 fp32，自动推断 rcut 与元素
+mace_model = mace_off(
+    model="small", device="cpu", default_dtype="float32", enable_cueq=False
+).models[0]
+pot_mace = gmd.potential(
+    mace_model
+)  # 自动识别为 PyTorch MACE，默认 fp32，自动推断 rcut 与元素
 
 # 示例 2：将任意第三方 PyTorch 纯能量网络包一层薄函数接入（adapter="callable"）
 import torch
+
 z_table = torch.tensor([8, 1], dtype=torch.long)
+
 
 def my_energy_wrapper(edge_vec, dst_idx, src_idx, dst_type):
     edge_index = torch.stack([src_idx, dst_idx], dim=0)
-    atom_e = upstream_energy_net(z=z_table[dst_type], edge_vec=edge_vec, edge_index=edge_index)
+    atom_e = upstream_energy_net(
+        z=z_table[dst_type], edge_vec=edge_vec, edge_index=edge_index
+    )
     return atom_e.sum(), atom_e
 
-pot_custom = gmd.torch_potential(my_energy_wrapper, adapter="callable", rcut=5.0, species=["O", "H"])
+
+pot_custom = gmd.torch_potential(
+    my_energy_wrapper, adapter="callable", rcut=5.0, species=["O", "H"]
+)
 ```
 
 ---
@@ -332,8 +353,14 @@ pot_custom = gmd.torch_potential(my_energy_wrapper, adapter="callable", rcut=5.0
 - **GPU 双温区 Langevin `NEMD`**：同时支持带固定端壁的纳米线/异质结（`geometry="fixed_ends"`）与全周期性反平行热流（`geometry="periodic"`），自动分块统计稳态热流 $J_q$、线性回归温度梯度 $\nabla T$、傅里叶热导率 $\kappa \pm \sigma_\kappa$ $[\text{W}/(\text{m}\cdot\text{K})]$ 及界面跳变 Kapitza 热导 $G_K$ $[\text{MW}/(\text{m}^2\cdot\text{K})]$：
   ```python
   nemd = gmd.compute_thermal_conductivity_nemd(
-      sys, pot, axis="z", geometry="fixed_ends",
-      temp=300.0, delta_temp=40.0, warmup_steps=50_000, production_steps=200_000,
+      sys,
+      pot,
+      axis="z",
+      geometry="fixed_ends",
+      temp=300.0,
+      delta_temp=40.0,
+      warmup_steps=50_000,
+      production_steps=200_000,
   )
   print(f"热导率 kappa = {nemd.kappa_w_mk:.2f} +- {nemd.kappa_stderr_w_mk:.2f} W/(m*K)")
   ```
@@ -365,10 +392,16 @@ pot_custom = gmd.torch_potential(my_energy_wrapper, adapter="callable", rcut=5.0
 
 ```python
 pimd_res = gmd.run_pimd(
-    sys, pot,
-    n_beads=32, mode="trpmd", temp=300.0, dt_fs=0.25,
-    warmup_steps=5_000, production_steps=20_000,
-    centroid_traj="water_centroid.extxyz", traj_every=20,
+    sys,
+    pot,
+    n_beads=32,
+    mode="trpmd",
+    temp=300.0,
+    dt_fs=0.25,
+    warmup_steps=5_000,
+    production_steps=20_000,
+    centroid_traj="water_centroid.extxyz",
+    traj_every=20,
 )
 print("质心维里量子动能估算 [eV]:", pimd_res.mean_quantum_ke_virial_ev)
 print("质子量子离域回转半径 R_g [Å]:", pimd_res.mean_radius_of_gyration_ang)
@@ -453,7 +486,9 @@ enh = gmd.run_enhanced_md(sys, pot, bias, steps=100_000, temp=300.0, dt_fs=0.5)
        # 示例 B：大规模二维正交并行（例如 32 张 GPU = 8 个温度/采样副本 x 每个副本 4 卡 3D 空间域分解）
        replica_comm, spatial_comm = world.split_2d(n_replicas=8)
        with gmd.DistributedSimulation(sys, pot, comm=spatial_comm) as dsim:
-           dsim.run(steps=50_000, integrator=gmd.NVT(temp=300.0 + 20.0 * replica_comm.rank))
+           dsim.run(
+               steps=50_000, integrator=gmd.NVT(temp=300.0 + 20.0 * replica_comm.rank)
+           )
    ```
 
 ---

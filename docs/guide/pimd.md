@@ -37,7 +37,7 @@ res = gmd.run_pimd(
     water,
     pot,
     n_beads=32,
-    mode="pimd",             # "pimd" | "rpmd" | "trpmd" | "cmd"
+    mode="pimd",  # "pimd" | "rpmd" | "trpmd" | "cmd"
     temp=300.0,
     dt_fs=0.25,
     tau_centroid_fs=50.0,
@@ -49,7 +49,9 @@ res = gmd.run_pimd(
 )
 
 print(f"<V>          = {res.mean_potential_ev:.4f} eV")
-print(f"<K_cv>       = {res.mean_quantum_ke_virial_ev:.4f} eV  (low-variance centroid-virial KE!)")
+print(
+    f"<K_cv>       = {res.mean_quantum_ke_virial_ev:.4f} eV  (low-variance centroid-virial KE!)"
+)
 print(f"<K_prim>     = {res.mean_quantum_ke_prim_ev:.4f} eV  (primitive Barker KE)")
 print(f"<E_quantum>  = {res.mean_quantum_total_ev:.4f} eV")
 print(f"Bead spread  = {res.mean_radius_of_gyration_ang:.4f} A")
@@ -67,7 +69,7 @@ with gmd.PimdSimulation(
 ) as psim:
     psim.run(20_000, warmup=4_000, centroid_traj="trpmd_centroid.extxyz", traj_every=4)
     centroid_xyz = psim.centroid_positions
-    bead0_xyz    = psim.get_bead_positions(0)
+    bead0_xyz = psim.get_bead_positions(0)
 
 # Compute artifact-free quantum IR / VDOS spectrum directly from the TRPMD centroid trajectory!
 spec = gmd.analyze("trpmd_centroid.extxyz", ["vdos", "ir_spectrum"], dt_ps=0.001)
@@ -85,8 +87,14 @@ Evaluating $P = 32$ beads per MD step is embarrassingly parallel across beads:
 ```python
 with gmd.DistributedContext.init("auto") as ctx:
     res = gmd.run_pimd(
-        water, pot, n_beads=32, mode="pimd", temp=300.0,
-        warmup_steps=4_000, production_steps=20_000, comm=ctx,
+        water,
+        pot,
+        n_beads=32,
+        mode="pimd",
+        temp=300.0,
+        warmup_steps=4_000,
+        production_steps=20_000,
+        comm=ctx,
     )
 ```
 

@@ -15,18 +15,24 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..core.compiler import PotentialBundle
 from ..core.compiler import potential as make_potential
 from ..core.simulation import Simulation
-from ..core.system import System
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from ..core.system import System
 
 EV_ANG3_TO_GPA = 160.2176634
 MVV2E = 1.0364269656262174e-4
-HPLANCK_EV_PS = 4.135667696e-3  # Planck constant h in eV * ps (since 1 THz = 1 ps^-1 -> h*nu in eV)
+HPLANCK_EV_PS = (
+    4.135667696e-3  # Planck constant h in eV * ps (since 1 THz = 1 ps^-1 -> h*nu in eV)
+)
 BOLTZ_EV = 8.617333262145179e-5
 EV_K_TO_J_MOL_K = 96485.33212331002
 THZ_TO_CM_INV = 33.356409519815204
@@ -36,7 +42,9 @@ THZ_TO_CM_INV = 33.356409519815204
 class ElasticResult:
     """Orthorhombic 3x3 normal-strain elastic stiffness matrix [GPa] and derived moduli."""
 
-    c_normal_gpa: np.ndarray  # (3, 3) symmetric matrix [[C11, C12, C13], [C12, C22, C23], [C13, C23, C33]]
+    c_normal_gpa: (
+        np.ndarray
+    )  # (3, 3) symmetric matrix [[C11, C12, C13], [C12, C22, C23], [C13, C23, C33]]
     c11_gpa: float
     c12_gpa: float
     c44_tetragonal_gpa: float  # C' = (C11 - C12) / 2
@@ -129,7 +137,15 @@ def compute_eos_birch_murnaghan(
     system: System,
     potential: PotentialBundle | str | Path | None = None,
     *,
-    vol_scales: np.ndarray | tuple[float, ...] = (0.94, 0.96, 0.98, 1.00, 1.02, 1.04, 1.06),
+    vol_scales: np.ndarray | tuple[float, ...] = (
+        0.94,
+        0.96,
+        0.98,
+        1.00,
+        1.02,
+        1.04,
+        1.06,
+    ),
     relax_internal: bool = False,
     fmax: float = 1e-3,
 ) -> EOSResult:

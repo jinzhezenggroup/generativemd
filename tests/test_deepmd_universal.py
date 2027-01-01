@@ -24,12 +24,16 @@ atomic model:
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 from generative_compiler.tensor import execute
 from generativemd.potentials.mlip.deepmd import load_and_trace_deepmd
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from typing import Any
 
 deepmd_dp = pytest.importorskip("deepmd.dpmodel")
 
@@ -150,8 +154,8 @@ def _build_dense_nlist_feeds(
 
 
 def _eval_traced(
-    traced,
-    spec,
+    traced: Any,
+    spec: Any,
     coords: np.ndarray,
     atype: np.ndarray,
     *,
@@ -198,7 +202,7 @@ def _eval_traced(
 
 
 def _eval_dpmodel_oracle(
-    dp_model, coords: np.ndarray, atype: np.ndarray, fparam=None
+    dp_model: Any, coords: np.ndarray, atype: np.ndarray, fparam: Any = None
 ) -> tuple[float, np.ndarray]:
     c_in = coords.reshape(1, -1, 3).astype(np.float64)
     a_in = atype.reshape(1, -1).astype(np.int64)
@@ -213,8 +217,8 @@ def _eval_dpmodel_oracle(
 
 
 def _fd_forces(
-    traced,
-    spec,
+    traced: Any,
+    spec: Any,
     coords: np.ndarray,
     atype: np.ndarray,
     *,
@@ -235,12 +239,12 @@ def _fd_forces(
 
 
 def _make_standard_model(
-    desc_cfg: dict,
+    desc_cfg: dict[str, Any],
     *,
     fit_act: str = "tanh",
     numb_fparam: int = 0,
     precision: str = "float64",
-):
+) -> Any:
     from deepmd.dpmodel.descriptor.base_descriptor import BaseDescriptor
     from deepmd.dpmodel.fitting.ener_fitting import EnergyFittingNet
     from deepmd.dpmodel.model.ener_model import EnergyModel
@@ -266,7 +270,7 @@ def _make_standard_model(
     return EnergyModel(desc, fit, type_map=["O", "H"])
 
 
-def _write_pairtab_file(path) -> None:
+def _write_pairtab_file(path: Path) -> None:
     # Cubic-spline pair table for 2 species -> 3 unique pairs: (0,0), (0,1), (1,1).
     r = np.linspace(0.5, 4.5, 81)
     v00 = 2.0 * np.exp(-1.5 * r)
@@ -698,7 +702,7 @@ def test_deepmd_dpa4_and_dpa4c() -> None:
     assert np.allclose(f_got4c, f_fd4c, atol=2e-2)
 
 
-def test_deepmd_pairtab_zbl_and_linear(tmp_path) -> None:
+def test_deepmd_pairtab_zbl_and_linear(tmp_path: Path) -> None:
     from deepmd.dpmodel.atomic_model.linear_atomic_model import (
         DPZBLLinearEnergyAtomicModel,
         LinearEnergyAtomicModel,

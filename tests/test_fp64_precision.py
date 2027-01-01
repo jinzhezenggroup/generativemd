@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import generativemd.cli as cli_mod
 import generativemd.core.compiler as compiler_mod
 import pytest
+
+if TYPE_CHECKING:
+    from typing import Any
 
 
 def test_validate_precision_rejects_unknown_mode() -> None:
@@ -123,7 +127,7 @@ def test_custom_potential_validates_precision_eagerly_and_forwards_float64_weigh
         cache_dir=tmp_path,
         force_recompile=True,
     )
-    def soft_pair(r, xp):
+    def soft_pair(r: Any, xp: Any) -> Any:
         return 0.1 * r * r
 
     assert soft_pair.so_path == fake_so.resolve()

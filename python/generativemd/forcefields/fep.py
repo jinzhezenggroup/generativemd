@@ -14,10 +14,13 @@ Provides:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 BOLTZMANN_EV_K = 8.617333262145179e-5
 COULOMB_EV_ANG = 14.39964547842567
@@ -118,7 +121,11 @@ def eval_softcore_alchemical(
                             * (2.0 * (s6 * s6) / (reff6**3) - s6 / (reff6 * reff6))
                         )
                     # dU/dlam_v = u_core + lam_v * (d u_core / d reff6) * (-alpha_sc * s^6)
-                    du_dreff6 = 4.0 * e_ij * (-2.0 * (s6 * s6) / (reff6**3) + s6 / (reff6 * reff6))
+                    du_dreff6 = (
+                        4.0
+                        * e_ij
+                        * (-2.0 * (s6 * s6) / (reff6**3) + s6 / (reff6 * reff6))
+                    )
                     du_dl_vdw += u_core - lam_v * alpha_sc_lj * s6 * du_dreff6
 
                 # --- Softcore Coulomb: R2_qq = beta_sc * (1 - lam_e) + r^2 ---
@@ -164,8 +171,8 @@ def eval_softcore_alchemical(
 class BarResult:
     """Two-state Bennett Acceptance Ratio free-energy difference `Delta F = F_1 - F_0`."""
 
-    delta_f: float          # Dimensionless reduced free energy beta * (F_1 - F_0) (or [eV] if kbt_ev given)
-    uncertainty: float      # 1-sigma asymptotic standard error in same units as delta_f
+    delta_f: float  # Dimensionless reduced free energy beta * (F_1 - F_0) (or [eV] if kbt_ev given)
+    uncertainty: float  # 1-sigma asymptotic standard error in same units as delta_f
     iterations: int
     converged: bool
 
@@ -249,10 +256,10 @@ def solve_bar(
 class MbarResult:
     """Multistate BAR dimensionless/eV free energies `f_k` and pairwise uncertainties."""
 
-    free_energies: np.ndarray        # (K,) free energies anchored at f_0 = 0
-    covariance: np.ndarray           # (K, K) asymptotic covariance matrix
-    delta_f_total: float             # f_{K-1} - f_0
-    delta_f_total_uncertainty: float # 1-sigma uncertainty on f_{K-1} - f_0
+    free_energies: np.ndarray  # (K,) free energies anchored at f_0 = 0
+    covariance: np.ndarray  # (K, K) asymptotic covariance matrix
+    delta_f_total: float  # f_{K-1} - f_0
+    delta_f_total_uncertainty: float  # 1-sigma uncertainty on f_{K-1} - f_0
     iterations: int
     converged: bool
 

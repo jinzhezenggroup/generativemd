@@ -12,12 +12,17 @@ from _capabilities import (
 )
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
     """Skip tests whose declared capability markers are unavailable in this environment."""
     del config
     marker_checks = {
         "core_lib": (has_core_lib, "Requires built libgmd_core.so"),
-        "gpu": (has_cuda_gpu, "Requires CUDA-enabled libgmd_core.so and a visible CUDA GPU"),
+        "gpu": (
+            has_cuda_gpu,
+            "Requires CUDA-enabled libgmd_core.so and a visible CUDA GPU",
+        ),
         "cuda_compiler": (
             has_cuda_gpu_and_compiler,
             "Requires a visible CUDA GPU, nvcc, and generative-compiler",

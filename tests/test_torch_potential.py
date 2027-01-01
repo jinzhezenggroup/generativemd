@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
+
+if TYPE_CHECKING:
+    from typing import Any
 
 torch = pytest.importorskip("torch")
 
@@ -76,8 +82,18 @@ def test_adapt_torch_mlip_generic_module_and_trace_parity() -> None:
     )
     res = execute(traced.program, feeds)
     assert abs(float(np.asarray(res.outputs["energy"])) - e_ref.item()) < 1e-5
-    np.testing.assert_allclose(np.asarray(res.outputs["atom_energy"]), ea_ref.detach().numpy(), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(np.asarray(res.outputs["edge_grad"]), g_ref.detach().numpy(), rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(res.outputs["atom_energy"]),
+        ea_ref.detach().numpy(),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res.outputs["edge_grad"]),
+        g_ref.detach().numpy(),
+        rtol=1e-4,
+        atol=1e-5,
+    )
 
 
 def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
@@ -92,23 +108,27 @@ def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
 
     e3nn.set_optimization_defaults(jit_script_fx=False)
     torch.manual_seed(0)
-    model = mace_modules.MACE(
-        r_max=4.5,
-        num_bessel=6,
-        num_polynomial_cutoff=5,
-        max_ell=2,
-        interaction_cls=mace_blocks.RealAgnosticResidualInteractionBlock,
-        interaction_cls_first=mace_blocks.RealAgnosticInteractionBlock,
-        num_interactions=2,
-        num_elements=2,
-        hidden_irreps=e3nn.o3.Irreps("8x0e + 8x1o"),
-        MLP_irreps=e3nn.o3.Irreps("8x0e"),
-        atomic_energies=torch.tensor([-1.0, -2.0]),
-        avg_num_neighbors=4.0,
-        atomic_numbers=[1, 8],
-        correlation=2,
-        gate=torch.nn.functional.silu,
-    ).eval().to(torch.float32)
+    model = (
+        mace_modules.MACE(
+            r_max=4.5,
+            num_bessel=6,
+            num_polynomial_cutoff=5,
+            max_ell=2,
+            interaction_cls=mace_blocks.RealAgnosticResidualInteractionBlock,
+            interaction_cls_first=mace_blocks.RealAgnosticInteractionBlock,
+            num_interactions=2,
+            num_elements=2,
+            hidden_irreps=e3nn.o3.Irreps("8x0e + 8x1o"),
+            MLP_irreps=e3nn.o3.Irreps("8x0e"),
+            atomic_energies=torch.tensor([-1.0, -2.0]),
+            avg_num_neighbors=4.0,
+            atomic_numbers=[1, 8],
+            correlation=2,
+            gate=torch.nn.functional.silu,
+        )
+        .eval()
+        .to(torch.float32)
+    )
 
     edge_fn, rcut, species, arch = adapt_torch_mlip(model)
     assert rcut == pytest.approx(4.5)
@@ -134,7 +154,9 @@ def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
     typ = rng.integers(0, 2, size=(7,), dtype=np.int64)
 
     ev_t = torch.tensor(ev, requires_grad=True)
-    e_ref, ea_ref = edge_fn(ev_t, torch.tensor(dst), torch.tensor(src), torch.tensor(typ))
+    e_ref, ea_ref = edge_fn(
+        ev_t, torch.tensor(dst), torch.tensor(src), torch.tensor(typ)
+    )
     (g_ref,) = torch.autograd.grad(e_ref, ev_t)
 
     feeds = dict(traced.weight_feeds)
@@ -150,13 +172,22 @@ def test_adapt_mace_auto_infers_rcut_and_species_with_exact_parity() -> None:
     )
     res = execute(traced.program, feeds)
     assert abs(float(np.asarray(res.outputs["energy"])) - e_ref.item()) < 1e-4
-    np.testing.assert_allclose(np.asarray(res.outputs["atom_energy"]), ea_ref.detach().numpy(), rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(np.asarray(res.outputs["edge_grad"]), g_ref.detach().numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        np.asarray(res.outputs["atom_energy"]),
+        ea_ref.detach().numpy(),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(res.outputs["edge_grad"]),
+        g_ref.detach().numpy(),
+        rtol=1e-4,
+        atol=1e-4,
+    )
 
 
-def test_torch_potential_cache_identity_public_wrapper(tmp_path) -> None:
+def test_torch_potential_cache_identity_public_wrapper(tmp_path: Path) -> None:
     """Verify gmd.torch_potential cache hit for identical models and miss on static/code/opaque changes."""
-    from pathlib import Path
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -168,7 +199,13 @@ def test_torch_potential_cache_identity_public_wrapper(tmp_path) -> None:
             self.k = torch.nn.Parameter(torch.tensor(1.0))
             self.scale = scale
 
-        def forward(self, ev, di, si, dt):
+        def forward(
+            self,
+            ev: torch.Tensor,
+            di: torch.Tensor,
+            si: torch.Tensor,
+            dt: torch.Tensor,
+        ) -> torch.Tensor:
             return self.scale * self.k * (ev * ev).sum()
 
     class OpaqueCfg:
@@ -181,46 +218,84 @@ def test_torch_potential_cache_identity_public_wrapper(tmp_path) -> None:
             self.k = torch.nn.Parameter(torch.tensor(1.0))
             self.cfg = OpaqueCfg(val)
 
-        def forward(self, ev, di, si, dt):
+        def forward(
+            self,
+            ev: torch.Tensor,
+            di: torch.Tensor,
+            si: torch.Tensor,
+            dt: torch.Tensor,
+        ) -> torch.Tensor:
             return self.cfg.val * self.k * (ev * ev).sum()
 
     trace_calls = 0
 
-    def fake_trace(*args, **kwargs):
+    def fake_trace(
+        *args: Any, **kwargs: Any
+    ) -> tuple[SimpleNamespace, SimpleNamespace]:
         nonlocal trace_calls
         trace_calls += 1
         return SimpleNamespace(weight_feeds={}), SimpleNamespace()
 
-    def fake_compile(traced, spec, out_dir, *, model_id, **kwargs):
+    def fake_compile(
+        traced: Any,
+        spec: Any,
+        out_dir: str | Path,
+        *,
+        model_id: str,
+        **kwargs: Any,
+    ) -> SimpleNamespace:
         so_path = Path(out_dir) / f"{model_id}.so"
         so_path.write_bytes(f"marker-{trace_calls}".encode())
         return SimpleNamespace(so_path=str(so_path))
 
     with (
         patch("generativemd.core.compiler.detect_cuda_arch", return_value="120"),
-        patch("generative_compiler.torch_fx.trace_torch_edge_mlip", side_effect=fake_trace),
-        patch("generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle", side_effect=fake_compile),
+        patch(
+            "generative_compiler.torch_fx.trace_torch_edge_mlip", side_effect=fake_trace
+        ),
+        patch(
+            "generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle",
+            side_effect=fake_compile,
+        ),
     ):
-        b1 = gmd.torch_potential(Pair(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
-        b1_dup = gmd.torch_potential(Pair(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
-        b2 = gmd.torch_potential(Pair(2.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
+        b1 = gmd.torch_potential(
+            Pair(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path
+        )
+        b1_dup = gmd.torch_potential(
+            Pair(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path
+        )
+        b2 = gmd.torch_potential(
+            Pair(2.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path
+        )
 
         assert b1.so_path == b1_dup.so_path
         assert b1.so_path != b2.so_path
         assert trace_calls == 2
 
         # Opaque non-fingerprintable module attribute must bypass cache reuse unless cache_key is supplied.
-        op1 = gmd.torch_potential(PairWithOpaque(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
-        op2 = gmd.torch_potential(PairWithOpaque(2.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path)
+        op1 = gmd.torch_potential(
+            PairWithOpaque(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path
+        )
+        op2 = gmd.torch_potential(
+            PairWithOpaque(2.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path
+        )
         assert op1.so_path != op2.so_path
         assert trace_calls == 4
 
         # Explicit user cache_key enables cache reuse for opaque objects.
         ok1 = gmd.torch_potential(
-            PairWithOpaque(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path, cache_key="pair-v1"
+            PairWithOpaque(1.0),
+            rcut=5.0,
+            species=("Ar",),
+            cache_dir=tmp_path,
+            cache_key="pair-v1",
         )
         ok2 = gmd.torch_potential(
-            PairWithOpaque(1.0), rcut=5.0, species=("Ar",), cache_dir=tmp_path, cache_key="pair-v1"
+            PairWithOpaque(1.0),
+            rcut=5.0,
+            species=("Ar",),
+            cache_dir=tmp_path,
+            cache_key="pair-v1",
         )
         assert ok1.so_path == ok2.so_path
         assert trace_calls == 5
@@ -228,7 +303,7 @@ def test_torch_potential_cache_identity_public_wrapper(tmp_path) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.cuda_compiler
-def test_torch_potential_distinct_static_scales_cuda_parity(tmp_path) -> None:
+def test_torch_potential_distinct_static_scales_cuda_parity(tmp_path: Path) -> None:
     """Compile two Pair(scale) models with identical state_dict on CUDA and verify distinct E & F."""
     import generativemd as gmd
 
@@ -238,7 +313,13 @@ def test_torch_potential_distinct_static_scales_cuda_parity(tmp_path) -> None:
             self.k = torch.nn.Parameter(torch.tensor(0.25))
             self.scale = scale
 
-        def forward(self, ev, di, si, dt):
+        def forward(
+            self,
+            ev: torch.Tensor,
+            di: torch.Tensor,
+            si: torch.Tensor,
+            dt: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             r2 = (ev * ev).sum(dim=-1)
             e_edge = 0.5 * self.scale * self.k * r2
             atom_e = torch.zeros(dt.shape[0], dtype=ev.dtype)
@@ -250,10 +331,18 @@ def test_torch_potential_distinct_static_scales_cuda_parity(tmp_path) -> None:
         positions=np.array([[1.0, 1.0, 1.0], [2.5, 1.0, 1.0]], dtype=np.float64),
         box=(12.0, 12.0, 12.0),
     )
-    b1 = gmd.torch_potential(Pair(1.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path)
-    b2 = gmd.torch_potential(Pair(2.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path)
+    b1 = gmd.torch_potential(
+        Pair(1.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path
+    )
+    b2 = gmd.torch_potential(
+        Pair(2.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path
+    )
     b2_clean = gmd.torch_potential(
-        Pair(2.0), rcut=5.0, species=("Ar",), precision="fp64", cache_dir=tmp_path / "clean"
+        Pair(2.0),
+        rcut=5.0,
+        species=("Ar",),
+        precision="fp64",
+        cache_dir=tmp_path / "clean",
     )
     assert b1.so_path != b2.so_path
 

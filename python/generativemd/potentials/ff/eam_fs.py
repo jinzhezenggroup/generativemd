@@ -22,7 +22,6 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -30,6 +29,9 @@ from generative_compiler.mlip.spec import (
 )
 
 from .eam import _natural_cubic_spline_coeffs
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 
 @dataclass(frozen=True)
@@ -42,7 +44,7 @@ class EAMFSParams:
     nr: int
     dr: float
     rcut: float
-    F_tab: np.ndarray    # (P, nrho)
+    F_tab: np.ndarray  # (P, nrho)
     rho_tab: np.ndarray  # (P, P, nr) — rho_tab[dst_type, src_type, r_idx]
     phi_tab: np.ndarray  # (P, P, nr) — symmetric pair energy phi(r)
 
@@ -104,12 +106,14 @@ def parse_lammps_eam_fs(path: str | Path) -> EAMFSParams:
 #   phi(r) = (r - c)^2 * (c0 + c1*r + c2*r^2)   for r <= c
 #   rho(r) = (r - d)^2 + beta * (r - d)^3 / d   for r <= d
 #   F(rho) = -A * sqrt(rho)
-_FS_BCC_TABLE: dict[str, tuple[str, float, float, float, float, float, float, float]] = {
+_FS_BCC_TABLE: dict[
+    str, tuple[str, float, float, float, float, float, float, float]
+] = {
     # key: (symbol, d, A, beta, c, c0, c1, c2)
     "fe": ("Fe", 3.569745, 1.828905, 1.80, 3.40, 1.2371147, -0.3592185, -0.0385607),
-    "w":  ("W",  4.400224, 1.896373, 0.00, 3.25, 47.1346499, -33.7665655, 6.2541999),
+    "w": ("W", 4.400224, 1.896373, 0.00, 3.25, 47.1346499, -33.7665655, 6.2541999),
     "mo": ("Mo", 4.114825, 1.887117, 0.00, 3.25, 43.4475218, -31.9332978, 6.0804249),
-    "v":  ("V",  3.692767, 2.010637, 0.00, 3.80, -0.8816318, 1.4907756, -0.3976370),
+    "v": ("V", 3.692767, 2.010637, 0.00, 3.80, -0.8816318, 1.4907756, -0.3976370),
 }
 
 # Sutton & Chen (1990), Phil. Mag. Lett. 61, 139 — FCC metal parameters:
@@ -135,7 +139,9 @@ def make_finnis_sinclair_preset(key: str) -> EAMFSParams:
         r = np.arange(nr, dtype=np.float64) * dr
         phi = np.where(r < c_cut, ((r - c_cut) ** 2) * (c0 + c1 * r + c2 * r * r), 0.0)
         dr_d = r - d_cut
-        rho = np.where(r < d_cut, (dr_d * dr_d) + beta * (dr_d * dr_d * dr_d) / d_cut, 0.0)
+        rho = np.where(
+            r < d_cut, (dr_d * dr_d) + beta * (dr_d * dr_d * dr_d) / d_cut, 0.0
+        )
         rho = np.maximum(rho, 0.0)
         rho_max = 160.0
         drho = 0.1
@@ -229,7 +235,9 @@ def load_and_trace_eam_fs(
             pair_blocks.append(
                 np.concatenate([np.stack([c_rho, c_phi], axis=1), zero_pad], axis=0)
             )
-    rad_spline_np = np.ascontiguousarray(np.concatenate(pair_blocks, axis=0), dtype=np_dt)
+    rad_spline_np = np.ascontiguousarray(
+        np.concatenate(pair_blocks, axis=0), dtype=np_dt
+    )
     off_d_np = (np.arange(p_cnt, dtype=np.float64) * (p_cnt * r_stride)).astype(np_dt)
     off_s_np = (np.arange(p_cnt, dtype=np.float64) * r_stride).astype(np_dt)
     inv_dr_exact = Fraction(1) / Fraction(str(params.dr))
@@ -246,7 +254,7 @@ def load_and_trace_eam_fs(
     inv_drho_exact = Fraction(1) / Fraction(str(params.drho))
     rho_hi = (n_rho_seg - 1e-4) * params.drho
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         n_a, n_e = g.n_atoms, g.n_edges
@@ -280,7 +288,9 @@ def load_and_trace_eam_fs(
         rho_i = tr.clip(node_acc[:, 0, 0], 0.0, rho_hi)
         e_pair_i = node_acc[:, 0, 1]
 
-        rho_shifted = rho_i + tr.take(tr.asarray(off_rho_np, dtype=dt), g.dst_type, axis=0)
+        rho_shifted = rho_i + tr.take(
+            tr.asarray(off_rho_np, dtype=dt), g.dst_type, axis=0
+        )
         e_emb_i = tr.reshape(
             tr.cubic_spline_1d(
                 rho_shifted,

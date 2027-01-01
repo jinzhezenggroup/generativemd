@@ -16,10 +16,8 @@ from __future__ import annotations
 
 import ctypes
 import math
-from collections.abc import Callable, Sequence
 from ctypes import POINTER, c_char_p, c_double, c_int32, c_int64, c_void_p
-from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 
@@ -47,7 +45,13 @@ from .simulation import (
     _ptr_f64,
     _ptr_i32,
 )
-from .system import System
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from pathlib import Path
+
+    from .parallel import RemdResult
+    from .system import System
 
 BOLTZMANN_EV_K = 8.617333262145179e-5
 
@@ -108,7 +112,12 @@ def _get_dist_lib() -> ctypes.CDLL:
         lib.gmd_comm_barrier.argtypes = [c_void_p]
         lib.gmd_comm_barrier.restype = c_int32
 
-        lib.gmd_comm_bcast_f64.argtypes = [c_void_p, POINTER(c_double), c_int64, c_int32]
+        lib.gmd_comm_bcast_f64.argtypes = [
+            c_void_p,
+            POINTER(c_double),
+            c_int64,
+            c_int32,
+        ]
         lib.gmd_comm_bcast_f64.restype = c_int32
 
         lib.gmd_comm_allreduce_sum_f64.argtypes = [
@@ -174,7 +183,11 @@ def _get_dist_lib() -> ctypes.CDLL:
         lib.gmd_dist_dd_grid.argtypes = [c_void_p, POINTER(c_int32), POINTER(c_int32)]
         lib.gmd_dist_dd_grid.restype = c_int32
 
-        lib.gmd_dist_dd_local_counts.argtypes = [c_void_p, POINTER(c_int32), POINTER(c_int32)]
+        lib.gmd_dist_dd_local_counts.argtypes = [
+            c_void_p,
+            POINTER(c_int32),
+            POINTER(c_int32),
+        ]
         lib.gmd_dist_dd_local_counts.restype = c_int32
 
         lib.gmd_dist_dd_eval.argtypes = [
@@ -255,7 +268,9 @@ class DistributedContext:
         if rc != 0 or not handle.value:
             err = lib.gmd_comm_last_error(None)
             msg = err.decode("utf-8", errors="replace") if err else "unknown error"
-            raise RuntimeError(f"Failed to initialize DistributedContext({backend!r}): {msg}")
+            raise RuntimeError(
+                f"Failed to initialize DistributedContext({backend!r}): {msg}"
+            )
         return cls(handle, lib)
 
     def close(self) -> None:
@@ -306,11 +321,15 @@ class DistributedContext:
         """Split communicator into disjoint sub-communicators grouped by `color` and ordered by `key`."""
         sub_h = c_void_p(None)
         self._check_rc(
-            self._lib.gmd_comm_split(self._handle, int(color), int(key), ctypes.byref(sub_h))
+            self._lib.gmd_comm_split(
+                self._handle, int(color), int(key), ctypes.byref(sub_h)
+            )
         )
         return DistributedContext(sub_h, self._lib)
 
-    def split_2d(self, n_replicas: int) -> tuple[DistributedContext, DistributedContext]:
+    def split_2d(
+        self, n_replicas: int
+    ) -> tuple[DistributedContext, DistributedContext]:
         """Partition `size == n_replicas * spatial_procs` into `(replica_comm, spatial_comm)`.
 
         Enables 2D orthogonal supercomputer parallelism (e.g., 16-bead PIMD x 4-GPU 3D Brick DD,
@@ -332,7 +351,9 @@ class DistributedContext:
         """Broadcast a float64 array from `root` to all ranks in the communicator."""
         arr = np.ascontiguousarray(data, dtype=np.float64).copy()
         self._check_rc(
-            self._lib.gmd_comm_bcast_f64(self._handle, _ptr_f64(arr), int(arr.size), int(root))
+            self._lib.gmd_comm_bcast_f64(
+                self._handle, _ptr_f64(arr), int(arr.size), int(root)
+            )
         )
         return arr
 
@@ -346,7 +367,9 @@ class DistributedContext:
             p_src = src.ctypes.data_as(POINTER(c_int64))
             p_dst = dst.ctypes.data_as(POINTER(c_int64))
             self._check_rc(
-                self._lib.gmd_comm_allreduce_sum_i64(self._handle, p_src, p_dst, int(src.size))
+                self._lib.gmd_comm_allreduce_sum_i64(
+                    self._handle, p_src, p_dst, int(src.size)
+                )
             )
             return dst.reshape(orig_shape)
         src_f = np.ascontiguousarray(raw, dtype=np.float64)
@@ -393,7 +416,11 @@ class DistributedContext:
     ) -> np.ndarray:
         """Deadlock-free bidirectional P2P `float64` exchange between `dst_rank` and `src_rank`."""
         tx = np.ascontiguousarray(send_data, dtype=np.float64)
-        shape = (int(recv_shape),) if isinstance(recv_shape, int) else tuple(int(s) for s in recv_shape)
+        shape = (
+            (int(recv_shape),)
+            if isinstance(recv_shape, int)
+            else tuple(int(s) for s in recv_shape)
+        )
         rx = np.empty(shape, dtype=np.float64)
         self._check_rc(
             self._lib.gmd_comm_sendrecv_f64(
@@ -461,7 +488,10 @@ class DistributedSimulation:
             csys.pbc[a] = 1 if self.system.pbc[a] else 0
 
         so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]
-        w_bytes = [str(w).encode("utf-8") if w is not None else None for w in self.bundle.weights_paths]
+        w_bytes = [
+            str(w).encode("utf-8") if w is not None else None
+            for w in self.bundle.weights_paths
+        ]
         n_mod = len(so_bytes)
         c_models = (_CModelBundle * max(1, n_mod))()
         for m in range(n_mod):
@@ -514,7 +544,10 @@ class DistributedSimulation:
         if getattr(self, "_handle", None) is not None and self._handle.value:
             self._lib.gmd_dist_dd_destroy(self._handle)
             self._handle = c_void_p(None)
-        if getattr(self, "_owns_comm", False) and getattr(self, "comm", None) is not None:
+        if (
+            getattr(self, "_owns_comm", False)
+            and getattr(self, "comm", None) is not None
+        ):
             self.comm.close()
             self._owns_comm = False
 
@@ -557,11 +590,15 @@ class DistributedSimulation:
         nl = c_int32(0)
         ng = c_int32(0)
         self._check_rc(
-            self._lib.gmd_dist_dd_local_counts(self._handle, ctypes.byref(nl), ctypes.byref(ng))
+            self._lib.gmd_dist_dd_local_counts(
+                self._handle, ctypes.byref(nl), ctypes.byref(ng)
+            )
         )
         return (int(nl.value), int(ng.value))
 
-    def eval(self, *, compute_virial: bool = True) -> tuple[float, np.ndarray, np.ndarray]:
+    def eval(
+        self, *, compute_virial: bool = True
+    ) -> tuple[float, np.ndarray, np.ndarray]:
         """Evaluate distributed `(pe_ev, forces_N3, virial6_ev)` across all 3D bricks."""
         pe = c_double(0.0)
         forces = np.empty((self.n_atoms, 3), dtype=np.float64)
@@ -589,13 +626,17 @@ class DistributedSimulation:
     @property
     def velocities(self) -> np.ndarray:
         out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_dist_dd_get_velocities(self._handle, _ptr_f64(out)))
+        self._check_rc(
+            self._lib.gmd_dist_dd_get_velocities(self._handle, _ptr_f64(out))
+        )
         return out
 
     @velocities.setter
     def velocities(self, vel: np.ndarray) -> None:
         arr = np.ascontiguousarray(vel, dtype=np.float64).reshape(self.n_atoms, 3)
-        self._check_rc(self._lib.gmd_dist_dd_set_velocities(self._handle, _ptr_f64(arr)))
+        self._check_rc(
+            self._lib.gmd_dist_dd_set_velocities(self._handle, _ptr_f64(arr))
+        )
         self._has_initialized_vel = True
 
     @property
@@ -619,7 +660,9 @@ class DistributedSimulation:
     ) -> StageResult:
         """Distributed global FIRE 2.0 energy minimization across 3D bricks."""
         sd = _CStageDesc()
-        min_name_b = (stage_name if stage_name is not None else "minimize").encode("utf-8")
+        min_name_b = (stage_name if stage_name is not None else "minimize").encode(
+            "utf-8"
+        )
         sd.name = min_name_b
         sd.ensemble = b"minimize"
         sd.steps = int(steps)
@@ -638,7 +681,9 @@ class DistributedSimulation:
         sd.progress_user_data = None
 
         cr = _CStageResult()
-        rc = self._lib.gmd_dist_dd_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        rc = self._lib.gmd_dist_dd_run_stage(
+            self._handle, ctypes.byref(sd), ctypes.byref(cr)
+        )
         if prog_exc:
             raise prog_exc[0]
         self._check_rc(rc)
@@ -670,13 +715,18 @@ class DistributedSimulation:
 
         if init_temp is not None:
             init_t = float(init_temp)
-        elif not self._has_initialized_vel and integ.ensemble not in ("nve", "minimize"):
+        elif not self._has_initialized_vel and integ.ensemble not in (
+            "nve",
+            "minimize",
+        ):
             init_t = float(integ.temp_k)
         else:
             init_t = -1.0
 
         ens_b = integ.ensemble.encode("utf-8")
-        name_b = (stage_name if stage_name is not None else "production").encode("utf-8")
+        name_b = (stage_name if stage_name is not None else "production").encode(
+            "utf-8"
+        )
         traj_b = str(traj).encode("utf-8") if traj is not None else None
         dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
 
@@ -691,7 +741,9 @@ class DistributedSimulation:
         sd.init_temp_k = init_t
         sd.press_bar = float(getattr(integ, "press_bar", 1.0))
         sd.tau_p_fs = float(getattr(integ, "tau_p_fs", 1000.0))
-        sd.compressibility_bar_inv = float(getattr(integ, "compressibility_bar_inv", 4.5e-5))
+        sd.compressibility_bar_inv = float(
+            getattr(integ, "compressibility_bar_inv", 4.5e-5)
+        )
         sd.barostat_mode = _BARO_MODE_MAP[
             _normalize_barostat_mode(getattr(integ, "barostat_mode", "isotropic"))
         ]
@@ -703,7 +755,9 @@ class DistributedSimulation:
         else:
             sd.has_press_tensor = 0
         # Surface tension in Python API is mN/m (1 mN/m = 100 bar*Angstrom).
-        sd.surface_tension_bar_ang = float(getattr(integ, "surface_tension", 0.0)) * 100.0
+        sd.surface_tension_bar_ang = (
+            float(getattr(integ, "surface_tension", 0.0)) * 100.0
+        )
         sd.fmax_ev_ang = float(getattr(integ, "fmax_ev_ang", 0.05))
         sd.max_step_ang = float(getattr(integ, "max_step_ang", 0.10))
         sd.seed = int(seed if seed is not None else self.seed)
@@ -716,14 +770,18 @@ class DistributedSimulation:
         sd.dump_forces_path = dump_b
         sd.verbose = 1 if verbose else 0
         prog_every, prog_cb, prog_exc = _prepare_progress_binding(
-            progress_every_steps, progress_callback, default_steps=max(int(steps), int(warmup))
+            progress_every_steps,
+            progress_callback,
+            default_steps=max(int(steps), int(warmup)),
         )
         sd.progress_every_steps = prog_every
         sd.progress_callback = prog_cb
         sd.progress_user_data = None
 
         cr = _CStageResult()
-        rc = self._lib.gmd_dist_dd_run_stage(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        rc = self._lib.gmd_dist_dd_run_stage(
+            self._handle, ctypes.byref(sd), ctypes.byref(cr)
+        )
         if prog_exc:
             raise prog_exc[0]
         self._check_rc(rc)
@@ -753,7 +811,7 @@ def run_distributed_remd(
     device_id: int | None = None,
     threads_per_replica: int = 1,
     seed: int = 12345,
-):
+) -> RemdResult:
     """Multi-node Parallel-Tempering or Biased REMD (PT-REMD, REUS, PT-WTE, PTWTE-WTM, PT-OPES).
 
     When `biases=None`, uses pure `O(M)` scalar temperature-exchange with zero coordinate
@@ -774,7 +832,9 @@ def run_distributed_remd(
 
     bundle = make_potential(potential)
     betas = 1.0 / (BOLTZMANN_EV_K * temps)
-    rng = np.random.default_rng(seed)  # Identical deterministic Metropolis decisions across ranks!
+    rng = np.random.default_rng(
+        seed
+    )  # Identical deterministic Metropolis decisions across ranks!
 
     R = comm.size
     rk = comm.rank
@@ -841,7 +901,9 @@ def run_distributed_remd(
                 kt_loc = np.zeros(m_rep, dtype=np.float64)
                 for slot in owned_walkers:
                     if bias_list[slot] is None:
-                        sr = local_sims[slot].run(steps_per_exchange, thermo=steps_per_exchange)
+                        sr = local_sims[slot].run(
+                            steps_per_exchange, thermo=steps_per_exchange
+                        )
                         local_sys[slot].positions = local_sims[slot].positions
                         local_sys[slot].velocities = local_sims[slot].velocities
                         pe_loc[slot] = float(sr.final_pe_ev)
@@ -888,10 +950,46 @@ def run_distributed_remd(
                     if oi == oj:
                         if rk == oi:
                             bi, bj = bias_list[i], bias_list[j]
-                            vi_i = bi.potential(local_sys[i], potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[i]), step=cur_step) if bi is not None else 0.0
-                            vi_j = bi.potential(local_sys[j], potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[i]), step=cur_step) if bi is not None else 0.0
-                            vj_i = bj.potential(local_sys[i], potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[j]), step=cur_step) if bj is not None else 0.0
-                            vj_j = bj.potential(local_sys[j], potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[j]), step=cur_step) if bj is not None else 0.0
+                            vi_i = (
+                                bi.potential(
+                                    local_sys[i],
+                                    potential_energy_ev=float(slot_pe[i]),
+                                    temp_k=float(temps[i]),
+                                    step=cur_step,
+                                )
+                                if bi is not None
+                                else 0.0
+                            )
+                            vi_j = (
+                                bi.potential(
+                                    local_sys[j],
+                                    potential_energy_ev=float(slot_pe[j]),
+                                    temp_k=float(temps[i]),
+                                    step=cur_step,
+                                )
+                                if bi is not None
+                                else 0.0
+                            )
+                            vj_i = (
+                                bj.potential(
+                                    local_sys[i],
+                                    potential_energy_ev=float(slot_pe[i]),
+                                    temp_k=float(temps[j]),
+                                    step=cur_step,
+                                )
+                                if bj is not None
+                                else 0.0
+                            )
+                            vj_j = (
+                                bj.potential(
+                                    local_sys[j],
+                                    potential_energy_ev=float(slot_pe[j]),
+                                    temp_k=float(temps[j]),
+                                    step=cur_step,
+                                )
+                                if bj is not None
+                                else 0.0
+                            )
                             delta_loc[i] = remd_metropolis_delta(
                                 float(betas[i]),
                                 float(betas[j]),
@@ -914,15 +1012,24 @@ def run_distributed_remd(
                             peer_pos_cache[i] = rx_pos
                             bi = bias_list[i]
                             if bi is not None:
-                                vi_i = bi.potential(local_sys[i], potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[i]), step=cur_step)
+                                vi_i = bi.potential(
+                                    local_sys[i],
+                                    potential_energy_ev=float(slot_pe[i]),
+                                    temp_k=float(temps[i]),
+                                    step=cur_step,
+                                )
                                 tmp_peer_sys.positions = rx_pos
-                                vi_j = bi.potential(tmp_peer_sys, potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[i]), step=cur_step)
+                                vi_j = bi.potential(
+                                    tmp_peer_sys,
+                                    potential_energy_ev=float(slot_pe[j]),
+                                    temp_k=float(temps[i]),
+                                    step=cur_step,
+                                )
                             else:
                                 vi_i = vi_j = 0.0
-                            delta_loc[i] = (
-                                (float(betas[i]) - float(betas[j])) * (float(slot_pe[j]) - float(slot_pe[i]))
-                                + float(betas[i]) * (vi_j - vi_i)
-                            )
+                            delta_loc[i] = (float(betas[i]) - float(betas[j])) * (
+                                float(slot_pe[j]) - float(slot_pe[i])
+                            ) + float(betas[i]) * (vi_j - vi_i)
                         elif rk == oj:
                             rx_pos = comm.sendrecv(
                                 local_sys[j].positions,
@@ -934,9 +1041,19 @@ def run_distributed_remd(
                             peer_pos_cache[j] = rx_pos
                             bj = bias_list[j]
                             if bj is not None:
-                                vj_j = bj.potential(local_sys[j], potential_energy_ev=float(slot_pe[j]), temp_k=float(temps[j]), step=cur_step)
+                                vj_j = bj.potential(
+                                    local_sys[j],
+                                    potential_energy_ev=float(slot_pe[j]),
+                                    temp_k=float(temps[j]),
+                                    step=cur_step,
+                                )
                                 tmp_peer_sys.positions = rx_pos
-                                vj_i = bj.potential(tmp_peer_sys, potential_energy_ev=float(slot_pe[i]), temp_k=float(temps[j]), step=cur_step)
+                                vj_i = bj.potential(
+                                    tmp_peer_sys,
+                                    potential_energy_ev=float(slot_pe[i]),
+                                    temp_k=float(temps[j]),
+                                    step=cur_step,
+                                )
                             else:
                                 vj_i = vj_j = 0.0
                             delta_loc[i] = float(betas[j]) * (vj_i - vj_j)
@@ -953,8 +1070,14 @@ def run_distributed_remd(
                         scale_j = math.sqrt(temps[j] / temps[i])
                         if oi == oj:
                             if rk == oi:
-                                xi, xj = local_sims[i].positions, local_sims[j].positions
-                                vi, vj = local_sims[i].velocities, local_sims[j].velocities
+                                xi, xj = (
+                                    local_sims[i].positions,
+                                    local_sims[j].positions,
+                                )
+                                vi, vj = (
+                                    local_sims[i].velocities,
+                                    local_sims[j].velocities,
+                                )
                                 local_sims[i].positions = xj
                                 local_sims[j].positions = xi
                                 local_sims[i].velocities = vj * scale_i

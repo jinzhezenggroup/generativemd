@@ -28,7 +28,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -36,6 +35,9 @@ from generative_compiler.mlip.spec import (
 )
 
 from ._spline import build_pair_hermite_spline
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 
 @dataclass(frozen=True)
@@ -155,8 +157,8 @@ def load_and_trace_sw(
         inside = rs < (p.a - 1e-6)
         denom = np.minimum(rs - p.a, -1e-6)
         inv_rs = 1.0 / np.maximum(rs, 1e-6)
-        inv_rs_p = inv_rs ** p.p
-        inv_rs_q = (inv_rs ** p.q) if p.q != 0 else np.ones_like(inv_rs)
+        inv_rs_p = inv_rs**p.p
+        inv_rs_q = (inv_rs**p.q) if p.q != 0 else np.ones_like(inv_rs)
         exp2 = np.where(inside, np.exp(np.maximum(1.0 / denom, -80.0)), 0.0)
         e2_c = half_A_eps * (p.B * inv_rs_p - inv_rs_q) * exp2
         w_c = np.where(inside, np.exp(np.maximum(p.gamma / denom, -80.0)), 0.0)
@@ -172,7 +174,7 @@ def load_and_trace_sw(
         r_core=0.35,
     )
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)

@@ -14,16 +14,27 @@ import generativemd as gmd
 
 # 1. Build or load any periodic atomic structure (.extxyz, POSCAR, .data, .gro/.top, prmtop/inpcrd)
 a0 = 5.431
-basis = np.array([
-    [0.0, 0.0, 0.0], [0.25, 0.25, 0.25],
-    [0.0, 0.5, 0.5], [0.25, 0.75, 0.75],
-    [0.5, 0.0, 0.5], [0.75, 0.25, 0.75],
-    [0.5, 0.5, 0.0], [0.75, 0.75, 0.25],
-])
-coords = np.array([
-    (np.array([i, j, k]) + b) * a0
-    for i in range(4) for j in range(4) for k in range(4) for b in basis
-])  # 512 Si atoms
+basis = np.array(
+    [
+        [0.0, 0.0, 0.0],
+        [0.25, 0.25, 0.25],
+        [0.0, 0.5, 0.5],
+        [0.25, 0.75, 0.75],
+        [0.5, 0.0, 0.5],
+        [0.75, 0.25, 0.75],
+        [0.5, 0.5, 0.0],
+        [0.75, 0.75, 0.25],
+    ]
+)
+coords = np.array(
+    [
+        (np.array([i, j, k]) + b) * a0
+        for i in range(4)
+        for j in range(4)
+        for k in range(4)
+        for b in basis
+    ]
+)  # 512 Si atoms
 system = gmd.System(
     symbols=["Si"] * len(coords),
     positions=coords,
@@ -41,7 +52,9 @@ pot = gmd.potential("si", frontend="sw", precision="fp32")
 with gmd.Simulation(system, pot) as sim:
     # A. FIRE 2.0 energy minimization
     min_res = sim.minimize(fmax=0.01, steps=500)
-    print(f"Minimized PE = {min_res.final_pe_ev:.4f} eV (converged={min_res.converged})")
+    print(
+        f"Minimized PE = {min_res.final_pe_ev:.4f} eV (converged={min_res.converged})"
+    )
 
     # B. Canonical NVT equilibration (Bussi stochastic velocity rescaling CSVR)
     eq_res = sim.run(
@@ -54,7 +67,9 @@ with gmd.Simulation(system, pot) as sim:
     # C. Isothermal-isobaric NPT equilibration (Bernetti-Bussi C-rescale barostat)
     npt_res = sim.run(
         steps=2_000,
-        integrator=gmd.CRescale(temp=300.0, press_bar=1.0, dt_fs=1.0, tau_fs=100.0, tau_p_fs=1000.0),
+        integrator=gmd.CRescale(
+            temp=300.0, press_bar=1.0, dt_fs=1.0, tau_fs=100.0, tau_p_fs=1000.0
+        ),
         thermo=200,
     )
 

@@ -23,12 +23,14 @@ import typing
 from fractions import Fraction
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
 )
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 
 def build_pair_hermite_spline(
@@ -62,13 +64,19 @@ def build_pair_hermite_spline(
         r_clamped = np.maximum(r_pts, rc_safe)
         y_hi = np.where(
             (r_pts < rcut)[:, None],
-            np.asarray(pair_curves_fn(ti, tj, r_clamped), dtype=np.float64).reshape(-1, n_channels),
+            np.asarray(pair_curves_fn(ti, tj, r_clamped), dtype=np.float64).reshape(
+                -1, n_channels
+            ),
             0.0,
         )
         if not np.any(r_pts < rc_safe):
             return y_hi
-        pts_c = np.array([rc_safe, rc_safe + dr_fd, rc_safe + 2.0 * dr_fd], dtype=np.float64)
-        yc = np.asarray(pair_curves_fn(ti, tj, pts_c), dtype=np.float64).reshape(3, n_channels)
+        pts_c = np.array(
+            [rc_safe, rc_safe + dr_fd, rc_safe + 2.0 * dr_fd], dtype=np.float64
+        )
+        yc = np.asarray(pair_curves_fn(ti, tj, pts_c), dtype=np.float64).reshape(
+            3, n_channels
+        )
         y0 = yc[0]
         dy0 = (-3.0 * yc[0] + 4.0 * yc[1] - yc[2]) / (2.0 * dr_fd)
         d2y0 = (yc[0] - 2.0 * yc[1] + yc[2]) / (dr_fd * dr_fd)
@@ -97,7 +105,9 @@ def build_pair_hermite_spline(
             pair_blocks.append(np.stack([a0, a1, a2, a3], axis=-1))
 
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
-    spline_packed_np = np.ascontiguousarray(np.concatenate(pair_blocks, axis=0), dtype=np_dt)
+    spline_packed_np = np.ascontiguousarray(
+        np.concatenate(pair_blocks, axis=0), dtype=np_dt
+    )
     off_d_np = (np.arange(p_cnt, dtype=np.float64) * (p_cnt * r_stride)).astype(np_dt)
     off_s_np = (np.arange(p_cnt, dtype=np.float64) * r_stride).astype(np_dt)
     return spline_packed_np, off_d_np, off_s_np, inv_step_exact
@@ -126,7 +136,9 @@ def trace_csr_fused_pair_potential(
     p_cnt = len(species)
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
     spline_1ch, off_d_np, off_s_np, inv_step_exact = build_pair_hermite_spline(
-        lambda ti, tj, r: np.asarray(pair_edge_energy_fn(ti, tj, r), dtype=np.float64)[:, None],
+        lambda ti, tj, r: np.asarray(pair_edge_energy_fn(ti, tj, r), dtype=np.float64)[
+            :, None
+        ],
         species=species,
         rcut=rcut,
         n_channels=1,
@@ -136,10 +148,12 @@ def trace_csr_fused_pair_potential(
     )
     # Split 50/50 across 2 channels so TensorIR keeps the 3D (N, 2, 2) BSS shape.
     half_c = (0.5 * spline_1ch).astype(np_dt)
-    spline_packed_np = np.ascontiguousarray(np.concatenate([half_c, half_c], axis=1), dtype=np_dt)
+    spline_packed_np = np.ascontiguousarray(
+        np.concatenate([half_c, half_c], axis=1), dtype=np_dt
+    )
     l_map_pair = np.array([0, 0], dtype=np.int64)
 
-    def _fused_pair_energy_fn(g: EdgeGraphInputs):
+    def _fused_pair_energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         n_a, n_e = g.n_atoms, g.n_edges
@@ -231,7 +245,7 @@ def trace_pairwise_potential(
     sh_t = shift_m.astype(np_dt)
     rc2 = rc * rc
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         pidx = [(0, g.dst_type_e), (1, g.src_type_e)]

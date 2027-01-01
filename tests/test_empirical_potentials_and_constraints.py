@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import math
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import generativemd as gmd
 import numpy as np
@@ -23,8 +23,15 @@ from _capabilities import (
     has_generative_compiler as _has_gqc,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+    from typing import Any
 
-def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):
+
+def _build_edges(
+    pos: np.ndarray, types: np.ndarray, rcut: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     n = len(pos)
     ev, dst, src, dte, ste = [], [], [], [], []
     for i in range(n):
@@ -47,7 +54,14 @@ def _build_edges(pos: np.ndarray, types: np.ndarray, rcut: float):
     )
 
 
-def _eval_traced(traced, pos: np.ndarray, types: np.ndarray, rcut: float, *, need_src: bool = False):
+def _eval_traced(
+    traced: Any,
+    pos: np.ndarray,
+    types: np.ndarray,
+    rcut: float,
+    *,
+    need_src: bool = False,
+) -> tuple[float, np.ndarray]:
     from generative_compiler.tensor import execute
 
     ev, dst, src, dte, ste = _build_edges(pos, types, rcut)
@@ -76,14 +90,14 @@ def _eval_traced(traced, pos: np.ndarray, types: np.ndarray, rcut: float, *, nee
 
 def _trace_and_assert_fd_forces(
     label: str,
-    loader,
+    loader: Callable[..., Any],
     source: str,
     pos: np.ndarray,
     types: np.ndarray,
     *,
     need_src: bool = False,
     tol: float = 2e-6,
-    **loader_kwargs,
+    **loader_kwargs: Any,
 ) -> tuple[float, np.ndarray]:
     # Verify default (4, 12) dynamic symbolic trace first, then trace at exact (N, E)
     # extents for static TensorIR reference interpreter verification.
@@ -99,7 +113,9 @@ def _trace_and_assert_fd_forces(
     )
     e0, f_ad = _eval_traced(traced, pos, types, spec.rcut, need_src=need_src)
     # Conservation of total linear momentum (translational invariance)
-    assert float(np.max(np.abs(np.sum(f_ad, axis=0)))) < 1e-11, f"{label} violates net force == 0"
+    assert float(np.max(np.abs(np.sum(f_ad, axis=0)))) < 1e-11, (
+        f"{label} violates net force == 0"
+    )
     eps = 1e-5
     f_fd = np.zeros_like(pos)
     for i in range(len(pos)):
@@ -119,7 +135,9 @@ def _trace_and_assert_fd_forces(
 # ============================================================================
 # 1. Pure-Python Registry, Topology, Constraint Conversion, & Parser Checks
 # ============================================================================
-def test_canonical_19_potential_registry_and_topology_constraint_builder(tmp_path: Path) -> None:
+def test_canonical_19_potential_registry_and_topology_constraint_builder(
+    tmp_path: Path,
+) -> None:
     """Verify 1-to-1 canonical 19 built-in potential frontends across mlip/ff/dispersion & constraints."""
     assert len(gmd.potentials.POTENTIAL_MODULES) == 19
     assert len(gmd.potentials.MLIP_MODULES) == 2
@@ -153,7 +171,9 @@ def test_canonical_19_potential_registry_and_topology_constraint_builder(tmp_pat
 
     eps = {
         ep.name
-        for ep in importlib.metadata.entry_points(group="generative_compiler.mlip.frontends")
+        for ep in importlib.metadata.entry_points(
+            group="generative_compiler.mlip.frontends"
+        )
         if ep.value.startswith("generativemd.")
     }
     # Strict 1-to-1 canonical registry: zero duplicate DeePMD or legacy alias entry points
@@ -288,7 +308,13 @@ def test_canonical_19_potential_registry_and_topology_constraint_builder(tmp_pat
         symbols=["C", "N", "CA", "C", "N"],
         atom_types=["C", "N", "CA", "C", "N"],
         positions=np.array(
-            [[0.0, 0.0, 0.0], [1.33, 0.0, 0.0], [2.0, 1.2, 0.0], [3.4, 1.2, 0.4], [4.2, 2.2, 0.1]]
+            [
+                [0.0, 0.0, 0.0],
+                [1.33, 0.0, 0.0],
+                [2.0, 1.2, 0.0],
+                [3.4, 1.2, 0.4],
+                [4.2, 2.2, 0.1],
+            ]
         ),
         bonds=[(0, 1), (1, 2), (2, 3), (3, 4)],
         box=(20.0, 20.0, 20.0),
@@ -360,7 +386,9 @@ def _bruteforce_meam(pos: np.ndarray, key: str) -> float:
                 rho2_sq += wj2 * wk2 * (c * c - 1.0 / 3.0)
                 rho3_sq += wj3 * wk3 * (c * c * c - 0.6 * c)
 
-        gamma = (el.t1 * rho1_sq + el.t2 * rho2_sq + el.t3 * rho3_sq) / (rho0 * rho0 + 1e-20)
+        gamma = (el.t1 * rho1_sq + el.t2 * rho2_sq + el.t3 * rho3_sq) / (
+            rho0 * rho0 + 1e-20
+        )
         g_shape = 2.0 / (1.0 + math.exp(min(max(-gamma, -40.0), 40.0)))
         rhobar = (rho0 * g_shape) / (el.z_ref * el.rho0)
         e_emb = (el.A * el.ec * rhobar * math.log(rhobar)) if rhobar > 1e-18 else 0.0
@@ -391,10 +419,24 @@ def _bruteforce_vashishta(pos: np.ndarray, types: np.ndarray, key: str) -> float
                 continue
             zz = COULOMB_EV_ANG * float(p.Z[ti] * p.Z[tj])
             vr, _ = _v2_val_and_deriv(
-                r, p.H[ti, tj], p.eta[ti, tj], zz, p.D[ti, tj], p.W[ti, tj], inv_l1, inv_l4
+                r,
+                p.H[ti, tj],
+                p.eta[ti, tj],
+                zz,
+                p.D[ti, tj],
+                p.W[ti, tj],
+                inv_l1,
+                inv_l4,
             )
             vrc, dvrc = _v2_val_and_deriv(
-                p.rcut, p.H[ti, tj], p.eta[ti, tj], zz, p.D[ti, tj], p.W[ti, tj], inv_l1, inv_l4
+                p.rcut,
+                p.H[ti, tj],
+                p.eta[ti, tj],
+                zz,
+                p.D[ti, tj],
+                p.W[ti, tj],
+                inv_l1,
+                inv_l4,
             )
             e2 += 0.5 * (vr - vrc - (r - p.rcut) * dvrc)
 
@@ -417,7 +459,12 @@ def _bruteforce_vashishta(pos: np.ndarray, types: np.ndarray, key: str) -> float
                 for k in range(n):
                     if k == i or k == j or int(types[k]) != in2:
                         continue
-                    if in1 == in2 and rl.r0_1 == rl.r0_2 and rl.gamma1 == rl.gamma2 and k < j:
+                    if (
+                        in1 == in2
+                        and rl.r0_1 == rl.r0_2
+                        and rl.gamma1 == rl.gamma2
+                        and k < j
+                    ):
                         continue
                     vk = pos[k] - pos[i]
                     rk = float(np.linalg.norm(vk))
@@ -484,8 +531,15 @@ def _bruteforce_rebo(pos: np.ndarray, types: np.ndarray, key: str) -> float:
                         c = float(np.dot(uji, rjk_v / rjk))
                         g_ji += f_jk * float(_brenner_gc_eval(np.array([c]))[0])
 
-                b_bar = 0.5 * (1.0 / math.sqrt(1.0 + max(g_ij, 0.0)) + 1.0 / math.sqrt(1.0 + max(g_ji, 0.0)))
-                v_rep = (1.0 + p.Q[ti, tj] / r) * p.A[ti, tj] * math.exp(-p.alpha[ti, tj] * r)
+                b_bar = 0.5 * (
+                    1.0 / math.sqrt(1.0 + max(g_ij, 0.0))
+                    + 1.0 / math.sqrt(1.0 + max(g_ji, 0.0))
+                )
+                v_rep = (
+                    (1.0 + p.Q[ti, tj] / r)
+                    * p.A[ti, tj]
+                    * math.exp(-p.alpha[ti, tj] * r)
+                )
                 v_att = (
                     p.B1[ti, tj] * math.exp(-p.beta1[ti, tj] * r)
                     + p.B2[ti, tj] * math.exp(-p.beta2[ti, tj] * r)
@@ -503,7 +557,12 @@ def _bruteforce_rebo(pos: np.ndarray, types: np.ndarray, key: str) -> float:
                     sig2 = float(p.lj_sig[ti, tj] ** 2)
                     sr6 = (sig2 / (r * r)) ** 3
                     sc6 = (sig2 / (p.rcut * p.rcut)) ** 3
-                    e_lj = 0.5 * s_noncov * s_in * (feps * (sr6 * sr6 - sr6) - feps * (sc6 * sc6 - sc6))
+                    e_lj = (
+                        0.5
+                        * s_noncov
+                        * s_in
+                        * (feps * (sr6 * sr6 - sr6) - feps * (sc6 * sc6 - sc6))
+                    )
             etot += e_cov + e_lj
     return etot
 
@@ -542,7 +601,13 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
 
     # 2. Buckingham / Born-Mayer-Huggins (BKS SiO2 + Tosi-Fumi NaCl)
     pos_ox = np.array(
-        [[0.0, 0.0, 0.0], [1.62, 0.1, 0.0], [-0.5, 1.55, 0.2], [1.8, 1.9, 1.1], [3.1, 0.4, 0.7]],
+        [
+            [0.0, 0.0, 0.0],
+            [1.62, 0.1, 0.0],
+            [-0.5, 1.55, 0.2],
+            [1.8, 1.9, 1.1],
+            [3.1, 0.4, 0.7],
+        ],
         dtype=np.float64,
     )
     t_ox = np.array([0, 1, 1, 0, 1], dtype=np.int64)
@@ -552,13 +617,16 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
         )
 
     # 3. Morse metal cluster (Cu)
-    pos_m = (
-        np.array(
-            [[0.0, 0.0, 0.0], [2.52, 0.0, 0.0], [1.26, 2.18, 0.0], [1.26, 0.73, 2.06], [3.7, 1.9, 1.1]],
-            dtype=np.float64,
-        )
-        + rng.normal(0.0, 0.06, size=(5, 3))
-    )
+    pos_m = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.52, 0.0, 0.0],
+            [1.26, 2.18, 0.0],
+            [1.26, 0.73, 2.06],
+            [3.7, 1.9, 1.1],
+        ],
+        dtype=np.float64,
+    ) + rng.normal(0.0, 0.06, size=(5, 3))
     t_m = np.zeros(len(pos_m), dtype=np.int64)
     _trace_and_assert_fd_forces("Morse(Cu)", load_and_trace_morse, "cu", pos_m, t_m)
 
@@ -585,42 +653,43 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
         )
 
     # 7. Exact O(E) Angular MEAM (`si` & `cu`) — FD forces + O(N*d^2) brute-force parity (<1e-12 eV!)
-    pos_si = (
-        np.array(
-            [
-                [0.0, 0.0, 0.0],
-                [1.36, 1.36, 1.36],
-                [2.72, 2.72, 0.0],
-                [2.72, 0.0, 2.72],
-                [0.0, 2.72, 2.72],
-                [1.40, 3.95, 1.32],
-            ],
-            dtype=np.float64,
-        )
-        + rng.normal(0.0, 0.07, size=(6, 3))
-    )
+    pos_si = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.36, 1.36, 1.36],
+            [2.72, 2.72, 0.0],
+            [2.72, 0.0, 2.72],
+            [0.0, 2.72, 2.72],
+            [1.40, 3.95, 1.32],
+        ],
+        dtype=np.float64,
+    ) + rng.normal(0.0, 0.07, size=(6, 3))
     t_si = np.zeros(len(pos_si), dtype=np.int64)
     e_meam_si, _ = _trace_and_assert_fd_forces(
         "MEAM(Si)", load_and_trace_meam, "si", pos_si, t_si
     )
     e_meam_si_ref = _bruteforce_meam(pos_si, "si")
-    assert abs(e_meam_si - e_meam_si_ref) < 1e-11, f"MEAM Si O(E)={e_meam_si} vs ref={e_meam_si_ref}"
+    assert abs(e_meam_si - e_meam_si_ref) < 1e-11, (
+        f"MEAM Si O(E)={e_meam_si} vs ref={e_meam_si_ref}"
+    )
 
     e_meam_cu, _ = _trace_and_assert_fd_forces(
         "MEAM(Cu)", load_and_trace_meam, "cu", pos_m, t_m
     )
     e_meam_cu_ref = _bruteforce_meam(pos_m, "cu")
-    assert abs(e_meam_cu - e_meam_cu_ref) < 1e-11, f"MEAM Cu O(E)={e_meam_cu} vs ref={e_meam_cu_ref}"
+    assert abs(e_meam_cu - e_meam_cu_ref) < 1e-11, (
+        f"MEAM Cu O(E)={e_meam_cu} vs ref={e_meam_cu_ref}"
+    )
 
     # 8. Exact O(E) Vashishta 2+3-body (`sio2` & `sic`) — FD forces + O(N*d^2) reference parity
     pos_sio2 = np.array(
         [
-            [0.0, 0.0, 0.0],       # Si
-            [1.61, 0.05, 0.02],    # O
-            [-0.54, 1.52, 0.04],   # O
+            [0.0, 0.0, 0.0],  # Si
+            [1.61, 0.05, 0.02],  # O
+            [-0.54, 1.52, 0.04],  # O
             [-0.52, -0.76, 1.31],  # O
-            [-0.55, -0.74, -1.32], # O
-            [2.85, 1.05, 0.15],    # Si
+            [-0.55, -0.74, -1.32],  # O
+            [2.85, 1.05, 0.15],  # Si
         ],
         dtype=np.float64,
     )
@@ -629,7 +698,9 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
         "Vashishta(SiO2)", load_and_trace_vashishta, "sio2", pos_sio2, t_sio2, lmax=14
     )
     e_vash_ref = _bruteforce_vashishta(pos_sio2, t_sio2, "sio2")
-    assert abs(e_vash - e_vash_ref) < 5e-4, f"Vashishta O(E)={e_vash} vs ref={e_vash_ref}"
+    assert abs(e_vash - e_vash_ref) < 5e-4, (
+        f"Vashishta O(E)={e_vash} vs ref={e_vash_ref}"
+    )
 
     from generativemd.potentials.ff.vashishta import (
         load_and_trace_vashishta_2b,
@@ -640,7 +711,12 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
         "Vashishta-2B(SiO2)", load_and_trace_vashishta_2b, "sio2", pos_sio2, t_sio2
     )
     e_v3, f_v3 = _trace_and_assert_fd_forces(
-        "Vashishta-3B(SiO2)", load_and_trace_vashishta_3b, "sio2", pos_sio2, t_sio2, lmax=14
+        "Vashishta-3B(SiO2)",
+        load_and_trace_vashishta_3b,
+        "sio2",
+        pos_sio2,
+        t_sio2,
+        lmax=14,
     )
     assert abs((e_v2 + e_v3) - e_vash) < 1e-8
     assert float(np.max(np.abs((f_v2 + f_v3) - f_vash))) < 1e-7
@@ -649,10 +725,10 @@ def test_all_9_new_empirical_potentials_fd_forces_and_bruteforce_parity() -> Non
     # Two interacting CH2/CH3-like hydrocarbon fragments separated by ~3.5 A (tests both REBO & LJ!)
     pos_ch = np.array(
         [
-            [0.0, 0.0, 0.0],     # C0
+            [0.0, 0.0, 0.0],  # C0
             [1.42, 0.05, 0.02],  # C1
-            [-0.55, 0.94, 0.05], # H2 bonded to C0
-            [1.98, -0.89, 0.08], # H3 bonded to C1
+            [-0.55, 0.94, 0.05],  # H2 bonded to C0
+            [1.98, -0.89, 0.08],  # H3 bonded to C1
             [0.65, 0.25, 3.55],  # C4 (2nd layer at ~3.55 A -> AIREBO LJ active!)
             [1.70, 0.45, 3.75],  # H5 bonded to C4
         ],
@@ -719,10 +795,14 @@ def test_charmm_and_class2_forces_virial_fd_and_cpu_gpu_parity() -> None:
         disp_lrc=False,
         charges=np.array([0.15, -0.25, 0.35, -0.30, 0.20, -0.15], dtype=np.float64),
         sigma=np.array([3.65, 3.30, 3.80, 3.40, 3.55, 3.15], dtype=np.float64),
-        epsilon=np.array([0.0045, 0.0060, 0.0050, 0.0055, 0.0042, 0.0070], dtype=np.float64),
+        epsilon=np.array(
+            [0.0045, 0.0060, 0.0050, 0.0055, 0.0042, 0.0070], dtype=np.float64
+        ),
         excl_pairs=np.array([[0, 1], [1, 2], [2, 3], [3, 4], [2, 5]], dtype=np.int32),
         pairs14_atoms=np.array([[0, 3], [1, 4], [0, 5]], dtype=np.int32),
-        pairs14_scales=np.array([[0.5, 0.8], [0.5, 0.8], [0.6, 0.75]], dtype=np.float64),
+        pairs14_scales=np.array(
+            [[0.5, 0.8], [0.5, 0.8], [0.6, 0.75]], dtype=np.float64
+        ),
         # CHARMM Urey-Bradley 1-3 springs
         ub_atoms=np.array([[0, 2], [1, 3], [1, 5]], dtype=np.int32),
         ub_params=np.array([[4.2, 2.45], [3.8, 2.48], [5.1, 2.38]], dtype=np.float64),
@@ -809,9 +889,10 @@ def test_charmm_and_class2_forces_virial_fd_and_cpu_gpu_parity() -> None:
         sys_lrc = sys.copy()
         assert sys_lrc.topology is not None
         sys_lrc.topology.disp_lrc = True
-        with gmd.Simulation(sys_lrc, "topology", device="cpu", threads=2) as s_c, gmd.Simulation(
-            sys_lrc, "topology", device="cuda"
-        ) as s_g:
+        with (
+            gmd.Simulation(sys_lrc, "topology", device="cpu", threads=2) as s_c,
+            gmd.Simulation(sys_lrc, "topology", device="cuda") as s_g,
+        ):
             ec2, fc2, vc2 = s_c.eval(compute_virial=True)
             eg2, fg2, vg2 = s_g.eval(compute_virial=True)
         assert abs(ec2 - eg2) < 1e-12
@@ -843,10 +924,16 @@ def _make_spce_water_box(n_side: int = 2, spacing: float = 3.25) -> gmd.System:
     for ix in range(n_side):
         for iy in range(n_side):
             for iz in range(n_side):
-                base = np.array([ix + 0.5, iy + 0.5, iz + 0.5]) * spacing + rng.normal(0.0, 0.05, 3)
+                base = np.array([ix + 0.5, iy + 0.5, iz + 0.5]) * spacing + rng.normal(
+                    0.0, 0.05, 3
+                )
                 # Slightly perturbed initial bond lengths (1.01 A) to verify step-0 SETTLE projection!
-                h1 = base + np.array([1.01 * math.sin(half), 1.01 * math.cos(half), 0.02])
-                h2 = base + np.array([-0.99 * math.sin(half), 1.00 * math.cos(half), -0.01])
+                h1 = base + np.array(
+                    [1.01 * math.sin(half), 1.01 * math.cos(half), 0.02]
+                )
+                h2 = base + np.array(
+                    [-0.99 * math.sin(half), 1.00 * math.cos(half), -0.01]
+                )
                 syms.extend(["O", "H", "H"])
                 coords.extend([base.tolist(), h1.tolist(), h2.tolist()])
                 charges.extend([-0.8476, 0.4238, 0.4238])
@@ -905,7 +992,9 @@ def test_settle_rigid_water_and_coupled_rattle_2fs_dynamics() -> None:
         ),
     )
     for dev in backends:
-        with gmd.Simulation(dumbbell, "topology", integrator=gmd.NVE(dt_fs=1.0), device=dev) as sim:
+        with gmd.Simulation(
+            dumbbell, "topology", integrator=gmd.NVE(dt_fs=1.0), device=dev
+        ) as sim:
             res = sim.run(steps=20, thermo=1, virial=True)
             # No intermolecular force and zero COM velocity => molecular ideal-gas pressure == 0!
             assert abs(res.final_press_bar) < 2.0, (
@@ -976,7 +1065,16 @@ def test_settle_rigid_water_and_coupled_rattle_2fs_dynamics() -> None:
     )
     bonds_eth = [[0, 1], [0, 2], [0, 3], [0, 4], [1, 5], [1, 6], [1, 7]]
     bparams_eth = [[26.0, 1.53]] + [[30.0, 1.09]] * 6
-    angles_eth = [[1, 0, 2], [1, 0, 3], [1, 0, 4], [0, 1, 5], [0, 1, 6], [0, 1, 7], [2, 0, 3], [5, 1, 6]]
+    angles_eth = [
+        [1, 0, 2],
+        [1, 0, 3],
+        [1, 0, 4],
+        [0, 1, 5],
+        [0, 1, 6],
+        [0, 1, 7],
+        [2, 0, 3],
+        [5, 1, 6],
+    ]
     aparams_eth = [[3.2, 1.91]] * len(angles_eth)
     eth_sys = gmd.System(
         symbols=["C", "C", "H", "H", "H", "H", "H", "H"],
@@ -1011,8 +1109,12 @@ def test_settle_rigid_water_and_coupled_rattle_2fs_dynamics() -> None:
                 assert abs(float(np.dot(vel[h_idx] - vel[c_idx], d_ch))) < 1e-9
 
 
-@pytest.mark.parametrize("engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation])
-def test_spatial_dd_rejects_constraints_settle_and_unsupported_topology(engine: type) -> None:
+@pytest.mark.parametrize(
+    "engine", [gmd.DistributedSimulation, gmd.DomainDecomposedSimulation]
+)
+def test_spatial_dd_rejects_constraints_settle_and_unsupported_topology(
+    engine: type,
+) -> None:
     """Spatial DD must reject holonomic constraints, SETTLE, and unsupported topology terms."""
     dimer_constrained = gmd.System(
         symbols=["Ar", "Ar"],
@@ -1052,7 +1154,9 @@ def test_spatial_dd_rejects_constraints_settle_and_unsupported_topology(engine: 
         angle_sys = gmd.System(
             symbols=["O", "H", "H"],
             box=(10.0, 10.0, 10.0),
-            positions=np.array([[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [1.0, 2.0, 1.0]], dtype=np.float64),
+            positions=np.array(
+                [[1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [1.0, 2.0, 1.0]], dtype=np.float64
+            ),
             topology=gmd.Topology(
                 angle_atoms=np.array([[1, 0, 2]], dtype=np.int32),
                 angle_params=np.array([[2.0, 1.8]], dtype=np.float64),
@@ -1083,7 +1187,9 @@ def test_native_dist_dd_c_api_rejects_constraints_and_settle() -> None:
             gmd.System(
                 symbols=["Ar", "Ar"],
                 box=(10.0, 10.0, 10.0),
-                positions=np.array([[1.0, 1.0, 1.0], [3.0, 1.0, 1.0]], dtype=np.float64),
+                positions=np.array(
+                    [[1.0, 1.0, 1.0], [3.0, 1.0, 1.0]], dtype=np.float64
+                ),
                 topology=gmd.Topology(
                     constraint_atoms=np.array([[0, 1]], dtype=np.int32),
                     constraint_dists=np.array([2.0], dtype=np.float64),
@@ -1150,17 +1256,27 @@ def test_native_dist_dd_c_api_rejects_constraints_and_settle() -> None:
     not (_has_gpu() and _has_gqc()),
     reason="Requires CUDA GPU, nvcc, libgmd_core.so, and GenerativeQC compiler",
 )
-def test_gpu_aot_compilation_and_nve_of_new_empirical_potentials(tmp_path: Path) -> None:
+def test_gpu_aot_compilation_and_nve_of_new_empirical_potentials(
+    tmp_path: Path,
+) -> None:
     """AOT-compile new Array-API empirical potentials to CUDA .so bundles and run GPU MD."""
     # 1. Multi-species Buckingham BKS SiO2 + ZBL short-range nuclear repulsion (`pot_bks + pot_zbl`!)
     sio2 = gmd.System(
         symbols=["Si", "O", "O", "Si", "O", "O", "Si", "O", "O", "Si", "O", "O"],
         positions=np.array(
             [
-                [1.0, 1.0, 1.0], [2.6, 1.1, 1.0], [0.9, 2.6, 1.1],
-                [5.2, 1.2, 1.3], [6.8, 1.1, 1.4], [5.1, 2.8, 1.2],
-                [1.2, 5.2, 5.0], [2.8, 5.3, 5.1], [1.1, 6.8, 5.2],
-                [5.4, 5.3, 5.2], [7.0, 5.2, 5.3], [5.3, 6.9, 5.1],
+                [1.0, 1.0, 1.0],
+                [2.6, 1.1, 1.0],
+                [0.9, 2.6, 1.1],
+                [5.2, 1.2, 1.3],
+                [6.8, 1.1, 1.4],
+                [5.1, 2.8, 1.2],
+                [1.2, 5.2, 5.0],
+                [2.8, 5.3, 5.1],
+                [1.1, 6.8, 5.2],
+                [5.4, 5.3, 5.2],
+                [7.0, 5.2, 5.3],
+                [5.3, 6.9, 5.1],
             ],
             dtype=np.float64,
         ),
@@ -1193,8 +1309,14 @@ def test_gpu_aot_compilation_and_nve_of_new_empirical_potentials(tmp_path: Path)
         symbols=["Si"] * 8,
         positions=np.array(
             [
-                [0.0, 0.0, 0.0], [0.0, 2.715, 2.715], [2.715, 0.0, 2.715], [2.715, 2.715, 0.0],
-                [1.358, 1.358, 1.358], [1.358, 4.073, 4.073], [4.073, 1.358, 4.073], [4.073, 4.073, 1.358],
+                [0.0, 0.0, 0.0],
+                [0.0, 2.715, 2.715],
+                [2.715, 0.0, 2.715],
+                [2.715, 2.715, 0.0],
+                [1.358, 1.358, 1.358],
+                [1.358, 4.073, 4.073],
+                [4.073, 1.358, 4.073],
+                [4.073, 4.073, 1.358],
             ],
             dtype=np.float64,
         ),
@@ -1239,7 +1361,9 @@ def test_gpu_aot_compilation_and_nve_of_new_empirical_potentials(tmp_path: Path)
         ),
         box=(18.0, 18.0, 18.0),
     )
-    pot_airebo = gmd.potential("rebo:airebo", precision="fp32", cache_dir=tmp_path / "cache")
+    pot_airebo = gmd.potential(
+        "rebo:airebo", precision="fp32", cache_dir=tmp_path / "cache"
+    )
     with gmd.Simulation(ch_mol, pot_airebo, integrator=gmd.NVE(dt_fs=0.25)) as sim:
         sim.minimize(fmax=0.05, steps=120)
         res = sim.run(steps=60, init_temp=200.0, thermo=10)
@@ -1247,7 +1371,9 @@ def test_gpu_aot_compilation_and_nve_of_new_empirical_potentials(tmp_path: Path)
 
 
 @pytest.mark.skipif(not _has_gqc(), reason="Requires GenerativeQC Array-API compiler")
-def test_unified_deepmd_single_interface_across_sea_and_multitask(tmp_path: Path) -> None:
+def test_unified_deepmd_single_interface_across_sea_and_multitask(
+    tmp_path: Path,
+) -> None:
     """Verify single unified `load_and_trace_deepmd` handles se_e2_a dicts/.json & multi-task configs."""
     import json
 
@@ -1269,7 +1395,9 @@ def test_unified_deepmd_single_interface_across_sea_and_multitask(tmp_path: Path
     assert resolved["descriptor"]["type"] == "dpa4"
 
     # 2. Serialized dpmodel `se_e2_a` JSON file -> traced & FD-verified via `deepmd`!
-    dp_desc = pytest.importorskip("deepmd.dpmodel.descriptor.base_descriptor").BaseDescriptor
+    dp_desc = pytest.importorskip(
+        "deepmd.dpmodel.descriptor.base_descriptor"
+    ).BaseDescriptor
     dp_fit = pytest.importorskip("deepmd.dpmodel.fitting.ener_fitting").EnergyFittingNet
     dp_ener = pytest.importorskip("deepmd.dpmodel.model.ener_model").EnergyModel
     desc = dp_desc(
@@ -1324,7 +1452,9 @@ def test_unified_deepmd_single_interface_across_sea_and_multitask(tmp_path: Path
 
 
 @pytest.mark.skipif(not _has_gqc(), reason="Requires GenerativeQC Array-API compiler")
-def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(tmp_path: Path) -> None:
+def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(
+    tmp_path: Path,
+) -> None:
     """Verify DFT-D3/D4 dispersion FD forces, CSR-spline-fused vs algebraic pairwise parity, and GPU export."""
     import json
 
@@ -1343,8 +1473,8 @@ def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(tmp_path: P
         [
             [0.00, 0.00, 0.00],  # C
             [1.42, 0.05, 0.00],  # O
-            [-0.54, 0.94, 0.02], # H
-            [1.82, -0.84, 0.08], # H
+            [-0.54, 0.94, 0.02],  # H
+            [1.82, -0.84, 0.08],  # H
             [0.55, 0.25, 3.45],  # N (noncovalent dimer partner at 3.45 A)
             [1.52, 0.45, 3.62],  # H
         ],
@@ -1397,24 +1527,57 @@ def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(tmp_path: P
     checks = [
         ("LJ(ar)", load_and_trace_lj, "ar", pos_pair * 1.45, t1, {}),
         ("Mie(co2_saft)", load_and_trace_mie, "co2_saft", pos_pair * 1.50, t1, {}),
-        ("Buckingham(sio2_bks)", load_and_trace_buckingham, "sio2_bks", pos_pair * 0.75, t2, {}),
+        (
+            "Buckingham(sio2_bks)",
+            load_and_trace_buckingham,
+            "sio2_bks",
+            pos_pair * 0.75,
+            t2,
+            {},
+        ),
         ("Morse(cu)", load_and_trace_morse, "cu", pos_pair * 1.05, t1, {}),
         ("Yukawa(colloid)", load_and_trace_yukawa, "colloid", pos_pair * 1.25, t1, {}),
-        ("ZBL(Si,O)", load_and_trace_zbl, "zbl", pos_pair * 0.55, t2, {"species": ("Si", "O"), "r_inner": 1.1, "rcut": 2.1}),
-        ("BornMayerTT(nacl)", load_and_trace_born_mayer_tt, "nacl_tosi_fumi", pos_pair * 1.15, t2, {}),
+        (
+            "ZBL(Si,O)",
+            load_and_trace_zbl,
+            "zbl",
+            pos_pair * 0.55,
+            t2,
+            {"species": ("Si", "O"), "r_inner": 1.1, "rcut": 2.1},
+        ),
+        (
+            "BornMayerTT(nacl)",
+            load_and_trace_born_mayer_tt,
+            "nacl_tosi_fumi",
+            pos_pair * 1.15,
+            t2,
+            {},
+        ),
     ]
     for name, loader, src, p_xyz, p_t, kw in checks:
         _, sp_info = loader(src, edge_dtype="float64", csr_spline_fusion=True, **kw)
         ne = len(_build_edges(p_xyz, p_t, sp_info.rcut)[1])
         tr_fused, _ = loader(
-            src, edge_dtype="float64", csr_spline_fusion=True, trace_n_atoms=len(p_xyz), trace_n_edges=ne, **kw
+            src,
+            edge_dtype="float64",
+            csr_spline_fusion=True,
+            trace_n_atoms=len(p_xyz),
+            trace_n_edges=ne,
+            **kw,
         )
         tr_alg, _ = loader(
-            src, edge_dtype="float64", csr_spline_fusion=False, trace_n_atoms=len(p_xyz), trace_n_edges=ne, **kw
+            src,
+            edge_dtype="float64",
+            csr_spline_fusion=False,
+            trace_n_atoms=len(p_xyz),
+            trace_n_edges=ne,
+            **kw,
         )
         ef, ff = _eval_traced(tr_fused, p_xyz, p_t, sp_info.rcut)
         ea, fa = _eval_traced(tr_alg, p_xyz, p_t, sp_info.rcut)
-        assert abs(ef - ea) < 1e-7, f"{name} CSR-spline vs algebraic energy delta: {abs(ef - ea):.3e}"
+        assert abs(ef - ea) < 1e-7, (
+            f"{name} CSR-spline vs algebraic energy delta: {abs(ef - ea):.3e}"
+        )
         assert float(np.max(np.abs(ff - fa))) < 2e-6, (
             f"{name} CSR-spline vs algebraic force delta: {np.max(np.abs(ff - fa)):.3e}"
         )
@@ -1440,16 +1603,29 @@ def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(tmp_path: P
             symbols=["Si"] * 8,
             positions=np.array(
                 [
-                    [0.0, 0.0, 0.0], [0.0, 2.715, 2.715], [2.715, 0.0, 2.715], [2.715, 2.715, 0.0],
-                    [1.358, 1.358, 1.358], [1.358, 4.073, 4.073], [4.073, 1.358, 4.073], [4.073, 4.073, 1.358],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 2.715, 2.715],
+                    [2.715, 0.0, 2.715],
+                    [2.715, 2.715, 0.0],
+                    [1.358, 1.358, 1.358],
+                    [1.358, 4.073, 4.073],
+                    [4.073, 1.358, 4.073],
+                    [4.073, 4.073, 1.358],
                 ],
                 dtype=np.float64,
             ),
             box=(5.43, 5.43, 5.43),
         )
-        pot_sw = gmd.potential("sw:si", precision="fp32", cache_dir=tmp_path / "cache_csr")
-        pot_ter = gmd.potential("tersoff:si", precision="fp32", cache_dir=tmp_path / "cache_csr")
-        with gmd.Simulation(si_sub, pot_sw) as s_sw, gmd.Simulation(si_sub, pot_ter) as s_ter:
+        pot_sw = gmd.potential(
+            "sw:si", precision="fp32", cache_dir=tmp_path / "cache_csr"
+        )
+        pot_ter = gmd.potential(
+            "tersoff:si", precision="fp32", cache_dir=tmp_path / "cache_csr"
+        )
+        with (
+            gmd.Simulation(si_sub, pot_sw) as s_sw,
+            gmd.Simulation(si_sub, pot_ter) as s_ter,
+        ):
             e_sw, f_sw, v_sw = s_sw.eval(compute_virial=True)
             e_ter, f_ter, v_ter = s_ter.eval(compute_virial=True)
 
@@ -1467,20 +1643,37 @@ def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(tmp_path: P
         assert float(np.max(np.abs(v_s - (v_sw - 0.5 * v_ter)))) < 1e-5
 
         # Hybrid B: Species-region `pair_style hybrid` (`pot_sw.on_species("Si") + pot_lj.on_species("Ar")`)
-        ar_pts = np.array([[10.0, 10.0, 10.0], [13.7, 10.1, 10.0], [11.8, 13.2, 10.2]], dtype=np.float64)
-        si_pts = np.array([[1.0, 1.0, 1.0], [2.36, 2.36, 2.36], [3.72, 1.0, 3.72]], dtype=np.float64)
+        ar_pts = np.array(
+            [[10.0, 10.0, 10.0], [13.7, 10.1, 10.0], [11.8, 13.2, 10.2]],
+            dtype=np.float64,
+        )
+        si_pts = np.array(
+            [[1.0, 1.0, 1.0], [2.36, 2.36, 2.36], [3.72, 1.0, 3.72]], dtype=np.float64
+        )
         mix_sys = gmd.System(
             symbols=["Si", "Si", "Si", "Ar", "Ar", "Ar"],
             positions=np.vstack([si_pts, ar_pts]),
             box=(20.0, 20.0, 20.0),
         )
-        pot_lj = gmd.potential("lj:ar", precision="fp32", cache_dir=tmp_path / "cache_csr")
+        pot_lj = gmd.potential(
+            "lj:ar", precision="fp32", cache_dir=tmp_path / "cache_csr"
+        )
         pot_region = gmd.hybrid(pot_sw.on_species("Si"), pot_lj.on_species("Ar"))
-        with gmd.Simulation(
-            gmd.System(symbols=["Si"] * 3, positions=si_pts, box=(20.0, 20.0, 20.0)), pot_sw
-        ) as s1, gmd.Simulation(
-            gmd.System(symbols=["Ar"] * 3, positions=ar_pts, box=(20.0, 20.0, 20.0)), pot_lj
-        ) as s2, gmd.Simulation(mix_sys, pot_region) as s_hyb:
+        with (
+            gmd.Simulation(
+                gmd.System(
+                    symbols=["Si"] * 3, positions=si_pts, box=(20.0, 20.0, 20.0)
+                ),
+                pot_sw,
+            ) as s1,
+            gmd.Simulation(
+                gmd.System(
+                    symbols=["Ar"] * 3, positions=ar_pts, box=(20.0, 20.0, 20.0)
+                ),
+                pot_lj,
+            ) as s2,
+            gmd.Simulation(mix_sys, pot_region) as s_hyb,
+        ):
             e1, f1, _ = s1.eval()
             e2, f2, _ = s2.eval()
             eh, fh, _ = s_hyb.eval()
@@ -1518,7 +1711,9 @@ def test_dftd3_dftd4_dispersion_and_csr_spline_fused_pairwise_parity(tmp_path: P
             precision="fp32",
             cache_dir=tmp_path / "cache_csr",
         )
-        with gmd.Simulation(wat_sys, pot_uma + pot_d4, integrator=gmd.NVE(dt_fs=0.25)) as sim:
+        with gmd.Simulation(
+            wat_sys, pot_uma + pot_d4, integrator=gmd.NVE(dt_fs=0.25)
+        ) as sim:
             e_tot, f_tot, _ = sim.eval()
             assert math.isfinite(e_tot)
             assert float(np.max(np.abs(np.sum(f_tot, axis=0)))) < 1e-4
@@ -1588,21 +1783,30 @@ def test_concurrent_multi_window_umbrella_and_run_windows() -> None:
 )
 def test_custom_potential_jax_md_style(tmp_path: Path) -> None:
     """Verify JAX-MD-style `@gmd.custom_potential` (pair & many-body graph modes) on GPU."""
+
     # 1. Pairwise decorator (`mode="pair"`) with smooth C^2 soft-sphere repulsion
-    @gmd.custom_potential(rcut=4.5, species=["Ar"], precision="fp32", cache_dir=tmp_path / "c1")
-    def soft_sphere(r, xp):
+    @gmd.custom_potential(
+        rcut=4.5, species=["Ar"], precision="fp32", cache_dir=tmp_path / "c1"
+    )
+    def soft_sphere(r: Any, xp: Any) -> Any:
         u = xp.maximum(1.0 - r / 4.5, 0.0)
         return 0.25 * (u * u * u)
 
     # 2. Many-body graph decorator (`mode="graph"`) with EAM-style local density embedding
     @gmd.custom_potential(
-        rcut=4.5, species=["Ar"], mode="graph", precision="fp32", cache_dir=tmp_path / "c2"
+        rcut=4.5,
+        species=["Ar"],
+        mode="graph",
+        precision="fp32",
+        cache_dir=tmp_path / "c2",
     )
-    def custom_manybody(g):
+    def custom_manybody(g: Any) -> tuple[Any, Any]:
         xp = g.tracer
         r = xp.sqrt(xp.sum(g.edge_vec * g.edge_vec, axis=-1) + 1e-16)
         u = xp.clip(1.0 - r / 4.5, 0.0, 1.0)
-        rho = xp.scatter_add(xp.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, u * u, axis=0)
+        rho = xp.scatter_add(
+            xp.zeros((g.n_atoms,), dtype="float32"), g.dst_idx, u * u, axis=0
+        )
         e_atom = -0.30 * xp.sqrt(rho + 1e-4) + 0.04 * (rho * rho)
         return xp.sum(e_atom), e_atom
 
@@ -1623,7 +1827,9 @@ def test_custom_potential_jax_md_style(tmp_path: Path) -> None:
 
     # Compose BOTH custom potentials via `+` and verify FD forces + NVE energy conservation!
     pot_combo = soft_sphere + custom_manybody
-    with gmd.Simulation(ar_sys, pot_combo, integrator=gmd.NVE(dt_fs=1.0), device="cuda") as sim:
+    with gmd.Simulation(
+        ar_sys, pot_combo, integrator=gmd.NVE(dt_fs=1.0), device="cuda"
+    ) as sim:
         e0, f0, _ = sim.eval()
         assert math.isfinite(e0)
         assert float(np.max(np.abs(np.sum(f0, axis=0)))) < 1e-4
@@ -1639,7 +1845,9 @@ def test_custom_potential_jax_md_style(tmp_path: Path) -> None:
             sim.positions = xm_pos
             em = sim.potential_energy
             f_fd = -(ep - em) / (2.0 * h)
-            assert abs(f0[0, ax] - f_fd) < 2e-3, f"custom_potential FD mismatch: {f0[0, ax]} vs {f_fd}"
+            assert abs(f0[0, ax] - f_fd) < 2e-3, (
+                f"custom_potential FD mismatch: {f0[0, ax]} vs {f_fd}"
+            )
         sim.positions = ar_sys.positions
         res = sim.run(steps=40, init_temp=120.0, thermo=10)
         assert res.nve_drift_mev_per_atom < 1.0

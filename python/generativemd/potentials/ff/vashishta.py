@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
@@ -30,6 +29,9 @@ from generative_compiler.mlip.spec import (
 
 from .._basis import _real_sph_harm_basis, _stack_channels
 from ._spline import build_pair_hermite_spline, trace_csr_fused_pair_potential
+
+if typing.TYPE_CHECKING:
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 COULOMB_EV_ANG = 14.39964547842567
 
@@ -41,13 +43,13 @@ class VashishtaTripletRule:
     center: str
     nbr1: str
     nbr2: str
-    B: float          # 3-body strength [eV]
-    gamma1: float     # radial exponential parameter for center-nbr1 [Angstrom]
-    r0_1: float       # 3-body short-range cutoff for center-nbr1 [Angstrom]
-    gamma2: float     # radial exponential parameter for center-nbr2 [Angstrom]
-    r0_2: float       # 3-body short-range cutoff for center-nbr2 [Angstrom]
+    B: float  # 3-body strength [eV]
+    gamma1: float  # radial exponential parameter for center-nbr1 [Angstrom]
+    r0_1: float  # 3-body short-range cutoff for center-nbr1 [Angstrom]
+    gamma2: float  # radial exponential parameter for center-nbr2 [Angstrom]
+    r0_2: float  # 3-body short-range cutoff for center-nbr2 [Angstrom]
     cos_theta0: float
-    C: float = 0.0    # Angular saturation parameter (>= 0)
+    C: float = 0.0  # Angular saturation parameter (>= 0)
 
 
 @dataclass(frozen=True)
@@ -55,14 +57,14 @@ class VashishtaParams:
     """Multi-species Vashishta 2-body + 3-body parameter set (eV, Angstrom)."""
 
     species: tuple[str, ...]
-    Z: np.ndarray        # (P,) effective charge [e]
-    H: np.ndarray        # (P, P) steric repulsion [eV * A^eta]
-    eta: np.ndarray      # (P, P) steric exponent
-    D: np.ndarray        # (P, P) charge-dipole polarizability term [eV * A^4]
-    W: np.ndarray        # (P, P) van der Waals C6 term [eV * A^6]
-    lambda1: float       # Coulomb screening length [Angstrom]
-    lambda4: float       # Charge-dipole screening length [Angstrom]
-    rcut: float          # 2-body cutoff radius [Angstrom]
+    Z: np.ndarray  # (P,) effective charge [e]
+    H: np.ndarray  # (P, P) steric repulsion [eV * A^eta]
+    eta: np.ndarray  # (P, P) steric exponent
+    D: np.ndarray  # (P, P) charge-dipole polarizability term [eV * A^4]
+    W: np.ndarray  # (P, P) van der Waals C6 term [eV * A^6]
+    lambda1: float  # Coulomb screening length [Angstrom]
+    lambda4: float  # Charge-dipole screening length [Angstrom]
+    rcut: float  # 2-body cutoff radius [Angstrom]
     triplets: tuple[VashishtaTripletRule, ...]
 
 
@@ -79,8 +81,30 @@ VASHISHTA_PRESETS: dict[str, VashishtaParams] = {
         lambda4=2.50,
         rcut=5.50,
         triplets=(
-            VashishtaTripletRule("Si", "O", "O", B=2.15, gamma1=1.0, r0_1=2.60, gamma2=1.0, r0_2=2.60, cos_theta0=-1.0 / 3.0, C=5.0),
-            VashishtaTripletRule("O", "Si", "Si", B=4.99, gamma1=1.0, r0_1=2.60, gamma2=1.0, r0_2=2.60, cos_theta0=-0.777146, C=5.0),
+            VashishtaTripletRule(
+                "Si",
+                "O",
+                "O",
+                B=2.15,
+                gamma1=1.0,
+                r0_1=2.60,
+                gamma2=1.0,
+                r0_2=2.60,
+                cos_theta0=-1.0 / 3.0,
+                C=5.0,
+            ),
+            VashishtaTripletRule(
+                "O",
+                "Si",
+                "Si",
+                B=4.99,
+                gamma1=1.0,
+                r0_1=2.60,
+                gamma2=1.0,
+                r0_2=2.60,
+                cos_theta0=-0.777146,
+                C=5.0,
+            ),
         ),
     ),
     # Vashishta, Kalia, Nakano & Rino (2007), J. Appl. Phys. 101, 103515 — 3C-SiC
@@ -89,14 +113,37 @@ VASHISHTA_PRESETS: dict[str, VashishtaParams] = {
         Z=np.array([+1.201, -1.201], dtype=np.float64),
         H=np.array([[23.67291, 447.09026], [447.09026, 471.74538]], dtype=np.float64),
         eta=np.array([[7.0, 9.0], [9.0, 7.0]], dtype=np.float64),
-        D=np.array([[2.1636, 1.0818], [1.0818, 0.0]], dtype=np.float64) * COULOMB_EV_ANG,
+        D=np.array([[2.1636, 1.0818], [1.0818, 0.0]], dtype=np.float64)
+        * COULOMB_EV_ANG,
         W=np.array([[0.0, 61.4694], [61.4694, 0.0]], dtype=np.float64),
         lambda1=5.00,
         lambda4=3.00,
         rcut=7.35,
         triplets=(
-            VashishtaTripletRule("Si", "C", "C", B=9.003, gamma1=1.0, r0_1=2.90, gamma2=1.0, r0_2=2.90, cos_theta0=-1.0 / 3.0, C=5.0),
-            VashishtaTripletRule("C", "Si", "Si", B=9.003, gamma1=1.0, r0_1=2.90, gamma2=1.0, r0_2=2.90, cos_theta0=-1.0 / 3.0, C=5.0),
+            VashishtaTripletRule(
+                "Si",
+                "C",
+                "C",
+                B=9.003,
+                gamma1=1.0,
+                r0_1=2.90,
+                gamma2=1.0,
+                r0_2=2.90,
+                cos_theta0=-1.0 / 3.0,
+                C=5.0,
+            ),
+            VashishtaTripletRule(
+                "C",
+                "Si",
+                "Si",
+                B=9.003,
+                gamma1=1.0,
+                r0_1=2.90,
+                gamma2=1.0,
+                r0_2=2.90,
+                cos_theta0=-1.0 / 3.0,
+                C=5.0,
+            ),
         ),
     ),
 }
@@ -121,7 +168,14 @@ def _legendre_coeffs_vashishta_ang(c0: float, cap_c: float, lmax: int) -> np.nda
 
 
 def _v2_val_and_deriv(
-    r: float, h: float, eta: float, zz_ke: float, d4: float, w6: float, inv_l1: float, inv_l4: float
+    r: float,
+    h: float,
+    eta: float,
+    zz_ke: float,
+    d4: float,
+    w6: float,
+    inv_l1: float,
+    inv_l4: float,
 ) -> tuple[float, float]:
     e1 = np.exp(-r * inv_l1)
     e4 = np.exp(-r * inv_l4)
@@ -210,7 +264,14 @@ def load_and_trace_vashishta(
     for i in range(p_cnt):
         for j in range(p_cnt):
             v_rc_m[i, j], dv_rc_m[i, j] = _v2_val_and_deriv(
-                rcut, h_m[i, j], eta_m[i, j], zz_ke_m[i, j], d_m[i, j], w_m[i, j], inv_l1, inv_l4
+                rcut,
+                h_m[i, j],
+                eta_m[i, j],
+                zz_ke_m[i, j],
+                d_m[i, j],
+                w_m[i, j],
+                inv_l1,
+                inv_l4,
             )
 
     h_t = h_m.astype(np_dt)
@@ -222,7 +283,9 @@ def load_and_trace_vashishta(
     dvrc_t = dv_rc_m.astype(np_dt)
 
     active_rules = [
-        rl for rl in params.triplets if (rl.center in sp and rl.nbr1 in sp and rl.nbr2 in sp)
+        rl
+        for rl in params.triplets
+        if (rl.center in sp and rl.nbr1 in sp and rl.nbr2 in sp)
     ]
 
     # Fast exact single-scatter path when all 3-body rules are symmetric (nbr1==nbr2,
@@ -266,7 +329,9 @@ def load_and_trace_vashishta(
             rl_c = rule_by_center.get(ti)
             if rl_c is not None and sp[tj] == rl_c.nbr1:
                 denom = np.minimum(r_pts - rl_c.r0_1, -1e-4)
-                w3 = np.where(r_pts < (rl_c.r0_1 - 1e-4), np.exp(rl_c.gamma1 / denom), 0.0)
+                w3 = np.where(
+                    r_pts < (rl_c.r0_1 - 1e-4), np.exp(rl_c.gamma1 / denom), 0.0
+                )
             else:
                 w3 = np.zeros_like(r_pts)
             return np.stack([e2_half, w3], axis=-1)
@@ -284,7 +349,7 @@ def load_and_trace_vashishta(
         half_b_t = half_b_np.astype(np_dt)
         half_b_fself_t = half_b_fself_np.astype(np_dt)
 
-        def energy_fn(g: EdgeGraphInputs):
+        def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
             tr = g.tracer
             dt = edge_dtype
             r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
@@ -338,7 +403,7 @@ def load_and_trace_vashishta(
             include_src_idx=False,
         )
 
-    def energy_fn(g: EdgeGraphInputs):
+    def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         pidx = [(0, g.dst_type_e), (1, g.src_type_e)]
@@ -384,7 +449,10 @@ def load_and_trace_vashishta(
                 in2 = sp.index(rl.nbr2)
                 a_l = _legendre_coeffs_vashishta_ang(rl.cos_theta0, rl.C, lmax)
                 cw_np = np.concatenate(
-                    [np.full(2 * l + 1, a_l[l], dtype=np.float64) for l in range(lmax + 1)]
+                    [
+                        np.full(2 * l + 1, a_l[l], dtype=np.float64)
+                        for l in range(lmax + 1)
+                    ]
                 ).astype(np_dt)
                 cw = tr.asarray(cw_np, dtype=dt)
                 dx1_2 = (1.0 - rl.cos_theta0) ** 2
@@ -398,15 +466,23 @@ def load_and_trace_vashishta(
                 mask_n1[in1] = 1.0
                 mn1_e = tr.take(tr.asarray(mask_n1, dtype=dt), g.src_type_e, axis=0)
                 denom1 = tr.minimum(r - rl.r0_1, -1e-4)
-                w_e1 = tr.where(r < (rl.r0_1 - 1e-4), mc_e * mn1_e * tr.exp(rl.gamma1 / denom1), 0.0)
+                w_e1 = tr.where(
+                    r < (rl.r0_1 - 1e-4), mc_e * mn1_e * tr.exp(rl.gamma1 / denom1), 0.0
+                )
                 m1_node = tr.scatter_add(
-                    tr.zeros((g.n_atoms, c_sh), dtype=dt), g.dst_idx, z_sh * w_e1[:, None], axis=0
+                    tr.zeros((g.n_atoms, c_sh), dtype=dt),
+                    g.dst_idx,
+                    z_sh * w_e1[:, None],
+                    axis=0,
                 )
 
                 if in1 == in2 and rl.r0_1 == rl.r0_2 and rl.gamma1 == rl.gamma2:
                     quad_i = tr.sum((m1_node * m1_node) * cw[None, :], axis=-1)
                     self_i = tr.scatter_add(
-                        tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, (w_e1 * w_e1) * f_self, axis=0
+                        tr.zeros((g.n_atoms,), dtype=dt),
+                        g.dst_idx,
+                        (w_e1 * w_e1) * f_self,
+                        axis=0,
                     )
                     atom_e = atom_e + (0.5 * rl.B) * (quad_i - self_i)
                 else:
@@ -415,10 +491,15 @@ def load_and_trace_vashishta(
                     mn2_e = tr.take(tr.asarray(mask_n2, dtype=dt), g.src_type_e, axis=0)
                     denom2 = tr.minimum(r - rl.r0_2, -1e-4)
                     w_e2 = tr.where(
-                        r < (rl.r0_2 - 1e-4), mc_e * mn2_e * tr.exp(rl.gamma2 / denom2), 0.0
+                        r < (rl.r0_2 - 1e-4),
+                        mc_e * mn2_e * tr.exp(rl.gamma2 / denom2),
+                        0.0,
                     )
                     m2_node = tr.scatter_add(
-                        tr.zeros((g.n_atoms, c_sh), dtype=dt), g.dst_idx, z_sh * w_e2[:, None], axis=0
+                        tr.zeros((g.n_atoms, c_sh), dtype=dt),
+                        g.dst_idx,
+                        z_sh * w_e2[:, None],
+                        axis=0,
                     )
                     quad_i = tr.sum((m1_node * m2_node) * cw[None, :], axis=-1)
                     atom_e = atom_e + rl.B * quad_i
@@ -467,7 +548,14 @@ def load_and_trace_vashishta_2b(
     for i in range(p_cnt):
         for j in range(p_cnt):
             v_rc_m[i, j], dv_rc_m[i, j] = _v2_val_and_deriv(
-                rcut, h_m[i, j], eta_m[i, j], zz_ke_m[i, j], d_m[i, j], w_m[i, j], inv_l1, inv_l4
+                rcut,
+                h_m[i, j],
+                eta_m[i, j],
+                zz_ke_m[i, j],
+                d_m[i, j],
+                w_m[i, j],
+                inv_l1,
+                inv_l4,
             )
 
     def _pair_e_half(ti: int, tj: int, r_pts: np.ndarray) -> np.ndarray:
@@ -510,7 +598,9 @@ def load_and_trace_vashishta_3b(
     p_cnt = len(sp)
     np_dt = np.float64 if edge_dtype == "float64" else np.float32
     active_rules = [
-        rl for rl in params.triplets if (rl.center in sp and rl.nbr1 in sp and rl.nbr2 in sp)
+        rl
+        for rl in params.triplets
+        if (rl.center in sp and rl.nbr1 in sp and rl.nbr2 in sp)
     ]
     if not active_rules:
         raise ValueError(f"No active 3-body Vashishta rules for species {sp}")
@@ -518,7 +608,9 @@ def load_and_trace_vashishta_3b(
     rcut_3b = max(max(float(rl.r0_1), float(rl.r0_2)) for rl in active_rules)
     c_sh = (lmax + 1) ** 2
 
-    can_fuse_rules = len({rl.center for rl in active_rules}) == len(active_rules) and all(
+    can_fuse_rules = len({rl.center for rl in active_rules}) == len(
+        active_rules
+    ) and all(
         rl.nbr1 == rl.nbr2 and rl.r0_1 == rl.r0_2 and rl.gamma1 == rl.gamma2
         for rl in active_rules
     )
@@ -542,7 +634,9 @@ def load_and_trace_vashishta_3b(
             rl_c = rule_by_center.get(ti)
             if rl_c is not None and sp[tj] == rl_c.nbr1:
                 denom = np.minimum(r_pts - rl_c.r0_1, -1e-4)
-                w3 = np.where(r_pts < (rl_c.r0_1 - 1e-4), np.exp(rl_c.gamma1 / denom), 0.0)
+                w3 = np.where(
+                    r_pts < (rl_c.r0_1 - 1e-4), np.exp(rl_c.gamma1 / denom), 0.0
+                )
             else:
                 w3 = np.zeros_like(r_pts)
             return np.stack([w3 * w3, w3], axis=-1)
@@ -561,7 +655,7 @@ def load_and_trace_vashishta_3b(
         half_b_fself_t = half_b_fself_np.astype(np_dt)
         l_map_np = np.array([0] + [1] * c_sh, dtype=np.int64)
 
-        def energy_fn(g: EdgeGraphInputs):
+        def energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
             tr = g.tracer
             dt = edge_dtype
             r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
@@ -575,7 +669,10 @@ def load_and_trace_vashishta_3b(
             # 2-channel radial spline [w^2, w] + BilinearSplineScatter (M=1+c_sh, C=1)
             # activates wide-M zero-HBM bss_inline_edge_fused CSR + CUDA Graph lowering!
             rad_e = tr.cubic_spline_1d(
-                r_pair, tr.asarray(w3_spl_np, dtype=dt), lower=0, inv_step=inv_step_exact
+                r_pair,
+                tr.asarray(w3_spl_np, dtype=dt),
+                lower=0,
+                inv_step=inv_step_exact,
             )
             ux = g.edge_vec[:, 0] * inv_r
             uy = g.edge_vec[:, 1] * inv_r
@@ -590,7 +687,10 @@ def load_and_trace_vashishta_3b(
             )
             payload_e = rad_m * tr.reshape(basis_e, (g.n_edges, c_sh + 1, 1))
             acc_n = tr.scatter_add(
-                tr.zeros((g.n_atoms, c_sh + 1, 1), dtype=dt), g.dst_idx, payload_e, axis=0
+                tr.zeros((g.n_atoms, c_sh + 1, 1), dtype=dt),
+                g.dst_idx,
+                payload_e,
+                axis=0,
             )[:, :, 0]
             self_i = acc_n[:, 0]
             m_i = acc_n[:, 1 : 1 + c_sh]
@@ -611,7 +711,7 @@ def load_and_trace_vashishta_3b(
             include_src_idx=False,
         )
 
-    def energy_fn_gen(g: EdgeGraphInputs):
+    def energy_fn_gen(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
         tr = g.tracer
         dt = edge_dtype
         r2 = tr.sum(g.edge_vec * g.edge_vec, axis=-1)
@@ -639,14 +739,22 @@ def load_and_trace_vashishta_3b(
             mask_n1[in1] = 1.0
             mn1_e = tr.take(tr.asarray(mask_n1, dtype=dt), g.src_type_e, axis=0)
             denom1 = tr.minimum(r - rl.r0_1, -1e-4)
-            w_e1 = tr.where(r < (rl.r0_1 - 1e-4), mc_e * mn1_e * tr.exp(rl.gamma1 / denom1), 0.0)
+            w_e1 = tr.where(
+                r < (rl.r0_1 - 1e-4), mc_e * mn1_e * tr.exp(rl.gamma1 / denom1), 0.0
+            )
             m1_node = tr.scatter_add(
-                tr.zeros((g.n_atoms, c_sh), dtype=dt), g.dst_idx, z_sh * w_e1[:, None], axis=0
+                tr.zeros((g.n_atoms, c_sh), dtype=dt),
+                g.dst_idx,
+                z_sh * w_e1[:, None],
+                axis=0,
             )
             if in1 == in2 and rl.r0_1 == rl.r0_2 and rl.gamma1 == rl.gamma2:
                 quad_i = tr.sum((m1_node * m1_node) * cw[None, :], axis=-1)
                 self_i = tr.scatter_add(
-                    tr.zeros((g.n_atoms,), dtype=dt), g.dst_idx, (w_e1 * w_e1) * f_self, axis=0
+                    tr.zeros((g.n_atoms,), dtype=dt),
+                    g.dst_idx,
+                    (w_e1 * w_e1) * f_self,
+                    axis=0,
                 )
                 atom_e = atom_e + (0.5 * rl.B) * (quad_i - self_i)
             else:
@@ -658,9 +766,14 @@ def load_and_trace_vashishta_3b(
                     r < (rl.r0_2 - 1e-4), mc_e * mn2_e * tr.exp(rl.gamma2 / denom2), 0.0
                 )
                 m2_node = tr.scatter_add(
-                    tr.zeros((g.n_atoms, c_sh), dtype=dt), g.dst_idx, z_sh * w_e2[:, None], axis=0
+                    tr.zeros((g.n_atoms, c_sh), dtype=dt),
+                    g.dst_idx,
+                    z_sh * w_e2[:, None],
+                    axis=0,
                 )
-                atom_e = atom_e + rl.B * tr.sum((m1_node * m2_node) * cw[None, :], axis=-1)
+                atom_e = atom_e + rl.B * tr.sum(
+                    (m1_node * m2_node) * cw[None, :], axis=-1
+                )
         return tr.sum(atom_e), atom_e
 
     return trace_edge_mlip(

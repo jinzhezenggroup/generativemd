@@ -22,7 +22,11 @@ res = gmd.analyze(
     analyzers={
         "rdf": {"pair": ("O", "O"), "r_max": 8.0, "n_bins": 160},
         "sq": {"q_min": 0.8, "q_max": 12.0, "n_q": 120},
-        "hbonds": {"donor_species": ("O",), "hydrogen_species": "H", "acceptor_species": ("O",)},
+        "hbonds": {
+            "donor_species": ("O",),
+            "hydrogen_species": "H",
+            "acceptor_species": ("O",),
+        },
         "msd": {"species": "O"},
         "vdos": {},
         "ir_spectrum": {},
@@ -79,6 +83,7 @@ Extend `GenerativeMD`'s pipeline in a few lines of Python — your analyzer imme
 import numpy as np
 import generativemd as gmd
 
+
 @gmd.register_analyzer("box_nematic_s2")
 def compute_nematic_order(tv: gmd.TrajectoryView, director=(0.0, 0.0, 1.0)) -> float:
     """Custom analyzer example: P_2 orientation order of bond vectors (0->1, 2->3, ...)."""
@@ -89,5 +94,8 @@ def compute_nematic_order(tv: gmd.TrajectoryView, director=(0.0, 0.0, 1.0)) -> f
     cos_th = np.sum(vecs * n_hat[None, None, :], axis=-1)
     return float(np.mean(0.5 * (3.0 * cos_th**2 - 1.0)))
 
-out = gmd.analyze("liquid_crystal.extxyz", ["rdf", ("box_nematic_s2", {"director": (0, 0, 1)})])
+
+out = gmd.analyze(
+    "liquid_crystal.extxyz", ["rdf", ("box_nematic_s2", {"director": (0, 0, 1)})]
+)
 ```
