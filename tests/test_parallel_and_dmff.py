@@ -279,7 +279,10 @@ def test_virtual_sites_nbfix_disp_lrc_and_multicore_openmp_scaling() -> None:
                 sim_fd.positions = xm
                 em = sim_fd.potential_energy
                 f_num = -(ep - em) / (2.0 * h)
-                assert abs(f_cpu[i, a] - f_num) <= 1e-7 + 1e-8 * abs(f_cpu[i, a]), (
+                # Include energy-scale FP64 cancellation floor (~eps_f64 * |E| / 2h)
+                # since the close-contact steric geometry has |E| ~ 1.1e4 eV.
+                tol = 1e-7 + 1e-8 * abs(f_cpu[i, a]) + 1e-9 * abs(e_cpu)
+                assert abs(f_cpu[i, a] - f_num) <= tol, (
                     f"VSite Jacobian FD mismatch atom={i} ax={a}: {f_cpu[i, a]} vs {f_num}"
                 )
 

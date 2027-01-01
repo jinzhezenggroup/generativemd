@@ -2248,34 +2248,22 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
             h_dt[i] = found;  // -1 skips virtual sites (e.g. TIP4P M-sites)
           }
         }
-        const int32_t nloc = eng->nlocal;
-        GMD_CUDA_TRY(
-            cudaMalloc(&lb.d_dprc_centers, static_cast<size_t>(lb.dprc_n_center) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_center_x,
-                                static_cast<size_t>(lb.dprc_n_center) * 3 * sizeof(double)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_is_center, static_cast<size_t>(nloc) * sizeof(uint8_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_types, static_cast<size_t>(nloc) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_dprc_count, sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_idx, static_cast<size_t>(nloc) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_type, static_cast<size_t>(nloc) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_x, static_cast<size_t>(nloc) * 3 * sizeof(double)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_f, static_cast<size_t>(nloc) * 3 * sizeof(double)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_tag, static_cast<size_t>(nloc) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_map, static_cast<size_t>(nloc + 1) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_halo_cnt, static_cast<size_t>(nloc + 1) * sizeof(int32_t)));
-        GMD_CUDA_TRY(
-            cudaMalloc(&lb.d_halo_row_ptr, static_cast<size_t>(nloc + 1) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMemcpy(lb.d_dprc_centers, h_centers.data(),
-                                static_cast<size_t>(lb.dprc_n_center) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice));
-        GMD_CUDA_TRY(cudaMemcpy(lb.d_dprc_is_center, h_is_c.data(),
-                                static_cast<size_t>(nloc) * sizeof(uint8_t),
-                                cudaMemcpyHostToDevice));
-        GMD_CUDA_TRY(cudaMemcpy(lb.d_dprc_types, h_dt.data(),
-                                static_cast<size_t>(nloc) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice));
-        gmd::dprc_init_identity_tags_kernel<<<(nloc + 255) / 256, 256, 0, eng->stream>>>(
-            nloc, lb.d_halo_tag, lb.d_halo_map);
+        const size_t nloc = static_cast<size_t>(eng->nlocal);
+        gmd::upload_dev(lb.d_dprc_centers, h_centers.data(), static_cast<size_t>(lb.dprc_n_center));
+        gmd::alloc_dev(lb.d_dprc_center_x, static_cast<size_t>(lb.dprc_n_center) * 3);
+        gmd::upload_dev(lb.d_dprc_is_center, h_is_c.data(), nloc);
+        gmd::upload_dev(lb.d_dprc_types, h_dt.data(), nloc);
+        gmd::alloc_dev(lb.d_dprc_count, 1);
+        gmd::alloc_dev(lb.d_halo_idx, nloc);
+        gmd::alloc_dev(lb.d_halo_type, nloc);
+        gmd::alloc_dev(lb.d_halo_x, nloc * 3);
+        gmd::alloc_dev(lb.d_halo_f, nloc * 3);
+        gmd::alloc_dev(lb.d_halo_tag, nloc);
+        gmd::alloc_dev(lb.d_halo_map, nloc + 1);
+        gmd::alloc_dev(lb.d_halo_cnt, nloc + 1);
+        gmd::alloc_dev(lb.d_halo_row_ptr, nloc + 1);
+        gmd::dprc_init_identity_tags_kernel<<<(eng->nlocal + 255) / 256, 256, 0, eng->stream>>>(
+            eng->nlocal, lb.d_halo_tag, lb.d_halo_map);
         eng->models.push_back(lb);
         lb_guard.committed = true;
         continue;
@@ -2315,11 +2303,8 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         max_csr_rcut = std::max(max_csr_rcut, lb.info->rcut_angstrom);
       }
 
-      GMD_CUDA_TRY(cudaMalloc(&lb.d_sys_to_model,
-                              static_cast<size_t>(std::max(1, sys->n_species)) * sizeof(int32_t)));
-      GMD_CUDA_TRY(cudaMemcpy(lb.d_sys_to_model, lb.sys_to_model.data(),
-                              static_cast<size_t>(sys->n_species) * sizeof(int32_t),
-                              cudaMemcpyHostToDevice));
+      gmd::upload_dev(lb.d_sys_to_model, lb.sys_to_model.data(),
+                      static_cast<size_t>(std::max(1, sys->n_species)));
       eng->models.push_back(lb);
     }
 

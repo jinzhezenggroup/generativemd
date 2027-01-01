@@ -1305,39 +1305,18 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
           lb.sys_to_model[s] = found;
         }
         max_rcut = std::max(max_rcut, lb.info->rcut_angstrom);
-        GMD_DD_CUDA_TRY(cudaMalloc(&lb.d_sys_to_model,
-                                   static_cast<size_t>(std::max(1, sys->n_species)) *
-                                       sizeof(int32_t)));
-        GMD_DD_CUDA_TRY(cudaMemcpy(lb.d_sys_to_model, lb.sys_to_model.data(),
-                                   static_cast<size_t>(sys->n_species) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice));
+        gmd::upload_dev(lb.d_sys_to_model, lb.sys_to_model.data(),
+                        static_cast<size_t>(std::max(1, sys->n_species)));
         dom->models.push_back(lb);
       }
 
       if (dd->enable_nonbonded) {
-        GMD_DD_CUDA_TRY(
-            cudaMalloc(&dom->d_q, static_cast<size_t>(dd->n_total) * sizeof(double)));
-        GMD_DD_CUDA_TRY(
-            cudaMalloc(&dom->d_sigma, static_cast<size_t>(dd->n_total) * sizeof(double)));
-        GMD_DD_CUDA_TRY(
-            cudaMalloc(&dom->d_epsilon, static_cast<size_t>(dd->n_total) * sizeof(double)));
-        GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_q, dd->h_q.data(),
-                                   static_cast<size_t>(dd->n_total) * sizeof(double),
-                                   cudaMemcpyHostToDevice));
-        GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_sigma, dd->h_sigma.data(),
-                                   static_cast<size_t>(dd->n_total) * sizeof(double),
-                                   cudaMemcpyHostToDevice));
-        GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_epsilon, dd->h_epsilon.data(),
-                                   static_cast<size_t>(dd->n_total) * sizeof(double),
-                                   cudaMemcpyHostToDevice));
-        GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_excl_row_ptr, ex_rp.size() * sizeof(int32_t)));
-        GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_excl_row_ptr, ex_rp.data(),
-                                   ex_rp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-        if (!ex_ci.empty()) {
-          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_excl_col_idx, ex_ci.size() * sizeof(int32_t)));
-          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_excl_col_idx, ex_ci.data(),
-                                     ex_ci.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-        }
+        const size_t nt = static_cast<size_t>(dd->n_total);
+        gmd::upload_dev(dom->d_q, dd->h_q.data(), nt);
+        gmd::upload_dev(dom->d_sigma, dd->h_sigma.data(), nt);
+        gmd::upload_dev(dom->d_epsilon, dd->h_epsilon.data(), nt);
+        gmd::upload_dev(dom->d_excl_row_ptr, ex_rp.data(), ex_rp.size());
+        if (!ex_ci.empty()) gmd::upload_dev(dom->d_excl_col_idx, ex_ci.data(), ex_ci.size());
         int32_t csr_T = 0;
         std::vector<int32_t> csr_types;
         std::vector<double> csr_tab4;
@@ -1351,14 +1330,8 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
                 dd->h_epsilon.empty() ? nullptr : dd->h_epsilon.data(),
                 csr_T, csr_types, csr_tab4)) {
           dom->nb_csr_n_types = csr_T;
-          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_nb_csr_type,
-                                     static_cast<size_t>(dd->n_total) * sizeof(int32_t)));
-          GMD_DD_CUDA_TRY(cudaMalloc(&dom->d_nb_csr_tab4, csr_tab4.size() * sizeof(double)));
-          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_nb_csr_type, csr_types.data(),
-                                     static_cast<size_t>(dd->n_total) * sizeof(int32_t),
-                                     cudaMemcpyHostToDevice));
-          GMD_DD_CUDA_TRY(cudaMemcpy(dom->d_nb_csr_tab4, csr_tab4.data(),
-                                     csr_tab4.size() * sizeof(double), cudaMemcpyHostToDevice));
+          gmd::upload_dev(dom->d_nb_csr_type, csr_types.data(), nt);
+          gmd::upload_dev(dom->d_nb_csr_tab4, csr_tab4.data(), csr_tab4.size());
         }
       }
 
@@ -1833,81 +1806,38 @@ struct gmd_dd_engine_t {
 
 extern "C" {
 
+static int32_t dd_fail_no_cuda(gmd_dd_engine_handle_t h) {
+  if (h) h->last_error = kDdNoCudaMsg;
+  else g_dd_last_global_error = kDdNoCudaMsg;
+  return 1;
+}
+
 const char* gmd_dd_engine_last_error(gmd_dd_engine_handle_t handle) {
   return handle ? handle->last_error.c_str() : g_dd_last_global_error.c_str();
 }
-
 void gmd_dd_engine_destroy(gmd_dd_engine_handle_t handle) { delete handle; }
-
-int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
-                             const gmd_potential_desc_t* pot,
-                             int32_t n_domains,
-                             const int32_t* device_ids,
-                             gmd_dd_engine_handle_t* out_handle) {
-  (void)sys;
-  (void)pot;
-  (void)n_domains;
-  (void)device_ids;
+int32_t gmd_dd_engine_create(const gmd_system_desc_t*, const gmd_potential_desc_t*, int32_t,
+                             const int32_t*, gmd_dd_engine_handle_t* out_handle) {
   if (out_handle) *out_handle = nullptr;
-  g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
+  return dd_fail_no_cuda(nullptr);
 }
-
-int32_t gmd_dd_engine_eval(gmd_dd_engine_handle_t handle,
-                           double* out_pe_ev,
-                           double* out_forces_ev_ang,
-                           double* out_virial6_ev) {
-  (void)out_pe_ev;
-  (void)out_forces_ev_ang;
-  (void)out_virial6_ev;
-  if (handle) handle->last_error = kDdNoCudaMsg;
-  else g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
+int32_t gmd_dd_engine_eval(gmd_dd_engine_handle_t h, double*, double*, double*) {
+  return dd_fail_no_cuda(h);
 }
-
-int32_t gmd_dd_engine_get_positions(gmd_dd_engine_handle_t handle, double* out_xyz) {
-  (void)out_xyz;
-  if (handle) handle->last_error = kDdNoCudaMsg;
-  else g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
+int32_t gmd_dd_engine_get_positions(gmd_dd_engine_handle_t h, double*) { return dd_fail_no_cuda(h); }
+int32_t gmd_dd_engine_set_positions(gmd_dd_engine_handle_t h, const double*) {
+  return dd_fail_no_cuda(h);
 }
-
-int32_t gmd_dd_engine_set_positions(gmd_dd_engine_handle_t handle, const double* xyz) {
-  (void)xyz;
-  if (handle) handle->last_error = kDdNoCudaMsg;
-  else g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
+int32_t gmd_dd_engine_get_velocities(gmd_dd_engine_handle_t h, double*) {
+  return dd_fail_no_cuda(h);
 }
-
-int32_t gmd_dd_engine_get_velocities(gmd_dd_engine_handle_t handle, double* out_vel) {
-  (void)out_vel;
-  if (handle) handle->last_error = kDdNoCudaMsg;
-  else g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
+int32_t gmd_dd_engine_set_velocities(gmd_dd_engine_handle_t h, const double*) {
+  return dd_fail_no_cuda(h);
 }
-
-int32_t gmd_dd_engine_set_velocities(gmd_dd_engine_handle_t handle, const double* vel) {
-  (void)vel;
-  if (handle) handle->last_error = kDdNoCudaMsg;
-  else g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
-}
-
-int32_t gmd_dd_engine_get_forces(gmd_dd_engine_handle_t handle, double* out_forces) {
-  (void)out_forces;
-  if (handle) handle->last_error = kDdNoCudaMsg;
-  else g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
-}
-
-int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
-                                const gmd_stage_desc_t* stage,
-                                gmd_stage_result_t* out_result) {
-  (void)stage;
-  (void)out_result;
-  if (handle) handle->last_error = kDdNoCudaMsg;
-  else g_dd_last_global_error = kDdNoCudaMsg;
-  return 1;
+int32_t gmd_dd_engine_get_forces(gmd_dd_engine_handle_t h, double*) { return dd_fail_no_cuda(h); }
+int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t h, const gmd_stage_desc_t*,
+                                gmd_stage_result_t*) {
+  return dd_fail_no_cuda(h);
 }
 
 }  // extern "C"
