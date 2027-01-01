@@ -237,105 +237,10 @@ inline __global__ void scatter_seg_solute_clusters_kernel(
   d_sc_q[slot] = static_cast<float>(__ldg(d_q + a));
 }
 
-// Compute 2D-column + z-quantized sort key for local water molecules anchored at O.
-inline __global__ void compute_water_col_z_keys_kernel(
-    int32_t n_water,
-    double ox, double oy, double oz,
-    double inv_sx, double inv_sy, double inv_sz,
-    int32_t nx, int32_t ny,
-    const int32_t* __restrict__ d_water_atoms,
-    const double* __restrict__ d_x,
-    uint32_t* __restrict__ d_keys,
-    int32_t* __restrict__ d_vals,
-    int32_t* __restrict__ d_col_cnt) {
-  const int32_t w = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (w >= n_water) return;
-  const int32_t io = __ldg(d_water_atoms + 3 * w);
-  const float fx = static_cast<float>((__ldg(d_x + 3 * io + 0) - ox) * inv_sx);
-  const float fy = static_cast<float>((__ldg(d_x + 3 * io + 1) - oy) * inv_sy);
-  const float fz = static_cast<float>((__ldg(d_x + 3 * io + 2) - oz) * inv_sz);
-  const int32_t ix = min(nx - 1, max(0, static_cast<int32_t>(floorf(fx * static_cast<float>(nx)))));
-  const int32_t iy = min(ny - 1, max(0, static_cast<int32_t>(floorf(fy * static_cast<float>(ny)))));
-  const int32_t col = ix * ny + iy;
-  const uint32_t zq = static_cast<uint32_t>(fminf(fmaxf(fz * 65535.0f, 0.0f), 65535.0f));
-  d_keys[w] = (static_cast<uint32_t>(col) << 16) | zq;
-  d_vals[w] = w;
-  atomicAdd(d_col_cnt + col, 1);
-}
-
-// Compute 2D-column + z-quantized sort key for local solute atoms.
-inline __global__ void compute_solute_col_z_keys_kernel(
-    int32_t n_solute,
-    double ox, double oy, double oz,
-    double inv_sx, double inv_sy, double inv_sz,
-    int32_t nx, int32_t ny,
-    const int32_t* __restrict__ d_solute_atoms,
-    const double* __restrict__ d_x,
-    uint32_t* __restrict__ d_keys,
-    int32_t* __restrict__ d_vals,
-    int32_t* __restrict__ d_col_cnt) {
-  const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (s >= n_solute) return;
-  const int32_t a = __ldg(d_solute_atoms + s);
-  const float fx = static_cast<float>((__ldg(d_x + 3 * a + 0) - ox) * inv_sx);
-  const float fy = static_cast<float>((__ldg(d_x + 3 * a + 1) - oy) * inv_sy);
-  const float fz = static_cast<float>((__ldg(d_x + 3 * a + 2) - oz) * inv_sz);
-  const int32_t ix = min(nx - 1, max(0, static_cast<int32_t>(floorf(fx * static_cast<float>(nx)))));
-  const int32_t iy = min(ny - 1, max(0, static_cast<int32_t>(floorf(fy * static_cast<float>(ny)))));
-  const int32_t col = ix * ny + iy;
-  const uint32_t zq = static_cast<uint32_t>(fminf(fmaxf(fz * 65535.0f, 0.0f), 65535.0f));
-  d_keys[s] = (static_cast<uint32_t>(col) << 16) | zq;
-  d_vals[s] = a;
-  atomicAdd(d_col_cnt + col, 1);
-}
-
-// Count periodic ghost images for an indexed subset of atoms (water O's or solute atoms).
-inline __global__ void count_subset_ghosts_kernel(
-    int32_t n_items,
-    int32_t stride,
-    GmdBox cell,
-    int32_t n_img_x, int32_t n_img_y, int32_t n_img_z,
-    double r_list,
-    const int32_t* __restrict__ d_item_atoms,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_counts) {
-  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_items) return;
-  const int32_t a = __ldg(d_item_atoms + idx * stride);
-  double ux, uy, uz, hx, hy, hz;
-  if (!cell.is_triclinic) {
-    ux = __ldg(d_x + 3 * a + 0) - cell.lo[0];
-    uy = __ldg(d_x + 3 * a + 1) - cell.lo[1];
-    uz = __ldg(d_x + 3 * a + 2) - cell.lo[2];
-    hx = cell.lx; hy = cell.ly; hz = cell.lz;
-  } else {
-    double sxf, syf, szf;
-    cell.cart_to_frac(__ldg(d_x + 3 * a + 0) - cell.lo[0],
-                      __ldg(d_x + 3 * a + 1) - cell.lo[1],
-                      __ldg(d_x + 3 * a + 2) - cell.lo[2],
-                      sxf, syf, szf);
-    hx = cell.h_perp[0]; hy = cell.h_perp[1]; hz = cell.h_perp[2];
-    ux = sxf * hx; uy = syf * hy; uz = szf * hz;
-  }
-  const double r_pad = r_list + 1e-6;
-
-  int32_t cnt = 0;
-  for (int32_t sz = -n_img_z; sz <= n_img_z; ++sz) {
-    if (!image_in_slab(uz, hz, sz, r_pad)) continue;
-    for (int32_t sy = -n_img_y; sy <= n_img_y; ++sy) {
-      if (!image_in_slab(uy, hy, sy, r_pad)) continue;
-      for (int32_t sx = -n_img_x; sx <= n_img_x; ++sx) {
-        if (sx == 0 && sy == 0 && sz == 0) continue;
-        if (!image_in_slab(ux, hx, sx, r_pad)) continue;
-        ++cnt;
-      }
-    }
-  }
-  d_counts[idx] = cnt;
-}
-
-// Fill ghost owner/shift + bucket ghost directly into 3D cells in ONE fused pass!
-inline __global__ void fill_and_count_subset_ghost_cells_kernel(
+// Unified periodic-image ghost counter (kFill=false) and fused ghost-fill +
+// 3D-cell bucketer (kFill=true) for water (stride=3) or solute (stride=1) subsets.
+template <bool kFill>
+inline __global__ void subset_ghosts_kernel(
     int32_t n_items,
     int32_t stride,
     GmdBox cell,
@@ -346,7 +251,7 @@ inline __global__ void fill_and_count_subset_ghost_cells_kernel(
     int32_t gx_n, int32_t gy_n, int32_t gz_n,
     const int32_t* __restrict__ d_item_atoms,
     const double* __restrict__ d_x,
-    const int32_t* __restrict__ d_ghost_off,
+    int32_t* __restrict__ d_counts_or_off,
     int32_t* __restrict__ d_g_owner,
     int4* __restrict__ d_g_shift,
     int32_t* __restrict__ d_g_cell,
@@ -369,7 +274,7 @@ inline __global__ void fill_and_count_subset_ghost_cells_kernel(
   }
   const double r_pad = r_list + 1e-6;
 
-  int32_t pos = __ldg(d_ghost_off + idx);
+  int32_t pos = kFill ? __ldg(d_counts_or_off + idx) : 0;
   for (int32_t sz = -n_img_z; sz <= n_img_z; ++sz) {
     if (!image_in_slab(uz, hz, sz, r_pad)) continue;
     for (int32_t sy = -n_img_y; sy <= n_img_y; ++sy) {
@@ -377,24 +282,26 @@ inline __global__ void fill_and_count_subset_ghost_cells_kernel(
       for (int32_t sx = -n_img_x; sx <= n_img_x; ++sx) {
         if (sx == 0 && sy == 0 && sz == 0) continue;
         if (!image_in_slab(ux, hx, sx, r_pad)) continue;
-        double shx, shy, shz;
-        cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
-                          static_cast<double>(sz), shx, shy, shz);
-        const double px = x + shx;
-        const double py = y + shy;
-        const double pz = z + shz;
-        const int32_t ix = min(gx_n - 1, max(0, static_cast<int32_t>(floor((px - ox) * inv_hx))));
-        const int32_t iy = min(gy_n - 1, max(0, static_cast<int32_t>(floor((py - oy) * inv_hy))));
-        const int32_t iz = min(gz_n - 1, max(0, static_cast<int32_t>(floor((pz - oz) * inv_hz))));
-        const int32_t cid = (ix * gy_n + iy) * gz_n + iz;
-        // For waters (stride==3), store water index `idx`; for solute (stride==1), store atom `a`.
-        d_g_owner[pos] = (stride == 3) ? idx : a;
-        d_g_shift[pos] = make_int4(sx, sy, sz, 0);
-        d_g_cell[pos] = cid;
-        atomicAdd(d_gcell_cnt + cid, 1);
+        if constexpr (kFill) {
+          double shx, shy, shz;
+          cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
+                            static_cast<double>(sz), shx, shy, shz);
+          const int32_t ix = min(gx_n - 1, max(0, static_cast<int32_t>(floor((x + shx - ox) * inv_hx))));
+          const int32_t iy = min(gy_n - 1, max(0, static_cast<int32_t>(floor((y + shy - oy) * inv_hy))));
+          const int32_t iz = min(gz_n - 1, max(0, static_cast<int32_t>(floor((z + shz - oz) * inv_hz))));
+          const int32_t cid = (ix * gy_n + iy) * gz_n + iz;
+          // For waters (stride==3), store water index `idx`; for solute (stride==1), store atom `a`.
+          d_g_owner[pos] = (stride == 3) ? idx : a;
+          d_g_shift[pos] = make_int4(sx, sy, sz, 0);
+          d_g_cell[pos] = cid;
+          atomicAdd(d_gcell_cnt + cid, 1);
+        }
         ++pos;
       }
     }
+  }
+  if constexpr (!kFill) {
+    d_counts_or_off[idx] = pos;
   }
 }
 
@@ -406,89 +313,6 @@ inline __global__ void init_water_cluster_slots_empty_kernel(
   if (slot >= total_slots) return;
   d_wc2w[slot] = -1;
   d_wc_shift[slot] = make_int4(0, 0, 0, 0);
-}
-
-inline __global__ void scatter_local_water_clusters_kernel(
-    int32_t n_water,
-    const uint32_t* __restrict__ d_sorted_keys,
-    const int32_t* __restrict__ d_sorted_waters,
-    const int32_t* __restrict__ d_col_a_off,
-    const int32_t* __restrict__ d_col_c_off,
-    int32_t* __restrict__ d_wc2w,
-    int4* __restrict__ d_wc_shift) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= n_water) return;
-  const int32_t col = static_cast<int32_t>(d_sorted_keys[k] >> 16);
-  const int32_t rank = k - __ldg(d_col_a_off + col);
-  const int32_t c_idx = __ldg(d_col_c_off + col) + (rank >> 3);
-  const int32_t slot = c_idx * 8 + (rank & 7);
-  d_wc2w[slot] = d_sorted_waters[k];
-  d_wc_shift[slot] = make_int4(0, 0, 0, 0);
-}
-
-// Fast 3D-cell local binning (zero CUB radix sort, zero cavity-bridging mega-clusters!).
-// Guarantees max cluster spatial span <= cell_h even across 30+ A protein cavities.
-inline __global__ void count_local_3d_cells_kernel(
-    int32_t n_items,
-    int32_t stride,  // 3 for water O atoms, 1 for solute atoms
-    double ox, double oy, double oz,
-    double inv_hx, double inv_hy, double inv_hz,
-    int32_t lx, int32_t ly, int32_t lz,
-    const int32_t* __restrict__ d_items,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_item_cell,
-    int32_t* __restrict__ d_cell_cnt) {
-  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_items) return;
-  const int32_t a = __ldg(d_items + stride * idx);
-  const int32_t ix = min(lx - 1, max(0, static_cast<int32_t>(floor((__ldg(d_x + 3 * a + 0) - ox) * inv_hx))));
-  const int32_t iy = min(ly - 1, max(0, static_cast<int32_t>(floor((__ldg(d_x + 3 * a + 1) - oy) * inv_hy))));
-  const int32_t iz = min(lz - 1, max(0, static_cast<int32_t>(floor((__ldg(d_x + 3 * a + 2) - oz) * inv_hz))));
-  const int32_t cid = (ix * ly + iy) * lz + iz;
-  d_item_cell[idx] = cid;
-  atomicAdd(d_cell_cnt + cid, 1);
-}
-
-inline __global__ void scatter_local_water_3d_clusters_kernel(
-    int32_t n_water,
-    const int32_t* __restrict__ d_w_cell,
-    int32_t* __restrict__ d_cell_write,
-    const int32_t* __restrict__ d_cell_c_off,
-    int32_t* __restrict__ d_wc2w,
-    int4* __restrict__ d_wc_shift) {
-  const int32_t w = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (w >= n_water) return;
-  const int32_t cid = __ldg(d_w_cell + w);
-  const int32_t rank = atomicAdd(d_cell_write + cid, 1);
-  const int32_t c_idx = __ldg(d_cell_c_off + cid) + (rank >> 3);
-  const int32_t slot = c_idx * 8 + (rank & 7);
-  d_wc2w[slot] = w;
-  d_wc_shift[slot] = make_int4(0, 0, 0, 0);
-}
-
-inline __global__ void scatter_local_solute_3d_clusters_kernel(
-    int32_t n_solute,
-    const int32_t* __restrict__ d_solute_atoms,
-    const int32_t* __restrict__ d_s_cell,
-    int32_t* __restrict__ d_cell_write,
-    const int32_t* __restrict__ d_cell_c_off,
-    const int32_t* __restrict__ d_nb_atom_type,
-    const double* __restrict__ d_q,
-    int32_t* __restrict__ d_sc2a,
-    int4* __restrict__ d_sc_shift,
-    int32_t* __restrict__ d_sctype,
-    float* __restrict__ d_sc_q) {
-  const int32_t s = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (s >= n_solute) return;
-  const int32_t cid = __ldg(d_s_cell + s);
-  const int32_t rank = atomicAdd(d_cell_write + cid, 1);
-  const int32_t c_idx = __ldg(d_cell_c_off + cid) + (rank >> 3);
-  const int32_t slot = c_idx * 8 + (rank & 7);
-  const int32_t a = __ldg(d_solute_atoms + s);
-  d_sc2a[slot] = a;
-  d_sc_shift[slot] = make_int4(0, 0, 0, 0);
-  d_sctype[slot] = __ldg(d_nb_atom_type + a);
-  d_sc_q[slot] = static_cast<float>(__ldg(d_q + a));
 }
 
 inline __global__ void scatter_ghost_water_clusters_kernel(
@@ -607,31 +431,6 @@ inline __global__ void init_solute_cluster_slots_empty_kernel(
   d_sc_shift[slot] = make_int4(0, 0, 0, 0);
   d_sctype[slot] = -1;
   d_sc_q[slot] = 0.0f;
-}
-
-inline __global__ void scatter_local_solute_clusters_kernel(
-    int32_t n_solute,
-    const uint32_t* __restrict__ d_sorted_keys,
-    const int32_t* __restrict__ d_sorted_atoms,
-    const int32_t* __restrict__ d_col_a_off,
-    const int32_t* __restrict__ d_col_c_off,
-    const int32_t* __restrict__ d_nb_atom_type,
-    const double* __restrict__ d_q,
-    int32_t* __restrict__ d_sc2a,
-    int4* __restrict__ d_sc_shift,
-    int32_t* __restrict__ d_sctype,
-    float* __restrict__ d_sc_q) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= n_solute) return;
-  const int32_t col = static_cast<int32_t>(d_sorted_keys[k] >> 16);
-  const int32_t rank = k - __ldg(d_col_a_off + col);
-  const int32_t c_idx = __ldg(d_col_c_off + col) + (rank >> 3);
-  const int32_t slot = c_idx * 8 + (rank & 7);
-  const int32_t a = d_sorted_atoms[k];
-  d_sc2a[slot] = a;
-  d_sc_shift[slot] = make_int4(0, 0, 0, 0);
-  d_sctype[slot] = __ldg(d_nb_atom_type + a);
-  d_sc_q[slot] = static_cast<float>(__ldg(d_q + a));
 }
 
 inline __global__ void scatter_ghost_solute_clusters_kernel(
@@ -830,7 +629,8 @@ inline __global__ void build_solute_excl_masks_kernel(
 
 // 4 warps (128 threads = 1 block) per local solute cluster `si`: count interacting
 // water clusters (local + ghost) across the 27 neighbor cells of the water 3D grid.
-inline __global__ void __launch_bounds__(128) count_sw_pairs_kernel(
+template <bool kFill>
+inline __global__ void __launch_bounds__(128) sw_pairs_kernel(
     int32_t n_si,
     float w_ox, float w_oy, float w_oz,
     float w_inv_hx, float w_inv_hy, float w_inv_hz,
@@ -842,11 +642,18 @@ inline __global__ void __launch_bounds__(128) count_sw_pairs_kernel(
     const int32_t* __restrict__ d_wcell_clusters,
     const float4* __restrict__ d_wbbmin,
     const float4* __restrict__ d_wbbmax,
-    int32_t* __restrict__ d_sw_cnt) {
+    int32_t* __restrict__ d_cnt_or_row_ptr,
+    int32_t* __restrict__ d_sw_col_idx) {
   const int32_t si = static_cast<int32_t>(blockIdx.x);
   if (si >= n_si) return;
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
+
+  __shared__ int32_t s_out_pos;
+  if constexpr (kFill) {
+    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + si);
+    __syncthreads();
+  }
 
   const float4 bi_min = __ldg(d_sbbmin + si);
   const float4 bi_max = __ldg(d_sbbmax + si);
@@ -866,66 +673,6 @@ inline __global__ void __launch_bounds__(128) count_sw_pairs_kernel(
     const int ncid = (nx * w_ncy + ny) * w_ncz + nz;
     const int beg = __ldg(d_wcell_start + ncid);
     const int end = __ldg(d_wcell_start + ncid + 1);
-    for (int p = beg + lane; p < end; p += 32) {
-      const int wj = __ldg(d_wcell_clusters + p);
-      if (aabb_dist2(bi_min, bi_max, __ldg(d_wbbmin + wj), __ldg(d_wbbmax + wj)) <=
-          r_list_sw_sq) {
-        ++cnt;
-      }
-    }
-  }
-#pragma unroll
-  for (int off = 16; off >= 1; off >>= 1) {
-    cnt += __shfl_down_sync(0xffffffffu, cnt, off);
-  }
-  __shared__ int32_t s_wcnt[4];
-  if (lane == 0) s_wcnt[wid] = cnt;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    d_sw_cnt[si] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
-  }
-}
-
-inline __global__ void __launch_bounds__(128) fill_sw_pairs_kernel(
-    int32_t n_si,
-    float w_ox, float w_oy, float w_oz,
-    float w_inv_hx, float w_inv_hy, float w_inv_hz,
-    int32_t w_ncx, int32_t w_ncy, int32_t w_ncz,
-    float r_list_sw_sq,
-    const float4* __restrict__ d_sbbmin,
-    const float4* __restrict__ d_sbbmax,
-    const int32_t* __restrict__ d_wcell_start,
-    const int32_t* __restrict__ d_wcell_clusters,
-    const float4* __restrict__ d_wbbmin,
-    const float4* __restrict__ d_wbbmax,
-    const int32_t* __restrict__ d_sw_row_ptr,
-    int32_t* __restrict__ d_sw_col_idx) {
-  const int32_t si = static_cast<int32_t>(blockIdx.x);
-  if (si >= n_si) return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  __shared__ int32_t s_out_pos;
-  if (threadIdx.x == 0) s_out_pos = __ldg(d_sw_row_ptr + si);
-  __syncthreads();
-
-  const float4 bi_min = __ldg(d_sbbmin + si);
-  const float4 bi_max = __ldg(d_sbbmax + si);
-  const float cx = 0.5f * (bi_min.x + bi_max.x);
-  const float cy = 0.5f * (bi_min.y + bi_max.y);
-  const float cz = 0.5f * (bi_min.z + bi_max.z);
-  const int32_t ix = min(w_ncx - 1, max(0, static_cast<int32_t>(floorf((cx - w_ox) * w_inv_hx))));
-  const int32_t iy = min(w_ncy - 1, max(0, static_cast<int32_t>(floorf((cy - w_oy) * w_inv_hy))));
-  const int32_t iz = min(w_ncz - 1, max(0, static_cast<int32_t>(floorf((cz - w_oz) * w_inv_hz))));
-
-  for (int c_off = wid; c_off < 27; c_off += 4) {
-    const int nx = ix + (c_off / 9) - 1;
-    const int ny = iy + ((c_off / 3) % 3) - 1;
-    const int nz = iz + (c_off % 3) - 1;
-    if (nx < 0 || nx >= w_ncx || ny < 0 || ny >= w_ncy || nz < 0 || nz >= w_ncz) continue;
-    const int ncid = (nx * w_ncy + ny) * w_ncz + nz;
-    const int beg = __ldg(d_wcell_start + ncid);
-    const int end = __ldg(d_wcell_start + ncid + 1);
     for (int p_base = beg; p_base < end; p_base += 32) {
       const int p = p_base + lane;
       int wj = -1;
@@ -935,18 +682,27 @@ inline __global__ void __launch_bounds__(128) fill_sw_pairs_kernel(
         keep = (aabb_dist2(bi_min, bi_max, __ldg(d_wbbmin + wj), __ldg(d_wbbmax + wj)) <=
                 r_list_sw_sq);
       }
-      const unsigned mask = __ballot_sync(0xffffffffu, keep);
-      const int pop = __popc(mask);
-      if (pop > 0) {
-        int32_t w_base = 0;
-        if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-        w_base = __shfl_sync(0xffffffffu, w_base, 0);
-        if (keep) {
-          const int rank = __popc(mask & ((1u << lane) - 1u));
-          d_sw_col_idx[w_base + rank] = wj;
+      if constexpr (kFill) {
+        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        const int pop = __popc(mask);
+        if (pop > 0) {
+          int32_t w_base = 0;
+          if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
+          w_base = __shfl_sync(0xffffffffu, w_base, 0);
+          if (keep) d_sw_col_idx[w_base + __popc(mask & ((1u << lane) - 1u))] = wj;
         }
+      } else {
+        if (keep) ++cnt;
       }
     }
+  }
+  if constexpr (!kFill) {
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    __shared__ int32_t s_wcnt[4];
+    if (lane == 0) s_wcnt[wid] = cnt;
+    __syncthreads();
+    if (threadIdx.x == 0) d_cnt_or_row_ptr[si] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
   }
 }
 
@@ -1024,7 +780,8 @@ inline __global__ void count_canon_water_cells_kernel(
 // Eliminates 100% of ghost water cluster duplication by keeping only the 13 canonical
 // positive periodic shifts (shift_code in 14..26) plus balanced checkerboard local pairs
 // (shift_code == 13). Requires ncx, ncy, ncz >= 2 with cell width >= r_list_W + max_span.
-inline __global__ void __launch_bounds__(128) count_canon_water_pairs_kernel(
+template <bool kFill>
+inline __global__ void __launch_bounds__(128) canon_water_pairs_kernel(
     int32_t n_wi,
     GmdBox cell,
     int32_t ncx, int32_t ncy, int32_t ncz,
@@ -1034,79 +791,7 @@ inline __global__ void __launch_bounds__(128) count_canon_water_pairs_kernel(
     const int32_t* __restrict__ d_wcell_clusters,
     const float4* __restrict__ d_wbbmin,
     const float4* __restrict__ d_wbbmax,
-    int32_t* __restrict__ d_wp_cnt) {
-  const int32_t wi = static_cast<int32_t>(blockIdx.x);
-  if (wi >= n_wi) return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  const float4 bi_min = __ldg(d_wbbmin + wi);
-  const float4 bi_max = __ldg(d_wbbmax + wi);
-  const int32_t cid = __ldg(d_wc_cell + wi);
-  const int32_t iz = cid % ncz;
-  const int32_t tmp = cid / ncz;
-  const int32_t iy = tmp % ncy;
-  const int32_t ix = tmp / ncy;
-
-  int32_t cnt = 0;
-  for (int c_off = wid; c_off < 27; c_off += 4) {
-    int nx = ix + (c_off / 9) - 1;
-    int ny = iy + ((c_off / 3) % 3) - 1;
-    int nz = iz + (c_off % 3) - 1;
-    int sx = 0, sy = 0, sz = 0;
-    if (nx < 0) { nx += ncx; sx = -1; } else if (nx >= ncx) { nx -= ncx; sx = 1; }
-    if (ny < 0) { ny += ncy; sy = -1; } else if (ny >= ncy) { ny -= ncy; sy = 1; }
-    if (nz < 0) { nz += ncz; sz = -1; } else if (nz >= ncz) { nz -= ncz; sz = 1; }
-    const int sc = (sx + 1) * 9 + (sy + 1) * 3 + (sz + 1);
-    if (sc < 13) continue;  // Canonical half-space filter: -s is covered by wj -> wi with +s.
-
-    float shx = 0.0f, shy = 0.0f, shz = 0.0f;
-    if (sc != 13) {
-      shx = static_cast<float>(sx * cell.lx + sy * cell.xy + sz * cell.xz);
-      shy = static_cast<float>(sy * cell.ly + sz * cell.yz);
-      shz = static_cast<float>(sz * cell.lz);
-    }
-    const int ncid = (nx * ncy + ny) * ncz + nz;
-    const int beg = __ldg(d_wcell_start + ncid);
-    const int end = __ldg(d_wcell_start + ncid + 1);
-    for (int p = beg + lane; p < end; p += 32) {
-      const int wj = __ldg(d_wcell_clusters + p);
-      if (sc == 13 && wj != wi) {
-        const bool keep_half = (((wi + wj) & 1) != 0) ? (wj > wi) : (wj < wi);
-        if (!keep_half) continue;
-      }
-      const float4 bj0 = __ldg(d_wbbmin + wj);
-      const float4 bj1 = __ldg(d_wbbmax + wj);
-      const float4 bj0s = make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f);
-      const float4 bj1s = make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f);
-      if (aabb_dist2(bi_min, bi_max, bj0s, bj1s) <= r_list_sq) {
-        ++cnt;
-      }
-    }
-  }
-#pragma unroll
-  for (int off = 16; off >= 1; off >>= 1) {
-    cnt += __shfl_down_sync(0xffffffffu, cnt, off);
-  }
-  __shared__ int32_t s_wcnt[4];
-  if (lane == 0) s_wcnt[wid] = cnt;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    d_wp_cnt[wi] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
-  }
-}
-
-inline __global__ void __launch_bounds__(128) fill_canon_water_pairs_kernel(
-    int32_t n_wi,
-    GmdBox cell,
-    int32_t ncx, int32_t ncy, int32_t ncz,
-    float r_list_sq,
-    const int32_t* __restrict__ d_wc_cell,
-    const int32_t* __restrict__ d_wcell_start,
-    const int32_t* __restrict__ d_wcell_clusters,
-    const float4* __restrict__ d_wbbmin,
-    const float4* __restrict__ d_wbbmax,
-    const int32_t* __restrict__ d_wp_row_ptr,
+    int32_t* __restrict__ d_cnt_or_row_ptr,
     int32_t* __restrict__ d_wp_ci,
     int32_t* __restrict__ d_wp_col_idx) {
   const int32_t wi = static_cast<int32_t>(blockIdx.x);
@@ -1115,17 +800,17 @@ inline __global__ void __launch_bounds__(128) fill_canon_water_pairs_kernel(
   const int lane = threadIdx.x & 31;
 
   __shared__ int32_t s_out_pos;
-  if (threadIdx.x == 0) s_out_pos = __ldg(d_wp_row_ptr + wi);
-  __syncthreads();
+  if constexpr (kFill) {
+    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + wi);
+    __syncthreads();
+  }
 
   const float4 bi_min = __ldg(d_wbbmin + wi);
   const float4 bi_max = __ldg(d_wbbmax + wi);
   const int32_t cid = __ldg(d_wc_cell + wi);
-  const int32_t iz = cid % ncz;
-  const int32_t tmp = cid / ncz;
-  const int32_t iy = tmp % ncy;
-  const int32_t ix = tmp / ncy;
+  const int32_t iz = cid % ncz, tmp = cid / ncz, iy = tmp % ncy, ix = tmp / ncy;
 
+  int32_t cnt = 0;
   for (int c_off = wid; c_off < 27; c_off += 4) {
     int nx = ix + (c_off / 9) - 1;
     int ny = iy + ((c_off / 3) % 3) - 1;
@@ -1153,110 +838,45 @@ inline __global__ void __launch_bounds__(128) fill_canon_water_pairs_kernel(
       if (p < end) {
         wj = __ldg(d_wcell_clusters + p);
         bool ok_half = true;
-        if (sc == 13 && wj != wi) {
-          ok_half = (((wi + wj) & 1) != 0) ? (wj > wi) : (wj < wi);
-        }
+        if (sc == 13 && wj != wi) ok_half = (((wi + wj) & 1) != 0) ? (wj > wi) : (wj < wi);
         if (ok_half) {
-          const float4 bj0 = __ldg(d_wbbmin + wj);
-          const float4 bj1 = __ldg(d_wbbmax + wj);
-          const float4 bj0s = make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f);
-          const float4 bj1s = make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f);
-          keep = (aabb_dist2(bi_min, bi_max, bj0s, bj1s) <= r_list_sq);
+          const float4 bj0 = __ldg(d_wbbmin + wj), bj1 = __ldg(d_wbbmax + wj);
+          keep = (aabb_dist2(bi_min, bi_max,
+                             make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f),
+                             make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f)) <= r_list_sq);
         }
       }
-      const unsigned mask = __ballot_sync(0xffffffffu, keep);
-      const int pop = __popc(mask);
-      if (pop > 0) {
-        int32_t w_base = 0;
-        if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-        w_base = __shfl_sync(0xffffffffu, w_base, 0);
-        if (keep) {
-          const int rank = __popc(mask & ((1u << lane) - 1u));
-          d_wp_ci[w_base + rank] = wi;
-          const uint32_t packed = (static_cast<uint32_t>(sc) << 27) | static_cast<uint32_t>(wj);
-          d_wp_col_idx[w_base + rank] = static_cast<int32_t>(packed);
+      if constexpr (kFill) {
+        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        const int pop = __popc(mask);
+        if (pop > 0) {
+          int32_t w_base = 0;
+          if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
+          w_base = __shfl_sync(0xffffffffu, w_base, 0);
+          if (keep) {
+            const int rank = __popc(mask & ((1u << lane) - 1u));
+            d_wp_ci[w_base + rank] = wi;
+            d_wp_col_idx[w_base + rank] = static_cast<int32_t>(
+                (static_cast<uint32_t>(sc) << 27) | static_cast<uint32_t>(wj));
+          }
         }
+      } else {
+        if (keep) ++cnt;
       }
     }
   }
-}
-
-// Canonical periodic S-W pair counter & filler against local-only water clusters
-// (all 27 shifts sc in 0..26, zero ghost water clusters needed!).
-inline __global__ void __launch_bounds__(128) count_canon_sw_pairs_kernel(
-    int32_t n_si,
-    GmdBox cell,
-    int32_t w_ncx, int32_t w_ncy, int32_t w_ncz,
-    float r_list_sw_sq,
-    const float4* __restrict__ d_sbbmin,
-    const float4* __restrict__ d_sbbmax,
-    const int32_t* __restrict__ d_wcell_start,
-    const int32_t* __restrict__ d_wcell_clusters,
-    const float4* __restrict__ d_wbbmin,
-    const float4* __restrict__ d_wbbmax,
-    int32_t* __restrict__ d_sw_cnt) {
-  const int32_t si = static_cast<int32_t>(blockIdx.x);
-  if (si >= n_si) return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  const float4 bi_min = __ldg(d_sbbmin + si);
-  const float4 bi_max = __ldg(d_sbbmax + si);
-  const double cx = 0.5 * static_cast<double>(bi_min.x + bi_max.x);
-  const double cy = 0.5 * static_cast<double>(bi_min.y + bi_max.y);
-  const double cz = 0.5 * static_cast<double>(bi_min.z + bi_max.z);
-  double fx, fy, fz;
-  cell.cart_to_frac(cx, cy, cz, fx, fy, fz);
-  fx -= floor(fx);
-  fy -= floor(fy);
-  fz -= floor(fz);
-  const int32_t ix = min(w_ncx - 1, max(0, static_cast<int32_t>(floor(fx * static_cast<double>(w_ncx)))));
-  const int32_t iy = min(w_ncy - 1, max(0, static_cast<int32_t>(floor(fy * static_cast<double>(w_ncy)))));
-  const int32_t iz = min(w_ncz - 1, max(0, static_cast<int32_t>(floor(fz * static_cast<double>(w_ncz)))));
-
-  int32_t cnt = 0;
-  for (int c_off = wid; c_off < 27; c_off += 4) {
-    int nx = ix + (c_off / 9) - 1;
-    int ny = iy + ((c_off / 3) % 3) - 1;
-    int nz = iz + (c_off % 3) - 1;
-    int sx = 0, sy = 0, sz = 0;
-    if (nx < 0) { nx += w_ncx; sx = -1; } else if (nx >= w_ncx) { nx -= w_ncx; sx = 1; }
-    if (ny < 0) { ny += w_ncy; sy = -1; } else if (ny >= w_ncy) { ny -= w_ncy; sy = 1; }
-    if (nz < 0) { nz += w_ncz; sz = -1; } else if (nz >= w_ncz) { nz -= w_ncz; sz = 1; }
-    const int sc = (sx + 1) * 9 + (sy + 1) * 3 + (sz + 1);
-    float shx = 0.0f, shy = 0.0f, shz = 0.0f;
-    if (sc != 13) {
-      shx = static_cast<float>(sx * cell.lx + sy * cell.xy + sz * cell.xz);
-      shy = static_cast<float>(sy * cell.ly + sz * cell.yz);
-      shz = static_cast<float>(sz * cell.lz);
-    }
-    const int ncid = (nx * w_ncy + ny) * w_ncz + nz;
-    const int beg = __ldg(d_wcell_start + ncid);
-    const int end = __ldg(d_wcell_start + ncid + 1);
-    for (int p = beg + lane; p < end; p += 32) {
-      const int wj = __ldg(d_wcell_clusters + p);
-      const float4 bj0 = __ldg(d_wbbmin + wj);
-      const float4 bj1 = __ldg(d_wbbmax + wj);
-      const float4 bj0s = make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f);
-      const float4 bj1s = make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f);
-      if (aabb_dist2(bi_min, bi_max, bj0s, bj1s) <= r_list_sw_sq) {
-        ++cnt;
-      }
-    }
-  }
+  if constexpr (!kFill) {
 #pragma unroll
-  for (int off = 16; off >= 1; off >>= 1) {
-    cnt += __shfl_down_sync(0xffffffffu, cnt, off);
-  }
-  __shared__ int32_t s_wcnt[4];
-  if (lane == 0) s_wcnt[wid] = cnt;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    d_sw_cnt[si] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
+    for (int off = 16; off >= 1; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    __shared__ int32_t s_wcnt[4];
+    if (lane == 0) s_wcnt[wid] = cnt;
+    __syncthreads();
+    if (threadIdx.x == 0) d_cnt_or_row_ptr[wi] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
   }
 }
 
-inline __global__ void __launch_bounds__(128) fill_canon_sw_pairs_kernel(
+template <bool kFill>
+inline __global__ void __launch_bounds__(128) canon_sw_pairs_kernel(
     int32_t n_si,
     GmdBox cell,
     int32_t w_ncx, int32_t w_ncy, int32_t w_ncz,
@@ -1267,7 +887,7 @@ inline __global__ void __launch_bounds__(128) fill_canon_sw_pairs_kernel(
     const int32_t* __restrict__ d_wcell_clusters,
     const float4* __restrict__ d_wbbmin,
     const float4* __restrict__ d_wbbmax,
-    const int32_t* __restrict__ d_sw_row_ptr,
+    int32_t* __restrict__ d_cnt_or_row_ptr,
     int32_t* __restrict__ d_sw_col_idx) {
   const int32_t si = static_cast<int32_t>(blockIdx.x);
   if (si >= n_si) return;
@@ -1275,23 +895,23 @@ inline __global__ void __launch_bounds__(128) fill_canon_sw_pairs_kernel(
   const int lane = threadIdx.x & 31;
 
   __shared__ int32_t s_out_pos;
-  if (threadIdx.x == 0) s_out_pos = __ldg(d_sw_row_ptr + si);
-  __syncthreads();
+  if constexpr (kFill) {
+    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + si);
+    __syncthreads();
+  }
 
   const float4 bi_min = __ldg(d_sbbmin + si);
   const float4 bi_max = __ldg(d_sbbmax + si);
-  const double cx = 0.5 * static_cast<double>(bi_min.x + bi_max.x);
-  const double cy = 0.5 * static_cast<double>(bi_min.y + bi_max.y);
-  const double cz = 0.5 * static_cast<double>(bi_min.z + bi_max.z);
   double fx, fy, fz;
-  cell.cart_to_frac(cx, cy, cz, fx, fy, fz);
-  fx -= floor(fx);
-  fy -= floor(fy);
-  fz -= floor(fz);
+  cell.cart_to_frac(0.5 * static_cast<double>(bi_min.x + bi_max.x),
+                    0.5 * static_cast<double>(bi_min.y + bi_max.y),
+                    0.5 * static_cast<double>(bi_min.z + bi_max.z), fx, fy, fz);
+  fx -= floor(fx); fy -= floor(fy); fz -= floor(fz);
   const int32_t ix = min(w_ncx - 1, max(0, static_cast<int32_t>(floor(fx * static_cast<double>(w_ncx)))));
   const int32_t iy = min(w_ncy - 1, max(0, static_cast<int32_t>(floor(fy * static_cast<double>(w_ncy)))));
   const int32_t iz = min(w_ncz - 1, max(0, static_cast<int32_t>(floor(fz * static_cast<double>(w_ncz)))));
 
+  int32_t cnt = 0;
   for (int c_off = wid; c_off < 27; c_off += 4) {
     int nx = ix + (c_off / 9) - 1;
     int ny = iy + ((c_off / 3) % 3) - 1;
@@ -1316,25 +936,35 @@ inline __global__ void __launch_bounds__(128) fill_canon_sw_pairs_kernel(
       bool keep = false;
       if (p < end) {
         wj = __ldg(d_wcell_clusters + p);
-        const float4 bj0 = __ldg(d_wbbmin + wj);
-        const float4 bj1 = __ldg(d_wbbmax + wj);
-        const float4 bj0s = make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f);
-        const float4 bj1s = make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f);
-        keep = (aabb_dist2(bi_min, bi_max, bj0s, bj1s) <= r_list_sw_sq);
+        const float4 bj0 = __ldg(d_wbbmin + wj), bj1 = __ldg(d_wbbmax + wj);
+        keep = (aabb_dist2(bi_min, bi_max,
+                           make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f),
+                           make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f)) <= r_list_sw_sq);
       }
-      const unsigned mask = __ballot_sync(0xffffffffu, keep);
-      const int pop = __popc(mask);
-      if (pop > 0) {
-        int32_t w_base = 0;
-        if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-        w_base = __shfl_sync(0xffffffffu, w_base, 0);
-        if (keep) {
-          const int rank = __popc(mask & ((1u << lane) - 1u));
-          const uint32_t packed = (static_cast<uint32_t>(sc) << 27) | static_cast<uint32_t>(wj);
-          d_sw_col_idx[w_base + rank] = static_cast<int32_t>(packed);
+      if constexpr (kFill) {
+        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        const int pop = __popc(mask);
+        if (pop > 0) {
+          int32_t w_base = 0;
+          if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
+          w_base = __shfl_sync(0xffffffffu, w_base, 0);
+          if (keep) {
+            d_sw_col_idx[w_base + __popc(mask & ((1u << lane) - 1u))] = static_cast<int32_t>(
+                (static_cast<uint32_t>(sc) << 27) | static_cast<uint32_t>(wj));
+          }
         }
+      } else {
+        if (keep) ++cnt;
       }
     }
+  }
+  if constexpr (!kFill) {
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    __shared__ int32_t s_wcnt[4];
+    if (lane == 0) s_wcnt[wid] = cnt;
+    __syncthreads();
+    if (threadIdx.x == 0) d_cnt_or_row_ptr[si] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
   }
 }
 
@@ -1594,7 +1224,7 @@ struct GpuWaterClusterNbState {
   int32_t* d_wp_cnt = nullptr;
   int32_t* d_wp_row_ptr = nullptr;
   int32_t* d_wp_inner_end = nullptr;
-  int32_t* d_wp_ci = nullptr;      // scratch for fill_cluster_pairs_kernel
+  int32_t* d_wp_ci = nullptr;      // scratch for cluster_pairs_kernel<true>
   int32_t* d_wp_col_idx = nullptr;
   int32_t* d_wp_inner_col_idx = nullptr;
 
@@ -1857,171 +1487,121 @@ struct GpuWaterClusterNbState {
   }
 
   void ensure_wghost_cap(int32_t n) {
-    if (n > cap_wghost) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_wg_owner); fr(d_wg_shift); fr(d_wg_cell);
-      cap_wghost = std::max(n + n / 4 + 256, 256);
-      check_cuda(cudaMalloc(&d_wg_owner, static_cast<size_t>(cap_wghost) * sizeof(int32_t)), "wgo");
-      check_cuda(cudaMalloc(&d_wg_shift, static_cast<size_t>(cap_wghost) * sizeof(int4)), "wgs");
-      check_cuda(cudaMalloc(&d_wg_cell, static_cast<size_t>(cap_wghost) * sizeof(int32_t)), "wgc");
-    }
+    if (n <= cap_wghost) return;
+    cap_wghost = std::max(n + n / 4 + 256, 256);
+    realloc_dev_buf(d_wg_owner, cap_wghost, "wgo");
+    realloc_dev_buf(d_wg_shift, cap_wghost, "wgs");
+    realloc_dev_buf(d_wg_cell, cap_wghost, "wgc");
   }
 
   void ensure_wcluster_cap(int32_t n, int32_t preserve_clusters = 0, cudaStream_t stream = nullptr) {
-    if (n > cap_wclusters) {
-      int32_t* old_wc2w = d_wc2w;
-      int4* old_wc_shift = d_wc_shift;
-      float4* old_wxO = d_wxO;
-      float4* old_wxH1 = d_wxH1;
-      float4* old_wxH2 = d_wxH2;
-      float4* old_wbbmin = d_wbbmin;
-      float4* old_wbbmax = d_wbbmax;
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_wbbmin_live); fr(d_wbbmax_live); fr(d_wp_inner_end);
-      fr(d_wc_cell); fr(d_wcell_clusters); fr(d_wp_cnt); fr(d_wp_row_ptr);
-      d_wc2w = nullptr; d_wc_shift = nullptr;
-      d_wxO = nullptr; d_wxH1 = nullptr; d_wxH2 = nullptr;
-      d_wbbmin = nullptr; d_wbbmax = nullptr;
+    if (n <= cap_wclusters) return;
+    auto* old_wc2w = d_wc2w; auto* old_wc_shift = d_wc_shift;
+    auto* old_wxO = d_wxO; auto* old_wxH1 = d_wxH1; auto* old_wxH2 = d_wxH2;
+    auto* old_wbbmin = d_wbbmin; auto* old_wbbmax = d_wbbmax;
+    d_wc2w = nullptr; d_wc_shift = nullptr;
+    d_wxO = nullptr; d_wxH1 = nullptr; d_wxH2 = nullptr;
+    d_wbbmin = nullptr; d_wbbmax = nullptr;
 
-      cap_wclusters = std::max(n + n / 4 + 128, 128);
-      const size_t slots = static_cast<size_t>(cap_wclusters) * 8;
-      check_cuda(cudaMalloc(&d_wc2w, slots * sizeof(int32_t)), "wc2w");
-      check_cuda(cudaMalloc(&d_wc_shift, slots * sizeof(int4)), "wcs");
-      check_cuda(cudaMalloc(&d_wxO, slots * sizeof(float4)), "wxO");
-      check_cuda(cudaMalloc(&d_wxH1, slots * sizeof(float4)), "wxH1");
-      check_cuda(cudaMalloc(&d_wxH2, slots * sizeof(float4)), "wxH2");
-      check_cuda(cudaMalloc(&d_wbbmin, static_cast<size_t>(cap_wclusters) * sizeof(float4)), "wb0");
-      check_cuda(cudaMalloc(&d_wbbmax, static_cast<size_t>(cap_wclusters) * sizeof(float4)), "wb1");
-      check_cuda(cudaMalloc(&d_wbbmin_live, static_cast<size_t>(cap_wclusters) * sizeof(float4)), "wbl0");
-      check_cuda(cudaMalloc(&d_wbbmax_live, static_cast<size_t>(cap_wclusters) * sizeof(float4)), "wbl1");
-      check_cuda(cudaMalloc(&d_wc_cell, static_cast<size_t>(cap_wclusters) * sizeof(int32_t)), "wcc");
-      check_cuda(cudaMalloc(&d_wcell_clusters, static_cast<size_t>(cap_wclusters) * sizeof(int32_t)), "wcl");
-      check_cuda(cudaMalloc(&d_wp_cnt, static_cast<size_t>(cap_wclusters + 1) * sizeof(int32_t)), "wpc");
-      check_cuda(cudaMalloc(&d_wp_row_ptr, static_cast<size_t>(cap_wclusters + 1) * sizeof(int32_t)), "wpr");
-      check_cuda(cudaMalloc(&d_wp_inner_end, static_cast<size_t>(cap_wclusters + 1) * sizeof(int32_t)), "wpie");
-      if (preserve_clusters > 0 && old_wc2w != nullptr) {
-        const size_t ps = static_cast<size_t>(preserve_clusters) * 8;
-        cudaMemcpyAsync(d_wc2w, old_wc2w, ps * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(d_wc_shift, old_wc_shift, ps * sizeof(int4), cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(d_wxO, old_wxO, ps * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(d_wxH1, old_wxH1, ps * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(d_wxH2, old_wxH2, ps * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(d_wbbmin, old_wbbmin, static_cast<size_t>(preserve_clusters) * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(d_wbbmax, old_wbbmax, static_cast<size_t>(preserve_clusters) * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
-        cudaStreamSynchronize(stream);
-      }
-      fr(old_wc2w); fr(old_wc_shift); fr(old_wxO); fr(old_wxH1); fr(old_wxH2);
-      fr(old_wbbmin); fr(old_wbbmax);
-      size_t req = 0;
-      cub::DeviceScan::ExclusiveSum(nullptr, req, d_wp_cnt, d_wp_row_ptr, cap_wclusters + 1);
-      ensure_tmp(req);
+    cap_wclusters = std::max(n + n / 4 + 128, 128);
+    const size_t slots = static_cast<size_t>(cap_wclusters) * 8;
+    const size_t nc = static_cast<size_t>(cap_wclusters);
+    realloc_dev_buf(d_wc2w, slots, "wc2w"); realloc_dev_buf(d_wc_shift, slots, "wcs");
+    realloc_dev_buf(d_wxO, slots, "wxO"); realloc_dev_buf(d_wxH1, slots, "wxH1"); realloc_dev_buf(d_wxH2, slots, "wxH2");
+    realloc_dev_buf(d_wbbmin, nc, "wb0"); realloc_dev_buf(d_wbbmax, nc, "wb1");
+    realloc_dev_buf(d_wbbmin_live, nc, "wbl0"); realloc_dev_buf(d_wbbmax_live, nc, "wbl1");
+    realloc_dev_buf(d_wc_cell, nc, "wcc"); realloc_dev_buf(d_wcell_clusters, nc, "wcl");
+    realloc_dev_buf(d_wp_cnt, nc + 1, "wpc"); realloc_dev_buf(d_wp_row_ptr, nc + 1, "wpr");
+    realloc_dev_buf(d_wp_inner_end, nc + 1, "wpie");
+    if (preserve_clusters > 0 && old_wc2w != nullptr) {
+      const size_t ps = static_cast<size_t>(preserve_clusters) * 8;
+      cudaMemcpyAsync(d_wc2w, old_wc2w, ps * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+      cudaMemcpyAsync(d_wc_shift, old_wc_shift, ps * sizeof(int4), cudaMemcpyDeviceToDevice, stream);
+      cudaMemcpyAsync(d_wxO, old_wxO, ps * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
+      cudaMemcpyAsync(d_wxH1, old_wxH1, ps * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
+      cudaMemcpyAsync(d_wxH2, old_wxH2, ps * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
+      cudaMemcpyAsync(d_wbbmin, old_wbbmin, static_cast<size_t>(preserve_clusters) * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
+      cudaMemcpyAsync(d_wbbmax, old_wbbmax, static_cast<size_t>(preserve_clusters) * sizeof(float4), cudaMemcpyDeviceToDevice, stream);
+      cudaStreamSynchronize(stream);
     }
+    auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    fr(old_wc2w); fr(old_wc_shift); fr(old_wxO); fr(old_wxH1); fr(old_wxH2); fr(old_wbbmin); fr(old_wbbmax);
+    size_t req = 0;
+    cub::DeviceScan::ExclusiveSum(nullptr, req, d_wp_cnt, d_wp_row_ptr, cap_wclusters + 1);
+    ensure_tmp(req);
   }
 
   void ensure_wcell_cap(int32_t n) {
-    if (n > cap_wcells) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_wcell_cnt); fr(d_wcell_start); fr(d_wcell_write);
-      cap_wcells = std::max(n + n / 4 + 64, 64);
-      check_cuda(cudaMalloc(&d_wcell_cnt, static_cast<size_t>(cap_wcells + 1) * sizeof(int32_t)), "wc0");
-      check_cuda(cudaMalloc(&d_wcell_start, static_cast<size_t>(cap_wcells + 1) * sizeof(int32_t)), "wc1");
-      check_cuda(cudaMalloc(&d_wcell_write, static_cast<size_t>(cap_wcells) * sizeof(int32_t)), "wc2");
-      size_t req = 0;
-      cub::DeviceScan::ExclusiveSum(nullptr, req, d_wcell_cnt, d_wcell_start, cap_wcells + 1);
-      ensure_tmp(req);
-    }
+    if (n <= cap_wcells) return;
+    cap_wcells = std::max(n + n / 4 + 64, 64);
+    realloc_dev_buf(d_wcell_cnt, cap_wcells + 1, "wc0");
+    realloc_dev_buf(d_wcell_start, cap_wcells + 1, "wc1");
+    realloc_dev_buf(d_wcell_write, cap_wcells, "wc2");
+    size_t req = 0;
+    cub::DeviceScan::ExclusiveSum(nullptr, req, d_wcell_cnt, d_wcell_start, cap_wcells + 1);
+    ensure_tmp(req);
   }
 
   void ensure_wp_cap(int32_t n) {
-    if (n > cap_wp) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_wp_ci); fr(d_wp_col_idx); fr(d_wp_inner_col_idx);
-      cap_wp = std::max(n + n / 4 + 1024, 1024);
-      check_cuda(cudaMalloc(&d_wp_ci, static_cast<size_t>(cap_wp) * sizeof(int32_t)), "wpci");
-      check_cuda(cudaMalloc(&d_wp_col_idx, static_cast<size_t>(cap_wp) * sizeof(int32_t)), "wpcj");
-      check_cuda(cudaMalloc(&d_wp_inner_col_idx, static_cast<size_t>(cap_wp) * sizeof(int32_t)), "wpicj");
-    }
+    if (n <= cap_wp) return;
+    cap_wp = std::max(n + n / 4 + 1024, 1024);
+    realloc_dev_buf(d_wp_ci, cap_wp, "wpci");
+    realloc_dev_buf(d_wp_col_idx, cap_wp, "wpcj");
+    realloc_dev_buf(d_wp_inner_col_idx, cap_wp, "wpicj");
   }
 
   void ensure_sghost_cap(int32_t n) {
-    if (n > cap_sghost) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_sg_owner); fr(d_sg_shift); fr(d_sg_cell);
-      cap_sghost = std::max(n + n / 4 + 256, 256);
-      check_cuda(cudaMalloc(&d_sg_owner, static_cast<size_t>(cap_sghost) * sizeof(int32_t)), "sgo");
-      check_cuda(cudaMalloc(&d_sg_shift, static_cast<size_t>(cap_sghost) * sizeof(int4)), "sgs");
-      check_cuda(cudaMalloc(&d_sg_cell, static_cast<size_t>(cap_sghost) * sizeof(int32_t)), "sgc");
-    }
+    if (n <= cap_sghost) return;
+    cap_sghost = std::max(n + n / 4 + 256, 256);
+    realloc_dev_buf(d_sg_owner, cap_sghost, "sgo");
+    realloc_dev_buf(d_sg_shift, cap_sghost, "sgs");
+    realloc_dev_buf(d_sg_cell, cap_sghost, "sgc");
   }
 
   void ensure_scluster_cap(int32_t n) {
-    if (n > cap_sclusters) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_sc2a); fr(d_sc_shift); fr(d_sctype); fr(d_sc_q); fr(d_scx4);
-      fr(d_sbbmin); fr(d_sbbmax); fr(d_sbbmin_live); fr(d_sbbmax_live);
-      fr(d_sc_cell); fr(d_scell_clusters);
-      fr(d_sp_cnt); fr(d_sp_row_ptr); fr(d_sp_inner_end);
-      fr(d_sw_cnt); fr(d_sw_row_ptr); fr(d_sw_inner_end);
-      cap_sclusters = std::max(n + n / 4 + 128, 128);
-      const size_t slots = static_cast<size_t>(cap_sclusters) * 8;
-      check_cuda(cudaMalloc(&d_sc2a, slots * sizeof(int32_t)), "sc2a");
-      check_cuda(cudaMalloc(&d_sc_shift, slots * sizeof(int4)), "scs");
-      check_cuda(cudaMalloc(&d_sctype, slots * sizeof(int32_t)), "sct");
-      check_cuda(cudaMalloc(&d_sc_q, slots * sizeof(float)), "scq");
-      check_cuda(cudaMalloc(&d_scx4, slots * sizeof(float4)), "scx4");
-      check_cuda(cudaMalloc(&d_sbbmin, static_cast<size_t>(cap_sclusters) * sizeof(float4)), "sb0");
-      check_cuda(cudaMalloc(&d_sbbmax, static_cast<size_t>(cap_sclusters) * sizeof(float4)), "sb1");
-      check_cuda(cudaMalloc(&d_sbbmin_live, static_cast<size_t>(cap_sclusters) * sizeof(float4)), "sbl0");
-      check_cuda(cudaMalloc(&d_sbbmax_live, static_cast<size_t>(cap_sclusters) * sizeof(float4)), "sbl1");
-      check_cuda(cudaMalloc(&d_sc_cell, static_cast<size_t>(cap_sclusters) * sizeof(int32_t)), "scc");
-      check_cuda(cudaMalloc(&d_scell_clusters, static_cast<size_t>(cap_sclusters) * sizeof(int32_t)), "scl");
-      check_cuda(cudaMalloc(&d_sp_cnt, static_cast<size_t>(cap_sclusters + 1) * sizeof(int32_t)), "spc");
-      check_cuda(cudaMalloc(&d_sp_row_ptr, static_cast<size_t>(cap_sclusters + 1) * sizeof(int32_t)), "spr");
-      check_cuda(cudaMalloc(&d_sp_inner_end, static_cast<size_t>(cap_sclusters + 1) * sizeof(int32_t)), "spie");
-      check_cuda(cudaMalloc(&d_sw_cnt, static_cast<size_t>(cap_sclusters + 1) * sizeof(int32_t)), "swc");
-      check_cuda(cudaMalloc(&d_sw_row_ptr, static_cast<size_t>(cap_sclusters + 1) * sizeof(int32_t)), "swr");
-      check_cuda(cudaMalloc(&d_sw_inner_end, static_cast<size_t>(cap_sclusters + 1) * sizeof(int32_t)), "swie");
-      size_t req = 0;
-      cub::DeviceScan::ExclusiveSum(nullptr, req, d_sp_cnt, d_sp_row_ptr, cap_sclusters + 1);
-      ensure_tmp(req);
-    }
+    if (n <= cap_sclusters) return;
+    cap_sclusters = std::max(n + n / 4 + 128, 128);
+    const size_t slots = static_cast<size_t>(cap_sclusters) * 8;
+    const size_t nc = static_cast<size_t>(cap_sclusters);
+    realloc_dev_buf(d_sc2a, slots, "sc2a"); realloc_dev_buf(d_sc_shift, slots, "scs");
+    realloc_dev_buf(d_sctype, slots, "sct"); realloc_dev_buf(d_sc_q, slots, "scq");
+    realloc_dev_buf(d_scx4, slots, "scx4");
+    realloc_dev_buf(d_sbbmin, nc, "sb0"); realloc_dev_buf(d_sbbmax, nc, "sb1");
+    realloc_dev_buf(d_sbbmin_live, nc, "sbl0"); realloc_dev_buf(d_sbbmax_live, nc, "sbl1");
+    realloc_dev_buf(d_sc_cell, nc, "scc"); realloc_dev_buf(d_scell_clusters, nc, "scl");
+    realloc_dev_buf(d_sp_cnt, nc + 1, "spc"); realloc_dev_buf(d_sp_row_ptr, nc + 1, "spr");
+    realloc_dev_buf(d_sp_inner_end, nc + 1, "spie");
+    realloc_dev_buf(d_sw_cnt, nc + 1, "swc"); realloc_dev_buf(d_sw_row_ptr, nc + 1, "swr");
+    realloc_dev_buf(d_sw_inner_end, nc + 1, "swie");
+    size_t req = 0;
+    cub::DeviceScan::ExclusiveSum(nullptr, req, d_sp_cnt, d_sp_row_ptr, cap_sclusters + 1);
+    ensure_tmp(req);
   }
 
   void ensure_scell_cap(int32_t n) {
-    if (n > cap_scells) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_scell_cnt); fr(d_scell_start); fr(d_scell_write);
-      cap_scells = std::max(n + n / 4 + 64, 64);
-      check_cuda(cudaMalloc(&d_scell_cnt, static_cast<size_t>(cap_scells + 1) * sizeof(int32_t)), "sc0");
-      check_cuda(cudaMalloc(&d_scell_start, static_cast<size_t>(cap_scells + 1) * sizeof(int32_t)), "sc1");
-      check_cuda(cudaMalloc(&d_scell_write, static_cast<size_t>(cap_scells) * sizeof(int32_t)), "sc2");
-      size_t req = 0;
-      cub::DeviceScan::ExclusiveSum(nullptr, req, d_scell_cnt, d_scell_start, cap_scells + 1);
-      ensure_tmp(req);
-    }
+    if (n <= cap_scells) return;
+    cap_scells = std::max(n + n / 4 + 64, 64);
+    realloc_dev_buf(d_scell_cnt, cap_scells + 1, "sc0");
+    realloc_dev_buf(d_scell_start, cap_scells + 1, "sc1");
+    realloc_dev_buf(d_scell_write, cap_scells, "sc2");
+    size_t req = 0;
+    cub::DeviceScan::ExclusiveSum(nullptr, req, d_scell_cnt, d_scell_start, cap_scells + 1);
+    ensure_tmp(req);
   }
 
   void ensure_sp_cap(int32_t n) {
-    if (n > cap_sp) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_sp_ci); fr(d_sp_col_idx); fr(d_sp_inner_col_idx); fr(d_sp_excl); fr(d_sp_inner_excl);
-      cap_sp = std::max(n + n / 4 + 1024, 1024);
-      check_cuda(cudaMalloc(&d_sp_ci, static_cast<size_t>(cap_sp) * sizeof(int32_t)), "spci");
-      check_cuda(cudaMalloc(&d_sp_col_idx, static_cast<size_t>(cap_sp) * sizeof(int32_t)), "spcj");
-      check_cuda(cudaMalloc(&d_sp_inner_col_idx, static_cast<size_t>(cap_sp) * sizeof(int32_t)), "spicj");
-      check_cuda(cudaMalloc(&d_sp_excl, static_cast<size_t>(cap_sp) * sizeof(uint64_t)), "spex");
-      check_cuda(cudaMalloc(&d_sp_inner_excl, static_cast<size_t>(cap_sp) * sizeof(uint64_t)), "spiex");
-    }
+    if (n <= cap_sp) return;
+    cap_sp = std::max(n + n / 4 + 1024, 1024);
+    realloc_dev_buf(d_sp_ci, cap_sp, "spci"); realloc_dev_buf(d_sp_col_idx, cap_sp, "spcj");
+    realloc_dev_buf(d_sp_inner_col_idx, cap_sp, "spicj");
+    realloc_dev_buf(d_sp_excl, cap_sp, "spex"); realloc_dev_buf(d_sp_inner_excl, cap_sp, "spiex");
   }
 
   void ensure_sw_cap(int32_t n) {
-    if (n > cap_sw) {
-      auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-      fr(d_sw_col_idx); fr(d_sw_inner_col_idx);
-      cap_sw = std::max(n + n / 4 + 1024, 1024);
-      check_cuda(cudaMalloc(&d_sw_col_idx, static_cast<size_t>(cap_sw) * sizeof(int32_t)), "swcj");
-      check_cuda(cudaMalloc(&d_sw_inner_col_idx, static_cast<size_t>(cap_sw) * sizeof(int32_t)), "swicj");
-    }
+    if (n <= cap_sw) return;
+    cap_sw = std::max(n + n / 4 + 1024, 1024);
+    realloc_dev_buf(d_sw_col_idx, cap_sw, "swcj");
+    realloc_dev_buf(d_sw_inner_col_idx, cap_sw, "swicj");
   }
 
   void wrap_and_hold(const GmdBox& cell, double* d_x, double* d_x_hold, int32_t* d_tag,
@@ -2064,6 +1644,117 @@ struct GpuWaterClusterNbState {
           sslots, n_si * 8, cell_arg, d_sc2a, d_sc_shift, d_sc_q, d_x, d_scx4, d_cell,
           write_live_bbox ? d_sbbmin_live : nullptr,
           write_live_bbox ? d_sbbmax_live : nullptr);
+    }
+  }
+
+  void plan_compact_col_z(int32_t n_items, int32_t stride, const int32_t* d_items,
+                          const double loc_min[3], const double loc_span[3],
+                          double col_w, double z_gap_cut,
+                          const double* d_x, cudaStream_t stream) {
+    const int32_t nx = std::max<int32_t>(1, std::min<int32_t>(255, static_cast<int32_t>(std::round(loc_span[0] / col_w))));
+    const int32_t ny = std::max<int32_t>(1, std::min<int32_t>(255, static_cast<int32_t>(std::round(loc_span[1] / col_w))));
+    int col_bits = 1;
+    while ((1 << col_bits) < nx * ny && col_bits < 16) ++col_bits;
+    const int end_bit = std::min(32, 16 + col_bits);
+    compute_col_z_keys_noatomic_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
+        n_items, stride, loc_min[0], loc_min[1], loc_min[2],
+        1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
+        nx, ny, d_items, d_x, d_keys_in, d_idx_in);
+    size_t tb = tmp_bytes;
+    cub::DeviceRadixSort::SortPairs(d_tmp, tb, d_keys_in, d_keys_out, d_idx_in, d_idx_out,
+                                    n_items, 0, end_bit, stream);
+    mark_col_z_segments_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
+        n_items, stride, z_gap_cut, d_keys_out, d_idx_out, d_items, d_x, d_bkt_cnt);
+    int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
+    tb = tmp_bytes;
+    cub::DeviceScan::InclusiveSum(d_tmp, tb, d_bkt_cnt, d_seg_id, n_items, stream);
+    write_seg_bounds_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
+        n_items, d_bkt_cnt, d_seg_id, d_bkt_a_off);
+    seg_bounds_to_cluster_counts_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
+        n_items, d_seg_id, d_bkt_a_off, d_bkt_c_cnt);
+    cudaMemsetAsync(d_bkt_c_cnt + n_items, 0, sizeof(int32_t), stream);
+    tb = tmp_bytes;
+    cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_bkt_c_cnt, d_bkt_c_off, n_items + 1, stream);
+  }
+
+  void build_solute_clusters(const GmdBox& cell,
+                             const int32_t n_img_S[3],
+                             double r_list_S,
+                             const double loc_min[3], const double loc_span[3],
+                             const double s_aabb_min[3], const double s_span[3],
+                             int32_t sgx, int32_t sgy, int32_t sgz,
+                             const double* d_x, const double* d_q,
+                             const int32_t* d_nb_atom_type,
+                             int32_t* h_scalar_i32, cudaStream_t stream) {
+    n_si = 0;
+    n_sg = 0;
+    n_sall = 0;
+    if (n_solute <= 0) return;
+
+    const int32_t sn_gcells = sgx * sgy * sgz;
+    plan_compact_col_z(n_solute, 1, d_solute_atoms, loc_min, loc_span, 4.2, 4.5, d_x, stream);
+
+    int32_t n_sghost = 0;
+    if (n_img_S[0] > 0 || n_img_S[1] > 0 || n_img_S[2] > 0) {
+      cudaMemsetAsync(d_s_gcnt + n_solute, 0, sizeof(int32_t), stream);
+      subset_ghosts_kernel<false><<<(n_solute + 255) / 256, 256, 0, stream>>>(
+          n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
+          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0,
+          d_solute_atoms, d_x, d_s_gcnt, nullptr, nullptr, nullptr, nullptr);
+      size_t tb = tmp_bytes;
+      cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_s_gcnt, d_s_goff, n_solute + 1, stream);
+      cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_solute, sizeof(int32_t),
+                      cudaMemcpyDeviceToHost, stream);
+      cudaMemcpyAsync(h_span3, d_s_goff + n_solute, sizeof(int32_t),
+                      cudaMemcpyDeviceToHost, stream);
+      cudaStreamSynchronize(stream);
+      n_si = *h_scalar_i32;
+      n_sghost = static_cast<int32_t>(h_span3[0]);
+    } else {
+      cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_solute, sizeof(int32_t),
+                      cudaMemcpyDeviceToHost, stream);
+      cudaStreamSynchronize(stream);
+      n_si = *h_scalar_i32;
+    }
+
+    if (n_sghost > 0) {
+      ensure_sghost_cap(n_sghost);
+      ensure_scell_cap(sn_gcells);
+      cudaMemsetAsync(d_scell_cnt, 0, static_cast<size_t>(sn_gcells + 1) * sizeof(int32_t), stream);
+      subset_ghosts_kernel<true><<<(n_solute + 255) / 256, 256, 0, stream>>>(
+          n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
+          s_aabb_min[0], s_aabb_min[1], s_aabb_min[2],
+          static_cast<double>(sgx) / s_span[0],
+          static_cast<double>(sgy) / s_span[1],
+          static_cast<double>(sgz) / s_span[2],
+          sgx, sgy, sgz, d_solute_atoms, d_x, d_s_goff,
+          d_sg_owner, d_sg_shift, d_sg_cell, d_scell_cnt);
+      counts_to_cluster_counts_kernel<<<(sn_gcells + 255) / 256, 256, 0, stream>>>(
+          sn_gcells, d_scell_cnt, d_bkt_c_cnt);
+      cudaMemsetAsync(d_bkt_c_cnt + sn_gcells, 0, sizeof(int32_t), stream);
+      size_t tb = tmp_bytes;
+      cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_bkt_c_cnt, d_scell_start, sn_gcells + 1, stream);
+      cudaMemcpyAsync(h_scalar_i32, d_scell_start + sn_gcells, sizeof(int32_t),
+                      cudaMemcpyDeviceToHost, stream);
+      cudaStreamSynchronize(stream);
+      n_sg = *h_scalar_i32;
+    }
+
+    n_sall = n_si + n_sg;
+    ensure_scluster_cap(n_sall);
+    if (n_sall > 0) {
+      init_solute_cluster_slots_empty_kernel<<<(n_sall * 8 + 255) / 256, 256, 0, stream>>>(
+          n_sall * 8, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
+    }
+    int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
+    scatter_seg_solute_clusters_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
+        n_solute, d_solute_atoms, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
+        d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
+    if (n_sghost > 0) {
+      cudaMemsetAsync(d_scell_write, 0, static_cast<size_t>(sn_gcells) * sizeof(int32_t), stream);
+      scatter_ghost_solute_clusters_kernel<<<(n_sghost + 255) / 256, 256, 0, stream>>>(
+          n_sghost, n_si, d_sg_owner, d_sg_shift, d_sg_cell, d_scell_write, d_scell_start,
+          d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
     }
   }
 
@@ -2128,42 +1819,13 @@ struct GpuWaterClusterNbState {
     const int32_t max_items = std::max(n_water, n_solute);
     ensure_sort_and_buckets(max_items, std::max(max_items, std::max(wn_gcells, sn_gcells)));
 
-    auto plan_compact_col_z = [&](int32_t n_items, int32_t stride, const int32_t* d_items,
-                                  double col_w, double z_gap_cut) {
-      const int32_t nx = std::max<int32_t>(1, std::min<int32_t>(255, static_cast<int32_t>(std::round(loc_span[0] / col_w))));
-      const int32_t ny = std::max<int32_t>(1, std::min<int32_t>(255, static_cast<int32_t>(std::round(loc_span[1] / col_w))));
-      int32_t n_cols = nx * ny;
-      int col_bits = 1;
-      while ((1 << col_bits) < n_cols && col_bits < 16) ++col_bits;
-      const int end_bit = std::min(32, 16 + col_bits);
-      compute_col_z_keys_noatomic_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
-          n_items, stride, loc_min[0], loc_min[1], loc_min[2],
-          1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
-          nx, ny, d_items, d_x, d_keys_in, d_idx_in);
-      size_t tb_l = tmp_bytes;
-      cub::DeviceRadixSort::SortPairs(d_tmp, tb_l, d_keys_in, d_keys_out, d_idx_in, d_idx_out,
-                                      n_items, 0, end_bit, stream);
-      mark_col_z_segments_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
-          n_items, stride, z_gap_cut, d_keys_out, d_idx_out, d_items, d_x, d_bkt_cnt);
-      int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
-      tb_l = tmp_bytes;
-      cub::DeviceScan::InclusiveSum(d_tmp, tb_l, d_bkt_cnt, d_seg_id, n_items, stream);
-      write_seg_bounds_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
-          n_items, d_bkt_cnt, d_seg_id, d_bkt_a_off);
-      seg_bounds_to_cluster_counts_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
-          n_items, d_seg_id, d_bkt_a_off, d_bkt_c_cnt);
-      cudaMemsetAsync(d_bkt_c_cnt + n_items, 0, sizeof(int32_t), stream);
-      tb_l = tmp_bytes;
-      cub::DeviceScan::ExclusiveSum(d_tmp, tb_l, d_bkt_c_cnt, d_bkt_c_off, n_items + 1, stream);
-    };
-
     // --- 1. Local Water Clusters (compact column-Z gap-split, zero ghost clusters yet!) ---
     n_wi = 0;
     n_wg = 0;
     n_wall = 0;
     canon_water_pbc = false;
     if (n_water > 0) {
-      plan_compact_col_z(n_water, 3, d_water_atoms, 6.2, 5.5);
+      plan_compact_col_z(n_water, 3, d_water_atoms, loc_min, loc_span, 6.2, 5.5, d_x, stream);
       cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_water, sizeof(int32_t),
                       cudaMemcpyDeviceToHost, stream);
       cudaStreamSynchronize(stream);
@@ -2180,74 +1842,8 @@ struct GpuWaterClusterNbState {
     }
 
     // --- 2. Local + Ghost Solute Clusters (compact column-Z gap-split!) ---
-    n_si = 0;
-    n_sg = 0;
-    n_sall = 0;
-    if (n_solute > 0) {
-      plan_compact_col_z(n_solute, 1, d_solute_atoms, 4.2, 4.5);
-
-      int32_t n_sghost = 0;
-      if (n_img_S[0] > 0 || n_img_S[1] > 0 || n_img_S[2] > 0) {
-        cudaMemsetAsync(d_s_gcnt + n_solute, 0, sizeof(int32_t), stream);
-        count_subset_ghosts_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-            n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
-            d_solute_atoms, d_x, d_s_gcnt);
-        size_t tb = tmp_bytes;
-        cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_s_gcnt, d_s_goff, n_solute + 1, stream);
-        cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_solute, sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyAsync(h_span3, d_s_goff + n_solute, sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        n_si = *h_scalar_i32;
-        n_sghost = static_cast<int32_t>(h_span3[0]);
-      } else {
-        cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_solute, sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        n_si = *h_scalar_i32;
-      }
-
-      if (n_sghost > 0) {
-        ensure_sghost_cap(n_sghost);
-        ensure_scell_cap(sn_gcells);
-        cudaMemsetAsync(d_scell_cnt, 0, static_cast<size_t>(sn_gcells + 1) * sizeof(int32_t), stream);
-        fill_and_count_subset_ghost_cells_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-            n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
-            s_aabb_min[0], s_aabb_min[1], s_aabb_min[2],
-            static_cast<double>(sgx) / s_span[0],
-            static_cast<double>(sgy) / s_span[1],
-            static_cast<double>(sgz) / s_span[2],
-            sgx, sgy, sgz, d_solute_atoms, d_x, d_s_goff,
-            d_sg_owner, d_sg_shift, d_sg_cell, d_scell_cnt);
-        counts_to_cluster_counts_kernel<<<(sn_gcells + 255) / 256, 256, 0, stream>>>(
-            sn_gcells, d_scell_cnt, d_bkt_c_cnt);
-        cudaMemsetAsync(d_bkt_c_cnt + sn_gcells, 0, sizeof(int32_t), stream);
-        size_t tb = tmp_bytes;
-        cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_bkt_c_cnt, d_scell_start, sn_gcells + 1, stream);
-        cudaMemcpyAsync(h_scalar_i32, d_scell_start + sn_gcells, sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        n_sg = *h_scalar_i32;
-      }
-
-      n_sall = n_si + n_sg;
-      ensure_scluster_cap(n_sall);
-      if (n_sall > 0) {
-        init_solute_cluster_slots_empty_kernel<<<(n_sall * 8 + 255) / 256, 256, 0, stream>>>(
-            n_sall * 8, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
-      }
-      int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
-      scatter_seg_solute_clusters_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, d_solute_atoms, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
-          d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
-      if (n_sghost > 0) {
-        cudaMemsetAsync(d_scell_write, 0, static_cast<size_t>(sn_gcells) * sizeof(int32_t), stream);
-        scatter_ghost_solute_clusters_kernel<<<(n_sghost + 255) / 256, 256, 0, stream>>>(
-            n_sghost, n_si, d_sg_owner, d_sg_shift, d_sg_cell, d_scell_write, d_scell_start,
-            d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
-      }
-    }
+    build_solute_clusters(cell, n_img_S, r_list_S, loc_min, loc_span, s_aabb_min, s_span,
+                          sgx, sgy, sgz, d_x, d_q, d_nb_atom_type, h_scalar_i32, stream);
 
     // --- 3. Pack coordinates & compute cluster AABBs + spans + solute max_excl_r2 in ONE sync ---
     pack_coords(cell, d_x, stream);
@@ -2303,9 +1899,10 @@ struct GpuWaterClusterNbState {
     // Fallback for tiny boxes (< ~42 A) or open boundaries: build ghost water clusters as before.
     if (!canon_water_pbc && n_water > 0 && (n_img_W[0] > 0 || n_img_W[1] > 0 || n_img_W[2] > 0)) {
       cudaMemsetAsync(d_w_gcnt + n_water, 0, sizeof(int32_t), stream);
-      count_subset_ghosts_kernel<<<(n_water + 255) / 256, 256, 0, stream>>>(
+      subset_ghosts_kernel<false><<<(n_water + 255) / 256, 256, 0, stream>>>(
           n_water, 3, cell, n_img_W[0], n_img_W[1], n_img_W[2], r_list_W,
-          d_water_atoms, d_x, d_w_gcnt);
+          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0,
+          d_water_atoms, d_x, d_w_gcnt, nullptr, nullptr, nullptr, nullptr);
       size_t tb_g = tmp_bytes;
       cub::DeviceScan::ExclusiveSum(d_tmp, tb_g, d_w_gcnt, d_w_goff, n_water + 1, stream);
       cudaMemcpyAsync(h_scalar_i32, d_w_goff + n_water, sizeof(int32_t),
@@ -2316,7 +1913,7 @@ struct GpuWaterClusterNbState {
         ensure_wghost_cap(n_wghost);
         ensure_wcell_cap(wn_gcells);
         cudaMemsetAsync(d_wcell_cnt, 0, static_cast<size_t>(wn_gcells + 1) * sizeof(int32_t), stream);
-        fill_and_count_subset_ghost_cells_kernel<<<(n_water + 255) / 256, 256, 0, stream>>>(
+        subset_ghosts_kernel<true><<<(n_water + 255) / 256, 256, 0, stream>>>(
             n_water, 3, cell, n_img_W[0], n_img_W[1], n_img_W[2], r_list_W,
             w_aabb_min[0], w_aabb_min[1], w_aabb_min[2],
             static_cast<double>(wgx) / w_span[0],
@@ -2437,13 +2034,13 @@ struct GpuWaterClusterNbState {
     if (n_wi > 0) {
       cudaMemsetAsync(d_wp_cnt + n_wi, 0, sizeof(int32_t), stream);
       if (canon_water_pbc) {
-        count_canon_water_pairs_kernel<<<n_wi, 128, 0, stream>>>(
+        canon_water_pairs_kernel<false><<<n_wi, 128, 0, stream>>>(
             n_wi, cell, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_wp_cnt);
+            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_wp_cnt, nullptr, nullptr);
       } else {
-        count_cluster_pairs_kernel<<<n_wi, 128, 0, stream>>>(
+        cluster_pairs_kernel<false><<<n_wi, 128, 0, stream>>>(
             n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_wp_cnt);
+            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_wp_cnt, nullptr, nullptr);
       }
     }
 
@@ -2468,20 +2065,20 @@ struct GpuWaterClusterNbState {
           n_sall, d_sc_cell, d_scell_write, d_scell_clusters);
 
       cudaMemsetAsync(d_sp_cnt + n_si, 0, sizeof(int32_t), ss_rb_stream);
-      count_cluster_pairs_kernel<<<n_si, 128, 0, ss_rb_stream>>>(
+      cluster_pairs_kernel<false><<<n_si, 128, 0, ss_rb_stream>>>(
           n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
-          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax, d_sp_cnt);
+          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax, d_sp_cnt, nullptr, nullptr);
 
       cudaMemsetAsync(d_sw_cnt + n_si, 0, sizeof(int32_t), sw_rb_stream);
       if (canon_water_pbc) {
-        count_canon_sw_pairs_kernel<<<n_si, 128, 0, sw_rb_stream>>>(
+        canon_sw_pairs_kernel<false><<<n_si, 128, 0, sw_rb_stream>>>(
             n_si, cell, w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt);
+            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
       } else {
-        count_sw_pairs_kernel<<<n_si, 128, 0, sw_rb_stream>>>(
+        sw_pairs_kernel<false><<<n_si, 128, 0, sw_rb_stream>>>(
             n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
             w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt);
+            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
       }
     }
 
@@ -2537,19 +2134,19 @@ struct GpuWaterClusterNbState {
 
     if (total_wp > 0) {
       if (canon_water_pbc) {
-        fill_canon_water_pairs_kernel<<<n_wi, 128, 0, stream>>>(
+        canon_water_pairs_kernel<true><<<n_wi, 128, 0, stream>>>(
             n_wi, cell, w_ncx, w_ncy, w_ncz, r_list_W_sq,
             d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
             d_wp_row_ptr, d_wp_ci, d_wp_col_idx);
       } else {
-        fill_cluster_pairs_kernel<<<n_wi, 128, 0, stream>>>(
+        cluster_pairs_kernel<true><<<n_wi, 128, 0, stream>>>(
             n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
             d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
             d_wp_row_ptr, d_wp_ci, d_wp_col_idx);
       }
     }
     if (total_sp > 0) {
-      fill_cluster_pairs_kernel<<<n_si, 128, 0, ss_fill_stream>>>(
+      cluster_pairs_kernel<true><<<n_si, 128, 0, ss_fill_stream>>>(
           n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
           d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax,
           d_sp_row_ptr, d_sp_ci, d_sp_col_idx);
@@ -2561,12 +2158,12 @@ struct GpuWaterClusterNbState {
     }
     if (total_sw > 0) {
       if (canon_water_pbc) {
-        fill_canon_sw_pairs_kernel<<<n_si, 128, 0, sw_fill_stream>>>(
+        canon_sw_pairs_kernel<true><<<n_si, 128, 0, sw_fill_stream>>>(
             n_si, cell, w_ncx, w_ncy, w_ncz, r_list_SW_sq,
             d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
             d_sw_row_ptr, d_sw_col_idx);
       } else {
-        fill_sw_pairs_kernel<<<n_si, 128, 0, sw_fill_stream>>>(
+        sw_pairs_kernel<true><<<n_si, 128, 0, sw_fill_stream>>>(
             n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
             w_ncx, w_ncy, w_ncz, r_list_SW_sq,
             d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
@@ -2667,100 +2264,9 @@ struct GpuWaterClusterNbState {
     ensure_sort_and_buckets(n_solute, std::max(n_solute, sn_gcells));
 
     // 1. Rebuild local + ghost solute clusters only (compact column-Z gap-split).
-    n_si = 0;
-    n_sg = 0;
-    {
-      const int32_t nx = std::max<int32_t>(1, std::min<int32_t>(255, static_cast<int32_t>(std::round(loc_span[0] / 4.2))));
-      const int32_t ny = std::max<int32_t>(1, std::min<int32_t>(255, static_cast<int32_t>(std::round(loc_span[1] / 4.2))));
-      int32_t n_cols = nx * ny;
-      int col_bits = 1;
-      while ((1 << col_bits) < n_cols && col_bits < 16) ++col_bits;
-      const int end_bit = std::min(32, 16 + col_bits);
-      compute_col_z_keys_noatomic_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, 1, loc_min[0], loc_min[1], loc_min[2],
-          1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
-          nx, ny, d_solute_atoms, d_x, d_keys_in, d_idx_in);
-      size_t tb_l = tmp_bytes;
-      cub::DeviceRadixSort::SortPairs(d_tmp, tb_l, d_keys_in, d_keys_out, d_idx_in, d_idx_out,
-                                      n_solute, 0, end_bit, stream);
-      mark_col_z_segments_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, 1, 4.5, d_keys_out, d_idx_out, d_solute_atoms, d_x, d_bkt_cnt);
-      int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
-      tb_l = tmp_bytes;
-      cub::DeviceScan::InclusiveSum(d_tmp, tb_l, d_bkt_cnt, d_seg_id, n_solute, stream);
-      write_seg_bounds_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, d_bkt_cnt, d_seg_id, d_bkt_a_off);
-      seg_bounds_to_cluster_counts_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, d_seg_id, d_bkt_a_off, d_bkt_c_cnt);
-      cudaMemsetAsync(d_bkt_c_cnt + n_solute, 0, sizeof(int32_t), stream);
-      tb_l = tmp_bytes;
-      cub::DeviceScan::ExclusiveSum(d_tmp, tb_l, d_bkt_c_cnt, d_bkt_c_off, n_solute + 1, stream);
-    }
+    build_solute_clusters(cell, n_img_S, r_list_S, loc_min, loc_span, s_aabb_min, s_span,
+                          sgx, sgy, sgz, d_x, d_q, d_nb_atom_type, h_scalar_i32, stream);
     size_t tb = tmp_bytes;
-
-    int32_t n_sghost = 0;
-    if (n_img_S[0] > 0 || n_img_S[1] > 0 || n_img_S[2] > 0) {
-      cudaMemsetAsync(d_s_gcnt + n_solute, 0, sizeof(int32_t), stream);
-      count_subset_ghosts_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
-          d_solute_atoms, d_x, d_s_gcnt);
-      tb = tmp_bytes;
-      cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_s_gcnt, d_s_goff, n_solute + 1, stream);
-      cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_solute, sizeof(int32_t),
-                      cudaMemcpyDeviceToHost, stream);
-      cudaMemcpyAsync(h_span3, d_s_goff + n_solute, sizeof(int32_t),
-                      cudaMemcpyDeviceToHost, stream);
-      cudaStreamSynchronize(stream);
-      n_si = *h_scalar_i32;
-      n_sghost = static_cast<int32_t>(h_span3[0]);
-    } else {
-      cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_solute, sizeof(int32_t),
-                      cudaMemcpyDeviceToHost, stream);
-      cudaStreamSynchronize(stream);
-      n_si = *h_scalar_i32;
-    }
-
-    if (n_sghost > 0) {
-      ensure_sghost_cap(n_sghost);
-      ensure_scell_cap(sn_gcells);
-      cudaMemsetAsync(d_scell_cnt, 0, static_cast<size_t>(sn_gcells + 1) * sizeof(int32_t), stream);
-      fill_and_count_subset_ghost_cells_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
-          s_aabb_min[0], s_aabb_min[1], s_aabb_min[2],
-          static_cast<double>(sgx) / s_span[0],
-          static_cast<double>(sgy) / s_span[1],
-          static_cast<double>(sgz) / s_span[2],
-          sgx, sgy, sgz, d_solute_atoms, d_x, d_s_goff,
-          d_sg_owner, d_sg_shift, d_sg_cell, d_scell_cnt);
-      counts_to_cluster_counts_kernel<<<(sn_gcells + 255) / 256, 256, 0, stream>>>(
-          sn_gcells, d_scell_cnt, d_bkt_c_cnt);
-      cudaMemsetAsync(d_bkt_c_cnt + sn_gcells, 0, sizeof(int32_t), stream);
-      tb = tmp_bytes;
-      cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_bkt_c_cnt, d_scell_start, sn_gcells + 1, stream);
-      cudaMemcpyAsync(h_scalar_i32, d_scell_start + sn_gcells, sizeof(int32_t),
-                      cudaMemcpyDeviceToHost, stream);
-      cudaStreamSynchronize(stream);
-      n_sg = *h_scalar_i32;
-    }
-
-    n_sall = n_si + n_sg;
-    ensure_scluster_cap(n_sall);
-    if (n_sall > 0) {
-      init_solute_cluster_slots_empty_kernel<<<(n_sall * 8 + 255) / 256, 256, 0, stream>>>(
-          n_sall * 8, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
-    }
-    {
-      int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
-      scatter_seg_solute_clusters_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, d_solute_atoms, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
-          d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
-    }
-    if (n_sghost > 0) {
-      cudaMemsetAsync(d_scell_write, 0, static_cast<size_t>(sn_gcells) * sizeof(int32_t), stream);
-      scatter_ghost_solute_clusters_kernel<<<(n_sghost + 255) / 256, 256, 0, stream>>>(
-          n_sghost, n_si, d_sg_owner, d_sg_shift, d_sg_cell, d_scell_write, d_scell_start,
-          d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
-    }
 
     // 2. Pack solute coords (and refresh current water coords for ago==0 evaluation,
     //    WITHOUT modifying frozen water bboxes d_wbbmin/d_wbbmax!).
@@ -2813,15 +2319,15 @@ struct GpuWaterClusterNbState {
 
       cudaMemsetAsync(d_sw_cnt + n_si, 0, sizeof(int32_t), sw_sol_stream);
       if (canon_water_pbc) {
-        count_canon_sw_pairs_kernel<<<n_si, 128, 0, sw_sol_stream>>>(
+        canon_sw_pairs_kernel<false><<<n_si, 128, 0, sw_sol_stream>>>(
             n_si, cell, cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt);
+            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
       } else {
-        count_sw_pairs_kernel<<<n_si, 128, 0, sw_sol_stream>>>(
+        sw_pairs_kernel<false><<<n_si, 128, 0, sw_sol_stream>>>(
             n_si, cached_w_ox, cached_w_oy, cached_w_oz,
             cached_w_inv_hx, cached_w_inv_hy, cached_w_inv_hz,
             cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt);
+            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
       }
 
       cudaMemsetAsync(d_scell_cnt, 0, static_cast<size_t>(s_ncells + 1) * sizeof(int32_t), stream);
@@ -2836,9 +2342,9 @@ struct GpuWaterClusterNbState {
           n_sall, d_sc_cell, d_scell_write, d_scell_clusters);
 
       cudaMemsetAsync(d_sp_cnt + n_si, 0, sizeof(int32_t), stream);
-      count_cluster_pairs_kernel<<<n_si, 128, 0, stream>>>(
+      cluster_pairs_kernel<false><<<n_si, 128, 0, stream>>>(
           n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
-          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax, d_sp_cnt);
+          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax, d_sp_cnt, nullptr, nullptr);
       tb = tmp_bytes;
       cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_sp_cnt, d_sp_row_ptr, n_si + 1, stream);
 
@@ -2870,7 +2376,7 @@ struct GpuWaterClusterNbState {
       cudaStreamWaitEvent(sw_sfill_stream, ev_aux_start, 0);
     }
     if (total_sp > 0) {
-      fill_cluster_pairs_kernel<<<n_si, 128, 0, stream>>>(
+      cluster_pairs_kernel<true><<<n_si, 128, 0, stream>>>(
           n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
           d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax,
           d_sp_row_ptr, d_sp_ci, d_sp_col_idx);
@@ -2882,12 +2388,12 @@ struct GpuWaterClusterNbState {
     }
     if (total_sw > 0) {
       if (canon_water_pbc) {
-        fill_canon_sw_pairs_kernel<<<n_si, 128, 0, sw_sfill_stream>>>(
+        canon_sw_pairs_kernel<true><<<n_si, 128, 0, sw_sfill_stream>>>(
             n_si, cell, cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
             d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
             d_sw_row_ptr, d_sw_col_idx);
       } else {
-        fill_sw_pairs_kernel<<<n_si, 128, 0, sw_sfill_stream>>>(
+        sw_pairs_kernel<true><<<n_si, 128, 0, sw_sfill_stream>>>(
             n_si, cached_w_ox, cached_w_oy, cached_w_oz,
             cached_w_inv_hx, cached_w_inv_hy, cached_w_inv_hz,
             cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
@@ -3155,9 +2661,8 @@ struct GpuWaterClusterNbState {
     }
 
     if (!defer_add_f32) {
-      const int32_t n3 = nlocal * 3;
-      if (n3 > 0) {
-        add_f32_to_f64_kernel<<<(n3 + 255) / 256, 256, 0, stream>>>(n3, cluster_nb.d_f_f32, d_f);
+      if (nlocal > 0) {
+        check_cuda(compiled_loops::launch_merge_one_f32(nlocal, cluster_nb.d_f_f32, d_f, stream), "merge_one_f32");
       }
     }
   }

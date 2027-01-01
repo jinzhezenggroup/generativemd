@@ -51,6 +51,19 @@ def _c(val: float | Fraction) -> Node:
     return constant(frac, _S_CONST)
 
 
+def _stage_merge_one_f32() -> LoopStageSpec:
+    """Merge one deferred FP32 force accumulator into FP64 ``f``."""
+    outs = {f"f_{c}": add(_in(f"f_{c}"), _in(f"f_a_{c}")) for c in range(3)}
+    return LoopStageSpec(
+        name="merge_one_f32",
+        program=Program(outs),
+        buffers=(
+            BufferBinding("f_a", dtype="float32", components=3, access="readonly"),
+            BufferBinding("f", dtype="float64", components=3, access="readwrite"),
+        ),
+    )
+
+
 def _stage_merge_two_f32() -> LoopStageSpec:
     """Merge two deferred FP32 force accumulators into FP64 ``f``."""
     outs = {
@@ -409,6 +422,20 @@ def _spec_fire_mix_kick_step() -> FusedLoopSpec:
     return fuse_loop_stages("fire_mix_kick_step", (stage,))
 
 
+def _spec_add_halo_forces() -> FusedLoopSpec:
+    """Accumulate FP64 halo force array: ``dst_f += src_f``."""
+    outs = {f"dst_f_{c}": add(_in(f"dst_f_{c}"), _in(f"src_f_{c}")) for c in range(3)}
+    stage = LoopStageSpec(
+        name="add_halo_forces",
+        program=Program(outs),
+        buffers=(
+            BufferBinding("src_f", dtype="float64", components=3, access="readonly"),
+            BufferBinding("dst_f", dtype="float64", components=3, access="readwrite"),
+        ),
+    )
+    return fuse_loop_stages("add_halo_forces", (stage,))
+
+
 def _spec_scale_add_forces() -> FusedLoopSpec:
     """Accumulate scaled force array: ``dst_f += scale * src_f``."""
     outs = {
@@ -467,4 +494,7 @@ def all_integrator_loop_specs() -> Sequence[FusedLoopSpec]:
         _spec_fire_kick_unit_mass(),
         _spec_fire_mix_kick_step(),
         _spec_scale_add_forces(),
+        _spec_add_halo_forces(),
+        fuse_loop_stages("merge_one_f32", (_stage_merge_one_f32(),)),
+        fuse_loop_stages("merge_two_f32", (_stage_merge_two_f32(),)),
     )

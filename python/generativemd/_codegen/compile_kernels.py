@@ -26,16 +26,24 @@ def generate_all_headers(out_dir: Path) -> dict[str, int]:
         ConstraintSuiteSpec,
         emit_constraint_header,
     )
+    from generative_compiler.tensor.frame_pullback import emit_frame_pullback_header
     from generative_compiler.tensor.fused_loop import emit_fused_loop_header
     from generative_compiler.tensor.indexed_kernel import emit_indexed_stencil_header
     from generative_compiler.tensor.particle_mesh import (
         ParticleMeshSpec,
         emit_particle_mesh_header,
     )
+    from generative_compiler.tensor.periodic_spline_2d import (
+        emit_periodic_spline_2d_header,
+    )
     from generative_compiler.tensor.spatial_tile_pair import (
         emit_spatial_tile_pair_header,
     )
 
+    from generativemd._codegen.frame_specs import (
+        all_frame_pullback_specs,
+        all_periodic_spline_2d_specs,
+    )
     from generativemd._codegen.integrator_specs import all_integrator_loop_specs
     from generativemd._codegen.pair_specs import all_spatial_pair_specs
     from generativemd._codegen.topology_specs import (
@@ -91,6 +99,20 @@ def generate_all_headers(out_dir: Path) -> dict[str, int]:
         symbol_prefix="gmd_pair",
     )
     _write_if_changed(out_dir / "gmd_spatial_pairs.cuh", pair_hdr)
+
+    frame_hdr = emit_frame_pullback_header(
+        all_frame_pullback_specs(),
+        namespace="gmd::compiled_frames",
+        symbol_prefix="gmd_frame",
+    )
+    _write_if_changed(out_dir / "gmd_frame_pullback.cuh", frame_hdr)
+
+    spline_hdr = emit_periodic_spline_2d_header(
+        all_periodic_spline_2d_specs(),
+        namespace="gmd::compiled_spline2d",
+        symbol_prefix="gmd_sp2d",
+    )
+    _write_if_changed(out_dir / "gmd_periodic_spline2d.cuh", spline_hdr)
     return {"sincos_fused": n_sincos + n_loop_sincos}
 
 
