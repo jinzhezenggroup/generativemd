@@ -105,17 +105,27 @@ def _stage_verlet_half2() -> LoopStageSpec:
     )
 
 
-def _stage_langevin_ou(*, fast_fp32: bool = True) -> LoopStageSpec:
+def _stage_langevin_ou(
+    *,
+    fast_fp32: bool = True,
+    key_buffer: str | None = None,
+    key_offset: int = 0,
+) -> LoopStageSpec:
     """Ornstein-Uhlenbeck Langevin velocity kick driven by stateless counter PRNG."""
-    sigma = multiply(_in("c2_base"), power(_in("inv_mass"), Fraction(1, 2)))
+    inv_m = _in("inv_mass")
+    pos_m = compare("greater", inv_m, _c(0))
+    safe_im = where(pos_m, inv_m, _c(0))
+    sigma = multiply(_in("c2_base"), power(safe_im, Fraction(1, 2)))
     outs = {
-        f"v_{c}": add(
-            multiply(_in("c1"), _in(f"v_{c}")), multiply(sigma, _in(f"rng_g{c}"))
+        f"v_{c}": where(
+            pos_m,
+            add(multiply(_in("c1"), _in(f"v_{c}")), multiply(sigma, _in(f"rng_g{c}"))),
+            _in(f"v_{c}"),
         )
         for c in range(3)
     }
     return LoopStageSpec(
-        name="langevin_ou",
+        name="langevin_ou_tagged" if key_buffer is not None else "langevin_ou",
         program=Program(outs),
         buffers=(
             BufferBinding(
@@ -136,6 +146,8 @@ def _stage_langevin_ou(*, fast_fp32: bool = True) -> LoopStageSpec:
             counter_ptr="d_rng_step",
             num_normals=3,
             fast_fp32=fast_fp32,
+            key_buffer=key_buffer,
+            key_offset=key_offset,
         ),
     )
 
@@ -502,6 +514,10 @@ def all_integrator_loop_specs() -> Sequence[FusedLoopSpec]:
         fuse_loop_stages("kinetic_energy", (_stage_kinetic_energy(),)),
         fuse_loop_stages("kinetic_tensor6", (_stage_kinetic_tensor6(),)),
         fuse_loop_stages("langevin", (_stage_langevin_ou(fast_fp32=False),)),
+        fuse_loop_stages(
+            "langevin_global_tag",
+            (_stage_langevin_ou(fast_fp32=False, key_buffer="d_tag", key_offset=-1),),
+        ),
         _spec_scale_velocities(),
         _spec_affine_scale_cell(),
         _spec_fire_metrics(),

@@ -168,6 +168,13 @@ gmd_add_codegen_group(dense_fourier
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/qmmm_specs.py"
 )
+gmd_add_codegen_group(lowir_ops
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_ops.cuh"
+  SPEC_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/tier1_specs.py"
+)
 add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS})
 
 set(GMD_INTERNAL_INCLUDE_DIRS

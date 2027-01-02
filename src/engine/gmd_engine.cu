@@ -667,8 +667,9 @@ struct gmd_engine_t {
       const int blk_all = (nall + 255) / 256;
       for (auto& m : models) {
         if (m.has_subset || m.dprc_mode) continue;
-        gmd::remap_model_types_kernel<<<blk_all, 256, 0, stream>>>(
-            nall, d_sys_type, m.d_sys_to_model, m.d_model_type);
+        GMD_CUDA_TRY(gmd::compiled_ops::launch_remap_model_types(
+            nall, d_sys_type, m.d_sys_to_model, m.d_model_type,
+            static_cast<uint32_t>(blk_all), 256u, 0, stream));
       }
     }
 
@@ -806,9 +807,10 @@ struct gmd_engine_t {
       }
     }
     if (need_solute_skin) {
-      gmd::check_skin_rebuild_kernel<true><<<(water_nb.n_solute + 255) / 256, 256, 0, r_stream>>>(
+      GMD_CUDA_TRY(gmd::compiled_ops::launch_check_skin_rebuild_subset(
           water_nb.n_solute, half_skin_sq, d_inv_mass, d_x_hold, d_x, d_need_rebuild,
-          nullptr, d_half_skin_sq, water_nb.d_solute_atoms);
+          nullptr, d_half_skin_sq, water_nb.d_solute_atoms,
+          static_cast<uint32_t>((water_nb.n_solute + 255) / 256), 256u, 0, r_stream));
     }
     if (overlap_rattle) {
       gmd::dev::record_event(ev_bonded_done, bonded_stream, "engine.rattle_done");
@@ -1025,8 +1027,9 @@ struct gmd_engine_t {
               nhalo, nhalo, -1));
         }
         gmd::dev::sync_stream(nullptr, "dprc.post_eval_sync");
-        gmd::scatter_add_vec3_kernel<false><<<blk_h, 128, 0, stream>>>(
-            nhalo, m.scale, m.d_halo_idx, m.d_halo_f, d_f);
+        GMD_CUDA_TRY(gmd::compiled_ops::launch_scatter_add_vec3_direct(
+            nhalo, m.scale, m.d_halo_idx, m.d_halo_f, d_f,
+            static_cast<uint32_t>(blk_h), 128u, 0, stream));
         if (need_e) pe_sum += m.scale * pe_m;
         if (need_v) {
           for (int c = 0; c < 6; ++c) vir_sum[c] += m.scale * vir_m[c];
@@ -1048,8 +1051,9 @@ struct gmd_engine_t {
           se->update_box_grid();
           se->neighbors_valid = false;
         }
-        gmd::gather_shifted_vec3_kernel<<<(m.n_active + 127) / 128, 128, 0, stream>>>(
-            m.n_active, d_x, m.d_active_atoms, nullptr, 0.0, 0.0, 0.0, se->d_x);
+        GMD_CUDA_TRY(gmd::compiled_ops::launch_gather_shifted_vec3(
+            m.n_active, d_x, m.d_active_atoms, nullptr, 0.0, 0.0, 0.0, se->d_x,
+            static_cast<uint32_t>((m.n_active + 127) / 128), 128u, 0, stream));
         int32_t sub_ago = ago;
         if (!se->neighbors_valid || ago == 0) {
           se->rebuild_neighbors();
@@ -1059,8 +1063,9 @@ struct gmd_engine_t {
         se->evaluate_potential(sub_ago, need_e, need_v,
                                need_e ? &pe_m : nullptr,
                                need_v ? vir_m : nullptr);
-        gmd::scatter_add_vec3_kernel<false><<<(m.n_active + 127) / 128, 128, 0, stream>>>(
-            m.n_active, m.scale, m.d_active_atoms, se->d_f, d_f);
+        GMD_CUDA_TRY(gmd::compiled_ops::launch_scatter_add_vec3_direct(
+            m.n_active, m.scale, m.d_active_atoms, se->d_f, d_f,
+            static_cast<uint32_t>((m.n_active + 127) / 128), 128u, 0, stream));
         if (need_e) pe_sum += m.scale * pe_m;
         if (need_v) {
           for (int c = 0; c < 6; ++c) vir_sum[c] += m.scale * vir_m[c];
@@ -1977,8 +1982,9 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         gmd::alloc_dev(lb.d_halo_map, nloc + 1);
         gmd::alloc_dev(lb.d_halo_cnt, nloc + 1);
         gmd::alloc_dev(lb.d_halo_row_ptr, nloc + 1);
-        gmd::dprc_init_identity_tags_kernel<<<(eng->nlocal + 255) / 256, 256, 0, eng->stream>>>(
-            eng->nlocal, lb.d_halo_tag, lb.d_halo_map);
+        GMD_CUDA_TRY(gmd::compiled_ops::launch_dprc_init_identity_tags(
+            eng->nlocal, lb.d_halo_tag, lb.d_halo_map,
+            static_cast<uint32_t>((eng->nlocal + 255) / 256), 256u, 0, eng->stream));
         eng->models.push_back(lb);
         lb_guard.committed = true;
         continue;
@@ -3174,11 +3180,12 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                       /*update_vel=*/true, dt_ps, /*need_v=*/false, d_cell_ptr,
                       /*fuse_skin_check=*/true, 0.0, d_hs2_ptr);
                   if (!skin_done) {
-                    gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
+                    GMD_CUDA_TRY(gmd::compiled_ops::launch_check_skin_rebuild_dense(
                         handle->nlocal, 0.0, handle->d_inv_mass,
                         handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
                         handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr,
-                        d_hs2_ptr);
+                        d_hs2_ptr, nullptr, static_cast<uint32_t>(blk_n), 256u, 0,
+                        handle->stream));
                   }
                 }
                 handle->sync_vsites_and_ghosts_before_eval(d_cell_ptr);
@@ -3201,7 +3208,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                         handle->d_thermo_rng_step, handle->d_inv_mass, handle->d_f, handle->d_v,
                         handle->stream));
                   }
-                  gmd::bump_u64_kernel<<<1, 1, 0, handle->stream>>>(handle->d_thermo_rng_step);
+                  GMD_CUDA_TRY(gmd::compiled_ops::launch_bump_u64(
+                      handle->d_thermo_rng_step, 1u, 1u, 0, handle->stream));
                   if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
                 } else {
                   const bool fuse_ke = use_csvr && !has_cons;
@@ -3271,10 +3279,11 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             /*update_vel=*/true, dt_ps, need_v, /*d_cell=*/nullptr,
             /*fuse_skin_check=*/true, eff_half_skin_sq);
         if (!skin_done) {
-          gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
+          GMD_CUDA_TRY(gmd::compiled_ops::launch_check_skin_rebuild_dense(
               handle->nlocal, eff_half_skin_sq, handle->d_inv_mass,
               handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
-              handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr);
+              handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr,
+              nullptr, nullptr, static_cast<uint32_t>(blk_n), 256u, 0, handle->stream));
         }
       }
 
@@ -3368,7 +3377,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
               handle->d_thermo_rng_step, handle->d_inv_mass, handle->d_f, handle->d_v,
               handle->stream));
         }
-        gmd::bump_u64_kernel<<<1, 1, 0, handle->stream>>>(handle->d_thermo_rng_step);
+        GMD_CUDA_TRY(gmd::compiled_ops::launch_bump_u64(
+                      handle->d_thermo_rng_step, 1u, 1u, 0, handle->stream));
         if (has_cons) handle->apply_velocity_constraints();
       } else {
         const bool fuse_ke = use_csvr && !has_cons;
@@ -3472,10 +3482,11 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         } else {
           // Check asynchronously whether affine coordinate scaling pushed any atom past
           // the tightened effective half-skin and verify on the very next step before forces.
-          gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
+          GMD_CUDA_TRY(gmd::compiled_ops::launch_check_skin_rebuild_dense(
               handle->nlocal, eff_half_skin_sq, handle->d_inv_mass,
               handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
-              handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr);
+              handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr,
+              nullptr, nullptr, static_cast<uint32_t>(blk_n), 256u, 0, handle->stream));
           check_skin_next = true;
         }
       }
@@ -4350,8 +4361,9 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
                   n, f_scale, nullptr, handle->d_f, handle->stream));
             }
             if (n_act > 0) {
-              gmd::scatter_add_vec3_kernel<true><<<(n_act + 255) / 256, 256, 0, handle->stream>>>(
-                  n_act, 1.0, d_act_idx, d_act_f, handle->d_f);
+              GMD_CUDA_TRY(gmd::compiled_ops::launch_scatter_add_vec3_atomic(
+                  n_act, 1.0, d_act_idx, d_act_f, handle->d_f,
+                  static_cast<uint32_t>((n_act + 255) / 256), 256u, 0, handle->stream));
             }
           }
           out_pe = pe_val;
@@ -4483,9 +4495,10 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
               has_cons ? nullptr : handle->d_need_rebuild, nullptr, handle->stream));
           if (has_cons) {
             handle->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
-            gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                n, half_skin_sq, handle->d_inv_mass,
-                handle->d_x_hold, handle->d_x, handle->d_need_rebuild);
+            GMD_CUDA_TRY(gmd::compiled_ops::launch_check_skin_rebuild_dense(
+                n, half_skin_sq, handle->d_inv_mass, handle->d_x_hold, handle->d_x,
+                handle->d_need_rebuild, nullptr, nullptr, nullptr,
+                static_cast<uint32_t>(blk_n), 256u, 0, handle->stream));
           }
 
           bool do_rebuild = false;
@@ -4928,8 +4941,9 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
             nullptr, h->stream));
         if (has_cons) {
           h->apply_position_constraints(/*update_vel=*/true, dt_ps, /*need_v=*/false);
-          gmd::check_skin_rebuild_kernel<<<w.blk_n, 256, 0, h->stream>>>(
-              h->nlocal, w.half_skin_sq, h->d_inv_mass, h->d_x_hold, h->d_x, h->d_need_rebuild);
+          GMD_CUDA_TRY(gmd::compiled_ops::launch_check_skin_rebuild_dense(
+              h->nlocal, w.half_skin_sq, h->d_inv_mass, h->d_x_hold, h->d_x, h->d_need_rebuild,
+              nullptr, nullptr, nullptr, static_cast<uint32_t>(w.blk_n), 256u, 0, h->stream));
         }
 
         bool do_rebuild = false;

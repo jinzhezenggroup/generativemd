@@ -30,6 +30,7 @@
 
 #include "gmd_cell.hpp"
 #include "gmd_device_runtime.hpp"
+#include "gmd_lowir_ops.cuh"
 
 namespace gmd {
 
@@ -94,53 +95,8 @@ inline __global__ void wrap_and_hold_kernel(
   d_tag[i] = i + 1;
 }
 
-// Unified 3D indexed gather with optional per-item shift `d_shift3` or constant `(sx, sy, sz)`.
-// Replaces subset coord gather, single-node DD pack, and distributed DD pack kernels.
-inline __global__ void gather_shifted_vec3_kernel(
-    int32_t count,
-    const double* __restrict__ d_src,
-    const int32_t* __restrict__ d_src_idx,
-    const double* __restrict__ d_shift3,
-    double sx,
-    double sy,
-    double sz,
-    double* __restrict__ d_out) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= count) return;
-  const int32_t i = d_src_idx[k];
-  const double ox = d_shift3 ? d_shift3[3 * k + 0] : sx;
-  const double oy = d_shift3 ? d_shift3[3 * k + 1] : sy;
-  const double oz = d_shift3 ? d_shift3[3 * k + 2] : sz;
-  d_out[3 * k + 0] = d_src[3 * i + 0] + ox;
-  d_out[3 * k + 1] = d_src[3 * i + 1] + oy;
-  d_out[3 * k + 2] = d_src[3 * i + 2] + oz;
-}
-
-// Unified 3D indexed scatter-add (`kAtomic=false` for unique subset indices, `kAtomic=true`
-// for reverse DD ghost force folding where multiple ghosts share an owning local atom).
-template <bool kAtomic>
-inline __global__ void scatter_add_vec3_kernel(
-    int32_t count,
-    double scale,
-    const int32_t* __restrict__ d_dst_idx,
-    const double* __restrict__ d_in,
-    double* __restrict__ d_dst) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= count) return;
-  const int32_t i = d_dst_idx[k];
-  const double fx = scale * d_in[3 * k + 0];
-  const double fy = scale * d_in[3 * k + 1];
-  const double fz = scale * d_in[3 * k + 2];
-  if constexpr (kAtomic) {
-    atomicAdd(d_dst + 3 * i + 0, fx);
-    atomicAdd(d_dst + 3 * i + 1, fy);
-    atomicAdd(d_dst + 3 * i + 2, fz);
-  } else {
-    d_dst[3 * i + 0] += fx;
-    d_dst[3 * i + 1] += fy;
-    d_dst[3 * i + 2] += fz;
-  }
-}
+// Indexed 3D gather/scatter-add kernels are compiled via generative-compiler
+// into ${CMAKE_BINARY_DIR}/generated/gmd_lowir_ops.cuh (`gmd::compiled_ops`).
 
 __device__ __forceinline__ bool image_in_slab(double u, double L, int s, double r_list) {
   if (s == 0) return true;
@@ -205,17 +161,7 @@ inline __global__ void ghosts_kernel(
   if constexpr (!kFill) d_ghost_counts_or_off[i] = pos;
 }
 
-// Map system species indices [0..n_species-1] -> per-model type indices [0..model_n_types-1]
-// over all local + ghost atoms [0..nall).
-inline __global__ void remap_model_types_kernel(
-    int32_t nall,
-    const int32_t* __restrict__ d_sys_type,
-    const int32_t* __restrict__ d_sys_to_model,
-    int32_t* __restrict__ d_model_type) {
-  const int32_t a = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (a >= nall) return;
-  d_model_type[a] = d_sys_to_model[d_sys_type[a]];
-}
+// `remap_model_types` is compiled via generative-compiler into `gmd_lowir_ops.cuh`.
 
 inline __global__ void count_cells_kernel(
     int32_t nall,
@@ -330,44 +276,8 @@ inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) nlist_warp_kernel(
 // kinetic energy/tensor reductions (plus fused multi-stage variants) are
 // generated at build time from TensorIR specs in
 // python/generativemd/_codegen/integrator_specs.py into ${CMAKE_BINARY_DIR}/generated/gmd_fused_loops.cuh.
-
-// Unified Split-Horizon skin rebuild check:
-//   kSubset=false: checks `[0..n)` with optional `d_skin_role` (0=skip, 1=water O, 2=solute).
-//   kSubset=true:  checks only `d_subset_atoms[0..n)` and sets solute rebuild bit (2).
-template <bool kSubset = false>
-inline __global__ void check_skin_rebuild_kernel(
-    int32_t n,
-    double half_skin_sq,
-    const double* __restrict__ d_inv_mass,
-    const double* __restrict__ d_x_hold,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_need_rebuild,
-    const uint8_t* __restrict__ d_skin_role = nullptr,
-    const double* __restrict__ d_half_skin_sq = nullptr,
-    const int32_t* __restrict__ d_subset_atoms = nullptr) {
-  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= n) return;
-  const int32_t i = kSubset ? __ldg(d_subset_atoms + tid) : tid;
-  if (__ldg(d_inv_mass + i) <= 0.0) return;
-  if (d_half_skin_sq != nullptr) half_skin_sq = *d_half_skin_sq;
-  uint8_t role = kSubset ? 2u : 3u;
-  if constexpr (!kSubset) {
-    if (d_skin_role != nullptr) {
-      role = __ldg(d_skin_role + i);
-      if (role == 0u) return;
-    }
-  }
-  const double dx = d_x[3 * i + 0] - __ldg(d_x_hold + 3 * i + 0);
-  const double dy = d_x[3 * i + 1] - __ldg(d_x_hold + 3 * i + 1);
-  const double dz = d_x[3 * i + 2] - __ldg(d_x_hold + 3 * i + 2);
-  if (dx * dx + dy * dy + dz * dz > half_skin_sq) {
-    if (kSubset || d_skin_role != nullptr) {
-      atomicOr(d_need_rebuild, static_cast<int32_t>(role));
-    } else {
-      *d_need_rebuild = 1;
-    }
-  }
-}
+// Split-horizon skin rebuild checks (`check_skin_rebuild_dense`/`_subset`) and
+// `bump_u64` are compiled via generative-compiler into `gmd_lowir_ops.cuh`.
 
 inline __global__ void update_ghosts_and_zero_f_kernel(
     int32_t nlocal,
@@ -408,12 +318,6 @@ __device__ __forceinline__ uint64_t splitmix64(uint64_t x) {
 
 __device__ __forceinline__ double u01(uint64_t h) {
   return (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-}
-
-inline __global__ void bump_u64_kernel(uint64_t* __restrict__ d_counter) {
-  if (threadIdx.x == 0 && blockIdx.x == 0) {
-    (*d_counter) += 1ULL;
-  }
 }
 
 // Single-thread GPU Bussi-Donadio-Parrinello (2007) CSVR canonical scaling factor
@@ -1075,17 +979,7 @@ inline __global__ void dprc_halo_csr_kernel(
   if constexpr (!kFill) d_counts_or_row_ptr[i] = pos;
 }
 
-inline __global__ void dprc_init_identity_tags_kernel(
-    int32_t n,
-    int32_t* __restrict__ d_tag,
-    int32_t* __restrict__ d_map) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i == 0) d_map[0] = -1;
-  if (i < n) {
-    d_tag[i] = i + 1;
-    d_map[i + 1] = i;
-  }
-}
+// `dprc_init_identity_tags` is compiled via generative-compiler into `gmd_lowir_ops.cuh`.
 
 // ============================================================================
 // GPU APCE QM/MM Electrostatic-Embedding Topology/Halo Kernels

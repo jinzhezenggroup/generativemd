@@ -1139,8 +1139,11 @@ struct GpuWaterClusterNbState {
                              "nbw.scan_seg_id");
     write_seg_bounds_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
         n_items, d_bkt_cnt, d_seg_id, d_bkt_a_off);
-    counts_to_cluster_counts_kernel<true><<<(n_items + 255) / 256, 256, 0, stream>>>(
-        n_items, d_bkt_a_off, d_bkt_c_cnt, d_seg_id);
+    dev::check_status(
+        compiled_ops::launch_counts_to_cluster_counts_from_bounds(
+            n_items, d_bkt_a_off, d_bkt_c_cnt, d_seg_id,
+            static_cast<uint32_t>((n_items + 255) / 256), 256u, 0, stream),
+        "nbw.counts_to_clusters_bounds");
     dev::zero_async(d_bkt_c_cnt + n_items, 1, stream, "nbw.zero_c_sentinel");
     dev::exclusive_sum_async(d_tmp, tmp_bytes, d_bkt_c_cnt, d_bkt_c_off, n_items + 1, stream,
                              "nbw.scan_c_off");
@@ -1196,8 +1199,11 @@ struct GpuWaterClusterNbState {
           static_cast<double>(sgz) / s_span[2],
           sgx, sgy, sgz, d_solute_atoms, d_x, d_s_goff,
           d_sg_owner, d_sg_shift, d_sg_cell, d_scell_cnt);
-      counts_to_cluster_counts_kernel<<<(sn_gcells + 255) / 256, 256, 0, stream>>>(
-          sn_gcells, d_scell_cnt, d_bkt_c_cnt);
+      dev::check_status(
+          compiled_ops::launch_counts_to_cluster_counts_direct(
+              sn_gcells, d_scell_cnt, d_bkt_c_cnt, nullptr,
+              static_cast<uint32_t>((sn_gcells + 255) / 256), 256u, 0, stream),
+          "nbw.counts_to_clusters_sgcell");
       dev::zero_async(d_bkt_c_cnt + sn_gcells, 1, stream, "nbw.zero_sgc_sentinel");
       dev::exclusive_sum_async(d_tmp, tmp_bytes, d_bkt_c_cnt, d_scell_start, sn_gcells + 1, stream,
                                "nbw.scan_scell");
@@ -1209,8 +1215,12 @@ struct GpuWaterClusterNbState {
     n_sall = n_si + n_sg;
     ensure_scluster_cap(n_sall);
     if (n_sall > 0) {
-      init_cluster_slots_empty_kernel<<<(n_sall * 8 + 255) / 256, 256, 0, stream>>>(
-          n_sall * 8, d_sc2a, nullptr, d_sctype, d_sc_q, d_sc_shift);
+      dev::check_status(
+          compiled_ops::launch_init_cluster_slots_empty(
+              n_sall * 8, d_sc2a, nullptr, d_sctype, d_sc_q,
+              reinterpret_cast<int32_t*>(d_sc_shift),
+              static_cast<uint32_t>((n_sall * 8 + 255) / 256), 256u, 0, stream),
+          "nbw.init_solute_slots");
     }
     int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
     scatter_seg_clusters_kernel<true><<<(n_solute + 255) / 256, 256, 0, stream>>>(
@@ -1298,8 +1308,12 @@ struct GpuWaterClusterNbState {
       n_wall = n_wi;
       ensure_wcluster_cap(n_wi);
       if (n_wi > 0) {
-        init_cluster_slots_empty_kernel<<<(n_wi * 8 + 255) / 256, 256, 0, stream>>>(
-            n_wi * 8, d_wc2w, nullptr, nullptr, nullptr, d_wc_shift);
+        dev::check_status(
+            compiled_ops::launch_init_cluster_slots_empty(
+                n_wi * 8, d_wc2w, nullptr, nullptr, nullptr,
+                reinterpret_cast<int32_t*>(d_wc_shift),
+                static_cast<uint32_t>((n_wi * 8 + 255) / 256), 256u, 0, stream),
+            "nbw.init_water_slots");
         int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
         scatter_seg_clusters_kernel<false><<<(n_water + 255) / 256, 256, 0, stream>>>(
             n_water, nullptr, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
@@ -1386,8 +1400,11 @@ struct GpuWaterClusterNbState {
             static_cast<double>(wgz) / w_span[2],
             wgx, wgy, wgz, d_water_atoms, d_x, d_w_goff,
             d_wg_owner, d_wg_shift, d_wg_cell, d_wcell_cnt);
-        counts_to_cluster_counts_kernel<<<(wn_gcells + 255) / 256, 256, 0, stream>>>(
-            wn_gcells, d_wcell_cnt, d_bkt_c_cnt);
+        dev::check_status(
+            compiled_ops::launch_counts_to_cluster_counts_direct(
+                wn_gcells, d_wcell_cnt, d_bkt_c_cnt, nullptr,
+                static_cast<uint32_t>((wn_gcells + 255) / 256), 256u, 0, stream),
+            "nbw.counts_to_clusters_wgcell");
         dev::zero_async(d_bkt_c_cnt + wn_gcells, 1, stream, "nbw.zero_wgc_sentinel");
         dev::exclusive_sum_async(d_tmp, tmp_bytes, d_bkt_c_cnt, d_wcell_start, wn_gcells + 1,
                                  stream, "nbw.scan_wcell");
@@ -1396,8 +1413,12 @@ struct GpuWaterClusterNbState {
         n_wg = *h_scalar_i32;
         n_wall = n_wi + n_wg;
         ensure_wcluster_cap(n_wall, n_wi, stream);
-        init_cluster_slots_empty_kernel<<<(n_wg * 8 + 255) / 256, 256, 0, stream>>>(
-            n_wg * 8, d_wc2w + n_wi * 8, nullptr, nullptr, nullptr, d_wc_shift + n_wi * 8);
+        dev::check_status(
+            compiled_ops::launch_init_cluster_slots_empty(
+                n_wg * 8, d_wc2w + n_wi * 8, nullptr, nullptr, nullptr,
+                reinterpret_cast<int32_t*>(d_wc_shift + n_wi * 8),
+                static_cast<uint32_t>((n_wg * 8 + 255) / 256), 256u, 0, stream),
+            "nbw.init_wghost_slots");
         dev::zero_async(d_wcell_write, static_cast<size_t>(wn_gcells), stream, "nbw.zero_wcwrite");
         scatter_ghost_clusters_kernel<false><<<(n_wghost + 255) / 256, 256, 0, stream>>>(
             n_wghost, n_wi, d_wg_owner, d_wg_shift, d_wg_cell, d_wcell_write, d_wcell_start,

@@ -266,3 +266,26 @@ def test_device_runtime_hal_declares_cuda_hip_and_cpu_backends() -> None:
         assert tok in fft_hdr, (
             f"Missing hipFFT HAL symbol {tok!r} in gmd_fft_runtime.hpp"
         )
+
+
+def test_parallel_has_zero_handwritten_global_kernels() -> None:
+    """Ensure ``src/parallel/`` contains zero hand-written ``__global__`` device kernels."""
+    parallel_dir = SRC_DIR / "parallel"
+    offenders: list[str] = []
+    for path in sorted(parallel_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in {
+            ".h",
+            ".hpp",
+            ".cuh",
+            ".cpp",
+            ".cu",
+        }:
+            continue
+        cleaned = _strip_cpp_comments_and_strings(path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            if re.search(r"\b__global__\b", line):
+                offenders.append(f"{path.relative_to(ROOT)}:{lineno}")
+    assert not offenders, (
+        "All GPU kernels in src/parallel/ must be compiled via generative-compiler:\n"
+        + "\n".join(offenders)
+    )
