@@ -17,10 +17,12 @@ jobs:
       matrix:
         python-version: ["3.11", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -87,6 +89,13 @@ jobs:
       - name: Check auto-generated README method catalog
         run: python -m generativemd.catalog --check-readme
 
+      - name: Dependency and workflow security/lint checks (deptry, actionlint, zizmor)
+        run: |
+          deptry python/generativemd
+          python -m pip install --quiet actionlint-py
+          actionlint .github/workflows/*.yml
+          zizmor --no-online-audits --min-severity low .github/workflows/
+
       - name: Run full CPU-capable test suite (Python 3.11)
         if: matrix.python-version != '3.13'
         env:
@@ -118,7 +127,7 @@ jobs:
 
       - name: Upload Python core coverage artifact
         if: matrix.python-version == '3.13'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-core
           path: coverage-python-core.xml
@@ -127,7 +136,7 @@ jobs:
 
       - name: Upload C++ CPU coverage artifact
         if: matrix.python-version == '3.13'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-cpp-cpu
           path: coverage-cpp-cpu.info
@@ -137,10 +146,12 @@ jobs:
   optional-frameworks-cpu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -180,7 +191,7 @@ jobs:
             tests/test_cache_and_serialization_matrix.py
 
       - name: Upload Python optional frameworks coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-optional
           path: coverage-python-optional.xml
@@ -190,10 +201,12 @@ jobs:
   macos-metal:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -205,7 +218,7 @@ jobs:
 
       - name: Ensure Apple Metal shader compiler toolchain is available
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if xcrun -sdk macosx metal --version; then
               exit 0
             fi
@@ -226,7 +239,7 @@ jobs:
             tests/test_device_runtime_hal.py
 
       - name: Upload Python macOS Metal coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-python-macos-metal
           path: coverage-python-macos-metal.xml
@@ -245,7 +258,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -253,7 +266,7 @@ jobs:
       - name: Download Python core coverage
         id: download_py_core
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: coverage-python-core
           path: coverage/python-core
@@ -274,7 +287,7 @@ jobs:
       - name: Download Python optional frameworks coverage
         id: download_py_opt
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: coverage-python-optional
           path: coverage/python-optional
@@ -295,7 +308,7 @@ jobs:
       - name: Download C++ CPU coverage
         id: download_cpp_cpu
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: coverage-cpp-cpu
           path: coverage/cpp-cpu
@@ -316,7 +329,7 @@ jobs:
       - name: Download Python macOS Metal coverage
         id: download_py_metal
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: coverage-python-macos-metal
           path: coverage/python-macos-metal
