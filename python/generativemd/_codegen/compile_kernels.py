@@ -30,6 +30,14 @@ REQUIRED_COMPILER_CONTRACT: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
         "generative_compiler.tensor.periodic_spline_2d",
         ("emit_periodic_spline_2d_header",),
     ),
+    (
+        "generative_compiler.tensor.dense_fourier_pair",
+        (
+            "DenseCrossPairSpec",
+            "FourierGramSpec",
+            "emit_dense_fourier_pair_header",
+        ),
+    ),
 )
 
 CODEGEN_TARGETS: Final[tuple[str, ...]] = (
@@ -39,6 +47,7 @@ CODEGEN_TARGETS: Final[tuple[str, ...]] = (
     "loops",
     "pairs",
     "frames",
+    "dense_fourier",
 )
 
 
@@ -194,6 +203,25 @@ def generate_target_headers(out_dir: Path, target: str) -> dict[str, int]:
         )
         w2 = _write_if_changed(out_dir / "gmd_periodic_spline2d.cuh", spline_hdr)
         return {"sincos_fused": 0, "written": int(w1) + int(w2)}
+
+    if target == "dense_fourier":
+        from generative_compiler.tensor.dense_fourier_pair import (
+            emit_dense_fourier_pair_header,
+        )
+
+        from generativemd._codegen.qmmm_specs import (
+            all_dense_cross_pair_specs,
+            all_dense_fourier_specs,
+        )
+
+        dfp_hdr = emit_dense_fourier_pair_header(
+            fourier_specs=all_dense_fourier_specs(),
+            cross_pair_specs=all_dense_cross_pair_specs(),
+            namespace="gmd::compiled_dense_fourier",
+            symbol_prefix="gmd_dfp",
+        )
+        w = _write_if_changed(out_dir / "gmd_dense_fourier.cuh", dfp_hdr)
+        return {"sincos_fused": 0, "written": int(w)}
 
     msg = f"Unknown codegen target {target!r}; expected one of {CODEGEN_TARGETS}"
     raise ValueError(msg)
