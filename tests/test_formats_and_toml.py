@@ -285,6 +285,7 @@ def test_cpp_header_parsers_match_python_importers(tmp_path: Path) -> None:
             f"-I{repo_root / 'include'}",
             f"-I{repo_root / 'src' / 'io'}",
             str(cpp_src),
+            str(repo_root / "src" / "io" / "gmd_formats.cpp"),
             "-o",
             str(exe),
         ],
