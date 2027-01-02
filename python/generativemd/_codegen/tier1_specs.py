@@ -16,396 +16,213 @@ kernels compiled to CUDA, AMD ROCm HIP, Apple Metal, CPU C++17, and WGSL:
 
 from __future__ import annotations
 
-from generative_compiler.low_ir.ir import KernelFunc, LowIrModule, Stmt
+from generative_compiler.low_ir.builder import KernelBuilder
+from generative_compiler.low_ir.ir import KernelFunc, LowIrModule
 
-from generativemd._codegen.low_ir_helpers import (
-    add,
-    atomic_add,
-    atomic_op,
-    bid,
-    buf_ro,
-    buf_rw,
-    c_f32,
-    c_f64,
-    c_i32,
-    c_u8,
-    c_u64,
-    cast,
-    decl,
-    eq,
-    ge,
-    gid,
-    gt,
-    if_,
-    is_not_null,
-    land,
-    le,
-    let,
-    load,
-    lt,
-    mul,
-    ret,
-    set_,
-    shr,
-    sp,
-    store,
-    sub,
-    tid,
-    v,
-)
+from generativemd._codegen.low_ir_helpers import load3, norm2_3, store3, store4
 
 
 def _k_gather_shifted_vec3() -> KernelFunc:
-    k = v("k", "i32")
-    i = v("i", "i32")
-    ox, oy, oz = v("ox", "f64"), v("oy", "f64"), v("oz", "f64")
-    k3 = mul(c_i32(3), k)
-    i3 = mul(c_i32(3), i)
-    return KernelFunc(
-        name="gather_shifted_vec3",
-        params=(
-            sp("count", "i32"),
-            buf_ro("d_src", "f64"),
-            buf_ro("d_src_idx", "i32"),
-            buf_ro("d_shift3", "f64"),
-            sp("sx", "f64"),
-            sp("sy", "f64"),
-            sp("sz", "f64"),
-            buf_rw("d_out", "f64"),
-        ),
-        body=(
-            let("k", gid()),
-            if_(ge(k, v("count", "i32")), [ret()]),
-            let("i", load("d_src_idx", k, "i32")),
-            decl("ox", "f64", v("sx", "f64")),
-            decl("oy", "f64", v("sy", "f64")),
-            decl("oz", "f64", v("sz", "f64")),
-            if_(
-                is_not_null("d_shift3"),
-                [
-                    set_("ox", load("d_shift3", add(k3, c_i32(0)), "f64")),
-                    set_("oy", load("d_shift3", add(k3, c_i32(1)), "f64")),
-                    set_("oz", load("d_shift3", add(k3, c_i32(2)), "f64")),
-                ],
-            ),
-            store(
-                "d_out",
-                add(k3, c_i32(0)),
-                add(load("d_src", add(i3, c_i32(0)), "f64"), ox),
-            ),
-            store(
-                "d_out",
-                add(k3, c_i32(1)),
-                add(load("d_src", add(i3, c_i32(1)), "f64"), oy),
-            ),
-            store(
-                "d_out",
-                add(k3, c_i32(2)),
-                add(load("d_src", add(i3, c_i32(2)), "f64"), oz),
-            ),
-        ),
+    b = KernelBuilder(
+        "gather_shifted_vec3",
         doc="Indexed 3D coordinate gather with optional per-item or constant shift.",
     )
+    count = b.param("count", "i32")
+    d_src = b.buf("d_src", "f64")
+    d_src_idx = b.buf("d_src_idx", "i32")
+    d_shift3 = b.buf("d_shift3", "f64")
+    sx, sy, sz = b.param("sx", "f64"), b.param("sy", "f64"), b.param("sz", "f64")
+    d_out = b.buf("d_out", "f64", readonly=False)
+
+    k = b.let("k", b.gid())
+    with b.if_(k >= count):
+        b.return_()
+    i = b.let("i", d_src_idx[k])
+    ox, oy, oz = b.var("ox", "f64", sx), b.var("oy", "f64", sy), b.var("oz", "f64", sz)
+    with b.if_(d_shift3.is_null().not_()):
+        sh0, sh1, sh2 = load3(d_shift3, k)
+        b.assign(ox, sh0)
+        b.assign(oy, sh1)
+        b.assign(oz, sh2)
+    px, py, pz = load3(d_src, i)
+    store3(d_out, k, (px + ox, py + oy, pz + oz))
+    return b.build()
 
 
 def _k_scatter_add_vec3(*, atomic: bool) -> KernelFunc:
-    k = v("k", "i32")
-    i = v("i", "i32")
-    k3 = mul(c_i32(3), k)
-    i3 = mul(c_i32(3), i)
-    fx, fy, fz = v("fx", "f64"), v("fy", "f64"), v("fz", "f64")
-    if atomic:
-        updates: tuple[Stmt, ...] = (
-            atomic_add("d_dst", add(i3, c_i32(0)), fx),
-            atomic_add("d_dst", add(i3, c_i32(1)), fy),
-            atomic_add("d_dst", add(i3, c_i32(2)), fz),
-        )
-    else:
-        updates = (
-            store(
-                "d_dst",
-                add(i3, c_i32(0)),
-                add(load("d_dst", add(i3, c_i32(0)), "f64"), fx),
-            ),
-            store(
-                "d_dst",
-                add(i3, c_i32(1)),
-                add(load("d_dst", add(i3, c_i32(1)), "f64"), fy),
-            ),
-            store(
-                "d_dst",
-                add(i3, c_i32(2)),
-                add(load("d_dst", add(i3, c_i32(2)), "f64"), fz),
-            ),
-        )
-    return KernelFunc(
-        name="scatter_add_vec3_atomic" if atomic else "scatter_add_vec3_direct",
-        params=(
-            sp("count", "i32"),
-            sp("scale", "f64"),
-            buf_ro("d_dst_idx", "i32"),
-            buf_ro("d_in", "f64"),
-            buf_rw("d_dst", "f64"),
-        ),
-        body=(
-            let("k", gid()),
-            if_(ge(k, v("count", "i32")), [ret()]),
-            let("i", load("d_dst_idx", k, "i32")),
-            let("fx", mul(v("scale", "f64"), load("d_in", add(k3, c_i32(0)), "f64"))),
-            let("fy", mul(v("scale", "f64"), load("d_in", add(k3, c_i32(1)), "f64"))),
-            let("fz", mul(v("scale", "f64"), load("d_in", add(k3, c_i32(2)), "f64"))),
-            *updates,
-        ),
+    b = KernelBuilder(
+        "scatter_add_vec3_atomic" if atomic else "scatter_add_vec3_direct",
         doc="Indexed 3D force scatter-add (direct or atomic).",
     )
+    count = b.param("count", "i32")
+    scale = b.param("scale", "f64")
+    d_dst_idx = b.buf("d_dst_idx", "i32")
+    d_in = b.buf("d_in", "f64")
+    d_dst = b.buf("d_dst", "f64", readonly=False)
+
+    k = b.let("k", b.gid())
+    with b.if_(k >= count):
+        b.return_()
+    i = b.let("i", d_dst_idx[k])
+    ix, iy, iz = load3(d_in, k)
+    fx, fy, fz = (
+        b.let("fx", scale * ix),
+        b.let("fy", scale * iy),
+        b.let("fz", scale * iz),
+    )
+    i3 = 3 * i
+    if atomic:
+        for c, fv in enumerate((fx, fy, fz)):
+            d_dst.atomic_add(i3 + c, fv)
+    else:
+        for c, fv in enumerate((fx, fy, fz)):
+            d_dst[i3 + c] = d_dst[i3 + c] + fv
+    return b.build()
 
 
 def _k_remap_model_types() -> KernelFunc:
-    a = v("a", "i32")
-    return KernelFunc(
-        name="remap_model_types",
-        params=(
-            sp("nall", "i32"),
-            buf_ro("d_sys_type", "i32"),
-            buf_ro("d_sys_to_model", "i32"),
-            buf_rw("d_model_type", "i32"),
-        ),
-        body=(
-            let("a", gid()),
-            if_(ge(a, v("nall", "i32")), [ret()]),
-            store(
-                "d_model_type",
-                a,
-                load("d_sys_to_model", load("d_sys_type", a, "i32"), "i32"),
-            ),
-        ),
+    b = KernelBuilder(
+        "remap_model_types",
         doc="Map system species indices to per-model type indices.",
     )
+    nall = b.param("nall", "i32")
+    d_sys_type = b.buf("d_sys_type", "i32")
+    d_sys_to_model = b.buf("d_sys_to_model", "i32")
+    d_model_type = b.buf("d_model_type", "i32", readonly=False)
+
+    a = b.let("a", b.gid())
+    with b.if_(a >= nall):
+        b.return_()
+    d_model_type[a] = d_sys_to_model[d_sys_type[a]]
+    return b.build()
 
 
 def _k_check_skin_rebuild(*, subset: bool) -> KernelFunc:
-    t = v("t", "i32")
-    i = v("i", "i32")
-    i3 = mul(c_i32(3), i)
-    dx, dy, dz = v("dx", "f64"), v("dy", "f64"), v("dz", "f64")
-    r2 = add(add(mul(dx, dx), mul(dy, dy)), mul(dz, dz))
-    body: list[Stmt] = [
-        let("t", gid()),
-        if_(ge(t, v("n", "i32")), [ret()]),
-        let("i", load("d_subset_atoms", t, "i32", ldg=True) if subset else t),
-        if_(le(load("d_inv_mass", i, "f64", ldg=True), c_f64(0.0)), [ret()]),
-        decl("hsq", "f64", v("half_skin_sq", "f64")),
-        if_(
-            is_not_null("d_half_skin_sq"),
-            [set_("hsq", load("d_half_skin_sq", c_i32(0), "f64"))],
-        ),
-        decl("role", "u8", c_u8(2 if subset else 3)),
-    ]
-    if not subset:
-        body.append(
-            if_(
-                is_not_null("d_skin_role"),
-                [
-                    set_("role", load("d_skin_role", i, "u8", ldg=True)),
-                    if_(eq(v("role", "u8"), c_u8(0)), [ret()]),
-                ],
-            )
-        )
-    body.extend(
-        [
-            let(
-                "dx",
-                sub(
-                    load("d_x", add(i3, c_i32(0)), "f64"),
-                    load("d_x_hold", add(i3, c_i32(0)), "f64", ldg=True),
-                ),
-            ),
-            let(
-                "dy",
-                sub(
-                    load("d_x", add(i3, c_i32(1)), "f64"),
-                    load("d_x_hold", add(i3, c_i32(1)), "f64", ldg=True),
-                ),
-            ),
-            let(
-                "dz",
-                sub(
-                    load("d_x", add(i3, c_i32(2)), "f64"),
-                    load("d_x_hold", add(i3, c_i32(2)), "f64", ldg=True),
-                ),
-            ),
-            if_(
-                gt(r2, v("hsq", "f64")),
-                [
-                    atomic_op(
-                        "or", "d_need_rebuild", c_i32(0), cast(v("role", "u8"), "i32")
-                    )
-                    if subset
-                    else if_(
-                        is_not_null("d_skin_role"),
-                        [
-                            atomic_op(
-                                "or",
-                                "d_need_rebuild",
-                                c_i32(0),
-                                cast(v("role", "u8"), "i32"),
-                            )
-                        ],
-                        [store("d_need_rebuild", c_i32(0), c_i32(1))],
-                    )
-                ],
-            ),
-        ]
-    )
-    return KernelFunc(
-        name="check_skin_rebuild_subset" if subset else "check_skin_rebuild_dense",
-        params=(
-            sp("n", "i32"),
-            sp("half_skin_sq", "f64"),
-            buf_ro("d_inv_mass", "f64"),
-            buf_ro("d_x_hold", "f64"),
-            buf_ro("d_x", "f64"),
-            buf_rw("d_need_rebuild", "i32"),
-            buf_ro("d_skin_role", "u8"),
-            buf_ro("d_half_skin_sq", "f64"),
-            buf_ro("d_subset_atoms", "i32"),
-        ),
-        body=tuple(body),
+    b = KernelBuilder(
+        "check_skin_rebuild_subset" if subset else "check_skin_rebuild_dense",
         doc="Split-horizon skin displacement rebuild check (dense or subset).",
     )
+    n = b.param("n", "i32")
+    half_skin_sq = b.param("half_skin_sq", "f64")
+    d_inv_mass = b.buf("d_inv_mass", "f64", readonly_cache=True)
+    d_x_hold = b.buf("d_x_hold", "f64", readonly_cache=True)
+    d_x = b.buf("d_x", "f64")
+    d_need_rebuild = b.buf("d_need_rebuild", "i32", readonly=False)
+    d_skin_role = b.buf("d_skin_role", "u8", readonly_cache=True)
+    d_half_skin_sq = b.buf("d_half_skin_sq", "f64")
+    d_subset_atoms = b.buf("d_subset_atoms", "i32", readonly_cache=True)
+
+    t = b.let("t", b.gid())
+    with b.if_(t >= n):
+        b.return_()
+    i = b.let("i", d_subset_atoms[t] if subset else t)
+    with b.if_(d_inv_mass[i] <= 0.0):
+        b.return_()
+    hsq = b.var("hsq", "f64", half_skin_sq)
+    with b.if_(d_half_skin_sq.is_null().not_()):
+        b.assign(hsq, d_half_skin_sq[0])
+    role = b.var("role", "u8", 2 if subset else 3)
+    if not subset:
+        with b.if_(d_skin_role.is_null().not_()):
+            b.assign(role, d_skin_role[i])
+            with b.if_(role.eq(0)):
+                b.return_()
+    x0, y0, z0 = load3(d_x, i)
+    hx, hy, hz = load3(d_x_hold, i)
+    dx, dy, dz = b.let("dx", x0 - hx), b.let("dy", y0 - hy), b.let("dz", z0 - hz)
+    with b.if_(norm2_3((dx, dy, dz)) > hsq):
+        if subset:
+            d_need_rebuild.atomic_op("or", 0, role.cast("i32"))
+        else:
+            with b.if_(d_skin_role.is_null().not_()) as br:
+                d_need_rebuild.atomic_op("or", 0, role.cast("i32"))
+            with br.else_():
+                d_need_rebuild[0] = 1
+    return b.build()
 
 
 def _k_bump_u64() -> KernelFunc:
-    return KernelFunc(
-        name="bump_u64",
-        params=(buf_rw("d_counter", "u64"),),
-        body=(
-            if_(
-                land(eq(tid(), c_i32(0)), eq(bid(), c_i32(0))),
-                [
-                    store(
-                        "d_counter",
-                        c_i32(0),
-                        add(load("d_counter", c_i32(0), "u64"), c_u64(1)),
-                    )
-                ],
-            ),
-        ),
+    b = KernelBuilder(
+        "bump_u64",
         workgroup_size=(1, 1, 1),
         doc="Increment device-resident uint64 counter on thread 0.",
     )
+    d_counter = b.buf("d_counter", "u64", readonly=False)
+    with b.if_(b.tid().eq(0).and_(b.bid().eq(0))):
+        d_counter[0] = d_counter[0] + 1
+    return b.build()
 
 
 def _k_dprc_init_identity_tags() -> KernelFunc:
-    i = v("i", "i32")
-    return KernelFunc(
-        name="dprc_init_identity_tags",
-        params=(
-            sp("n", "i32"),
-            buf_rw("d_tag", "i32"),
-            buf_rw("d_map", "i32"),
-        ),
-        body=(
-            let("i", gid()),
-            if_(eq(i, c_i32(0)), [store("d_map", c_i32(0), c_i32(-1))]),
-            if_(
-                lt(i, v("n", "i32")),
-                [
-                    store("d_tag", i, add(i, c_i32(1))),
-                    store("d_map", add(i, c_i32(1)), i),
-                ],
-            ),
-        ),
+    b = KernelBuilder(
+        "dprc_init_identity_tags",
         doc="Initialize 1-based identity atom tags and tag-to-index map.",
     )
+    n = b.param("n", "i32")
+    d_tag = b.buf("d_tag", "i32", readonly=False)
+    d_map = b.buf("d_map", "i32", readonly=False)
+
+    i = b.let("i", b.gid())
+    with b.if_(i.eq(0)):
+        d_map[0] = -1
+    with b.if_(i < n):
+        d_tag[i] = i + 1
+        d_map[i + 1] = i
+    return b.build()
 
 
 def _k_counts_to_cluster_counts(*, from_bounds: bool) -> KernelFunc:
-    b = v("b", "i32")
-    if from_bounds:
-        body: tuple[Stmt, ...] = (
-            let("b", gid()),
-            if_(ge(b, v("n_buckets", "i32")), [ret()]),
-            let(
-                "n_segs",
-                load(
-                    "d_seg_id_1b", sub(v("n_buckets", "i32"), c_i32(1)), "i32", ldg=True
-                ),
-            ),
-            if_(
-                lt(b, v("n_segs", "i32")),
-                [
-                    let(
-                        "cnt",
-                        sub(
-                            load("d_cnt_or_off", add(b, c_i32(1)), "i32", ldg=True),
-                            load("d_cnt_or_off", b, "i32", ldg=True),
-                        ),
-                    ),
-                    store("d_c_cnt", b, shr(add(v("cnt", "i32"), c_i32(7)), c_i32(3))),
-                ],
-                [store("d_c_cnt", b, c_i32(0))],
-            ),
-        )
-    else:
-        body = (
-            let("b", gid()),
-            if_(ge(b, v("n_buckets", "i32")), [ret()]),
-            store(
-                "d_c_cnt",
-                b,
-                shr(add(load("d_cnt_or_off", b, "i32"), c_i32(7)), c_i32(3)),
-            ),
-        )
-    return KernelFunc(
-        name=(
-            "counts_to_cluster_counts_from_bounds"
-            if from_bounds
-            else "counts_to_cluster_counts_direct"
-        ),
-        params=(
-            sp("n_buckets", "i32"),
-            buf_ro("d_cnt_or_off", "i32"),
-            buf_rw("d_c_cnt", "i32"),
-            buf_ro("d_seg_id_1b", "i32"),
-        ),
-        body=body,
+    b = KernelBuilder(
+        "counts_to_cluster_counts_from_bounds"
+        if from_bounds
+        else "counts_to_cluster_counts_direct",
         doc="Convert per-bucket item counts or segment bounds to ceil(count/8) cluster counts.",
     )
+    n_buckets = b.param("n_buckets", "i32")
+    d_cnt_or_off = b.buf("d_cnt_or_off", "i32", readonly_cache=from_bounds)
+    d_c_cnt = b.buf("d_c_cnt", "i32", readonly=False)
+    d_seg_id_1b = b.buf("d_seg_id_1b", "i32", readonly_cache=True)
+
+    idx = b.let("b", b.gid())
+    with b.if_(idx >= n_buckets):
+        b.return_()
+    if from_bounds:
+        n_segs = b.let("n_segs", d_seg_id_1b[n_buckets - 1])
+        with b.if_(idx < n_segs) as br:
+            cnt = b.let("cnt", d_cnt_or_off[idx + 1] - d_cnt_or_off[idx])
+            d_c_cnt[idx] = (cnt + 7) >> 3
+        with br.else_():
+            d_c_cnt[idx] = 0
+    else:
+        d_c_cnt[idx] = (d_cnt_or_off[idx] + 7) >> 3
+    return b.build()
 
 
 def _k_init_cluster_slots_empty() -> KernelFunc:
-    slot = v("slot", "i32")
-    s4 = mul(c_i32(4), slot)
-    return KernelFunc(
-        name="init_cluster_slots_empty",
-        params=(
-            sp("total_slots", "i32"),
-            buf_rw("d_c2a", "i32"),
-            buf_rw("d_c_owner", "i32"),
-            buf_rw("d_ctype", "i32"),
-            buf_rw("d_c_q", "f32"),
-            buf_rw("d_c_shift", "i32"),
-        ),
-        body=(
-            let("slot", gid()),
-            if_(ge(slot, v("total_slots", "i32")), [ret()]),
-            store("d_c2a", slot, c_i32(-1)),
-            if_(is_not_null("d_c_owner"), [store("d_c_owner", slot, c_i32(-1))]),
-            if_(is_not_null("d_ctype"), [store("d_ctype", slot, c_i32(-1))]),
-            if_(is_not_null("d_c_q"), [store("d_c_q", slot, c_f32(0.0))]),
-            if_(
-                is_not_null("d_c_shift"),
-                [
-                    store("d_c_shift", add(s4, c_i32(0)), c_i32(0)),
-                    store("d_c_shift", add(s4, c_i32(1)), c_i32(0)),
-                    store("d_c_shift", add(s4, c_i32(2)), c_i32(0)),
-                    store("d_c_shift", add(s4, c_i32(3)), c_i32(0)),
-                ],
-            ),
-        ),
+    b = KernelBuilder(
+        "init_cluster_slots_empty",
         doc="Initialize 8-slot cluster arrays to empty sentinels.",
     )
+    total_slots = b.param("total_slots", "i32")
+    d_c2a = b.buf("d_c2a", "i32", readonly=False)
+    d_c_owner = b.buf("d_c_owner", "i32", readonly=False)
+    d_ctype = b.buf("d_ctype", "i32", readonly=False)
+    d_c_q = b.buf("d_c_q", "f32", readonly=False)
+    d_c_shift = b.buf("d_c_shift", "i32", readonly=False)
+
+    slot = b.let("slot", b.gid())
+    with b.if_(slot >= total_slots):
+        b.return_()
+    d_c2a[slot] = -1
+    with b.if_(d_c_owner.is_null().not_()):
+        d_c_owner[slot] = -1
+    with b.if_(d_ctype.is_null().not_()):
+        d_ctype[slot] = -1
+    with b.if_(d_c_q.is_null().not_()):
+        d_c_q[slot] = 0.0
+    with b.if_(d_c_shift.is_null().not_()):
+        store4(d_c_shift, slot, 0, 0, 0, 0)
+    return b.build()
 
 
 def tier1_ops_low_ir_module(*, atomic_free_only: bool = False) -> LowIrModule:
