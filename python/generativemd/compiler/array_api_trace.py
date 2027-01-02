@@ -47,28 +47,12 @@ class TracedMlipProgram:
         """Auto-select the matching MLIP C-ABI bridge from graph signature and attached ``spec``."""
         if self.spec is None:
             return None
-        from .bridges import lammps_abi_bridge, molecular_abi_bridge
+        from .bridges import lammps_abi_bridge
 
         input_names = {
             nd.attrs["name"] for nd in self.program.nodes if nd.op == "input"
         }
         output_names = set(self.program.outputs)
-        is_coord_ef = (
-            "coords" in input_names
-            and "atype" in input_names
-            and "forces" in output_names
-        )
-        is_coord_hvp = (
-            "coords" in input_names and "atype" in input_names and "hvp" in output_names
-        )
-        if (is_coord_ef or is_coord_hvp) and all(
-            t in ("cpu", "wasm", "wasm_mt", "webgpu") for t in targets
-        ):
-            return molecular_abi_bridge(
-                self.spec,
-                kind="hvp" if (is_coord_hvp and not is_coord_ef) else "ef",
-                exclusive_exports=False,
-            )
 
         is_dense_nlist = (
             "extended_coord" in input_names

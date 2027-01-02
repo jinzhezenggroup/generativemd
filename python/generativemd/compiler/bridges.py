@@ -5,9 +5,6 @@ Separates MLIP-specific C host wrappers from generic TensorIR compilation:
 - :func:`lammps_abi_bridge`: attaches the ``mlip_cuda.h`` neighbor-list C ABI
   (``gqc_mlip_cuda_*``) to any ``target='cpu'``, ``target='cuda'``, or
   ``target='universal'`` call of :func:`generative_compiler.export_program`.
-- :func:`molecular_abi_bridge`: attaches the browser/molecular ``mlip_*`` or
-  ``mlip_hvp_*`` coordinate C ABI to any ``target='cpu'``, ``'wasm'``, or
-  ``'wasm_mt'`` call of :func:`generative_compiler.export_program`.
 
 Callers that pass edge/atom tensors directly do **not** need any MLIP bridge at
 all — they can invoke :func:`generative_compiler.export_program` directly and
@@ -65,30 +62,6 @@ _LAMMPS_EXPORTED_SYMBOLS: tuple[str, ...] = (
     "gqc_mlip_cuda_eval_host",
     "gqc_mlip_cuda_eval_host_ex",
     "gqc_mlip_cuda_last_error",
-)
-_MOLECULAR_EF_WASM_SYMBOLS: tuple[str, ...] = (
-    "_malloc",
-    "_free",
-    "_mlip_create",
-    "_mlip_destroy",
-    "_mlip_weights_bytes",
-    "_mlip_load_weights",
-    "_mlip_rcut_angstrom",
-    "_mlip_supports_atomic_number",
-    "_mlip_thread_count",
-    "_mlip_eval",
-)
-_MOLECULAR_HVP_WASM_SYMBOLS: tuple[str, ...] = (
-    "_malloc",
-    "_free",
-    "_mlip_hvp_create",
-    "_mlip_hvp_destroy",
-    "_mlip_hvp_weights_bytes",
-    "_mlip_hvp_load_weights",
-    "_mlip_hvp_rcut_angstrom",
-    "_mlip_hvp_supports_atomic_number",
-    "_mlip_hvp_thread_count",
-    "_mlip_hvp_eval",
 )
 
 
@@ -298,95 +271,7 @@ def lammps_abi_bridge(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class MlipMolecularAbiBridge:
-    """Browser/molecular coordinate ``mlip_*`` or ``mlip_hvp_*`` C ABI plugin."""
-
-    spec: MlipModelSpec
-    kind: typing.Literal["ef", "hvp"] = "ef"
-    exclusive_exports: bool = True
-
-    @property
-    def name(self) -> str:
-        return f"mlip_molecular_{self.kind}_abi"
-
-    def validate(self, program: DynamicProgram, target: ExportTarget) -> None:
-        if target not in ("cpu", "wasm", "wasm_mt", "webgpu"):
-            raise ValueError(
-                f"MlipMolecularAbiBridge supports 'cpu', 'wasm', 'wasm_mt', 'webgpu', got {target!r}"
-            )
-        if self.kind == "ef":
-            input_names = {
-                nd.attrs["name"] for nd in program.program.nodes if nd.op == "input"
-            }
-            output_names = set(program.program.outputs)
-            if (
-                "coords" not in input_names
-                or "atype" not in input_names
-                or "forces" not in output_names
-            ):
-                raise ValueError(
-                    "MlipMolecularAbiBridge requires a coordinate-based trace with inputs "
-                    "'coords' and 'atype' and output 'forces' (use lammps_abi_bridge "
-                    "for edge_vec/edge_grad traces from trace_edge_mlip)"
-                )
-
-    def emit(
-        self,
-        *,
-        target: typing.Literal["cpu", "cuda", "wasm"],
-        core_manifest: Mapping[str, typing.Any],
-        prefix: str,
-        weights_sha256: str,
-        export_c_abi: bool = True,
-    ) -> AbiBridgeOutput:
-        from .wasm_export import (
-            _build_molecular_bridge_cpp,
-            _build_molecular_hvp_bridge_cpp,
-        )
-
-        _ = (target, weights_sha256, export_c_abi)
-        if self.kind == "hvp":
-            src = _build_molecular_hvp_bridge_cpp(
-                self.spec, core_manifest, prefix=prefix
-            )
-            syms = _MOLECULAR_HVP_WASM_SYMBOLS
-        else:
-            src = _build_molecular_bridge_cpp(self.spec, core_manifest, prefix=prefix)
-            syms = _MOLECULAR_EF_WASM_SYMBOLS
-        return AbiBridgeOutput(
-            source=src,
-            exported_symbols=syms,
-            exclusive_exports=self.exclusive_exports,
-        )
-
-    def emit_universal_dispatcher(
-        self,
-        *,
-        cpu_manifest: Mapping[str, typing.Any],
-        cuda_manifest: Mapping[str, typing.Any],
-        cpu_prefix: str,
-        payload_prefix: str,
-        weights_sha256: str,
-    ) -> AbiBridgeOutput | None:
-        return None
-
-
-def molecular_abi_bridge(
-    spec: MlipModelSpec,
-    *,
-    kind: typing.Literal["ef", "hvp"] = "ef",
-    exclusive_exports: bool = True,
-) -> MlipMolecularAbiBridge:
-    """Create a composable coordinate ``mlip_*`` :class:`AbiBridge` for :func:`generative_compiler.export_program`."""
-    return MlipMolecularAbiBridge(
-        spec=spec, kind=kind, exclusive_exports=exclusive_exports
-    )
-
-
 __all__ = [
     "MlipLammpsAbiBridge",
-    "MlipMolecularAbiBridge",
     "lammps_abi_bridge",
-    "molecular_abi_bridge",
 ]

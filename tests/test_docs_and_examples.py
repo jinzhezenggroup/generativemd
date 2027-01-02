@@ -180,6 +180,117 @@ def test_auto_generated_method_catalog_and_per_potential_docs(tmp_path: Path) ->
     assert sync_readme_catalog(REPO_ROOT / "README.md", check_only=True)
 
 
+def test_auto_generated_kernels_c_api_cli_toml_and_python_api() -> None:
+    """Verify live introspection for kernels, C ABI headers, CLI/TOML, and Python API modules."""
+    from generativemd.catalog import (
+        catalog_counts,
+        discover_c_api,
+        discover_compiled_kernel_groups,
+        discover_cpp_cli_flags,
+        discover_gpumd_keywords,
+        discover_module_api_members,
+        discover_py_cli,
+        discover_toml_schema,
+        render_catalog_markdown,
+    )
+
+    # 1. Compiled kernel codegen groups (all 12 groups across TensorIR & low_ir)
+    groups = discover_compiled_kernel_groups()
+    assert len(groups) == 12
+    by_target = {g.target: g for g in groups}
+    assert by_target["indexed"].ir_layer == "TensorIR"
+    assert by_target["indexed"].kernel_count >= 9
+    assert by_target["loops"].ir_layer == "TensorIR + low_ir"
+    assert "Apple Metal" in by_target["loops"].hardware_targets
+    assert "WGSL" in by_target["lowir_water_nb"].hardware_targets
+    assert by_target["lowir_water_nb"].ir_layer == "low_ir"
+    assert by_target["lowir_water_nb"].kernel_count >= 19
+
+    md_kernels = render_catalog_markdown("kernels")
+    for target in ("indexed", "loops", "pairs", "lowir_ops", "lowir_water_nb"):
+        assert f"`{target}`" in md_kernels
+
+    # 2. Public C ABI headers & exported functions
+    c_headers = discover_c_api()
+    header_names = {h.header for h in c_headers}
+    assert {
+        "gmd_c_api.h",
+        "gmd_abi.h",
+        "gmd_types.h",
+        "gmd_engine_api.h",
+        "gmd_parallel_api.h",
+        "gmd_sampling_api.h",
+    } <= header_names
+    all_c_funcs = {fn.name for h in c_headers for fn in h.functions}
+    assert {
+        "gmd_api_version",
+        "gmd_engine_create",
+        "gmd_engine_run_stage",
+        "gmd_comm_create",
+        "gmd_pimd_run",
+        "gmd_run_toml_file",
+    } <= all_c_funcs
+
+    md_c_api = render_catalog_markdown("c-api")
+    assert "`gmd_engine_create`" in md_c_api
+    assert "`generativemd/gmd_c_api.h`" in md_c_api
+
+    # 3. CLI (`gmd` + `gmd-py`) & `gmd.toml` schema + GPUMD keywords
+    py_cmds = {c.name for c in discover_py_cli()}
+    assert {
+        "setup-compiler",
+        "compile",
+        "run",
+        "from-gpumd",
+        "convert",
+        "sync-docs",
+    } <= py_cmds
+    cpp_flags = {f for opt in discover_cpp_cli_flags() for f in opt.flags}
+    assert {
+        "--model",
+        "--data",
+        "--constraints",
+        "--progress-every",
+        "--pme",
+    } <= cpp_flags
+    toml_pairs = {(e.section, e.key) for e in discover_toml_schema()}
+    assert ("[system]", "file") in toml_pairs
+    assert ("[potential]", "constraints") in toml_pairs
+    assert ("[execution]", "device") in toml_pairs
+    assert ("[distributed]", "halo_layers") in toml_pairs
+    assert ("[[stage]] (MD & Minimization)", "ensemble") in toml_pairs
+    assert ("[[stage]] (thermal_nemd)", "temp_hot") in toml_pairs
+    assert ("[[stage]] (pimd / rpmd / trpmd / cmd)", "n_beads") in toml_pairs
+    assert {"potential", "ensemble", "minimize", "run"} <= set(
+        discover_gpumd_keywords()
+    )
+
+    md_cli_toml = render_catalog_markdown("cli-toml")
+    assert "`gmd-py compile`" in md_cli_toml
+    assert "`--constraints`" in md_cli_toml
+    assert "`[potential]`" in md_cli_toml
+
+    # 4. Auto-introspected Python API member lists (no manual `:members:` drift)
+    py_api_text = (DOCS_DIR / "reference" / "python-api.md").read_text(encoding="utf-8")
+    assert "{gmd-automodule}" in py_api_text
+    assert ":members:" not in py_api_text
+    assert {"System", "Topology", "canonicalize_cell", "load"} <= set(
+        discover_module_api_members("generativemd.core.system")
+    )
+    assert {"potential", "qmmm", "QMMMConfig", "PotentialBundle"} <= set(
+        discover_module_api_members("generativemd.core.compiler")
+    )
+    assert {"Simulation", "ProgressEvent", "NVE", "CSVR", "NVT", "NPT"} <= set(
+        discover_module_api_members("generativemd.core.simulation")
+    )
+
+    counts = catalog_counts()
+    assert counts["n_kernel_groups"] == 12
+    assert counts["n_compiled_kernels"] >= 100
+    assert counts["n_c_headers"] >= 6
+    assert counts["n_c_functions"] >= 60
+
+
 def test_example_04_conp_qeq_and_alchemical_mbar_cpu() -> None:
     """Pure-Python QEq + Softcore FEP + MBAR example runs on any CI machine."""
     ex04 = _load_example_module("04_pimd_sampling_and_fep.py")
