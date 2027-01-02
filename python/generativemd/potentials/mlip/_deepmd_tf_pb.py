@@ -29,14 +29,21 @@ from __future__ import annotations
 import importlib
 import math
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
+from functools import partial
 
 import numpy as np
 from generative_compiler.mlip.spec import (
     DenseNlistInputs,
     MlipModelSpec,
     trace_dense_nlist_mlip,
+)
+
+from ._deepmd_common import (
+    eval_pairtab_cubic_spline,
+    resolve_species_mapping,
+    select_unaliased_trace_dims,
 )
 
 if typing.TYPE_CHECKING:
@@ -129,48 +136,6 @@ def _compute_smooth_weight(
     return u2 * u * (-6.0 * u2 + 15.0 * u - 10.0) + 1.0
 
 
-def _locate_high_tail_row(
-    lower: float,
-    upper: float,
-    max_val: float,
-    stride0: float,
-    stride1: float,
-    *,
-    n0: int | None = None,
-) -> int:
-    """Match ``deepmd::locate_high_tail_xx`` in ``source/lib/src/tabulate.cc``."""
-    boundary_xx = float(np.nextafter(np.float64(max_val), np.float64(lower)))
-    first_stride = round((upper - lower) / stride0) if n0 is None else int(n0)
-    upper_eff = lower + first_stride * stride0
-    if boundary_xx < upper_eff or stride1 <= 0.0:
-        return max(0, int((boundary_xx - lower) / stride0))
-    return first_stride + max(0, int((boundary_xx - upper_eff) / stride1))
-
-
-def _locate_high_tail_row_se_t(
-    lower: float,
-    upper: float,
-    min_val: float,
-    max_val: float,
-    stride0: float,
-    stride1: float,
-    *,
-    n_neg: int | None = None,
-    n_mid: int | None = None,
-) -> int:
-    """Match ``deepmd::locate_high_tail_xx_se_t`` in ``source/lib/src/tabulate.cc``."""
-    boundary_xx = float(np.nextafter(np.float64(max_val), np.float64(min_val)))
-    nn = round((lower - min_val) / stride1) if n_neg is None else int(n_neg)
-    nm = round((upper - lower) / stride0) if n_mid is None else int(n_mid)
-    lower_eff = min_val + nn * stride1
-    upper_eff = lower_eff + nm * stride0
-    if boundary_xx >= upper_eff and stride1 > 0.0:
-        return nn + nm + max(0, int((boundary_xx - upper_eff) / stride1))
-    if boundary_xx >= lower_eff and nm > 0:
-        return nn + max(0, int((boundary_xx - lower_eff) / stride0))
-    return max(0, int((boundary_xx - min_val) / stride1))
-
-
 def _eval_poly5_np(coeffs: np.ndarray, dx: float) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate 5th-order polynomial value and 1st derivative in NumPy for boundary extrapolation."""
     a0, a1, a2, a3, a4, a5 = (coeffs[..., k] for k in range(6))
@@ -215,202 +180,100 @@ def _eval_uniform_quintic_via_cubic_spline(
 
     lo_frac = Fraction(float(lower))
     inv_step_frac = Fraction(1.0 / float(stride))
-
-    t_val = tr.cubic_spline_1d(
-        x_flat,
-        tr.asarray(c_t, dtype=dtype),
-        lower=lo_frac,
-        inv_step=inv_step_frac,
-        deriv=0,
-    )
-    p_lo = tr.cubic_spline_1d(
-        x_flat,
-        tr.asarray(c_lo, dtype=dtype),
-        lower=lo_frac,
-        inv_step=inv_step_frac,
-        deriv=0,
-    )
-    p_hi = tr.cubic_spline_1d(
-        x_flat,
-        tr.asarray(c_hi, dtype=dtype),
-        lower=lo_frac,
-        inv_step=inv_step_frac,
-        deriv=0,
+    t_val, p_lo, p_hi = (
+        tr.cubic_spline_1d(
+            x_flat,
+            tr.asarray(arr, dtype=dtype),
+            lower=lo_frac,
+            inv_step=inv_step_frac,
+            deriv=0,
+        )
+        for arr in (c_t, c_lo, c_hi)
     )
     return p_lo + (t_val * t_val) * p_hi
 
 
-def _eval_two_region_quintic_table(
+def _eval_piecewise_quintic_table(
     lowerer: TfGraphDefLowerer,
     x_flat: typing.Any,
     table_np: np.ndarray,
     table_info: np.ndarray,
     last_layer_size: int,
     dtype: str,
+    *,
+    symmetric_three_region: bool = False,
 ) -> typing.Any:
-    """Evaluate DeePMD's standard two-stride quintic table (SeA / SeAtten / SeR)."""
+    """Evaluate DeePMD's 2-region (SeA/SeAtten/SeR) or symmetric 3-region (SeT) quintic table."""
     tr = lowerer.tracer
-    lower = float(table_info[0])
-    upper = float(table_info[1])
-    max_val = float(table_info[2])
-    stride0 = float(table_info[3])
-    stride1 = float(table_info[4])
-
+    lower, upper, max_val, stride0, stride1 = (float(table_info[k]) for k in range(5))
     n_rows = int(table_np.shape[0])
     if n_rows <= 0:
         raise ValueError("TabulateFusion quintic table must have at least 1 row.")
     coeffs = table_np.reshape(n_rows, last_layer_size, 6)
+
     # Round interval counts to avoid binary-float truncation (e.g. 1.14 / 0.01 = 113.99999999999999)
-    # and match the region switch boundary to the sliced table extent.
-    n0 = max(0, min(round((upper - lower) / stride0), n_rows))
-    upper_eff = lower + n0 * stride0
-    n1 = n_rows - n0
-    high_row = max(
-        0,
-        min(
-            _locate_high_tail_row(lower, upper_eff, max_val, stride0, stride1, n0=n0),
-            n_rows - 1,
-        ),
-    )
+    # and match region switch boundaries to the sliced table extents.
+    if symmetric_three_region:
+        domain_min = -max_val
+        n_neg = max(0, min(round((lower - domain_min) / stride1), n_rows))
+        n_mid = max(0, min(round((upper - lower) / stride0), n_rows - n_neg))
+        lower_eff = domain_min + n_neg * stride1
+        upper_eff = lower_eff + n_mid * stride0
+        specs = [
+            (0, n_neg, domain_min, stride1),
+            (n_neg, n_neg + n_mid, lower_eff, stride0),
+            (n_neg + n_mid, n_rows, upper_eff, stride1),
+        ]
+    else:
+        domain_min = lower
+        n0 = max(0, min(round((upper - lower) / stride0), n_rows))
+        upper_eff = lower + n0 * stride0
+        specs = [
+            (0, n0, lower, stride0),
+            (n0, n_rows, upper_eff, stride1),
+        ]
+
+    # Locate high-tail row matching deepmd::locate_high_tail_xx[_se_t] in tabulate.cc.
+    boundary_xx = float(np.nextafter(np.float64(max_val), np.float64(domain_min)))
+    raw_high_row = 0
+    for idx in range(len(specs) - 1, -1, -1):
+        r0, r1, x0, h = specs[idx]
+        if idx == 0 or (
+            boundary_xx >= x0 and h > 0.0 and (idx == len(specs) - 1 or r1 > r0)
+        ):
+            raw_high_row = r0 + max(0, int((boundary_xx - x0) / h))
+            break
+    high_row = max(0, min(raw_high_row, n_rows - 1))
+
     x_col = tr.reshape(x_flat, (x_flat.shape[0], 1))
-
-    if n0 > 0 and n1 > 0:
-        fine_val = _eval_uniform_quintic_via_cubic_spline(
-            tr, x_flat, coeffs[:n0], lower=lower, stride=stride0, dtype=dtype
+    active_regions = [s for s in specs if s[1] > s[0]]
+    in_range: typing.Any = None
+    for r0, r1, x0, h in active_regions:
+        reg_val = _eval_uniform_quintic_via_cubic_spline(
+            tr, x_flat, coeffs[r0:r1], lower=x0, stride=h, dtype=dtype
         )
-        coarse_val = _eval_uniform_quintic_via_cubic_spline(
-            tr, x_flat, coeffs[n0:], lower=upper_eff, stride=stride1, dtype=dtype
-        )
-        in_range = tr.where(x_col < upper_eff, fine_val, coarse_val)
-    elif n0 > 0:
-        in_range = _eval_uniform_quintic_via_cubic_spline(
-            tr, x_flat, coeffs[:n0], lower=lower, stride=stride0, dtype=dtype
-        )
-    else:
-        in_range = _eval_uniform_quintic_via_cubic_spline(
-            tr, x_flat, coeffs, lower=upper_eff, stride=stride1, dtype=dtype
+        in_range = (
+            reg_val if in_range is None else tr.where(x_col < x0, in_range, reg_val)
         )
 
-    low_val_np, low_grad_np = _eval_poly5_np(coeffs[0], 0.0)
-    low_extrap = lowerer.as_symbolic(
-        low_val_np.reshape(1, last_layer_size), dtype=dtype
-    ) + lowerer.as_symbolic(low_grad_np.reshape(1, last_layer_size), dtype=dtype) * (
-        x_col - lower
+    def _linear_extrap(row_idx: int, dx_eval: float, x_anchor: float) -> typing.Any:
+        val_np, grad_np = _eval_poly5_np(coeffs[row_idx], dx_eval)
+        return lowerer.as_symbolic(
+            val_np.reshape(1, last_layer_size), dtype=dtype
+        ) + lowerer.as_symbolic(grad_np.reshape(1, last_layer_size), dtype=dtype) * (
+            x_col - x_anchor
+        )
+
+    low_extrap = _linear_extrap(0, 0.0, domain_min)
+    hi_r0, _, hi_x0, hi_h = next(
+        (s for s in active_regions if s[0] <= high_row < s[1]), active_regions[0]
     )
-
-    if n1 > 0 and high_row >= n0:
-        dx_high = max_val - ((high_row - n0) * stride1 + upper_eff)
-    else:
-        dx_high = max_val - (high_row * stride0 + lower)
-    hi_val_np, hi_grad_np = _eval_poly5_np(coeffs[high_row], dx_high)
-    hi_extrap = lowerer.as_symbolic(
-        hi_val_np.reshape(1, last_layer_size), dtype=dtype
-    ) + lowerer.as_symbolic(hi_grad_np.reshape(1, last_layer_size), dtype=dtype) * (
-        x_col - max_val
-    )
-
+    dx_high = max_val - ((high_row - hi_r0) * hi_h + hi_x0)
+    hi_extrap = _linear_extrap(high_row, dx_high, max_val)
     return tr.where(
-        x_col < lower,
+        x_col < domain_min,
         low_extrap,
         tr.where(x_col < max_val, in_range, hi_extrap),
-    )
-
-
-def _eval_three_region_quintic_table_se_t(
-    lowerer: TfGraphDefLowerer,
-    x_flat: typing.Any,
-    table_np: np.ndarray,
-    table_info: np.ndarray,
-    last_layer_size: int,
-    dtype: str,
-) -> typing.Any:
-    """Evaluate DeePMD's symmetric three-region quintic table for ``TabulateFusionSeT``."""
-    tr = lowerer.tracer
-    lower = float(table_info[0])
-    upper = float(table_info[1])
-    max_val = float(table_info[2])
-    min_val = -max_val
-    stride0 = float(table_info[3])
-    stride1 = float(table_info[4])
-
-    n_rows = int(table_np.shape[0])
-    if n_rows <= 0:
-        raise ValueError("TabulateFusionSeT quintic table must have at least 1 row.")
-    coeffs = table_np.reshape(n_rows, last_layer_size, 6)
-    n_neg = max(0, min(round((lower - min_val) / stride1), n_rows))
-    n_mid = max(0, min(round((upper - lower) / stride0), n_rows - n_neg))
-    n_pos_start = n_neg + n_mid
-    n_pos = n_rows - n_pos_start
-    lower_eff = min_val + n_neg * stride1
-    upper_eff = lower_eff + n_mid * stride0
-    high_row = max(
-        0,
-        min(
-            _locate_high_tail_row_se_t(
-                lower,
-                upper,
-                min_val,
-                max_val,
-                stride0,
-                stride1,
-                n_neg=n_neg,
-                n_mid=n_mid,
-            ),
-            n_rows - 1,
-        ),
-    )
-    x_col = tr.reshape(x_flat, (x_flat.shape[0], 1))
-
-    cur: typing.Any = None
-    if n_mid > 0:
-        cur = _eval_uniform_quintic_via_cubic_spline(
-            tr,
-            x_flat,
-            coeffs[n_neg:n_pos_start],
-            lower=lower_eff,
-            stride=stride0,
-            dtype=dtype,
-        )
-    if n_neg > 0:
-        neg_val = _eval_uniform_quintic_via_cubic_spline(
-            tr, x_flat, coeffs[:n_neg], lower=min_val, stride=stride1, dtype=dtype
-        )
-        cur = neg_val if cur is None else tr.where(x_col < lower_eff, neg_val, cur)
-    if n_pos > 0:
-        pos_val = _eval_uniform_quintic_via_cubic_spline(
-            tr,
-            x_flat,
-            coeffs[n_pos_start:],
-            lower=upper_eff,
-            stride=stride1,
-            dtype=dtype,
-        )
-        cur = pos_val if cur is None else tr.where(x_col < upper_eff, cur, pos_val)
-
-    low_val_np, low_grad_np = _eval_poly5_np(coeffs[0], 0.0)
-    low_extrap = lowerer.as_symbolic(
-        low_val_np.reshape(1, last_layer_size), dtype=dtype
-    ) + lowerer.as_symbolic(low_grad_np.reshape(1, last_layer_size), dtype=dtype) * (
-        x_col - min_val
-    )
-
-    if n_pos > 0 and high_row >= n_pos_start:
-        dx_high = max_val - ((high_row - n_pos_start) * stride1 + upper_eff)
-    elif n_mid > 0 and high_row >= n_neg:
-        dx_high = max_val - ((high_row - n_neg) * stride0 + lower_eff)
-    else:
-        dx_high = max_val - (high_row * stride1 + min_val)
-    hi_val_np, hi_grad_np = _eval_poly5_np(coeffs[high_row], dx_high)
-    hi_extrap = lowerer.as_symbolic(
-        hi_val_np.reshape(1, last_layer_size), dtype=dtype
-    ) + lowerer.as_symbolic(hi_grad_np.reshape(1, last_layer_size), dtype=dtype) * (
-        x_col - max_val
-    )
-
-    return tr.where(
-        x_col < min_val,
-        low_extrap,
-        tr.where(x_col < max_val, cur, hi_extrap),
     )
 
 
@@ -430,32 +293,16 @@ def _is_static_int_scalar(val: typing.Any) -> bool:
     )
 
 
-def _static_int_scalar(val: typing.Any) -> int:
-    if isinstance(val, (int, np.integer)):
-        return int(val)
-    return int(np.asarray(val).reshape(()).item())
-
-
-def _resolve_reshape_shape_local(
-    raw: tuple[int, ...], total_size: int
-) -> tuple[int, ...]:
-    neg_idx = -1
-    known = 1
-    for i, d in enumerate(raw):
-        if d == -1:
-            neg_idx = i
-        else:
-            known *= d
-    if neg_idx >= 0:
-        out = list(raw)
-        out[neg_idx] = total_size // known
-        return tuple(out)
-    return raw
+def _static_int_tuple(val: typing.Any) -> tuple[int, ...]:
+    return tuple(int(v) for v in np.asarray(val).ravel().tolist())
 
 
 def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
     """Construct the per-type ``TfGraphDefLowerer`` subclass bound to ``tf_gd``."""
     parse_tensor_name = tf_gd.parse_tensor_name
+    static_int_scalar = tf_gd.static_int_scalar
+    resolve_reshape_shape = tf_gd.resolve_reshape_shape
+    static_int_tuple = _static_int_tuple
 
     class _DeepmdPerTypeGraphLowerer(tf_gd.TfGraphDefLowerer):
         """``TfGraphDefLowerer`` subclass for DeePMD TF graphs (v0.12–v3.x).
@@ -549,53 +396,40 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
             p_sym = self.as_symbolic(params)
             ax = axis if axis >= 0 else axis + p_sym.ndim
             valid_idx = info.valid_idx
-            valid_ndim = len(valid_idx.shape)
+            dim_ax = int(p_sym.shape[ax])
+            pre, post = p_sym.shape[:ax], p_sym.shape[ax + 1 :]
 
             if info.pair_other is not None and info.pair_stride > 0:
                 valid_out = tr.take(p_sym, valid_idx, axis=ax)
                 stride = info.pair_stride
-                dim_ax = int(p_sym.shape[ax])
+                pad_out = tr.zeros_like(valid_out)
                 if dim_ax % stride == 0:
                     hi_dim = dim_ax // stride
                     pad_limit = stride if info.pair_is_j else hi_dim
                     if 0 <= info.pad_idx < pad_limit:
-                        p_2d = tr.reshape(
-                            p_sym,
-                            p_sym.shape[:ax] + (hi_dim, stride) + p_sym.shape[ax + 1 :],
+                        p_2d = tr.reshape(p_sym, pre + (hi_dim, stride) + post)
+                        slice_ax = ax + 1 if info.pair_is_j else ax
+                        keep_dim = hi_dim if info.pair_is_j else stride
+                        p_pad = tr.reshape(
+                            _slice_axis(
+                                p_2d, slice_ax, slice(info.pad_idx, info.pad_idx + 1)
+                            ),
+                            pre + (keep_dim,) + post,
                         )
-                        if info.pair_is_j:
-                            p_pad = tr.reshape(
-                                _slice_axis(
-                                    p_2d, ax + 1, slice(info.pad_idx, info.pad_idx + 1)
-                                ),
-                                p_sym.shape[:ax] + (hi_dim,) + p_sym.shape[ax + 1 :],
-                            )
-                        else:
-                            p_pad = tr.reshape(
-                                _slice_axis(
-                                    p_2d, ax, slice(info.pad_idx, info.pad_idx + 1)
-                                ),
-                                p_sym.shape[:ax] + (stride,) + p_sym.shape[ax + 1 :],
-                            )
                         pad_out = tr.take(p_pad, info.pair_other, axis=ax)
-                    else:
-                        pad_out = tr.zeros_like(valid_out)
-                else:
-                    pad_out = tr.zeros_like(valid_out)
             else:
-                if info.valid_offset > 0:
-                    p_valid = _slice_axis(p_sym, ax, slice(info.valid_offset, None))
-                else:
-                    p_valid = p_sym
+                p_valid = (
+                    _slice_axis(p_sym, ax, slice(info.valid_offset, None))
+                    if info.valid_offset > 0
+                    else p_sym
+                )
                 valid_out = tr.take(p_valid, valid_idx, axis=ax)
-                dim_ax = int(p_sym.shape[ax])
                 if 0 <= info.pad_idx < dim_ax:
                     pad_slice = _slice_axis(
                         p_sym, ax, slice(info.pad_idx, info.pad_idx + 1)
                     )
                     pad_out = tr.reshape(
-                        pad_slice,
-                        p_sym.shape[:ax] + (1,) * valid_ndim + p_sym.shape[ax + 1 :],
+                        pad_slice, pre + (1,) * len(valid_idx.shape) + post
                     )
                 else:
                     pad_out = tr.zeros_like(valid_out)
@@ -642,31 +476,22 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                 and node.inputs
             ):
                 src_name, _ = parse_tensor_name(node.inputs[0])
-                if src_name in self._natoms_aliases:
-                    self._natoms_aliases.add(node.name)
-                if src_name in self._nloc_nodes:
-                    self._nloc_nodes.add(node.name)
-                if src_name in self._type_count_node:
-                    self._type_count_node[node.name] = self._type_count_node[src_name]
-                if src_name in self._pack_type_count_axis:
-                    self._pack_type_count_axis[node.name] = self._pack_type_count_axis[
-                        src_name
-                    ]
-                if src_name in self._pack_nloc_axis:
-                    self._pack_nloc_axis[node.name] = self._pack_nloc_axis[src_name]
-                if src_name in self._type_tile_node:
-                    self._type_tile_node[node.name] = self._type_tile_node[src_name]
+                for tag_set in (self._natoms_aliases, self._nloc_nodes):
+                    if src_name in tag_set:
+                        tag_set.add(node.name)
+                for tag_map in (
+                    self._type_count_node,
+                    self._pack_type_count_axis,
+                    self._pack_nloc_axis,
+                    self._type_tile_node,
+                ):
+                    if src_name in tag_map:
+                        tag_map[node.name] = tag_map[src_name]
                 m_info = self._get_masked_info(node.inputs[0])
                 if m_info is not None:
                     res = super()._lower_node(node, invals)
-                    self._masked_int_info[(node.name, 0)] = _MaskedIntInfo(
-                        valid_idx=res,
-                        valid_offset=m_info.valid_offset,
-                        pad_idx=m_info.pad_idx,
-                        mask=m_info.mask,
-                        pair_other=m_info.pair_other,
-                        pair_stride=m_info.pair_stride,
-                        pair_is_j=m_info.pair_is_j,
+                    self._masked_int_info[(node.name, 0)] = replace(
+                        m_info, valid_idx=res
                     )
                     return res
 
@@ -674,60 +499,40 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
             if op == "Mul" and len(node.inputs) == 2:
                 s0, _ = parse_tensor_name(node.inputs[0])
                 s1, _ = parse_tensor_name(node.inputs[1])
-                if s0 in self._type_count_node and _is_static_int_scalar(invals[1]):
-                    t, fac = self._type_count_node[s0]
-                    k = _static_int_scalar(invals[1])
-                    if k > 0:
-                        self._type_count_node[node.name] = (t, fac * k)
-                        return np.asarray(self._n_atoms * fac * k, dtype=np.int32)
-                elif s1 in self._type_count_node and _is_static_int_scalar(invals[0]):
-                    t, fac = self._type_count_node[s1]
-                    k = _static_int_scalar(invals[0])
-                    if k > 0:
-                        self._type_count_node[node.name] = (t, fac * k)
-                        return np.asarray(self._n_atoms * fac * k, dtype=np.int32)
+                for s_name, other_val in ((s0, invals[1]), (s1, invals[0])):
+                    if s_name in self._type_count_node and _is_static_int_scalar(
+                        other_val
+                    ):
+                        t, fac = self._type_count_node[s_name]
+                        k = static_int_scalar(other_val)
+                        if k > 0:
+                            self._type_count_node[node.name] = (t, fac * k)
+                            return np.asarray(self._n_atoms * fac * k, dtype=np.int32)
 
                 # Propagate masked_int * static_stride (for swapped two-side pair indices).
-                m0 = self._get_masked_info(node.inputs[0])
-                m1 = self._get_masked_info(node.inputs[1])
-                if (
-                    m0 is not None
-                    and m0.pair_stride == 0
-                    and m0.valid_offset == 0
-                    and _is_static_int_scalar(invals[1])
+                for inp_spec, other_val in (
+                    (node.inputs[0], invals[1]),
+                    (node.inputs[1], invals[0]),
                 ):
-                    stride = _static_int_scalar(invals[1])
-                    if stride > 0:
-                        res = super()._lower_node(node, invals)
-                        self._masked_int_info[(node.name, 0)] = _MaskedIntInfo(
-                            valid_idx=res,
-                            valid_offset=0,
-                            pad_idx=m0.pad_idx,
-                            mask=m0.mask,
-                            pair_other=None,
-                            pair_stride=stride,
-                            pair_is_j=False,
-                        )
-                        return res
-                if (
-                    m1 is not None
-                    and m1.pair_stride == 0
-                    and m1.valid_offset == 0
-                    and _is_static_int_scalar(invals[0])
-                ):
-                    stride = _static_int_scalar(invals[0])
-                    if stride > 0:
-                        res = super()._lower_node(node, invals)
-                        self._masked_int_info[(node.name, 0)] = _MaskedIntInfo(
-                            valid_idx=res,
-                            valid_offset=0,
-                            pad_idx=m1.pad_idx,
-                            mask=m1.mask,
-                            pair_other=None,
-                            pair_stride=stride,
-                            pair_is_j=False,
-                        )
-                        return res
+                    m_info = self._get_masked_info(inp_spec)
+                    if (
+                        m_info is not None
+                        and m_info.pair_stride == 0
+                        and m_info.valid_offset == 0
+                        and _is_static_int_scalar(other_val)
+                    ):
+                        stride = static_int_scalar(other_val)
+                        if stride > 0:
+                            res = super()._lower_node(node, invals)
+                            self._masked_int_info[(node.name, 0)] = replace(
+                                m_info,
+                                valid_idx=res,
+                                valid_offset=0,
+                                pair_other=None,
+                                pair_stride=stride,
+                                pair_is_j=False,
+                            )
+                            return res
 
             # Propagate masked_int + const (e.g. nlist + 1) and masked_int + (atype_i * stride).
             if op in ("Add", "AddV2") and len(node.inputs) == 2:
@@ -738,12 +543,11 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                         continue
                     # Case A: masked_idx + static_int (e.g., nlist + 1 -> valid_offset=1, pad_idx=0).
                     if m_info.pair_stride == 0 and _is_static_int_scalar(other_val):
-                        c = _static_int_scalar(other_val)
-                        self._masked_int_info[(node.name, 0)] = _MaskedIntInfo(
-                            valid_idx=m_info.valid_idx,
+                        c = static_int_scalar(other_val)
+                        self._masked_int_info[(node.name, 0)] = replace(
+                            m_info,
                             valid_offset=m_info.valid_offset + c,
                             pad_idx=m_info.pad_idx + c,
-                            mask=m_info.mask,
                         )
                         return m_info.valid_idx
                     # Case B: (atype_i * stride) + nei_type.
@@ -755,11 +559,10 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                         and hasattr(other_val, "stride")
                     ):
                         res = super()._lower_node(node, invals)
-                        self._masked_int_info[(node.name, 0)] = _MaskedIntInfo(
+                        self._masked_int_info[(node.name, 0)] = replace(
+                            m_info,
                             valid_idx=res,
                             valid_offset=0,
-                            pad_idx=m_info.pad_idx,
-                            mask=m_info.mask,
                             pair_other=other_val.i_idx,
                             pair_stride=int(other_val.stride),
                             pair_is_j=True,
@@ -770,17 +573,14 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                         m_info.pair_stride > 0
                         and m_info.pair_other is None
                         and not m_info.pair_is_j
-                        and hasattr(other_val, "dtype")
                         and getattr(other_val, "dtype", None) == "int64"
                     ):
                         res = super()._lower_node(node, invals)
-                        self._masked_int_info[(node.name, 0)] = _MaskedIntInfo(
+                        self._masked_int_info[(node.name, 0)] = replace(
+                            m_info,
                             valid_idx=res,
                             valid_offset=0,
-                            pad_idx=m_info.pad_idx,
-                            mask=m_info.mask,
                             pair_other=other_val,
-                            pair_stride=m_info.pair_stride,
                             pair_is_j=False,
                         )
                         return res
@@ -791,13 +591,12 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                 if m_info is not None:
                     tr = self.tracer
                     if op == "Reshape":
-                        raw_shp = tuple(
-                            int(v) for v in np.asarray(invals[1]).ravel().tolist()
-                        )
                         cur_size = int(
                             math.prod(int(d) for d in m_info.valid_idx.shape)
                         )
-                        tgt_shp = _resolve_reshape_shape_local(raw_shp, cur_size)
+                        tgt_shp = resolve_reshape_shape(
+                            static_int_tuple(invals[1]), cur_size
+                        )
                         new_valid = tr.reshape(m_info.valid_idx, tgt_shp)
                         new_mask = tr.reshape(m_info.mask, tgt_shp)
                         new_other = m_info.pair_other
@@ -819,7 +618,7 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                                     tr.tile(new_other, reps), tgt_shp
                                 )
                     elif op == "ExpandDims":
-                        ax = _static_int_scalar(invals[1])
+                        ax = static_int_scalar(invals[1])
                         new_valid = tr.expand_dims(m_info.valid_idx, axis=ax)
                         new_mask = tr.expand_dims(m_info.mask, axis=ax)
                         new_other = (
@@ -828,7 +627,6 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                             else None
                         )
                     else:
-                        sq = tuple(int(a) for a in node.attr_list("squeeze_dims"))
                         new_valid = super()._lower_node(node, invals)
                         new_mask = tr.reshape(m_info.mask, tuple(new_valid.shape))
                         new_other = (
@@ -838,15 +636,11 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                             == math.prod(int(d) for d in new_valid.shape)
                             else m_info.pair_other
                         )
-                        _ = sq
-                    self._masked_int_info[(node.name, 0)] = _MaskedIntInfo(
+                    self._masked_int_info[(node.name, 0)] = replace(
+                        m_info,
                         valid_idx=new_valid,
-                        valid_offset=m_info.valid_offset,
-                        pad_idx=m_info.pad_idx,
                         mask=new_mask,
                         pair_other=new_other,
-                        pair_stride=m_info.pair_stride,
-                        pair_is_j=m_info.pair_is_j,
                     )
                     return new_valid
 
@@ -855,80 +649,39 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                 op in ("GreaterEqual", "Less", "Equal", "NotEqual")
                 and len(node.inputs) == 2
             ):
-                m0 = self._get_masked_info(node.inputs[0])
-                m1 = self._get_masked_info(node.inputs[1])
-                if (
-                    m0 is not None
-                    and m0.pair_stride == 0
-                    and _is_static_int_scalar(invals[1])
+                for side, (inp_spec, other_val) in enumerate(
+                    ((node.inputs[0], invals[1]), (node.inputs[1], invals[0]))
                 ):
-                    c = _static_int_scalar(invals[1])
+                    m_info = self._get_masked_info(inp_spec)
                     if (
-                        op == "GreaterEqual"
+                        m_info is None
+                        or m_info.pair_stride != 0
+                        or not _is_static_int_scalar(other_val)
+                    ):
+                        continue
+                    c = static_int_scalar(other_val)
+                    if (
+                        side == 0
+                        and op in ("GreaterEqual", "Less")
                         and c == 0
-                        and m0.pad_idx < 0
-                        and m0.valid_offset >= 0
+                        and m_info.pad_idx < 0
+                        and m_info.valid_offset >= 0
                     ):
-                        return m0.mask
+                        return (
+                            m_info.mask
+                            if op == "GreaterEqual"
+                            else self.tracer.logical_not(m_info.mask)
+                        )
                     if (
-                        op == "Less"
-                        and c == 0
-                        and m0.pad_idx < 0
-                        and m0.valid_offset >= 0
+                        op in ("Equal", "NotEqual")
+                        and c == m_info.pad_idx
+                        and m_info.pad_idx >= self._ntypes
                     ):
-                        return self.tracer.logical_not(m0.mask)
-                    if op == "Equal" and c == m0.pad_idx and m0.pad_idx >= self._ntypes:
-                        return self.tracer.logical_not(m0.mask)
-                    if (
-                        op == "NotEqual"
-                        and c == m0.pad_idx
-                        and m0.pad_idx >= self._ntypes
-                    ):
-                        return m0.mask
-                elif (
-                    m1 is not None
-                    and m1.pair_stride == 0
-                    and _is_static_int_scalar(invals[0])
-                ):
-                    c = _static_int_scalar(invals[0])
-                    if op == "Equal" and c == m1.pad_idx and m1.pad_idx >= self._ntypes:
-                        return self.tracer.logical_not(m1.mask)
-                    if (
-                        op == "NotEqual"
-                        and c == m1.pad_idx
-                        and m1.pad_idx >= self._ntypes
-                    ):
-                        return m1.mask
-
-            # Propagate masked_int or unwrap all-zero int64 branches in Select / SelectV2
-            # (e.g. EnerModel's tf.where(atype >= 0, atype, zeros_like(atype))).
-            if op in ("Select", "SelectV2") and len(invals) == 3:
-
-                def _is_zero_int64_val(v: typing.Any) -> bool:
-                    if isinstance(v, np.ndarray) and np.issubdtype(v.dtype, np.integer):
-                        return bool(np.all(v == 0))
-                    if getattr(v, "dtype", None) != "int64" or not hasattr(v, "node"):
-                        return False
-                    nd = v.node
-                    if nd.op == "fill":
-                        attrs = dict(getattr(nd, "attributes", ()))
-                        return attrs.get("value") in (0, 0.0, "0")
-                    return False
-
-                if getattr(invals[1], "dtype", None) == "int64" and _is_zero_int64_val(
-                    invals[2]
-                ):
-                    invals = [invals[0], invals[1], np.asarray(0, dtype=np.int64)]
-                elif getattr(
-                    invals[2], "dtype", None
-                ) == "int64" and _is_zero_int64_val(invals[1]):
-                    invals = [
-                        self.tracer.logical_not(
-                            self.as_symbolic(invals[0], dtype="bool")
-                        ),
-                        invals[2],
-                        np.asarray(0, dtype=np.int64),
-                    ]
+                        return (
+                            self.tracer.logical_not(m_info.mask)
+                            if op == "Equal"
+                            else m_info.mask
+                        )
 
             # Lower Gather / GatherV2 with masked neighbor-index sentinel padding.
             if op in ("Gather", "GatherV2") and len(node.inputs) >= 2:
@@ -939,7 +692,7 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                             f"Masked {op} with batch_dims={node.attr_i('batch_dims', 0)} is unsupported"
                         )
                     axis = (
-                        _static_int_scalar(invals[2])
+                        static_int_scalar(invals[2])
                         if op == "GatherV2" and len(invals) >= 3
                         else 0
                     )
@@ -954,7 +707,7 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                     and m_info.valid_offset == 0
                 ):
                     valid_oh = super()._lower_node(node, invals)
-                    depth = _static_int_scalar(invals[1])
+                    depth = static_int_scalar(invals[1])
                     axis = node.attr_i("axis", -1)
                     norm_ax = axis if axis >= 0 else axis + valid_oh.ndim
                     on_v = float(np.asarray(invals[2]).reshape(()).item())
@@ -985,19 +738,19 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
             # Dynamic fparam Tile(x, [1, N]) and embed_atom_type Tile([t], [natoms[2 + t]]).
             if op == "Tile" and len(node.inputs) == 2:
                 reps_src, _ = parse_tensor_name(node.inputs[1])
-                reps = tuple(int(v) for v in np.asarray(invals[1]).ravel().tolist())
+                reps = static_int_tuple(invals[1])
                 # embed_atom_type: Tile([t], [natoms[2 + t]])
                 if (
                     reps_src in self._pack_type_count_axis
                     and self._pack_type_count_axis[reps_src][0] == 0
                     and self._pack_type_count_axis[reps_src][2] == 1
-                    and isinstance(invals[0], np.ndarray)
-                    and invals[0].size == 1
-                    and np.issubdtype(invals[0].dtype, np.integer)
+                    and _is_static_int_scalar(invals[0])
+                    and static_int_scalar(invals[0])
+                    == self._pack_type_count_axis[reps_src][1]
                 ):
-                    t_tag = self._pack_type_count_axis[reps_src][1]
-                    if int(invals[0].reshape(()).item()) == t_tag:
-                        self._type_tile_node[node.name] = t_tag
+                    self._type_tile_node[node.name] = self._pack_type_count_axis[
+                        reps_src
+                    ][1]
                 # fparam: Tile((1, F), [1, N]) -> dynamic zero-anchored broadcast + reshape.
                 is_nloc_tile_ax1 = self._pack_nloc_axis.get(reps_src) == 1 or (
                     reps_src in self._pack_type_count_axis
@@ -1007,7 +760,6 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                 x0 = invals[0]
                 if (
                     is_nloc_tile_ax1
-                    and len(reps) == 2
                     and reps == (1, self._n_atoms)
                     and len(x0.shape) == 2
                     and int(x0.shape[0]) == 1
@@ -1018,8 +770,10 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                     z_n = tr.reshape(
                         tr.astype(self._sym_zero_n, x_sym.dtype), (1, self._n_atoms, 1)
                     )
-                    bcast = tr.reshape(x_sym, (1, 1, f_dim)) + z_n
-                    return tr.reshape(bcast, (1, self._n_atoms * f_dim))
+                    return tr.reshape(
+                        tr.reshape(x_sym, (1, 1, f_dim)) + z_n,
+                        (1, self._n_atoms * f_dim),
+                    )
 
             # 2. Rewrite per-type Slice(x, [..., start_t*k, ...], [..., natoms[2 + t]*k, ...])
             #    while faithfully preserving slices on every non-atom axis.
@@ -1033,59 +787,57 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                         and len(x.shape) >= 2
                         and int(x.shape[1]) == self._n_atoms * factor
                     ):
-                        begin = tuple(
-                            int(v) for v in np.asarray(invals[1]).ravel().tolist()
+                        slices = tuple(
+                            slice(None)
+                            if ax_k == 1
+                            else slice(b, int(dim) if sz == -1 else b + sz)
+                            for ax_k, (b, sz, dim) in enumerate(
+                                zip(
+                                    static_int_tuple(invals[1]),
+                                    static_int_tuple(invals[2]),
+                                    x.shape,
+                                    strict=True,
+                                )
+                            )
                         )
-                        size = tuple(
-                            int(v) for v in np.asarray(invals[2]).ravel().tolist()
-                        )
-                        slices: list[slice] = []
-                        all_full = True
-                        for ax_k, (b, sz, dim) in enumerate(
-                            zip(begin, size, x.shape, strict=True)
-                        ):
-                            if ax_k == 1:
-                                slices.append(slice(None))
-                            else:
-                                end = int(dim) if sz == -1 else b + sz
-                                if b == 0 and end == int(dim):
-                                    slices.append(slice(None))
-                                else:
-                                    all_full = False
-                                    slices.append(slice(b, end))
                         self._branch_type[node.name] = t
-                        return x if all_full else x[tuple(slices)]
+                        if all(
+                            sl == slice(None) or (sl.start == 0 and sl.stop == int(dim))
+                            for sl, dim in zip(slices, x.shape, strict=True)
+                        ):
+                            return x
+                        return x[slices]
 
             # 3. Rewrite embed_atom_type ConcatV2([Tile([0], n0), ...], axis=0) -> loc_atype,
             #    and per-type ConcatV2([branch_0, ..., branch_{T-1}], axis=1) -> atype selection.
             if op in ("ConcatV2", "Concat") and self._ntypes >= 1:
                 if op == "ConcatV2":
-                    val_specs = node.inputs[:-1]
-                    val_objs = invals[:-1]
-                    axis = int(np.asarray(invals[-1]).item())
+                    val_specs, val_objs, axis = (
+                        node.inputs[:-1],
+                        invals[:-1],
+                        static_int_scalar(invals[-1]),
+                    )
                 else:
-                    axis = int(np.asarray(invals[0]).item())
-                    val_specs = node.inputs[1:]
-                    val_objs = invals[1:]
+                    axis, val_specs, val_objs = (
+                        static_int_scalar(invals[0]),
+                        node.inputs[1:],
+                        invals[1:],
+                    )
+                expected_tags = list(range(self._ntypes))
 
                 # 3a. embed_atom_type pattern on axis 0.
-                tile_tags = [
-                    self._type_tile_node.get(parse_tensor_name(s)[0]) for s in val_specs
-                ]
                 if (
                     axis == 0
-                    and len(val_objs) == self._ntypes
-                    and tile_tags == list(range(self._ntypes))
+                    and [
+                        self._type_tile_node.get(parse_tensor_name(s)[0])
+                        for s in val_specs
+                    ]
+                    == expected_tags
                 ):
                     return self.tracer.reshape(self._loc_atype, (self._n_atoms,))
 
                 # 3b. Per-type descriptor/fitting branch merge on axis 1.
-                tags = [self._node_branch_tag(s) for s in val_specs]
-                if (
-                    len(val_objs) == self._ntypes
-                    and all(tag is not None for tag in tags)
-                    and tags == list(range(self._ntypes))
-                ):
+                if [self._node_branch_tag(s) for s in val_specs] == expected_tags:
                     syms = [self.as_symbolic(v) for v in val_objs]
                     norm_ax = axis if axis >= 0 else axis + syms[0].ndim
                     if norm_ax == 1 and (
@@ -1099,32 +851,41 @@ def _make_per_type_lowerer_cls(tf_gd: typing.Any) -> type[typing.Any]:
                             return syms[0]
                         tr = self.tracer
                         dt = syms[0].dtype
-                        np_dt = np.float64 if dt == "float64" else np.float32
-                        eye = tr.asarray(np.eye(self._ntypes, dtype=np_dt), dtype=dt)
+                        eye = tr.asarray(
+                            np.eye(self._ntypes, dtype=np.dtype(dt)), dtype=dt
+                        )
                         loc_t = tr.reshape(self._loc_atype, (self._n_atoms,))
                         flattened_2d = (
                             syms[0].ndim == 2 and int(syms[0].shape[1]) != self._n_atoms
                         )
-                        if flattened_2d:
-                            stride = int(syms[0].shape[1]) // self._n_atoms
-                            work = [
-                                tr.reshape(s, (int(s.shape[0]), self._n_atoms, stride))
+                        work = (
+                            [
+                                tr.reshape(
+                                    s,
+                                    (
+                                        int(s.shape[0]),
+                                        self._n_atoms,
+                                        int(syms[0].shape[1]) // self._n_atoms,
+                                    ),
+                                )
                                 for s in syms
                             ]
-                        else:
-                            work = syms
-                        tail_ndim = work[0].ndim - 2
+                            if flattened_2d
+                            else syms
+                        )
                         oh = tr.reshape(
                             tr.take(eye, loc_t, axis=0),
-                            (1, self._n_atoms, self._ntypes) + (1,) * tail_ndim,
+                            (1, self._n_atoms, self._ntypes)
+                            + (1,) * (work[0].ndim - 2),
                         )
-                        stacked = tr.stack(work, axis=2)
-                        merged = tr.sum(stacked * oh, axis=2)
-                        if flattened_2d:
-                            return tr.reshape(
+                        merged = tr.sum(tr.stack(work, axis=2) * oh, axis=2)
+                        return (
+                            tr.reshape(
                                 merged, (int(syms[0].shape[0]), int(syms[0].shape[1]))
                             )
-                        return merged
+                            if flattened_2d
+                            else merged
+                        )
 
             res = super()._lower_node(node, invals)
 
@@ -1156,6 +917,13 @@ def _make_deepmd_pb_custom_handlers(
     nloc = d.n_atoms
     nnei = d.nsel
 
+    def _masked_pair_r(
+        dr: typing.Any, mask_f: typing.Any, *, keepdims: bool = False
+    ) -> typing.Any:
+        return tr.sqrt(
+            tr.sum(tr.square(dr), axis=-1, keepdims=keepdims) + tr.subtract(1.0, mask_f)
+        )
+
     def _compute_env_mat_common(
         lowerer: TfGraphDefLowerer,
         node: TfNodeDef,
@@ -1185,21 +953,13 @@ def _make_deepmd_pb_custom_handlers(
         diff = coord_r - coord_l
 
         mask = d.nlist_mask  # (1, nloc, nnei) bool
-        mask_f = tr.astype(mask, dt)
-        mask_f4: typing.Any = tr.expand_dims(mask_f, axis=-1)
-
-        r2 = tr.sum(tr.square(diff), axis=-1, keepdims=True)
-        r = tr.sqrt(r2 + (1.0 - mask_f4))
-        sw = _compute_smooth_weight(tr, r, rs, rc) * mask_f4
-
-        inv_r = sw / r
+        mask_f4: typing.Any = tr.expand_dims(tr.astype(mask, dt), axis=-1)
+        r = _masked_pair_r(diff, mask_f4, keepdims=True)
+        inv_r = _compute_smooth_weight(tr, r, rs, rc) * mask_f4 / r
         if radial_only:
-            env_mat = inv_r  # (1, nloc, nnei, 1)
-            ch = 1
+            env_mat, ch = inv_r, 1
         else:
-            inv_r2 = inv_r / r
-            env_mat = tr.concat([inv_r, diff * inv_r2], axis=-1)  # (1, nloc, nnei, 4)
-            ch = 4
+            env_mat, ch = tr.concat([inv_r, diff * (inv_r / r)], axis=-1), 4
 
         avg_sym = lowerer.as_symbolic(t_avg.reshape(-1, nnei, ch), dtype=dt)
         std_sym = lowerer.as_symbolic(t_std.reshape(-1, nnei, ch), dtype=dt)
@@ -1215,118 +975,65 @@ def _make_deepmd_pb_custom_handlers(
             nei_type = tr.reshape(tr.take(ext_t, nlist_flat, axis=0), (1, nloc, nnei))
             if register_masked is not None:
                 register_masked(
-                    node.name,
-                    4,
-                    valid_idx=nei_type,
-                    pad_idx=ntypes,
-                    mask=mask,
+                    node.name, 4, valid_idx=nei_type, pad_idx=ntypes, mask=mask
                 )
             return [descrpt, None, rij, d.nlist, nei_type, mask]
         if register_masked is not None:
-            register_masked(
-                node.name,
-                3,
-                valid_idx=d.nlist,
-                pad_idx=-1,
-                mask=mask,
-            )
+            register_masked(node.name, 3, valid_idx=d.nlist, pad_idx=-1, mask=mask)
         return [descrpt, None, rij, d.nlist]
 
-    def _prod_env_mat_a_mix(
-        lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
-    ) -> list[typing.Any]:
-        return _compute_env_mat_common(
-            lowerer, node, invals, radial_only=False, mixed_types=True
-        )
-
-    def _prod_env_mat_a(
-        lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
-    ) -> list[typing.Any]:
-        return _compute_env_mat_common(
-            lowerer, node, invals, radial_only=False, mixed_types=False
-        )
-
-    def _prod_env_mat_r(
-        lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
-    ) -> list[typing.Any]:
-        return _compute_env_mat_common(
-            lowerer, node, invals, radial_only=True, mixed_types=False
-        )
-
-    def _tabulate_fusion_se_a_or_atten(
-        lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
+    def _tabulate_fusion(
+        lowerer: TfGraphDefLowerer,
+        node: TfNodeDef,
+        invals: list[typing.Any],
+        *,
+        mode: str,
     ) -> typing.Any:
-        # Inputs: [table, table_info, em_x, em, (optional) two_embed]
         table_np = np.asarray(invals[0], dtype=np.float64)
         table_info = np.asarray(invals[1], dtype=np.float64).ravel()
-        em_x = lowerer.as_symbolic(invals[2], dtype=dt)  # (nloc, nnei)
-        em = lowerer.as_symbolic(invals[3], dtype=dt)  # (nloc, nnei, 4)
-        two_embed = (
-            lowerer.as_symbolic(invals[4], dtype=dt)
-            if len(invals) >= 5 and invals[4] is not None
-            else None
-        )
         last_layer_size = int(node.attr_i("last_layer_size"))
-        n_em = int(em.shape[0])
-        n_nb = int(em.shape[1])
-        x_flat = tr.reshape(em_x, (n_em * n_nb,))
-        var_flat = _eval_two_region_quintic_table(
-            lowerer, x_flat, table_np, table_info, last_layer_size, dt
-        )
-        var = tr.reshape(var_flat, (n_em, n_nb, last_layer_size))
-        if two_embed is not None:
-            te = tr.reshape(two_embed, (n_em, n_nb, last_layer_size))
-            var = var * te + var
-        # Contract (n_em, 4, n_nb) @ (n_em, n_nb, M) -> (n_em, 4, M)
-        return tr.matmul(tr.permute_dims(em, (0, 2, 1)), var)
-
-    def _tabulate_fusion_se_r(
-        lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
-    ) -> typing.Any:
-        # Inputs: [table, table_info, em] -> (nloc, nnei, last_layer_size)
-        table_np = np.asarray(invals[0], dtype=np.float64)
-        table_info = np.asarray(invals[1], dtype=np.float64).ravel()
-        em = lowerer.as_symbolic(invals[2], dtype=dt)  # (nloc, nnei)
-        last_layer_size = int(node.attr_i("last_layer_size"))
-        n_em = int(em.shape[0])
-        n_nb = int(em.shape[1])
-        x_flat = tr.reshape(em, (n_em * n_nb,))
-        var_flat = _eval_two_region_quintic_table(
-            lowerer, x_flat, table_np, table_info, last_layer_size, dt
-        )
-        return tr.reshape(var_flat, (n_em, n_nb, last_layer_size))
-
-    def _tabulate_fusion_se_t(
-        lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
-    ) -> typing.Any:
-        # Inputs: [table, table_info, em_x, em] -> (nloc, last_layer_size)
-        table_np = np.asarray(invals[0], dtype=np.float64)
-        table_info = np.asarray(invals[1], dtype=np.float64).ravel()
         em_x = lowerer.as_symbolic(invals[2], dtype=dt)
-        em = lowerer.as_symbolic(invals[3], dtype=dt)  # (nloc, nnei_i, nnei_j)
-        last_layer_size = int(node.attr_i("last_layer_size"))
+        em = em_x if mode == "se_r" else lowerer.as_symbolic(invals[3], dtype=dt)
         n_em = int(em.shape[0])
-        n_pair = int(math.prod(int(s) for s in em.shape[1:]))
-        x_flat = tr.reshape(em_x, (n_em * n_pair,))
-        var_flat = _eval_three_region_quintic_table_se_t(
-            lowerer, x_flat, table_np, table_info, last_layer_size, dt
+        n_slots = (
+            int(math.prod(int(s) for s in em.shape[1:]))
+            if mode == "se_t"
+            else int(em.shape[1])
         )
-        var = tr.reshape(var_flat, (n_em, n_pair, last_layer_size))
-        ll = tr.reshape(em_x, (n_em, n_pair, 1))
-        return tr.sum(var * ll, axis=1)
+        var_flat = _eval_piecewise_quintic_table(
+            lowerer,
+            tr.reshape(em_x, (n_em * n_slots,)),
+            table_np,
+            table_info,
+            last_layer_size,
+            dt,
+            symmetric_three_region=(mode == "se_t"),
+        )
+        var = tr.reshape(var_flat, (n_em, n_slots, last_layer_size))
+        if mode == "se_r":
+            return var
+        if mode == "se_t":
+            return tr.sum(var * tr.reshape(em_x, (n_em, n_slots, 1)), axis=1)
+        # se_a / se_atten: optional two-side embedding modulation, then (n_em, 4, n_nb) @ (n_em, n_nb, M)
+        if len(invals) >= 5 and invals[4] is not None:
+            te = tr.reshape(
+                lowerer.as_symbolic(invals[4], dtype=dt),
+                (n_em, n_slots, last_layer_size),
+            )
+            var = var * te + var
+        return tr.matmul(tr.permute_dims(em, (0, 2, 1)), var)
 
     def _soft_min_switch(
         lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
     ) -> list[typing.Any]:
-        rij = lowerer.as_symbolic(invals[1], dtype=dt)
-        alpha = float(node.attr_f("alpha"))
-        rmin = float(node.attr_f("rmin"))
-        rmax = float(node.attr_f("rmax"))
-
-        dr = tr.reshape(rij, (1, nloc, nnei, 3))
+        dr = tr.reshape(lowerer.as_symbolic(invals[1], dtype=dt), (1, nloc, nnei, 3))
+        alpha, rmin, rmax = (
+            float(node.attr_f("alpha")),
+            float(node.attr_f("rmin")),
+            float(node.attr_f("rmax")),
+        )
         mask_f = tr.astype(d.nlist_mask, dt)
-        r2 = tr.sum(tr.square(dr), axis=-1)
-        rr = tr.sqrt(r2 + (1.0 - mask_f))
+        rr = _masked_pair_r(dr, mask_f)
         # Shift by stop_gradient(min_valid_r) so exp(-(r - r_min)/alpha) stays
         # accurate in float32 even when r / alpha > 80 without altering derivatives.
         r_min_sg = tr.stop_gradient(
@@ -1338,8 +1045,7 @@ def _make_deepmd_pb_custom_handlers(
         )
         lo = -80.0 if dt == "float32" else -700.0
         ee = tr.exp(tr.clip(-(rr - r_min_sg) / alpha, lo, 0.0)) * mask_f
-        aa = tr.sum(ee, axis=-1)
-        bb = tr.sum(rr * ee, axis=-1)
+        aa, bb = tr.sum(ee, axis=-1), tr.sum(rr * ee, axis=-1)
         has_nbr = aa > 0.0
         smin = bb / tr.where(has_nbr, aa, tr.ones_like(aa))
         sw_val = tr.where(
@@ -1350,61 +1056,51 @@ def _make_deepmd_pb_custom_handlers(
     def _pair_tab(
         lowerer: TfGraphDefLowerer, node: TfNodeDef, invals: list[typing.Any]
     ) -> list[typing.Any]:
+        del node
         tab_info = np.asarray(invals[0], dtype=np.float64).ravel()
         tab_data = np.asarray(invals[1], dtype=np.float64).ravel()
-        rij = lowerer.as_symbolic(invals[3], dtype=dt)
-
-        rmin = float(tab_info[0])
-        hh = float(tab_info[1])
-        nspline = round(float(tab_info[2]))
+        rmin, hh, nspline = (
+            float(tab_info[0]),
+            float(tab_info[1]),
+            round(float(tab_info[2])),
+        )
         nt_tab = round(float(tab_info[3])) if tab_info.size >= 4 else ntypes
-
-        raw = tab_data.reshape(nt_tab, nt_tab, nspline, 4)[..., ::-1]
-        coeffs = np.ascontiguousarray(
-            raw.reshape(nt_tab * nt_tab, nspline, 4).transpose(1, 0, 2)
-        )
-        np_dt = np.float64 if dt == "float64" else np.float32
-        tbl = tr.asarray(coeffs.astype(np_dt, copy=False), dtype=dt)
-
-        dr = tr.reshape(rij, (1, nloc, nnei, 3))
-        mask_f = tr.astype(d.nlist_mask, dt)
-        r2 = tr.sum(tr.square(dr), axis=-1)
-        rr = tr.sqrt(r2 + (1.0 - mask_f))
-        rr_flat = tr.reshape(rr, (nloc * nnei,))
-        all_e = tr.cubic_spline_1d(
-            rr_flat,
-            tbl,
-            lower=Fraction(rmin),
-            inv_step=Fraction(1.0 / hh),
-            deriv=0,
-        )
-        all_e = tr.reshape(all_e, (1, nloc, nnei, nt_tab, nt_tab))
-        eye_sym = tr.asarray(np.eye(nt_tab, dtype=np_dt), dtype=dt)
-        loc_t = tr.reshape(loc_atype, (1, nloc))
+        dr = tr.reshape(lowerer.as_symbolic(invals[3], dtype=dt), (1, nloc, nnei, 3))
+        rr = _masked_pair_r(dr, tr.astype(d.nlist_mask, dt))
         ext_t = tr.reshape(ext_atype, (d.n_all,))
-        nlist_flat = tr.reshape(d.nlist, (nloc * nnei,))
-        j_type = tr.reshape(tr.take(ext_t, nlist_flat, axis=0), (1, nloc, nnei))
-        i_oh = tr.take(eye_sym, loc_t, axis=0)[:, :, None, :]
-        j_oh = tr.take(eye_sym, j_type, axis=0)
-        ener = tr.sum(tr.sum(all_e * j_oh[:, :, :, None, :], axis=-1) * i_oh, axis=-1)
-        r_upper = rmin + nspline * hh
-        ener = tr.where(rr < r_upper, ener, tr.zeros_like(ener))
-        ener = tr.where(d.nlist_mask, ener, tr.zeros_like(ener))
-        atom_ener = 0.5 * tr.sum(ener, axis=-1)
-        return [atom_ener, None, None]
+        j_type = tr.reshape(
+            tr.take(ext_t, tr.reshape(d.nlist, (nloc * nnei,)), axis=0), (1, nloc, nnei)
+        )
+        ener = eval_pairtab_cubic_spline(
+            tr,
+            tab_data.reshape(nt_tab, nt_tab, nspline, 4),
+            rmin=rmin,
+            hh=hh,
+            nspline=nspline,
+            r_upper=rmin + nspline * hh,
+            rr=rr,
+            i_type=tr.reshape(loc_atype, (1, nloc)),
+            j_type=j_type,
+            valid_mask=d.nlist_mask,
+        )
+        return [0.5 * tr.sum(ener, axis=-1), None, None]
 
+    env_a_mix = partial(_compute_env_mat_common, radial_only=False, mixed_types=True)
+    env_a = partial(_compute_env_mat_common, radial_only=False, mixed_types=False)
+    env_r = partial(_compute_env_mat_common, radial_only=True, mixed_types=False)
+    tab_se_a = partial(_tabulate_fusion, mode="se_a")
     return {
-        "ProdEnvMatAMix": _prod_env_mat_a_mix,
-        "ProdEnvMatA": _prod_env_mat_a,
-        "DescrptSeA": _prod_env_mat_a,
-        "DescrptNorot": _prod_env_mat_a,
-        "ProdEnvMatR": _prod_env_mat_r,
-        "DescrptSeR": _prod_env_mat_r,
-        "TabulateFusionSeAtten": _tabulate_fusion_se_a_or_atten,
-        "TabulateFusionSeA": _tabulate_fusion_se_a_or_atten,
-        "TabulateFusion": _tabulate_fusion_se_a_or_atten,
-        "TabulateFusionSeR": _tabulate_fusion_se_r,
-        "TabulateFusionSeT": _tabulate_fusion_se_t,
+        "ProdEnvMatAMix": env_a_mix,
+        "ProdEnvMatA": env_a,
+        "DescrptSeA": env_a,
+        "DescrptNorot": env_a,
+        "ProdEnvMatR": env_r,
+        "DescrptSeR": env_r,
+        "TabulateFusionSeAtten": tab_se_a,
+        "TabulateFusionSeA": tab_se_a,
+        "TabulateFusion": tab_se_a,
+        "TabulateFusionSeR": partial(_tabulate_fusion, mode="se_r"),
+        "TabulateFusionSeT": partial(_tabulate_fusion, mode="se_t"),
         "SoftMinSwitch": _soft_min_switch,
         "PairTab": _pair_tab,
     }
@@ -1552,27 +1248,12 @@ def load_and_trace_deepmd_tf_pb(
         )
 
     # Resolve optional species subset mapping (per-type dense-nlist requires full order).
-    sel_idx: np.ndarray | None = None
-    if species is not None:
-        active_species = tuple(str(s) for s in species)
-        tmap_index = {sym: idx for idx, sym in enumerate(full_type_map)}
-        missing_sp = [s for s in active_species if s not in tmap_index]
-        if missing_sp:
-            raise ValueError(
-                f"Requested species {missing_sp!r} not in .pb type_map {full_type_map!r}"
-            )
-        idx_arr = np.asarray([tmap_index[s] for s in active_species], dtype=np.int64)
-        if len(idx_arr) != len(full_type_map) or not np.array_equal(
-            idx_arr, np.arange(len(full_type_map))
-        ):
-            if not mixed_types:
-                raise ValueError(
-                    f"Per-type frozen .pb {path} requires full species order "
-                    f"{full_type_map!r}, got {active_species!r}"
-                )
-            sel_idx = idx_arr
-    else:
-        active_species = full_type_map
+    active_species, sel_idx = resolve_species_mapping(
+        full_type_map,
+        species,
+        require_full_order=not mixed_types,
+        model_label=f"frozen .pb {path}",
+    )
 
     # Detect architecture tag for reporting.
     is_compressed = bool(pruned_ops & _TABULATE_OPS)
@@ -1587,40 +1268,11 @@ def load_and_trace_deepmd_tf_pb(
     arch = f"{base_arch}-compressed" if is_compressed else base_arch
 
     # Guard trace_n_atoms / trace_n_all against aliasing with static model dimensions.
-    nsel_total = sum(sel_list)
-    forbidden_dims = {ntypes, ntypes + 1, nsel_total}
-    eff_trace_n_atoms = int(trace_n_atoms)
-    if eff_trace_n_atoms in forbidden_dims:
-        for cand in (
-            19,
-            23,
-            29,
-            31,
-            37,
-            41,
-            43,
-            47,
-            53,
-            59,
-            61,
-            67,
-            71,
-            73,
-            79,
-            83,
-            89,
-            97,
-        ):
-            if cand not in forbidden_dims:
-                eff_trace_n_atoms = cand
-                break
-    n_all_eff = int(trace_n_all) if trace_n_all is not None else eff_trace_n_atoms + 6
-    if trace_n_all is None and n_all_eff in (forbidden_dims | {eff_trace_n_atoms}):
-        for delta in range(7, 64):
-            cand = eff_trace_n_atoms + delta
-            if cand not in (forbidden_dims | {eff_trace_n_atoms}):
-                n_all_eff = cand
-                break
+    eff_trace_n_atoms, n_all_eff = select_unaliased_trace_dims(
+        trace_n_atoms,
+        trace_n_all,
+        forbidden_atoms={ntypes, ntypes + 1, sum(sel_list)},
+    )
 
     needs_fparam = "t_fparam" in placeholder_names
     needs_aparam = "t_aparam" in placeholder_names

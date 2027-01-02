@@ -24,7 +24,6 @@ Design invariants:
 from __future__ import annotations
 
 import hashlib
-import importlib
 import importlib.util
 import json
 import os
@@ -32,142 +31,25 @@ import shutil
 import subprocess
 import uuid
 import zipfile
-from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from generative_compiler.pt2_export import (
+    Pt2ArchiveInfo,
+    inspect_pt2_archive,
+    validate_relative_zip_subpath,
+)
 
 from ...core.compiler import PotentialBundle
 
 _AOTI_ADAPTER_SCHEMA_VERSION = "aoti_v2"
 
-
-@dataclass(frozen=True)
-class Pt2FileInfo:
-    """Lightweight classification of a ``.pt2`` / ``.pte`` ZIP archive."""
-
-    path: str
-    has_exported_program: bool
-    has_aoti: bool
-    has_deepmd_dpmodel: bool
-    has_deepmd_metadata: bool
-    model_json_entry: str | None = None
-    aoti_wrapper_so_entry: str | None = None
-    aoti_device_key: str | None = None
-    deepmd_model_json_entry: str | None = None
-    deepmd_metadata_entry: str | None = None
-    extra_entries: dict[str, str] = field(default_factory=dict)
-
-    @property
-    def kind(self) -> str:
-        if self.has_exported_program:
-            return "exported_program"
-        if self.has_deepmd_dpmodel and self.has_aoti:
-            return "deepmd_pt2_hybrid"
-        if self.has_deepmd_dpmodel:
-            return "deepmd_dpmodel"
-        if self.has_aoti:
-            return "aoti"
-        return "unknown"
-
-
-def _find_entry_by_suffix(names: list[str], suffixes: tuple[str, ...]) -> str | None:
-    matches = [
-        n for n in names if any(n == suf or n.endswith("/" + suf) for suf in suffixes)
-    ]
-    return min(matches, key=len) if matches else None
+Pt2FileInfo = Pt2ArchiveInfo
 
 
 def inspect_pt2_file(path: str | Path) -> Pt2FileInfo:
-    """Inspect a ``.pt2`` / ``.pte`` ZIP archive using pure Python stdlib.
-
-    Delegates to ``generative_compiler.pt2_export.inspect_pt2_archive`` when
-    available, with a built-in pure-stdlib fallback for older compiler versions.
-    """
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"PT2 archive not found: {p}")
-
-    try:
-        pt2_mod = importlib.import_module("generative_compiler.pt2_export")
-        info = pt2_mod.inspect_pt2_archive(p)
-        return Pt2FileInfo(
-            path=info.path,
-            has_exported_program=info.has_exported_program,
-            has_aoti=info.has_aoti,
-            has_deepmd_dpmodel=info.has_deepmd_dpmodel,
-            has_deepmd_metadata=info.has_deepmd_metadata,
-            model_json_entry=info.model_json_entry,
-            aoti_wrapper_so_entry=info.aoti_wrapper_so_entry,
-            aoti_device_key=info.aoti_device_key,
-            deepmd_model_json_entry=info.deepmd_model_json_entry,
-            deepmd_metadata_entry=info.deepmd_metadata_entry,
-            extra_entries=dict(info.extra_entries),
-        )
-    except ImportError:
-        pass
-
-    if not zipfile.is_zipfile(p):
-        raise ValueError(f"File is not a valid ZIP/PT2 archive: {p}")
-
-    with zipfile.ZipFile(p, "r") as zf:
-        names = zf.namelist()
-        model_json_entry = _find_entry_by_suffix(
-            names, ("models/model.json", "serialized_exported_program.json")
-        )
-        aoti_so_candidates = [
-            n
-            for n in names
-            if "/data/aotinductor/" in f"/{n}" and n.endswith(".wrapper.so")
-        ]
-        if not aoti_so_candidates:
-            aoti_so_candidates = [
-                n
-                for n in names
-                if "/data/aotinductor/" in f"/{n}" and n.endswith(".so")
-            ]
-        aoti_wrapper_so_entry = (
-            min(aoti_so_candidates, key=len) if aoti_so_candidates else None
-        )
-        aoti_device_key: str | None = None
-        wmeta_candidates = [
-            n
-            for n in names
-            if "/data/aotinductor/" in f"/{n}"
-            and n.endswith(("wrapper_metadata.json", "metadata.json"))
-        ]
-        for wmeta in sorted(wmeta_candidates, key=len):
-            try:
-                wm = json.loads(zf.read(wmeta).decode("utf-8"))
-                if isinstance(wm, dict) and "AOTI_DEVICE_KEY" in wm:
-                    aoti_device_key = str(wm["AOTI_DEVICE_KEY"])
-                    break
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-
-        extra_entries: dict[str, str] = {}
-        for n in names:
-            if n.endswith("/"):
-                continue
-            for marker in ("/extra/", "/extra_files/"):
-                if marker in f"/{n}":
-                    rel = f"/{n}".split(marker, 1)[1]
-                    if rel and rel not in extra_entries:
-                        extra_entries[rel] = n
-                    break
-
-        return Pt2FileInfo(
-            path=str(p),
-            has_exported_program=model_json_entry is not None,
-            has_aoti=aoti_wrapper_so_entry is not None,
-            has_deepmd_dpmodel="model.json" in extra_entries,
-            has_deepmd_metadata="metadata.json" in extra_entries,
-            model_json_entry=model_json_entry,
-            aoti_wrapper_so_entry=aoti_wrapper_so_entry,
-            aoti_device_key=aoti_device_key,
-            deepmd_model_json_entry=extra_entries.get("model.json"),
-            deepmd_metadata_entry=extra_entries.get("metadata.json"),
-            extra_entries=extra_entries,
-        )
+    """Inspect a ``.pt2`` / ``.pte`` ZIP archive using pure Python stdlib."""
+    return inspect_pt2_archive(path)
 
 
 def _normalize_aoti_device_key(raw_key: str | None, pt2_path: Path) -> str:
@@ -206,15 +88,6 @@ def _find_libtorch_dir(explicit: str | Path | None = None) -> Path | None:
     return None
 
 
-def _validate_zip_member(member: str) -> PurePosixPath:
-    if not member or member.startswith("/") or "\\" in member:
-        raise ValueError(f"Unsafe ZIP member path in PT2 archive: {member!r}")
-    pp = PurePosixPath(member)
-    if any(part in ("..", "", "/") for part in pp.parts):
-        raise ValueError(f"Unsafe traversal in PT2 ZIP member: {member!r}")
-    return pp
-
-
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     """Write ``data`` to a PID/UUID-unique sibling temp file and rename atomically."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -248,12 +121,18 @@ def _extract_aoti_payload(
         if not isinstance(meta, dict):
             raise TypeError(f"Malformed metadata.json in {pt2_path}")
 
-        wrapper_rel = _validate_zip_member(info.aoti_wrapper_so_entry)
+        wrapper_rel = PurePosixPath(
+            validate_relative_zip_subpath(
+                info.aoti_wrapper_so_entry, field_label="ZIP member"
+            )
+        )
         aoti_dir_prefix = str(wrapper_rel.parent)
         for member in zf.namelist():
             if member.endswith("/"):
                 continue
-            pp = _validate_zip_member(member)
+            pp = PurePosixPath(
+                validate_relative_zip_subpath(member, field_label="ZIP member")
+            )
             if str(pp.parent) == aoti_dir_prefix or member.startswith(
                 aoti_dir_prefix + "/"
             ):
@@ -309,11 +188,7 @@ def _emit_aoti_adapter_cpp(
     is_cuda = device_key == "cuda"
     type_names_c = ", ".join(_c_str(t) for t in type_map)
     sel_c = ", ".join(str(int(s)) for s in sel)
-    sel_offsets: list[int] = []
-    acc = 0
-    for s in sel:
-        sel_offsets.append(acc)
-        acc += int(s)
+    sel_offsets = [sum(sel[:i]) for i in range(len(sel))]
     sel_off_c = ", ".join(str(o) for o in sel_offsets)
     default_fp_c = (
         ", ".join(f"{float(v)!r}" for v in default_fparam) if default_fparam else "0.0"
@@ -332,17 +207,9 @@ def _emit_aoti_adapter_cpp(
             excl_tbl[tj * ntypes + ti] = 0
     excl_tbl_c = ", ".join(str(v) for v in excl_tbl)
 
-    idx_energy = output_keys.index("energy") if "energy" in output_keys else -1
-    idx_energy_redu = (
-        output_keys.index("energy_redu") if "energy_redu" in output_keys else -1
-    )
-    idx_force = (
-        output_keys.index("energy_derv_r") if "energy_derv_r" in output_keys else -1
-    )
-    idx_virial = (
-        output_keys.index("energy_derv_c_redu")
-        if "energy_derv_c_redu" in output_keys
-        else -1
+    idx_energy, idx_energy_redu, idx_force, idx_virial = (
+        output_keys.index(k) if k in output_keys else -1
+        for k in ("energy", "energy_redu", "energy_derv_r", "energy_derv_c_redu")
     )
 
     expected_inputs = 4 + (1 if dim_fparam > 0 else 0) + (1 if dim_chg_spin > 0 else 0)
@@ -555,6 +422,14 @@ static void* try_dlopen(const std::string& dir, const char* soname, int flags) {
   return dlopen(soname, flags);
 }}
 
+template <typename Fn>
+static Fn load_sym(void* primary, const char* sym, std::string* err_out = nullptr, const char* err_prefix = nullptr) {{
+  void* p = primary ? dlsym(primary, sym) : nullptr;
+  if (!p) p = dlsym(RTLD_DEFAULT, sym);
+  if (!p && err_out && err_prefix) *err_out = std::string(err_prefix) + sym;
+  return reinterpret_cast<Fn>(p);
+}}
+
 struct AotiRuntime {{
   fn_create_from_blob create_from_blob = nullptr;
   fn_empty_strided empty_strided = nullptr;
@@ -592,9 +467,7 @@ struct AotiRuntime {{
     std::string dir = kLibTorchDir;
     if (dir.empty()) {{
       if (const char* env = std::getenv("LIBTORCH_DIR")) dir = env;
-    }}
-    if (dir.empty()) {{
-      if (const char* env = std::getenv("TORCH_LIB_DIR")) dir = env;
+      else if (const char* env2 = std::getenv("TORCH_LIB_DIR")) dir = env2;
     }}
 
     const int gflags = RTLD_NOW | RTLD_GLOBAL;
@@ -622,17 +495,13 @@ struct AotiRuntime {{
             (err ? err : "not found");
         return false;
       }}
-      void* h_cudart = dlopen("libcudart.so", RTLD_NOW | RTLD_LOCAL);
-      if (!h_cudart) h_cudart = dlopen("libcudart.so.12", RTLD_NOW | RTLD_LOCAL);
-      if (!h_cudart) h_cudart = dlopen("libcudart.so.13", RTLD_NOW | RTLD_LOCAL);
-      auto lookup_rt = [&](const char* sym) -> void* {{
-        void* p = h_cudart ? dlsym(h_cudart, sym) : nullptr;
-        if (!p) p = dlsym(RTLD_DEFAULT, sym);
-        return p;
-      }};
-      cuda_memcpy_async = reinterpret_cast<fn_cuda_memcpy_async>(lookup_rt("cudaMemcpyAsync"));
-      cuda_stream_sync = reinterpret_cast<fn_cuda_stream_sync>(lookup_rt("cudaStreamSynchronize"));
-      cuda_get_device = reinterpret_cast<fn_cuda_get_device>(lookup_rt("cudaGetDevice"));
+      void* h_cudart = nullptr;
+      for (const char* libname : {{"libcudart.so", "libcudart.so.12", "libcudart.so.13"}}) {{
+        if ((h_cudart = dlopen(libname, RTLD_NOW | RTLD_LOCAL))) break;
+      }}
+      cuda_memcpy_async = load_sym<fn_cuda_memcpy_async>(h_cudart, "cudaMemcpyAsync");
+      cuda_stream_sync = load_sym<fn_cuda_stream_sync>(h_cudart, "cudaStreamSynchronize");
+      cuda_get_device = load_sym<fn_cuda_get_device>(h_cudart, "cudaGetDevice");
       if (!cuda_memcpy_async || !cuda_stream_sync || !cuda_get_device) {{
         load_error = "Failed to resolve CUDA runtime symbols (cudaMemcpyAsync/cudaStreamSynchronize/cudaGetDevice)";
         return false;
@@ -640,40 +509,29 @@ struct AotiRuntime {{
     }}
     (void)try_dlopen(dir, "libtorch.so", gflags);
 
-    auto req = [&](const char* sym) -> void* {{
-      void* p = dlsym(h_cpu, sym);
-      if (!p) p = dlsym(RTLD_DEFAULT, sym);
-      if (!p) load_error = std::string("Missing AOTI C shim symbol in libtorch_cpu.so: ") + sym;
-      return p;
-    }};
-
-    auto f_dev_cpu = reinterpret_cast<fn_i32_void>(req("aoti_torch_device_type_cpu"));
-    auto f_dev_cuda = reinterpret_cast<fn_i32_void>(req("aoti_torch_device_type_cuda"));
-    auto f_dt_f64 = reinterpret_cast<fn_i32_void>(req("aoti_torch_dtype_float64"));
-    auto f_dt_f32 = reinterpret_cast<fn_i32_void>(req("aoti_torch_dtype_float32"));
-    auto f_dt_i64 = reinterpret_cast<fn_i32_void>(req("aoti_torch_dtype_int64"));
-    create_from_blob = reinterpret_cast<fn_create_from_blob>(req("aoti_torch_create_tensor_from_blob"));
-    empty_strided = reinterpret_cast<fn_empty_strided>(req("aoti_torch_empty_strided"));
-    delete_tensor = reinterpret_cast<fn_delete_tensor>(req("aoti_torch_delete_tensor_object"));
-    get_data_ptr = reinterpret_cast<fn_get_data_ptr>(req("aoti_torch_get_data_ptr"));
-    get_numel = reinterpret_cast<fn_get_numel>(req("aoti_torch_get_numel"));
-    get_dtype = reinterpret_cast<fn_get_dtype>(req("aoti_torch_get_dtype"));
-    get_device_type = reinterpret_cast<fn_get_device_type>(req("aoti_torch_get_device_type"));
+    constexpr const char* kMissingCpu = "Missing AOTI C shim symbol in libtorch_cpu.so: ";
+    auto f_dev_cpu = load_sym<fn_i32_void>(h_cpu, "aoti_torch_device_type_cpu", &load_error, kMissingCpu);
+    auto f_dev_cuda = load_sym<fn_i32_void>(h_cpu, "aoti_torch_device_type_cuda", &load_error, kMissingCpu);
+    auto f_dt_f64 = load_sym<fn_i32_void>(h_cpu, "aoti_torch_dtype_float64", &load_error, kMissingCpu);
+    auto f_dt_f32 = load_sym<fn_i32_void>(h_cpu, "aoti_torch_dtype_float32", &load_error, kMissingCpu);
+    auto f_dt_i64 = load_sym<fn_i32_void>(h_cpu, "aoti_torch_dtype_int64", &load_error, kMissingCpu);
+    create_from_blob = load_sym<fn_create_from_blob>(h_cpu, "aoti_torch_create_tensor_from_blob", &load_error, kMissingCpu);
+    empty_strided = load_sym<fn_empty_strided>(h_cpu, "aoti_torch_empty_strided", &load_error, kMissingCpu);
+    delete_tensor = load_sym<fn_delete_tensor>(h_cpu, "aoti_torch_delete_tensor_object", &load_error, kMissingCpu);
+    get_data_ptr = load_sym<fn_get_data_ptr>(h_cpu, "aoti_torch_get_data_ptr", &load_error, kMissingCpu);
+    get_numel = load_sym<fn_get_numel>(h_cpu, "aoti_torch_get_numel", &load_error, kMissingCpu);
+    get_dtype = load_sym<fn_get_dtype>(h_cpu, "aoti_torch_get_dtype", &load_error, kMissingCpu);
+    get_device_type = load_sym<fn_get_device_type>(h_cpu, "aoti_torch_get_device_type", &load_error, kMissingCpu);
     is_contiguous = reinterpret_cast<fn_is_contiguous>(dlsym(h_cpu, "aoti_torch_is_contiguous"));
     clone_tensor = reinterpret_cast<fn_clone>(dlsym(h_cpu, "aoti_torch_clone"));
     grad_get = reinterpret_cast<fn_grad_get>(dlsym(h_cpu, "aoti_torch_grad_mode_is_enabled"));
     grad_set = reinterpret_cast<fn_grad_set>(dlsym(h_cpu, "aoti_torch_grad_mode_set_enabled"));
 
     if (kIsCuda) {{
-      auto lookup_cuda = [&](const char* sym) -> void* {{
-        void* p = h_cuda ? dlsym(h_cuda, sym) : nullptr;
-        if (!p) p = dlsym(RTLD_DEFAULT, sym);
-        return p;
-      }};
-      create_cuda_guard = reinterpret_cast<fn_create_cuda_guard>(lookup_cuda("aoti_torch_create_cuda_guard"));
-      delete_cuda_guard = reinterpret_cast<fn_delete_cuda_guard>(lookup_cuda("aoti_torch_delete_cuda_guard"));
-      create_cuda_stream_guard = reinterpret_cast<fn_create_cuda_stream_guard>(lookup_cuda("aoti_torch_create_cuda_stream_guard"));
-      delete_cuda_stream_guard = reinterpret_cast<fn_delete_cuda_stream_guard>(lookup_cuda("aoti_torch_delete_cuda_stream_guard"));
+      create_cuda_guard = load_sym<fn_create_cuda_guard>(h_cuda, "aoti_torch_create_cuda_guard");
+      delete_cuda_guard = load_sym<fn_delete_cuda_guard>(h_cuda, "aoti_torch_delete_cuda_guard");
+      create_cuda_stream_guard = load_sym<fn_create_cuda_stream_guard>(h_cuda, "aoti_torch_create_cuda_stream_guard");
+      delete_cuda_stream_guard = load_sym<fn_delete_cuda_stream_guard>(h_cuda, "aoti_torch_delete_cuda_stream_guard");
     }}
 
     if (!f_dev_cpu || !f_dev_cuda || !f_dt_f64 || !f_dt_f32 || !f_dt_i64 ||
@@ -773,6 +631,90 @@ struct gqc_mlip_cuda_context_t {{
 
 namespace {{
 
+struct AotiHostInputs {{
+  std::vector<double> coord, fparam, chg_spin;
+  std::vector<int64_t> atype, nlist, mapping;
+  std::vector<int32_t> fold_owner;
+}};
+
+struct AotiEvalOutputs {{
+  std::vector<double> f_all, e_atom;
+  bool has_unfolded_ghosts = false;
+  double etot = 0.0;
+  double vir6[6] = {{}};
+}};
+
+static bool cuda_memcpy_checked(
+    void* dst, const void* src, size_t bytes, int kind, void* stream,
+    bool sync, const char* label, std::string& err) {{
+  auto& rt = runtime();
+  if (bytes > 0 && (!rt.cuda_memcpy_async ||
+      rt.cuda_memcpy_async(dst, src, bytes, kind, stream) != 0)) {{
+    err = std::string("cudaMemcpyAsync ") + (kind == kCudaMemcpyD2H ? "D2H" : "H2D") +
+          " failed for " + label;
+    return false;
+  }}
+  if (sync && (!rt.cuda_stream_sync || rt.cuda_stream_sync(stream) != 0)) {{
+    err = std::string("cudaStreamSynchronize failed for ") + label;
+    return false;
+  }}
+  return true;
+}}
+
+template <typename T>
+static bool d2h_vec(
+    std::vector<T>& dst, const void* src, size_t n, void* stream,
+    bool sync, const char* label, std::string& err) {{
+  dst.resize(n);
+  return cuda_memcpy_checked(dst.data(), src, n * sizeof(T), kCudaMemcpyD2H, stream, sync, label, err);
+}}
+
+template <typename T>
+static bool h2d_vec(
+    void* dst, const std::vector<T>& src, void* stream,
+    bool sync, const char* label, std::string& err) {{
+  return cuda_memcpy_checked(dst, src.data(), src.size() * sizeof(T), kCudaMemcpyH2D, stream, sync, label, err);
+}}
+
+template <typename T>
+static bool copy_tensor_to_host(
+    const void* src, int64_t numel, bool is_cuda, void* stream,
+    std::vector<T>& dst, const char* label, std::string& err) {{
+  if (is_cuda) return d2h_vec(dst, src, static_cast<size_t>(numel), stream, true, label, err);
+  dst.resize(static_cast<size_t>(numel));
+  if (numel > 0) std::memcpy(dst.data(), src, static_cast<size_t>(numel) * sizeof(T));
+  return true;
+}}
+
+template <typename TagT>
+static bool resolve_tags(
+    const void* d_tag, int32_t nlocal, int32_t nall, int32_t map_tag_max,
+    const std::vector<int32_t>& h_map, void* stream,
+    std::vector<int32_t>& h_owner, const char* label, std::string& err) {{
+  std::vector<TagT> h_tag;
+  if (!d2h_vec(h_tag, d_tag, static_cast<size_t>(nall), stream, true, label, err)) return false;
+  for (int32_t k = nlocal; k < nall; ++k) {{
+    const TagT tg = h_tag[static_cast<size_t>(k)];
+    h_owner[static_cast<size_t>(k)] =
+        (tg >= 0 && tg <= map_tag_max) ? h_map[static_cast<size_t>(tg)] : -1;
+  }}
+  return true;
+}}
+
+static void zero_scalar_outputs(double* h_etotal, double* h_virial6) {{
+  if (h_etotal) *h_etotal = 0.0;
+  if (h_virial6) std::memset(h_virial6, 0, 6 * sizeof(double));
+}}
+
+static void write_scalar_outputs(
+    const AotiEvalOutputs& res, int32_t compute_energy, int32_t compute_virial,
+    double e_scale, double v_scale, double* h_etotal, double* h_virial6) {{
+  if (h_etotal && compute_energy != 0) *h_etotal = res.etot * e_scale;
+  if (h_virial6 && compute_virial != 0) {{
+    for (int c = 0; c < 6; ++c) h_virial6[c] = res.vir6[c] * v_scale;
+  }}
+}}
+
 static bool build_dense_inputs_host(
     int32_t nlocal,
     int32_t nall,
@@ -790,13 +732,7 @@ static bool build_dense_inputs_host(
     double coord_scale,
     double total_charge,
     double spin_multiplicity,
-    std::vector<double>& coord_out,
-    std::vector<int64_t>& atype_out,
-    std::vector<int64_t>& nlist_out,
-    std::vector<int64_t>& mapping_out,
-    std::vector<int32_t>& fold_owner_out,
-    std::vector<double>& fparam_out,
-    std::vector<double>& chg_spin_out,
+    AotiHostInputs& out,
     std::string& err) {{
   if (nall < nlocal) {{
     err = "Invalid atom counts: nall (" + std::to_string(nall) + ") < nlocal (" +
@@ -808,13 +744,11 @@ static bool build_dense_inputs_host(
     return false;
   }}
   const double cscale = norm_scale(coord_scale);
-  coord_out.resize(static_cast<size_t>(nall) * 3);
-  for (int32_t k = 0; k < nall * 3; ++k) {{
-    coord_out[k] = x[k] * cscale;
-  }}
-  atype_out.resize(static_cast<size_t>(nall));
-  mapping_out.resize(static_cast<size_t>(nall));
-  fold_owner_out.resize(static_cast<size_t>(nall));
+  out.coord.resize(static_cast<size_t>(nall) * 3);
+  for (int32_t k = 0; k < nall * 3; ++k) out.coord[k] = x[k] * cscale;
+  out.atype.resize(static_cast<size_t>(nall));
+  out.mapping.resize(static_cast<size_t>(nall));
+  out.fold_owner.resize(static_cast<size_t>(nall));
   for (int32_t k = 0; k < nall; ++k) {{
     const int32_t tk = type[k];
     if (tk < 0 || tk >= kNTypes) {{
@@ -822,15 +756,15 @@ static bool build_dense_inputs_host(
             std::to_string(tk) + " (expected 0 <= type < " + std::to_string(kNTypes) + ")";
       return false;
     }}
-    atype_out[k] = static_cast<int64_t>(tk);
+    out.atype[k] = static_cast<int64_t>(tk);
     if (k < nlocal) {{
-      mapping_out[k] = static_cast<int64_t>(k);
-      fold_owner_out[k] = k;
+      out.mapping[k] = static_cast<int64_t>(k);
+      out.fold_owner[k] = k;
     }} else {{
       const int32_t own = ghost_owner ? ghost_owner[k] : -1;
       if (own >= 0 && own < nlocal) {{
-        mapping_out[k] = static_cast<int64_t>(own);
-        fold_owner_out[k] = own;
+        out.mapping[k] = static_cast<int64_t>(own);
+        out.fold_owner[k] = own;
       }} else {{
         if (kHasMessagePassing) {{
           err = "Message-passing AOTI .pt2 model requires valid local ghost_owner in [0, nlocal) "
@@ -839,24 +773,23 @@ static bool build_dense_inputs_host(
           return false;
         }}
         // Non-message-passing models ignore mapping; keep unfolded force on ghost index k.
-        mapping_out[k] = 0;
-        fold_owner_out[k] = -1;
+        out.mapping[k] = 0;
+        out.fold_owner[k] = -1;
       }}
     }}
   }}
 
-  nlist_out.assign(static_cast<size_t>(nlocal) * static_cast<size_t>(kNNei), -1LL);
+  out.nlist.assign(static_cast<size_t>(nlocal) * static_cast<size_t>(kNNei), -1LL);
   const double rc2 = kRcut * kRcut;
   std::vector<NbrEntry> nbrs;
   std::vector<int32_t> type_counts(static_cast<size_t>(kNTypes), 0);
 
   auto fill_row = [&](int32_t i, const int32_t* js, int32_t n_j) -> bool {{
-    if (i < 0 || i >= nlocal) return true;
-    if (n_j <= 0 || !js) return true;
+    if (i < 0 || i >= nlocal || n_j <= 0 || !js) return true;
     const int32_t ti = type[i];
-    const double xi = coord_out[3 * i + 0];
-    const double yi = coord_out[3 * i + 1];
-    const double zi = coord_out[3 * i + 2];
+    const double xi = out.coord[3 * i + 0];
+    const double yi = out.coord[3 * i + 1];
+    const double zi = out.coord[3 * i + 2];
     nbrs.clear();
     nbrs.reserve(static_cast<size_t>(n_j));
     for (int32_t idx = 0; idx < n_j; ++idx) {{
@@ -865,20 +798,17 @@ static bool build_dense_inputs_host(
       if (j == i || j < 0 || j >= nall) continue;
       const int32_t tj = type[j];
       if (kPairKeep[ti * kNTypes + tj] == 0) continue;
-      const double dx = coord_out[3 * j + 0] - xi;
-      const double dy = coord_out[3 * j + 1] - yi;
-      const double dz = coord_out[3 * j + 2] - zi;
+      const double dx = out.coord[3 * j + 0] - xi;
+      const double dy = out.coord[3 * j + 1] - yi;
+      const double dz = out.coord[3 * j + 2] - zi;
       const double r2 = dx * dx + dy * dy + dz * dz;
-      if (r2 > 0.0 && r2 < rc2) {{
-        nbrs.push_back({{r2, j, tj}});
-      }}
+      if (r2 > 0.0 && r2 < rc2) nbrs.push_back({{r2, j, tj}});
     }}
     std::sort(nbrs.begin(), nbrs.end(), [](const NbrEntry& a, const NbrEntry& b) {{
-      if (a.r2 != b.r2) return a.r2 < b.r2;
-      return a.j < b.j;
+      return (a.r2 != b.r2) ? (a.r2 < b.r2) : (a.j < b.j);
     }});
 
-    int64_t* row = nlist_out.data() + static_cast<size_t>(i) * static_cast<size_t>(kNNei);
+    int64_t* row = out.nlist.data() + static_cast<size_t>(i) * static_cast<size_t>(kNNei);
     if (kMixedTypes) {{
       if (static_cast<int32_t>(nbrs.size()) > kNNei) {{
         err = "AOTI neighbor list overflow: atom " + std::to_string(i) + " has " +
@@ -886,9 +816,7 @@ static bool build_dense_inputs_host(
               std::to_string(kNNei);
         return false;
       }}
-      for (size_t k = 0; k < nbrs.size(); ++k) {{
-        row[k] = static_cast<int64_t>(nbrs[k].j);
-      }}
+      for (size_t k = 0; k < nbrs.size(); ++k) row[k] = static_cast<int64_t>(nbrs[k].j);
     }} else {{
       std::fill(type_counts.begin(), type_counts.end(), 0);
       for (const auto& nb : nbrs) {{
@@ -928,13 +856,13 @@ static bool build_dense_inputs_host(
             ") and no default_fparam is present in metadata.json";
       return false;
     }}
-    fparam_out.assign(kDefaultFparam, kDefaultFparam + kDimFparam);
+    out.fparam.assign(kDefaultFparam, kDefaultFparam + kDimFparam);
   }}
   if (kDimChgSpin > 0) {{
     if (kHasDefaultChgSpin) {{
-      chg_spin_out.assign(kDefaultChgSpin, kDefaultChgSpin + kDimChgSpin);
+      out.chg_spin.assign(kDefaultChgSpin, kDefaultChgSpin + kDimChgSpin);
     }} else if (std::isfinite(spin_multiplicity) && spin_multiplicity > 0.0) {{
-      chg_spin_out.assign(static_cast<size_t>(kDimChgSpin), 0.0);
+      out.chg_spin.assign(static_cast<size_t>(kDimChgSpin), 0.0);
     }} else {{
       err = "AOTI model requires charge_spin (dim_chg_spin=" + std::to_string(kDimChgSpin) +
             ") and neither default_chg_spin nor a valid spin_multiplicity > 0 was provided";
@@ -943,8 +871,8 @@ static bool build_dense_inputs_host(
     // Only override default charge/spin when caller explicitly supplies spin_multiplicity > 0
     // (zero-initialized nlist_view_t leaves spin_multiplicity == 0.0).
     if (std::isfinite(spin_multiplicity) && spin_multiplicity > 0.0) {{
-      if (kDimChgSpin >= 1 && std::isfinite(total_charge)) chg_spin_out[0] = total_charge;
-      if (kDimChgSpin >= 2) chg_spin_out[1] = spin_multiplicity;
+      if (kDimChgSpin >= 1 && std::isfinite(total_charge)) out.chg_spin[0] = total_charge;
+      if (kDimChgSpin >= 2) out.chg_spin[1] = spin_multiplicity;
     }}
   }}
   return true;
@@ -957,7 +885,7 @@ static bool read_tensor_to_doubles_cpu(
     std::string& err) {{
   auto& rt = runtime();
   AtenTensorHandle src = h;
-  AtenTensorHandle cloned = nullptr;
+  ScopedTensorList temp_guard;
   if (rt.is_contiguous && rt.clone_tensor) {{
     bool contig = true;
     if (rt.is_contiguous(h, &contig) != 0) {{
@@ -965,19 +893,15 @@ static bool read_tensor_to_doubles_cpu(
       return false;
     }}
     if (!contig) {{
+      AtenTensorHandle cloned = nullptr;
       if (rt.clone_tensor(h, &cloned) != 0 || !cloned) {{
         err = "aoti_torch_clone failed for non-contiguous AOTI output";
         return false;
       }}
+      temp_guard.handles.push_back(cloned);
       src = cloned;
     }}
   }}
-  auto cleanup = [&]() {{
-    if (cloned && rt.delete_tensor) {{
-      rt.delete_tensor(cloned);
-      cloned = nullptr;
-    }}
-  }};
 
   void* ptr = nullptr;
   int64_t numel = 0;
@@ -985,58 +909,28 @@ static bool read_tensor_to_doubles_cpu(
   int32_t dev_type = -1;
   if (rt.get_data_ptr(src, &ptr) != 0 || rt.get_numel(src, &numel) != 0 ||
       rt.get_dtype(src, &dt) != 0 || rt.get_device_type(src, &dev_type) != 0) {{
-    cleanup();
     err = "Failed to query AOTI output tensor metadata";
     return false;
   }}
   const bool is_cuda_tensor = (dev_type == rt.dev_cuda);
   if (dev_type != rt.dev_cpu && !is_cuda_tensor) {{
-    cleanup();
     err = "Unsupported AOTI output tensor device type: " + std::to_string(dev_type);
     return false;
   }}
-  out.resize(static_cast<size_t>(numel));
-  if (numel == 0) {{
-    cleanup();
-    return true;
-  }}
   if (dt == rt.dt_f64) {{
-    if (is_cuda_tensor) {{
-      if (!rt.cuda_memcpy_async || !rt.cuda_stream_sync ||
-          rt.cuda_memcpy_async(out.data(), ptr, static_cast<size_t>(numel) * sizeof(double),
-                               kCudaMemcpyD2H, cuda_stream) != 0 ||
-          rt.cuda_stream_sync(cuda_stream) != 0) {{
-        cleanup();
-        err = "cudaMemcpyAsync D2H failed for float64 AOTI output";
-        return false;
-      }}
-    }} else {{
-      std::memcpy(out.data(), ptr, static_cast<size_t>(numel) * sizeof(double));
-    }}
-    cleanup();
-    return true;
+    return copy_tensor_to_host<double>(
+        ptr, numel, is_cuda_tensor, cuda_stream, out, "float64 AOTI output", err);
   }}
   if (dt == rt.dt_f32) {{
-    std::vector<float> tmp(static_cast<size_t>(numel));
-    if (is_cuda_tensor) {{
-      if (!rt.cuda_memcpy_async || !rt.cuda_stream_sync ||
-          rt.cuda_memcpy_async(tmp.data(), ptr, static_cast<size_t>(numel) * sizeof(float),
-                               kCudaMemcpyD2H, cuda_stream) != 0 ||
-          rt.cuda_stream_sync(cuda_stream) != 0) {{
-        cleanup();
-        err = "cudaMemcpyAsync D2H failed for float32 AOTI output";
-        return false;
-      }}
-    }} else {{
-      std::memcpy(tmp.data(), ptr, static_cast<size_t>(numel) * sizeof(float));
+    std::vector<float> tmp;
+    if (!copy_tensor_to_host<float>(
+            ptr, numel, is_cuda_tensor, cuda_stream, tmp, "float32 AOTI output", err)) {{
+      return false;
     }}
-    for (int64_t i = 0; i < numel; ++i) {{
-      out[static_cast<size_t>(i)] = static_cast<double>(tmp[static_cast<size_t>(i)]);
-    }}
-    cleanup();
+    out.resize(static_cast<size_t>(numel));
+    for (int64_t i = 0; i < numel; ++i) out[static_cast<size_t>(i)] = static_cast<double>(tmp[static_cast<size_t>(i)]);
     return true;
   }}
-  cleanup();
   err = "Unsupported AOTI output tensor dtype code: " + std::to_string(dt);
   return false;
 }}
@@ -1080,14 +974,12 @@ static bool create_input_tensor(
     err = "aoti_torch_get_data_ptr (CUDA) failed";
     return false;
   }}
-  if (numel > 0) {{
-    if (rt.cuda_memcpy_async(dev_ptr, host_ptr, static_cast<size_t>(numel) * elem_bytes,
-                             kCudaMemcpyH2D, cuda_stream) != 0) {{
-      rt.delete_tensor(*out_h);
-      *out_h = nullptr;
-      err = "cudaMemcpyAsync H2D failed for AOTI input";
-      return false;
-    }}
+  if (numel > 0 && !cuda_memcpy_checked(
+      dev_ptr, host_ptr, static_cast<size_t>(numel) * elem_bytes,
+      kCudaMemcpyH2D, cuda_stream, false, "AOTI input", err)) {{
+    rt.delete_tensor(*out_h);
+    *out_h = nullptr;
+    return false;
   }}
   return true;
 }}
@@ -1096,19 +988,9 @@ static bool run_aoti_core(
     gqc_mlip_cuda_context_t* ctx,
     int32_t nlocal,
     int32_t nall,
-    std::vector<double>& coord_h,
-    std::vector<int64_t>& atype_h,
-    std::vector<int64_t>& nlist_h,
-    std::vector<int64_t>& mapping_h,
-    const std::vector<int32_t>& fold_owner_h,
-    std::vector<double>& fparam_h,
-    std::vector<double>& chg_spin_h,
+    AotiHostInputs& in,
     void* cuda_stream,
-    std::vector<double>& f_all_out,
-    bool& has_unfolded_ghosts,
-    std::vector<double>& e_atom_out,
-    double& etotal_out,
-    double virial6_out[6],
+    AotiEvalOutputs& out,
     bool need_e_atom,
     bool need_e,
     bool need_v,
@@ -1134,18 +1016,18 @@ static bool run_aoti_core(
   const int64_t nlist_sz[3] = {{1, static_cast<int64_t>(nlocal), static_cast<int64_t>(kNNei)}};
   const int64_t map_sz[2] = {{1, static_cast<int64_t>(nall)}};
 
-  if (!push_in(coord_h.data(), 3, coord_sz, rt.dt_f64, sizeof(double))) return false;
-  if (!push_in(atype_h.data(), 2, atype_sz, rt.dt_i64, sizeof(int64_t))) return false;
-  if (!push_in(nlist_h.data(), 3, nlist_sz, rt.dt_i64, sizeof(int64_t))) return false;
-  if (!push_in(mapping_h.data(), 2, map_sz, rt.dt_i64, sizeof(int64_t))) return false;
+  if (!push_in(in.coord.data(), 3, coord_sz, rt.dt_f64, sizeof(double))) return false;
+  if (!push_in(in.atype.data(), 2, atype_sz, rt.dt_i64, sizeof(int64_t))) return false;
+  if (!push_in(in.nlist.data(), 3, nlist_sz, rt.dt_i64, sizeof(int64_t))) return false;
+  if (!push_in(in.mapping.data(), 2, map_sz, rt.dt_i64, sizeof(int64_t))) return false;
 
   if (kDimFparam > 0) {{
     const int64_t fp_sz[2] = {{1, static_cast<int64_t>(kDimFparam)}};
-    if (!push_in(fparam_h.data(), 2, fp_sz, rt.dt_f64, sizeof(double))) return false;
+    if (!push_in(in.fparam.data(), 2, fp_sz, rt.dt_f64, sizeof(double))) return false;
   }}
   if (kDimChgSpin > 0) {{
     const int64_t cs_sz[2] = {{1, static_cast<int64_t>(kDimChgSpin)}};
-    if (!push_in(chg_spin_h.data(), 2, cs_sz, rt.dt_f64, sizeof(double))) return false;
+    if (!push_in(in.chg_spin.data(), 2, cs_sz, rt.dt_f64, sizeof(double))) return false;
   }}
 
   ScopedTensorList out_handles(static_cast<size_t>(kExpectedOutputs));
@@ -1166,41 +1048,40 @@ static bool run_aoti_core(
   in_handles.release_all();
 
   std::vector<double> buf;
+  auto read_out = [&](int32_t idx) -> bool {{
+    return read_tensor_to_doubles_cpu(out_handles.handles[idx], buf, cuda_stream, err);
+  }};
   if (need_e) {{
     if (kIdxEnergyRedu >= 0) {{
-      if (!read_tensor_to_doubles_cpu(out_handles.handles[kIdxEnergyRedu], buf, cuda_stream, err))
-        return false;
+      if (!read_out(kIdxEnergyRedu)) return false;
       if (buf.size() < 1) {{
         err = "AOTI energy_redu output is empty";
         return false;
       }}
-      etotal_out = buf[0];
+      out.etot = buf[0];
     }} else if (kIdxEnergy >= 0) {{
-      if (!read_tensor_to_doubles_cpu(out_handles.handles[kIdxEnergy], buf, cuda_stream, err))
-        return false;
+      if (!read_out(kIdxEnergy)) return false;
       if (static_cast<int32_t>(buf.size()) < nlocal) {{
         err = "AOTI energy output numel mismatch";
         return false;
       }}
       double s = 0.0;
       for (int32_t i = 0; i < nlocal; ++i) s += buf[static_cast<size_t>(i)];
-      etotal_out = s;
+      out.etot = s;
     }}
   }}
   if (need_e_atom && kIdxEnergy >= 0) {{
-    if (!read_tensor_to_doubles_cpu(out_handles.handles[kIdxEnergy], buf, cuda_stream, err))
-      return false;
+    if (!read_out(kIdxEnergy)) return false;
     if (static_cast<int32_t>(buf.size()) != nlocal) {{
       err = "AOTI atomic energy output numel (" + std::to_string(buf.size()) +
             ") != nlocal (" + std::to_string(nlocal) + ")";
       return false;
     }}
-    e_atom_out = buf;
+    out.e_atom = buf;
   }}
-  has_unfolded_ghosts = false;
+  out.has_unfolded_ghosts = false;
   if (kIdxForce >= 0) {{
-    if (!read_tensor_to_doubles_cpu(out_handles.handles[kIdxForce], buf, cuda_stream, err))
-      return false;
+    if (!read_out(kIdxForce)) return false;
     const size_t expected_all = static_cast<size_t>(nall) * 3;
     const size_t expected_loc = static_cast<size_t>(nlocal) * 3;
     if (buf.size() != expected_all && buf.size() != expected_loc) {{
@@ -1209,38 +1090,30 @@ static bool run_aoti_core(
             ") or nlocal*3 (" + std::to_string(expected_loc) + ")";
       return false;
     }}
-    f_all_out.assign(expected_all, 0.0);
+    out.f_all.assign(expected_all, 0.0);
     const int32_t nf_atoms = static_cast<int32_t>(buf.size() / 3);
     for (int32_t k = 0; k < nf_atoms; ++k) {{
-      const int32_t own = fold_owner_h[static_cast<size_t>(k)];
-      if (own >= 0 && own < nlocal) {{
-        f_all_out[3 * own + 0] += buf[3 * k + 0];
-        f_all_out[3 * own + 1] += buf[3 * k + 1];
-        f_all_out[3 * own + 2] += buf[3 * k + 2];
-      }} else {{
-        // Remote ghost (e.g. spatial DD with d_map_array[tag] == -1): keep force on ghost slot k
-        // so the caller's reverse halo communication can scatter it back to the owning rank.
-        f_all_out[3 * k + 0] += buf[3 * k + 0];
-        f_all_out[3 * k + 1] += buf[3 * k + 1];
-        f_all_out[3 * k + 2] += buf[3 * k + 2];
-        if (k >= nlocal) has_unfolded_ghosts = true;
-      }}
+      const int32_t own = in.fold_owner[static_cast<size_t>(k)];
+      const int32_t dst = (own >= 0 && own < nlocal) ? own : k;
+      for (int c = 0; c < 3; ++c) out.f_all[3 * dst + c] += buf[3 * k + c];
+      // Remote ghost (e.g. spatial DD with d_map_array[tag] == -1): keep force on ghost slot k
+      // so the caller's reverse halo communication can scatter it back to the owning rank.
+      if (dst >= nlocal) out.has_unfolded_ghosts = true;
     }}
   }}
   if (need_v && kIdxVirial >= 0) {{
-    if (!read_tensor_to_doubles_cpu(out_handles.handles[kIdxVirial], buf, cuda_stream, err))
-      return false;
+    if (!read_out(kIdxVirial)) return false;
     if (buf.size() < 9) {{
       err = "AOTI virial output numel (" + std::to_string(buf.size()) + ") < 9";
       return false;
     }}
     // 3x3 row-major virial -> 6-component symmetric Voigt [xx, yy, zz, xy, xz, yz].
-    virial6_out[0] = buf[0];
-    virial6_out[1] = buf[4];
-    virial6_out[2] = buf[8];
-    virial6_out[3] = 0.5 * (buf[1] + buf[3]);
-    virial6_out[4] = 0.5 * (buf[2] + buf[6]);
-    virial6_out[5] = 0.5 * (buf[5] + buf[7]);
+    out.vir6[0] = buf[0];
+    out.vir6[1] = buf[4];
+    out.vir6[2] = buf[8];
+    out.vir6[3] = 0.5 * (buf[1] + buf[3]);
+    out.vir6[4] = 0.5 * (buf[2] + buf[6]);
+    out.vir6[5] = 0.5 * (buf[5] + buf[7]);
   }}
   if (kIsCuda && rt.cuda_stream_sync && rt.cuda_stream_sync(cuda_stream) != 0) {{
     err = "cudaStreamSynchronize failed after AOTI execution";
@@ -1376,33 +1249,25 @@ int32_t gqc_mlip_cuda_eval_host(
   }}
   std::lock_guard<std::mutex> lk(handle->eval_mu);
   if (view->nlocal <= 0) {{
-    if (h_etotal) *h_etotal = 0.0;
-    if (h_virial6) std::memset(h_virial6, 0, 6 * sizeof(double));
+    zero_scalar_outputs(h_etotal, h_virial6);
     return 0;
   }}
 
-  std::vector<double> coord_h, fparam_h, chg_spin_h;
-  std::vector<int64_t> atype_h, nlist_h, mapping_h;
-  std::vector<int32_t> fold_owner_h;
+  AotiHostInputs host_in;
   std::string err;
   if (!build_dense_inputs_host(
           view->nlocal, view->nall, view->x, view->type, view->ghost_owner,
           nullptr, nullptr, 0, view->ilist, view->numneigh, view->firstneigh, view->inum,
           view->neigh_mask, view->coord_to_angstrom, view->total_charge,
-          view->spin_multiplicity, coord_h, atype_h, nlist_h, mapping_h, fold_owner_h,
-          fparam_h, chg_spin_h, err)) {{
+          view->spin_multiplicity, host_in, err)) {{
     set_error(err);
     return 2;
   }}
 
-  std::vector<double> f_all, e_atom;
-  bool has_unfolded_ghosts = false;
-  double etot = 0.0;
-  double vir6[6] = {{}};
+  AotiEvalOutputs res;
   if (!run_aoti_core(
-          handle, view->nlocal, view->nall, coord_h, atype_h, nlist_h, mapping_h,
-          fold_owner_h, fparam_h, chg_spin_h, nullptr, f_all, has_unfolded_ghosts,
-          e_atom, etot, vir6, h_e_atom != nullptr,
+          handle, view->nlocal, view->nall, host_in, nullptr, res,
+          h_e_atom != nullptr,
           h_etotal != nullptr && view->compute_energy != 0,
           h_virial6 != nullptr && view->compute_virial != 0, err)) {{
     set_error(err);
@@ -1412,21 +1277,13 @@ int32_t gqc_mlip_cuda_eval_host(
   const double e_scale = norm_scale(view->energy_from_ev);
   const double f_scale = norm_scale(view->force_from_ev_ang);
   const double v_scale = norm_scale(view->virial_from_ev);
-
-  if (h_etotal && view->compute_energy != 0) *h_etotal = etot * e_scale;
-  if (h_e_atom && !e_atom.empty()) {{
-    for (int32_t i = 0; i < view->nlocal; ++i) {{
-      h_e_atom[i] = e_atom[static_cast<size_t>(i)] * e_scale;
-    }}
+  write_scalar_outputs(res, view->compute_energy, view->compute_virial, e_scale, v_scale, h_etotal, h_virial6);
+  if (h_e_atom && !res.e_atom.empty()) {{
+    for (int32_t i = 0; i < view->nlocal; ++i) h_e_atom[i] = res.e_atom[static_cast<size_t>(i)] * e_scale;
   }}
-  if (h_f && !f_all.empty()) {{
-    const int32_t nf_copy = has_unfolded_ghosts ? view->nall : view->nlocal;
-    for (int32_t i = 0; i < nf_copy * 3; ++i) {{
-      h_f[i] += f_all[static_cast<size_t>(i)] * f_scale;
-    }}
-  }}
-  if (h_virial6 && view->compute_virial != 0) {{
-    for (int c = 0; c < 6; ++c) h_virial6[c] = vir6[c] * v_scale;
+  if (h_f && !res.f_all.empty()) {{
+    const int32_t nf_copy = res.has_unfolded_ghosts ? view->nall : view->nlocal;
+    for (int32_t i = 0; i < nf_copy * 3; ++i) h_f[i] += res.f_all[static_cast<size_t>(i)] * f_scale;
   }}
   return 0;
 }}
@@ -1452,8 +1309,7 @@ int32_t gqc_mlip_cuda_eval_device(
   }}
   std::lock_guard<std::mutex> lk(handle->eval_mu);
   if (view->nlocal <= 0) {{
-    if (h_etotal) *h_etotal = 0.0;
-    if (h_virial6) std::memset(h_virial6, 0, 6 * sizeof(double));
+    zero_scalar_outputs(h_etotal, h_virial6);
     return 0;
   }}
   if (view->nall < view->nlocal || !view->d_x || !view->d_type) {{
@@ -1465,46 +1321,30 @@ int32_t gqc_mlip_cuda_eval_device(
     return 3;
   }}
 
-  auto& rt = runtime();
   const int32_t nlocal = view->nlocal;
   const int32_t nall = view->nall;
-  std::vector<double> h_x(static_cast<size_t>(nall) * 3);
+  std::string err;
+  auto fail = [&](int32_t code) -> int32_t {{ set_error(err); return code; }};
+  std::vector<double> h_x;
   if (view->x_is_f32) {{
-    std::vector<float> h_xf(static_cast<size_t>(nall) * 3);
-    if (rt.cuda_memcpy_async(h_xf.data(), view->d_x, h_xf.size() * sizeof(float),
-                             kCudaMemcpyD2H, cuda_stream) != 0 ||
-        rt.cuda_stream_sync(cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync D2H failed for d_x (f32)");
-      return 4;
-    }}
+    std::vector<float> h_xf;
+    if (!d2h_vec(h_xf, view->d_x, static_cast<size_t>(nall) * 3, cuda_stream, true, "d_x (f32)", err))
+      return fail(4);
+    h_x.resize(h_xf.size());
     for (size_t k = 0; k < h_xf.size(); ++k) h_x[k] = static_cast<double>(h_xf[k]);
-  }} else {{
-    if (rt.cuda_memcpy_async(h_x.data(), view->d_x, h_x.size() * sizeof(double),
-                             kCudaMemcpyD2H, cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync D2H failed for d_x");
-      return 4;
-    }}
+  }} else if (!d2h_vec(h_x, view->d_x, static_cast<size_t>(nall) * 3, cuda_stream, false, "d_x", err)) {{
+    return fail(4);
   }}
 
-  std::vector<int32_t> h_type(static_cast<size_t>(nall));
-  std::vector<int32_t> h_row_ptr(static_cast<size_t>(nlocal) + 1);
-  if (rt.cuda_memcpy_async(h_type.data(), view->d_type, h_type.size() * sizeof(int32_t),
-                           kCudaMemcpyD2H, cuda_stream) != 0 ||
-      rt.cuda_memcpy_async(h_row_ptr.data(), view->d_row_ptr, h_row_ptr.size() * sizeof(int32_t),
-                           kCudaMemcpyD2H, cuda_stream) != 0 ||
-      rt.cuda_stream_sync(cuda_stream) != 0) {{
-    set_error("cudaMemcpyAsync D2H failed for d_type/d_row_ptr");
-    return 4;
-  }}
+  std::vector<int32_t> h_type, h_row_ptr;
+  if (!d2h_vec(h_type, view->d_type, static_cast<size_t>(nall), cuda_stream, false, "d_type", err) ||
+      !d2h_vec(h_row_ptr, view->d_row_ptr, static_cast<size_t>(nlocal) + 1, cuda_stream, true, "d_row_ptr", err))
+    return fail(4);
 
   if (view->d_type_remap && view->type_remap_len > 0) {{
-    std::vector<int32_t> h_remap(static_cast<size_t>(view->type_remap_len));
-    if (rt.cuda_memcpy_async(h_remap.data(), view->d_type_remap,
-                             h_remap.size() * sizeof(int32_t), kCudaMemcpyD2H, cuda_stream) != 0 ||
-        rt.cuda_stream_sync(cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync D2H failed for d_type_remap");
-      return 4;
-    }}
+    std::vector<int32_t> h_remap;
+    if (!d2h_vec(h_remap, view->d_type_remap, static_cast<size_t>(view->type_remap_len), cuda_stream, true, "d_type_remap", err))
+      return fail(4);
     for (int32_t& t : h_type) {{
       t = (t >= 0 && t < view->type_remap_len) ? h_remap[static_cast<size_t>(t)] : -1;
     }}
@@ -1515,121 +1355,55 @@ int32_t gqc_mlip_cuda_eval_device(
     set_error("Negative CSR edge count in d_row_ptr");
     return 4;
   }}
-  std::vector<int32_t> h_col_idx(static_cast<size_t>(n_edges));
-  if (n_edges > 0) {{
-    if (rt.cuda_memcpy_async(h_col_idx.data(), view->d_neighbors,
-                             static_cast<size_t>(n_edges) * sizeof(int32_t),
-                             kCudaMemcpyD2H, cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync D2H failed for d_neighbors");
-      return 4;
-    }}
-  }}
+  std::vector<int32_t> h_col_idx;
+  if (!d2h_vec(h_col_idx, view->d_neighbors, static_cast<size_t>(n_edges), cuda_stream, false, "d_neighbors", err))
+    return fail(4);
 
   // Resolve ghost_owner via d_map_array[d_tag[k]]; default unknown ghosts to -1 (never 0!).
   std::vector<int32_t> h_owner(static_cast<size_t>(nall), -1);
   for (int32_t i = 0; i < nlocal; ++i) h_owner[static_cast<size_t>(i)] = i;
   if (nall > nlocal && view->d_tag && view->d_map_array && view->map_tag_max > 0) {{
-    std::vector<int32_t> h_map(static_cast<size_t>(view->map_tag_max) + 1);
-    if (rt.cuda_memcpy_async(h_map.data(), view->d_map_array, h_map.size() * sizeof(int32_t),
-                             kCudaMemcpyD2H, cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync D2H failed for d_map_array");
-      return 4;
-    }}
-    if (view->tag_size == 8) {{
-      std::vector<int64_t> h_tag64(static_cast<size_t>(nall));
-      if (rt.cuda_memcpy_async(h_tag64.data(), view->d_tag, h_tag64.size() * sizeof(int64_t),
-                               kCudaMemcpyD2H, cuda_stream) != 0 ||
-          rt.cuda_stream_sync(cuda_stream) != 0) {{
-        set_error("cudaMemcpyAsync D2H failed for d_tag (i64)");
-        return 4;
-      }}
-      for (int32_t k = nlocal; k < nall; ++k) {{
-        const int64_t tg = h_tag64[static_cast<size_t>(k)];
-        h_owner[static_cast<size_t>(k)] =
-            (tg >= 0 && tg <= view->map_tag_max) ? h_map[static_cast<size_t>(tg)] : -1;
-      }}
-    }} else {{
-      std::vector<int32_t> h_tag32(static_cast<size_t>(nall));
-      if (rt.cuda_memcpy_async(h_tag32.data(), view->d_tag, h_tag32.size() * sizeof(int32_t),
-                               kCudaMemcpyD2H, cuda_stream) != 0 ||
-          rt.cuda_stream_sync(cuda_stream) != 0) {{
-        set_error("cudaMemcpyAsync D2H failed for d_tag (i32)");
-        return 4;
-      }}
-      for (int32_t k = nlocal; k < nall; ++k) {{
-        const int32_t tg = h_tag32[static_cast<size_t>(k)];
-        h_owner[static_cast<size_t>(k)] =
-            (tg >= 0 && tg <= view->map_tag_max) ? h_map[static_cast<size_t>(tg)] : -1;
-      }}
-    }}
-  }} else if (rt.cuda_stream_sync(cuda_stream) != 0) {{
-    set_error("cudaStreamSynchronize failed after D2H neighbor copy");
-    return 4;
+    std::vector<int32_t> h_map;
+    if (!d2h_vec(h_map, view->d_map_array, static_cast<size_t>(view->map_tag_max) + 1, cuda_stream, false, "d_map_array", err))
+      return fail(4);
+    const bool ok = (view->tag_size == 8)
+        ? resolve_tags<int64_t>(view->d_tag, nlocal, nall, view->map_tag_max, h_map, cuda_stream, h_owner, "d_tag (i64)", err)
+        : resolve_tags<int32_t>(view->d_tag, nlocal, nall, view->map_tag_max, h_map, cuda_stream, h_owner, "d_tag (i32)", err);
+    if (!ok) return fail(4);
+  }} else if (!cuda_memcpy_checked(nullptr, nullptr, 0, kCudaMemcpyD2H, cuda_stream, true, "D2H neighbor copy", err)) {{
+    return fail(4);
   }}
 
-  std::vector<double> coord_h, fparam_h, chg_spin_h;
-  std::vector<int64_t> atype_h, nlist_h, mapping_h;
-  std::vector<int32_t> fold_owner_h;
-  std::string err;
+  AotiHostInputs host_in;
   if (!build_dense_inputs_host(
           nlocal, nall, h_x.data(), h_type.data(), h_owner.data(),
           h_row_ptr.data(), h_col_idx.data(), n_edges, nullptr, nullptr, nullptr, nlocal,
           view->neigh_mask, view->coord_to_angstrom, view->total_charge,
-          view->spin_multiplicity, coord_h, atype_h, nlist_h, mapping_h, fold_owner_h,
-          fparam_h, chg_spin_h, err)) {{
-    set_error(err);
-    return 5;
-  }}
+          view->spin_multiplicity, host_in, err))
+    return fail(5);
 
-  std::vector<double> f_all, e_atom;
-  bool has_unfolded_ghosts = false;
-  double etot = 0.0;
-  double vir6[6] = {{}};
+  AotiEvalOutputs res;
   if (!run_aoti_core(
-          handle, nlocal, nall, coord_h, atype_h, nlist_h, mapping_h,
-          fold_owner_h, fparam_h, chg_spin_h, cuda_stream, f_all, has_unfolded_ghosts,
-          e_atom, etot, vir6, d_e_atom != nullptr,
+          handle, nlocal, nall, host_in, cuda_stream, res,
+          d_e_atom != nullptr,
           h_etotal != nullptr && view->compute_energy != 0,
-          h_virial6 != nullptr && view->compute_virial != 0, err)) {{
-    set_error(err);
-    return 6;
-  }}
+          h_virial6 != nullptr && view->compute_virial != 0, err))
+    return fail(6);
 
   const double e_scale = norm_scale(view->energy_from_ev);
   const double f_scale = norm_scale(view->force_from_ev_ang);
   const double v_scale = norm_scale(view->virial_from_ev);
-
-  if (h_etotal && view->compute_energy != 0) *h_etotal = etot * e_scale;
-  if (h_virial6 && view->compute_virial != 0) {{
-    for (int c = 0; c < 6; ++c) h_virial6[c] = vir6[c] * v_scale;
+  write_scalar_outputs(res, view->compute_energy, view->compute_virial, e_scale, v_scale, h_etotal, h_virial6);
+  if (d_f && !res.f_all.empty()) {{
+    const size_t nf_copy = static_cast<size_t>(res.has_unfolded_ghosts ? nall : nlocal) * 3;
+    std::vector<double> h_f_acc;
+    if (!d2h_vec(h_f_acc, d_f, nf_copy, cuda_stream, true, "d_f accumulation", err)) return fail(7);
+    for (size_t k = 0; k < nf_copy; ++k) h_f_acc[k] += res.f_all[k] * f_scale;
+    if (!h2d_vec(d_f, h_f_acc, cuda_stream, true, "d_f", err)) return fail(7);
   }}
-  if (d_f && !f_all.empty()) {{
-    const size_t nf_copy = static_cast<size_t>(has_unfolded_ghosts ? nall : nlocal) * 3;
-    std::vector<double> h_f_acc(nf_copy);
-    if (rt.cuda_memcpy_async(h_f_acc.data(), d_f, nf_copy * sizeof(double),
-                             kCudaMemcpyD2H, cuda_stream) != 0 ||
-        rt.cuda_stream_sync(cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync D2H failed for d_f accumulation");
-      return 7;
-    }}
-    for (size_t k = 0; k < nf_copy; ++k) {{
-      h_f_acc[k] += f_all[k] * f_scale;
-    }}
-    if (rt.cuda_memcpy_async(d_f, h_f_acc.data(), nf_copy * sizeof(double),
-                             kCudaMemcpyH2D, cuda_stream) != 0 ||
-        rt.cuda_stream_sync(cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync H2D failed for d_f");
-      return 7;
-    }}
-  }}
-  if (d_e_atom && !e_atom.empty()) {{
-    for (double& v : e_atom) v *= e_scale;
-    if (rt.cuda_memcpy_async(d_e_atom, e_atom.data(), e_atom.size() * sizeof(double),
-                             kCudaMemcpyH2D, cuda_stream) != 0 ||
-        rt.cuda_stream_sync(cuda_stream) != 0) {{
-      set_error("cudaMemcpyAsync H2D failed for d_e_atom");
-      return 7;
-    }}
+  if (d_e_atom && !res.e_atom.empty()) {{
+    for (double& v : res.e_atom) v *= e_scale;
+    if (!h2d_vec(d_e_atom, res.e_atom, cuda_stream, true, "d_e_atom", err)) return fail(7);
   }}
   return 0;
 }}
@@ -1640,6 +1414,18 @@ const char* gqc_mlip_cuda_last_error(gqc_mlip_cuda_handle_t /*handle*/) {{
 
 }}  // extern "C"
 """
+
+
+def _validate_aoti_species(
+    pt2_path: Path,
+    type_map: list[str] | tuple[str, ...],
+    species: tuple[str, ...] | None,
+) -> None:
+    if species is not None and tuple(species) != tuple(type_map):
+        raise ValueError(
+            f"Pure AOTI archive {pt2_path} has fixed type_map={tuple(type_map)}; "
+            f"got incompatible species={tuple(species)}."
+        )
 
 
 def build_aoti_pt2_bundle(
@@ -1679,18 +1465,12 @@ def build_aoti_pt2_bundle(
                 f"(AOTI_DEVICE_KEY={dev_key!r}) and cannot produce a universal target={raw_target!r} bundle. "
                 f"Pass target={dev_key!r} or target='auto'."
             )
-        if req == "cpu" and dev_key == "cuda":
+        if req in ("cpu", "cuda") and req != dev_key:
+            dev_label = dev_key.upper()
             raise ValueError(
-                f"Pure AOTInductor archive {p} was compiled for CUDA "
-                f"(AOTI_DEVICE_KEY={dev_key!r}), which cannot run with target='cpu'. "
-                "Pass target='cuda'/'auto' or re-freeze the .pt2 model on CPU."
-            )
-        if req == "cuda" and dev_key == "cpu":
-            raise ValueError(
-                f"Pure AOTInductor archive {p} was compiled for CPU "
-                f"(AOTI_DEVICE_KEY={dev_key!r}), which cannot run with target='cuda'. "
-                "Pass target='cpu'/'auto' (and Simulation(..., device='cpu')) or "
-                "re-freeze the .pt2 model on CUDA."
+                f"Pure AOTInductor archive {p} was compiled for {dev_label} "
+                f"(AOTI_DEVICE_KEY={dev_key!r}), which cannot run with target={req!r}. "
+                f"Pass target={dev_key!r}/'auto' or re-freeze the .pt2 model on {req.upper()}."
             )
 
     resolved_libtorch = _find_libtorch_dir(libtorch_dir)
@@ -1722,12 +1502,11 @@ def build_aoti_pt2_bundle(
                 cached_meta = json.loads(
                     zf.read(info.deepmd_metadata_entry).decode("utf-8")
                 )
-            cached_tmap = tuple(str(t) for t in (cached_meta.get("type_map") or ()))
-            if tuple(species) != cached_tmap:
-                raise ValueError(
-                    f"Pure AOTI archive {p} has fixed type_map={cached_tmap}; "
-                    f"got incompatible species={tuple(species)}."
-                )
+            _validate_aoti_species(
+                p,
+                [str(t) for t in (cached_meta.get("type_map") or ())],
+                species,
+            )
         return PotentialBundle(
             so_paths=(cached_so.resolve(),),
             weights_paths=(None,),
@@ -1763,11 +1542,7 @@ def build_aoti_pt2_bundle(
     type_map = [str(t) for t in (meta.get("type_map") or ())]
     if not type_map:
         raise ValueError(f"Pure AOTI archive {p} has empty 'type_map' in metadata.json")
-    if species is not None and tuple(species) != tuple(type_map):
-        raise ValueError(
-            f"Pure AOTI archive {p} has fixed type_map={tuple(type_map)}; "
-            f"got incompatible species={tuple(species)}."
-        )
+    _validate_aoti_species(p, type_map, species)
 
     rcut = float(meta.get("rcut", 0.0))
     if not (rcut > 0.0):
@@ -1798,19 +1573,19 @@ def build_aoti_pt2_bundle(
             f"Pure AOTI adapter does not yet support atomic parameters (dim_aparam={dim_aparam}) in {p}."
         )
 
-    dim_fparam = int(meta.get("dim_fparam", 0) or 0)
-    default_fparam = [float(v) for v in (meta.get("default_fparam") or ())]
-    if default_fparam and len(default_fparam) != dim_fparam:
-        raise ValueError(
-            f"Pure AOTI archive {p} has len(default_fparam)={len(default_fparam)} != dim_fparam={dim_fparam}"
-        )
+    def _read_dim_and_default(dim_key: str, val_key: str) -> tuple[int, list[float]]:
+        dim_v = int(meta.get(dim_key, 0) or 0)
+        vals = [float(v) for v in (meta.get(val_key) or ())]
+        if vals and len(vals) != dim_v:
+            raise ValueError(
+                f"Pure AOTI archive {p} has len({val_key})={len(vals)} != {dim_key}={dim_v}"
+            )
+        return dim_v, vals
 
-    dim_chg_spin = int(meta.get("dim_chg_spin", 0) or 0)
-    default_chg_spin = [float(v) for v in (meta.get("default_chg_spin") or ())]
-    if default_chg_spin and len(default_chg_spin) != dim_chg_spin:
-        raise ValueError(
-            f"Pure AOTI archive {p} has len(default_chg_spin)={len(default_chg_spin)} != dim_chg_spin={dim_chg_spin}"
-        )
+    dim_fparam, default_fparam = _read_dim_and_default("dim_fparam", "default_fparam")
+    dim_chg_spin, default_chg_spin = _read_dim_and_default(
+        "dim_chg_spin", "default_chg_spin"
+    )
 
     pair_exclude = [
         (int(pair[0]), int(pair[1])) for pair in (meta.get("pair_exclude_types") or ())
