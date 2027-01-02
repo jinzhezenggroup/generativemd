@@ -147,6 +147,7 @@ add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS})
 set(GMD_INTERNAL_INCLUDE_DIRS
   "${GMD_GEN_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/engine"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/parallel"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/sampling"

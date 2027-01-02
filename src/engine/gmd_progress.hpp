@@ -5,6 +5,7 @@
 #define GENERATIVEMD_GMD_PROGRESS_HPP
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_device_runtime.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,10 +14,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-
-#ifdef GMD_HAS_CUDA
-#include <cuda_runtime.h>
-#endif
 
 namespace gmd {
 
@@ -141,20 +138,19 @@ inline std::string format_mlip_cuda_eval_error(const char* api_name,
   if (model_id && model_id[0]) oss << ", model=" << model_id;
   if (architecture && architecture[0]) oss << ", arch=" << architecture;
   if (precision_mode && precision_mode[0]) oss << ", prec=" << precision_mode;
-#ifdef GMD_HAS_CUDA
-  const cudaError_t last_err = cudaGetLastError();
-  if (last_err != cudaSuccess) {
-    oss << ", cuda_err=" << cudaGetErrorName(last_err) << " (" << cudaGetErrorString(last_err) << ")";
+  const std::string dev_err = dev::last_error_string();
+  if (!dev_err.empty()) {
+    oss << ", dev_err=" << dev_err;
   }
-  size_t free_b = 0, total_b = 0;
-  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+  dev::MemoryInfo mem{};
+  if (dev::query_memory_info(mem)) {
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     char mem_buf[96];
     std::snprintf(mem_buf, sizeof(mem_buf), ", gpu_mem_free=%.2f/%.2f GiB",
-                  static_cast<double>(free_b) / kGiB, static_cast<double>(total_b) / kGiB);
+                  static_cast<double>(mem.free_bytes) / kGiB,
+                  static_cast<double>(mem.total_bytes) / kGiB);
     oss << mem_buf;
   }
-#endif
   oss << "]";
   if (raw.find("cuda_prepare") != std::string::npos) {
     oss << " — `cuda_prepare` allocates the compiled model's dynamic GPU workspace arena for "

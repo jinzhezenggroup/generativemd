@@ -10,18 +10,16 @@
 #ifndef GENERATIVEMD_GMD_PME_CUH
 #define GENERATIVEMD_GMD_PME_CUH
 
-#include <cufft.h>
-#include <cuda_runtime.h>
-#include <dlfcn.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "gmd_device_runtime.hpp"
+#include "gmd_fft_runtime.hpp"
 #include "gmd_kernels.cuh"
 #include "gmd_particle_mesh.cuh"
 #include "gmd_pme_excl.cuh"
@@ -34,108 +32,27 @@ static_assert(
         offsetof(GmdBox, inv_lx) - offsetof(GmdBox, lx) == 6 * sizeof(double),
     "GmdBox layout must expose contiguous lo[3] and 12-double H/H^-1 for compiled PME kernels");
 
-// Lazily resolved cuFFT C API symbols via dlopen so libgmd_core.so has ZERO hard DT_NEEDED
-// dependency on libcufft.so and loads cleanly on CPU-only hosts (or GPU hosts without cuFFT
-// until GPU Smooth PME is explicitly requested).
-struct CufftApi {
-  using Plan3dFn = cufftResult (*)(cufftHandle*, int, int, int, cufftType);
-  using SetStreamFn = cufftResult (*)(cufftHandle, cudaStream_t);
-  using ExecD2ZFn = cufftResult (*)(cufftHandle, cufftDoubleReal*, cufftDoubleComplex*);
-  using ExecZ2DFn = cufftResult (*)(cufftHandle, cufftDoubleComplex*, cufftDoubleReal*);
-  using ExecR2CFn = cufftResult (*)(cufftHandle, cufftReal*, cufftComplex*);
-  using ExecC2RFn = cufftResult (*)(cufftHandle, cufftComplex*, cufftReal*);
-  using DestroyFn = cufftResult (*)(cufftHandle);
-
-  void* handle = nullptr;
-  Plan3dFn plan3d = nullptr;
-  SetStreamFn set_stream = nullptr;
-  ExecD2ZFn exec_d2z = nullptr;
-  ExecZ2DFn exec_z2d = nullptr;
-  ExecR2CFn exec_r2c = nullptr;
-  ExecC2RFn exec_c2r = nullptr;
-  DestroyFn destroy = nullptr;
-};
-
-inline const CufftApi& load_cufft_api() {
-  static const CufftApi api = []() -> CufftApi {
-    CufftApi a{};
-    auto bind_from = [&](void* h) -> bool {
-      a.plan3d = reinterpret_cast<CufftApi::Plan3dFn>(dlsym(h, "cufftPlan3d"));
-      a.set_stream = reinterpret_cast<CufftApi::SetStreamFn>(dlsym(h, "cufftSetStream"));
-      a.exec_d2z = reinterpret_cast<CufftApi::ExecD2ZFn>(dlsym(h, "cufftExecD2Z"));
-      a.exec_z2d = reinterpret_cast<CufftApi::ExecZ2DFn>(dlsym(h, "cufftExecZ2D"));
-      a.exec_r2c = reinterpret_cast<CufftApi::ExecR2CFn>(dlsym(h, "cufftExecR2C"));
-      a.exec_c2r = reinterpret_cast<CufftApi::ExecC2RFn>(dlsym(h, "cufftExecC2R"));
-      a.destroy = reinterpret_cast<CufftApi::DestroyFn>(dlsym(h, "cufftDestroy"));
-      return a.plan3d && a.set_stream && a.exec_d2z && a.exec_z2d && a.destroy;
-    };
-
-    // 1. Reuse already-loaded libcufft (e.g. preloaded by Python from `nvidia-cufft-cu12`).
-    if (bind_from(RTLD_DEFAULT)) return a;
-
-    std::vector<std::string> candidates;
-    if (const char* env = std::getenv("GMD_CUFFT_LIB"); env && env[0]) {
-      candidates.emplace_back(env);
-    }
-    candidates.emplace_back("libcufft.so.11");
-    candidates.emplace_back("libcufft.so.12");
-    candidates.emplace_back("libcufft.so");
-    for (const char* env_cuda : {"CUDA_HOME", "CUDA_PATH"}) {
-      if (const char* root = std::getenv(env_cuda); root && root[0]) {
-        candidates.emplace_back(std::string(root) + "/lib64/libcufft.so.11");
-        candidates.emplace_back(std::string(root) + "/lib64/libcufft.so.12");
-        candidates.emplace_back(std::string(root) + "/lib64/libcufft.so");
-      }
-    }
-    candidates.emplace_back("/usr/local/cuda/lib64/libcufft.so.11");
-    candidates.emplace_back("/usr/local/cuda/lib64/libcufft.so.12");
-    candidates.emplace_back("/usr/local/cuda/lib64/libcufft.so");
-
-    for (const auto& name : candidates) {
-      void* h = dlopen(name.c_str(), RTLD_LAZY | RTLD_GLOBAL);
-      if (h) {
-        if (bind_from(h)) {
-          a.handle = h;
-          return a;
-        }
-        dlclose(h);
-      }
-    }
-    return CufftApi{};
-  }();
-
-  if (!api.plan3d) {
-    throw std::runtime_error(
-        "GPU Smooth PME requires libcufft, which could not be loaded via dlopen. "
-        "Install it with `pip install \"generativemd[cuda]\"` (provides nvidia-cufft-cu12), "
-        "set GMD_CUFFT_LIB=/path/to/libcufft.so.11, or add the CUDA Toolkit lib64 directory "
-        "to LD_LIBRARY_PATH.");
-  }
-  return api;
-}
-
-// Reusable GPU cuFFT Smooth-PME workspace.
+// Reusable GPU Smooth-PME workspace backed by the hardware-agnostic 3D FFT runtime (`gmd::dev::Fft3dPlan`).
 struct GpuPmeState {
   int32_t k0 = 0, k1 = 0, k2 = 0;
   double beta = 0.30;
   double self_energy_ev = 0.0;
   double total_q = 0.0;
 
-  cufftHandle plan_fwd = 0;
-  cufftHandle plan_inv = 0;
+  dev::Fft3dPlan fft_plan{};
   bool plans_ready = false;
   bool mixed_precision = false;
 
   double* d_q_grid = nullptr;
   double* d_phi_grid = nullptr;
-  cufftDoubleComplex* d_q_hat = nullptr;
+  dev::Complex64* d_q_hat = nullptr;
   double* d_bm0 = nullptr;
   double* d_bm1 = nullptr;
   double* d_bm2 = nullptr;
 
   float* d_q_grid_f = nullptr;
   float* d_phi_grid_f = nullptr;
-  cufftComplex* d_q_hat_f = nullptr;
+  dev::Complex32* d_q_hat_f = nullptr;
   float* d_bm0_f = nullptr;
   float* d_bm1_f = nullptr;
   float* d_bm2_f = nullptr;
@@ -150,7 +67,7 @@ struct GpuPmeState {
            a.xy == b.xy && a.xz == b.xz && a.yz == b.yz;
   }
 
-  void refresh_g_cache(const GmdBox& cell, cudaStream_t stream) {
+  void refresh_g_cache(const GmdBox& cell, dev::StreamHandle stream) {
     if (!mixed_precision || !plans_ready || d_g_cache_f == nullptr) return;
     if (g_cache_valid && boxes_match_pme(cached_g_cell, cell)) return;
     const float pref = static_cast<float>(4.0 * kPi * kCoulombEvAng);
@@ -164,7 +81,7 @@ struct GpuPmeState {
 
   static int32_t choose_fft_dim(double L, double spacing) {
     int32_t n = std::max<int32_t>(8, static_cast<int32_t>(std::ceil(L / std::max(spacing, 0.25))));
-    // Round up to next smooth 2^a * 3^b * 5^c even integer for optimal cuFFT throughput.
+    // Round up to next smooth 2^a * 3^b * 5^c even integer for optimal 3D FFT throughput.
     while (true) {
       if ((n & 1) == 0) {
         int32_t t = n;
@@ -187,7 +104,7 @@ struct GpuPmeState {
   }
 
   void init(const GmdBox& cell, double rcut, double ewald_beta, double grid_spacing,
-            const std::vector<double>& h_q, cudaStream_t stream,
+            const std::vector<double>& h_q, dev::StreamHandle stream,
             bool use_mixed_precision = false) {
     double abc[3];
     cell.lattice_lengths(abc);
@@ -198,11 +115,10 @@ struct GpuPmeState {
   }
 
   void init(const double box[3], double rcut, double ewald_beta, double grid_spacing,
-            const std::vector<double>& h_q, cudaStream_t stream,
+            const std::vector<double>& h_q, dev::StreamHandle stream,
             bool use_mixed_precision = false) {
     destroy();
-    const auto& cufft = load_cufft_api();
-    mixed_precision = use_mixed_precision && (cufft.exec_r2c != nullptr) && (cufft.exec_c2r != nullptr);
+    mixed_precision = use_mixed_precision && dev::Fft3dPlan::supports_fp32();
     beta = (ewald_beta > 0.0) ? ewald_beta : (std::sqrt(-std::log(1e-5)) / std::max(rcut, 4.0));
     const double sp = (grid_spacing > 0.0) ? grid_spacing : 1.0;
     k0 = choose_fft_dim(box[0], sp);
@@ -223,46 +139,27 @@ struct GpuPmeState {
 
     if (mixed_precision) {
       const int32_t n_loc = static_cast<int32_t>(h_q.size());
-      if (cudaMalloc(&d_q_grid_f, n_real * sizeof(float)) != cudaSuccess ||
-          cudaMalloc(&d_phi_grid_f, n_real * sizeof(float)) != cudaSuccess ||
-          cudaMalloc(&d_q_hat_f, n_cplx * sizeof(cufftComplex)) != cudaSuccess ||
-          cudaMalloc(&d_bm0_f, k0 * sizeof(float)) != cudaSuccess ||
-          cudaMalloc(&d_bm1_f, k1 * sizeof(float)) != cudaSuccess ||
-          cudaMalloc(&d_bm2_f, k2 * sizeof(float)) != cudaSuccess ||
-          cudaMalloc(&d_g_cache_f, n_cplx * sizeof(float)) != cudaSuccess ||
-          (n_loc > 0 && cudaMalloc(&d_f_pme_f32, static_cast<size_t>(n_loc) * 3 * sizeof(float)) != cudaSuccess)) {
-        throw std::runtime_error("CUDA allocation failed in GpuPmeState::init (SPFP)");
-      }
+      dev::alloc_dev(d_q_grid_f, n_real, "pme.q_grid_f");
+      dev::alloc_dev(d_phi_grid_f, n_real, "pme.phi_grid_f");
+      dev::alloc_dev(d_q_hat_f, n_cplx, "pme.q_hat_f");
+      dev::alloc_dev(d_g_cache_f, n_cplx, "pme.g_cache_f");
+      if (n_loc > 0) dev::alloc_dev(d_f_pme_f32, static_cast<size_t>(n_loc) * 3, "pme.f_f32");
       cap_f_pme = n_loc;
       g_cache_valid = false;
       std::vector<float> b0f(b0.begin(), b0.end()), b1f(b1.begin(), b1.end()),
           b2f(b2.begin(), b2.end());
-      cudaMemcpy(d_bm0_f, b0f.data(), k0 * sizeof(float), cudaMemcpyHostToDevice);
-      cudaMemcpy(d_bm1_f, b1f.data(), k1 * sizeof(float), cudaMemcpyHostToDevice);
-      cudaMemcpy(d_bm2_f, b2f.data(), k2 * sizeof(float), cudaMemcpyHostToDevice);
-      if (cufft.plan3d(&plan_fwd, k0, k1, k2, CUFFT_R2C) != CUFFT_SUCCESS ||
-          cufft.plan3d(&plan_inv, k0, k1, k2, CUFFT_C2R) != CUFFT_SUCCESS) {
-        throw std::runtime_error("cufftPlan3d (SPFP) failed in GpuPmeState::init");
-      }
+      dev::upload_sync(d_bm0_f, b0f.data(), static_cast<size_t>(k0), "pme.bm0_f");
+      dev::upload_sync(d_bm1_f, b1f.data(), static_cast<size_t>(k1), "pme.bm1_f");
+      dev::upload_sync(d_bm2_f, b2f.data(), static_cast<size_t>(k2), "pme.bm2_f");
     } else {
-      if (cudaMalloc(&d_q_grid, n_real * sizeof(double)) != cudaSuccess ||
-          cudaMalloc(&d_phi_grid, n_real * sizeof(double)) != cudaSuccess ||
-          cudaMalloc(&d_q_hat, n_cplx * sizeof(cufftDoubleComplex)) != cudaSuccess ||
-          cudaMalloc(&d_bm0, k0 * sizeof(double)) != cudaSuccess ||
-          cudaMalloc(&d_bm1, k1 * sizeof(double)) != cudaSuccess ||
-          cudaMalloc(&d_bm2, k2 * sizeof(double)) != cudaSuccess) {
-        throw std::runtime_error("CUDA allocation failed in GpuPmeState::init");
-      }
-      cudaMemcpy(d_bm0, b0.data(), k0 * sizeof(double), cudaMemcpyHostToDevice);
-      cudaMemcpy(d_bm1, b1.data(), k1 * sizeof(double), cudaMemcpyHostToDevice);
-      cudaMemcpy(d_bm2, b2.data(), k2 * sizeof(double), cudaMemcpyHostToDevice);
-      if (cufft.plan3d(&plan_fwd, k0, k1, k2, CUFFT_D2Z) != CUFFT_SUCCESS ||
-          cufft.plan3d(&plan_inv, k0, k1, k2, CUFFT_Z2D) != CUFFT_SUCCESS) {
-        throw std::runtime_error("cufftPlan3d failed in GpuPmeState::init");
-      }
+      dev::alloc_dev(d_q_grid, n_real, "pme.q_grid");
+      dev::alloc_dev(d_phi_grid, n_real, "pme.phi_grid");
+      dev::alloc_dev(d_q_hat, n_cplx, "pme.q_hat");
+      dev::upload_sync(d_bm0, b0.data(), static_cast<size_t>(k0), "pme.bm0");
+      dev::upload_sync(d_bm1, b1.data(), static_cast<size_t>(k1), "pme.bm1");
+      dev::upload_sync(d_bm2, b2.data(), static_cast<size_t>(k2), "pme.bm2");
     }
-    cufft.set_stream(plan_fwd, stream);
-    cufft.set_stream(plan_inv, stream);
+    fft_plan.init(k0, k1, k2, mixed_precision, stream);
     plans_ready = true;
   }
 
@@ -275,11 +172,10 @@ struct GpuPmeState {
                                   const double* d_q,
                                   double* d_pe_ptr,
                                   double* d_vir_ptr,
-                                  cudaStream_t pme_stream,
+                                  dev::StreamHandle pme_stream,
                                   const GmdBox* d_cell = nullptr) {
     const size_t n_real = static_cast<size_t>(k0) * k1 * k2;
     const int32_t n_cplx = k0 * k1 * (k2 / 2 + 1);
-    const auto& cufft = load_cufft_api();
     const double* h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
     const double* hinv6 = (d_cell != nullptr) ? nullptr : &cell.inv_lx;
     const double* orig3 = (d_cell != nullptr) ? nullptr : &cell.lo[0];
@@ -292,12 +188,10 @@ struct GpuPmeState {
       if (d_cell == nullptr) {
         refresh_g_cache(cell, pme_stream);
       }
-      cudaMemsetAsync(d_q_grid_f, 0, n_real * sizeof(float), pme_stream);
+      dev::zero_async(d_q_grid_f, n_real, pme_stream, "pme.zero_q_grid_f");
       compiled_pm::launch_spread_fp32(
           nlocal, k0, k1, k2, h6, hinv6, orig3, d_h12, d_orig3, d_x, d_q, d_q_grid_f, pme_stream);
-      if (cufft.exec_r2c(plan_fwd, d_q_grid_f, d_q_hat_f) != CUFFT_SUCCESS) {
-        throw std::runtime_error("cufftExecR2C failed in PME");
-      }
+      fft_plan.exec_r2c_fp32(d_q_grid_f, d_q_hat_f, "PME R2C");
       if (d_pe_ptr == nullptr && d_vir_ptr == nullptr && g_cache_valid && d_g_cache_f != nullptr) {
         compiled_pm::launch_spectral_mul_cached_fp32(n_cplx, d_g_cache_f, d_q_hat_f, pme_stream);
       } else {
@@ -305,22 +199,16 @@ struct GpuPmeState {
             k0, k1, k2, h6, hinv6, d_h12, static_cast<float>(pref), static_cast<float>(decay),
             d_bm0_f, d_bm1_f, d_bm2_f, d_q_hat_f, d_pe_ptr, d_vir_ptr, pme_stream);
       }
-      if (cufft.exec_c2r(plan_inv, d_q_hat_f, d_phi_grid_f) != CUFFT_SUCCESS) {
-        throw std::runtime_error("cufftExecC2R failed in PME");
-      }
+      fft_plan.exec_c2r_fp32(d_q_hat_f, d_phi_grid_f, "PME C2R");
     } else {
-      cudaMemsetAsync(d_q_grid, 0, n_real * sizeof(double), pme_stream);
+      dev::zero_async(d_q_grid, n_real, pme_stream, "pme.zero_q_grid");
       compiled_pm::launch_spread_fp64(
           nlocal, k0, k1, k2, h6, hinv6, orig3, d_h12, d_orig3, d_x, d_q, d_q_grid, pme_stream);
-      if (cufft.exec_d2z(plan_fwd, d_q_grid, d_q_hat) != CUFFT_SUCCESS) {
-        throw std::runtime_error("cufftExecD2Z failed in PME");
-      }
+      fft_plan.exec_r2c_fp64(d_q_grid, d_q_hat, "PME D2Z");
       compiled_pm::launch_spectral_convolve_fp64(
           k0, k1, k2, h6, hinv6, d_h12, pref, decay,
           d_bm0, d_bm1, d_bm2, d_q_hat, d_pe_ptr, d_vir_ptr, pme_stream);
-      if (cufft.exec_z2d(plan_inv, d_q_hat, d_phi_grid) != CUFFT_SUCCESS) {
-        throw std::runtime_error("cufftExecZ2D failed in PME");
-      }
+      fft_plan.exec_c2r_fp64(d_q_hat, d_phi_grid, "PME Z2D");
     }
   }
 
@@ -332,7 +220,7 @@ struct GpuPmeState {
                                                  const double* d_q,
                                                  double* d_pe_ptr,
                                                  double* d_vir_ptr,
-                                                 cudaStream_t pme_stream,
+                                                 dev::StreamHandle pme_stream,
                                                  const GmdBox* d_cell = nullptr) {
     eval_reciprocal_grid_phase(nlocal, cell, d_x, d_q, d_pe_ptr, d_vir_ptr, pme_stream, d_cell);
     const double* h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
@@ -375,7 +263,7 @@ struct GpuPmeState {
                                     double* d_vir_ptr,
                                     double& host_const_pe,
                                     double host_const_vir6[6],
-                                    cudaStream_t stream,
+                                    dev::StreamHandle stream,
                                     const GmdBox* d_cell = nullptr) {
     const double* h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
     const double* hinv6 = (d_cell != nullptr) ? nullptr : &cell.inv_lx;
@@ -419,7 +307,7 @@ struct GpuPmeState {
                        double* d_vir_ptr,
                        double& host_const_pe,
                        double host_const_vir6[6],
-                       cudaStream_t stream,
+                       dev::StreamHandle stream,
                        const GmdBox* d_cell = nullptr) {
     eval_reciprocal_grid_phase(nlocal, cell, d_x, d_q, d_pe_ptr, d_vir_ptr, stream, d_cell);
     eval_reciprocal_gather_phase(nlocal, cell, d_x, d_q, n_excl_pairs, d_excl_pairs, d_f,
@@ -440,7 +328,7 @@ struct GpuPmeState {
                        double* d_vir_ptr,
                        double& host_const_pe,
                        double host_const_vir6[6],
-                       cudaStream_t stream) {
+                       dev::StreamHandle stream) {
     eval_reciprocal(nlocal, GmdBox::ortho(lo, box, pbc), d_x, d_q, n_excl_pairs, d_excl_pairs,
                     d_f, d_pe_ptr, d_vir_ptr, host_const_pe, host_const_vir6, stream);
   }
@@ -452,7 +340,7 @@ struct GpuPmeState {
                                     const double* d_site_x,
                                     double* d_site_phi,
                                     double* d_site_efield,
-                                    cudaStream_t stream) const {
+                                    dev::StreamHandle stream) const {
     if (n_sites <= 0) return;
     compiled_pm::launch_eval_field_and_grad_fp64(
         n_sites, k0, k1, k2, &cell.lx, &cell.inv_lx, &cell.lo[0],
@@ -470,29 +358,24 @@ struct GpuPmeState {
                                      const double* d_mm_x,
                                      const double* d_mm_q,
                                      double* d_f,
-                                     cudaStream_t stream) {
+                                     dev::StreamHandle stream) {
     if (n_qm_sites <= 0 || nlocal <= 0) return;
     const size_t n_real = static_cast<size_t>(k0) * k1 * k2;
     const double pref = 4.0 * kPi * kCoulombEvAng;
     const double decay = 0.25 / (beta * beta);
 
-    cudaMemsetAsync(d_q_grid, 0, n_real * sizeof(double), stream);
+    dev::zero_async(d_q_grid, n_real, stream, "pme.qmmm_zero_q_grid");
     compiled_pm::launch_spread_fp64(
         n_qm_sites, k0, k1, k2, &cell.lx, &cell.inv_lx, &cell.lo[0], nullptr, nullptr,
         d_qm_x, d_qm_q, d_q_grid, stream);
 
-    const auto& cufft = load_cufft_api();
-    if (cufft.exec_d2z(plan_fwd, d_q_grid, d_q_hat) != CUFFT_SUCCESS) {
-      throw std::runtime_error("cufftExecD2Z failed in QM/MM reaction-field PME");
-    }
+    fft_plan.exec_r2c_fp64(d_q_grid, d_q_hat, "QM/MM reaction-field PME D2Z");
 
     compiled_pm::launch_spectral_convolve_fp64(
         k0, k1, k2, &cell.lx, &cell.inv_lx, nullptr, pref, decay,
         d_bm0, d_bm1, d_bm2, d_q_hat, nullptr, nullptr, stream);
 
-    if (cufft.exec_z2d(plan_inv, d_q_hat, d_phi_grid) != CUFFT_SUCCESS) {
-      throw std::runtime_error("cufftExecZ2D failed in QM/MM reaction-field PME");
-    }
+    fft_plan.exec_c2r_fp64(d_q_hat, d_phi_grid, "QM/MM reaction-field PME Z2D");
 
     compiled_pm::launch_gather_grad_fp64_to_fp64(
         nlocal, k0, k1, k2, &cell.lx, &cell.inv_lx, &cell.lo[0], nullptr, nullptr,
@@ -500,30 +383,10 @@ struct GpuPmeState {
   }
 
   void destroy() {
-    if (plans_ready) {
-      const auto& cufft = load_cufft_api();
-      cufft.destroy(plan_fwd);
-      cufft.destroy(plan_inv);
-      plans_ready = false;
-    }
-    auto fr = [](auto*& p) {
-      if (p) cudaFree(p);
-      p = nullptr;
-    };
-    fr(d_q_grid);
-    fr(d_phi_grid);
-    fr(d_q_hat);
-    fr(d_bm0);
-    fr(d_bm1);
-    fr(d_bm2);
-    fr(d_q_grid_f);
-    fr(d_phi_grid_f);
-    fr(d_q_hat_f);
-    fr(d_bm0_f);
-    fr(d_bm1_f);
-    fr(d_bm2_f);
-    fr(d_g_cache_f);
-    fr(d_f_pme_f32);
+    fft_plan.destroy();
+    plans_ready = false;
+    dev::free_dev_all(d_q_grid, d_phi_grid, d_q_hat, d_bm0, d_bm1, d_bm2, d_q_grid_f, d_phi_grid_f,
+                      d_q_hat_f, d_bm0_f, d_bm1_f, d_bm2_f, d_g_cache_f, d_f_pme_f32);
     cap_f_pme = 0;
     g_cache_valid = false;
     mixed_precision = false;

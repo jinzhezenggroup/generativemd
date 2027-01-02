@@ -17,8 +17,6 @@
 #ifndef GENERATIVEMD_GMD_KERNELS_CUH
 #define GENERATIVEMD_GMD_KERNELS_CUH
 
-#include <cub/device/device_scan.cuh>
-#include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <generativeqc/c_api/mlip_cuda.h>
 #include <cctype>
@@ -31,87 +29,33 @@
 #include <vector>
 
 #include "gmd_cell.hpp"
+#include "gmd_device_runtime.hpp"
 
 namespace gmd {
 
-// Shared CUDA lifecycle & allocation primitives reused across single-GPU, multi-GPU DD,
-// distributed MPI DD, and cluster/water nonbonded workspaces.
-inline void check_cuda_call(cudaError_t e, const char* what) {
-  if (e != cudaSuccess) {
-    throw std::runtime_error(std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
-  }
-}
+// Forward lifecycle helpers into `gmd::` from the hardware-agnostic runtime layer `gmd::dev`.
+using dev::alloc_dev;
+using dev::destroy_events_all;
+using dev::destroy_streams_all;
+using dev::free_dev_all;
+using dev::realloc_dev;
 
+inline void check_cuda_call(dev::StatusCode e, const char* what) { dev::check_status(e, what); }
 template <typename T>
 inline void free_dev_ptr(T*& p) {
-  if (p) {
-    cudaFree(p);
-    p = nullptr;
-  }
+  dev::free_dev(p);
 }
-
-template <typename... Ts>
-inline void free_dev_all(Ts*&... ps) {
-  (free_dev_ptr(ps), ...);
-}
-
 template <typename T>
-inline void free_host_ptr(T*& p) {
-  if (p) {
-    cudaFreeHost(p);
-    p = nullptr;
-  }
+inline void alloc_host(T*& p, size_t count, const char* what = "alloc_pinned") {
+  dev::alloc_pinned(p, count, what);
 }
-
 template <typename... Ts>
 inline void free_host_all(Ts*&... ps) {
-  (free_host_ptr(ps), ...);
+  dev::free_pinned_all(ps...);
 }
-
-template <typename... Ts>
-inline void destroy_events_all(Ts&... evs) {
-  auto d = [](cudaEvent_t& ev) {
-    if (ev) {
-      cudaEventDestroy(ev);
-      ev = nullptr;
-    }
-  };
-  (d(evs), ...);
-}
-
-template <typename... Ts>
-inline void destroy_streams_all(Ts&... strms) {
-  auto d = [](cudaStream_t& s) {
-    if (s) {
-      cudaStreamDestroy(s);
-      s = nullptr;
-    }
-  };
-  (d(strms), ...);
-}
-
-template <typename T>
-inline void alloc_dev(T*& p, size_t count, const char* what = "cudaMalloc") {
-  check_cuda_call(cudaMalloc(&p, count * sizeof(T)), what);
-}
-
-template <typename T>
-inline void alloc_host(T*& p, size_t count, const char* what = "cudaHostAlloc") {
-  check_cuda_call(cudaHostAlloc(&p, count * sizeof(T), cudaHostAllocDefault), what);
-}
-
-template <typename T>
-inline void realloc_dev(T*& p, size_t count, const char* what = "cudaMalloc") {
-  free_dev_ptr(p);
-  if (count > 0) alloc_dev(p, count, what);
-}
-
 template <typename T>
 inline void upload_dev(T*& p, const T* src, size_t count, const char* what = "upload_dev") {
-  alloc_dev(p, count, what);
-  if (count > 0) {
-    check_cuda_call(cudaMemcpy(p, src, count * sizeof(T), cudaMemcpyHostToDevice), what);
-  }
+  dev::upload_sync(p, src, count, what);
 }
 
 // Minimum-image displacement dr = r_b - r_a under general triclinic or orthogonal PBC.
@@ -583,32 +527,26 @@ inline int32_t build_gpu_csr_nlist(
     void* d_cub_tmp, size_t cub_tmp_bytes,
     int32_t* h_scalar_i32,
     EnsureEdgeCapFn&& ensure_edge_cap,
-    cudaStream_t stream) {
+    dev::StreamHandle stream) {
   const int32_t ncells = nc[0] * nc[1] * nc[2];
   const int blk_all = (nall + 255) / 256;
-  check_cuda_call(cudaMemsetAsync(d_cell_counts, 0,
-                                  static_cast<size_t>(ncells + 1) * sizeof(int32_t), stream),
+  dev::zero_async(d_cell_counts, static_cast<size_t>(ncells + 1), stream,
                   "nlist memset cell_counts");
   count_cells_kernel<<<blk_all, 256, 0, stream>>>(
       nall, cell_origin[0], cell_origin[1], cell_origin[2],
       inv_cell_h[0], inv_cell_h[1], inv_cell_h[2],
       nc[0], nc[1], nc[2], d_x, d_atom_cell, d_cell_counts);
 
-  size_t tmp_bytes = cub_tmp_bytes;
-  check_cuda_call(cub::DeviceScan::ExclusiveSum(
-                      d_cub_tmp, tmp_bytes, d_cell_counts, d_cell_start, ncells + 1, stream),
-                  "nlist ExclusiveSum cells");
-  check_cuda_call(cudaMemcpyAsync(d_cell_write, d_cell_start,
-                                  static_cast<size_t>(ncells) * sizeof(int32_t),
-                                  cudaMemcpyDeviceToDevice, stream),
-                  "nlist copy cell_write");
+  dev::exclusive_sum_async(d_cub_tmp, cub_tmp_bytes, d_cell_counts, d_cell_start, ncells + 1,
+                           stream, "nlist ExclusiveSum cells");
+  dev::copy_d2d_async(d_cell_write, d_cell_start, static_cast<size_t>(ncells), stream,
+                      "nlist copy cell_write");
   scatter_cells_kernel<<<blk_all, 256, 0, stream>>>(
       nall, d_x, d_atom_cell, d_cell_write, d_cell_x4);
 
   const float r_csr_f = static_cast<float>(r_list) + 1e-3f;
   const float r_csr_sq_f = r_csr_f * r_csr_f;
-  check_cuda_call(cudaMemsetAsync(d_nlist_cnt + nlocal, 0, sizeof(int32_t), stream),
-                  "nlist memset sentinel");
+  dev::zero_async(d_nlist_cnt + nlocal, 1, stream, "nlist memset sentinel");
   auto launch_nlist = [&](auto fill_tag, int32_t* row_arg, int32_t* col_arg) {
     constexpr bool kFill = decltype(fill_tag)::value;
     if (nlocal <= 512) {
@@ -623,14 +561,10 @@ inline int32_t build_gpu_csr_nlist(
   };
   launch_nlist(std::false_type{}, d_nlist_cnt, nullptr);
 
-  tmp_bytes = cub_tmp_bytes;
-  check_cuda_call(cub::DeviceScan::ExclusiveSum(
-                      d_cub_tmp, tmp_bytes, d_nlist_cnt, d_row_ptr, nlocal + 1, stream),
-                  "nlist ExclusiveSum edges");
-  check_cuda_call(cudaMemcpyAsync(h_scalar_i32, d_row_ptr + nlocal, sizeof(int32_t),
-                                  cudaMemcpyDeviceToHost, stream),
-                  "nlist D2H total_edges");
-  check_cuda_call(cudaStreamSynchronize(stream), "nlist sync");
+  dev::exclusive_sum_async(d_cub_tmp, cub_tmp_bytes, d_nlist_cnt, d_row_ptr, nlocal + 1, stream,
+                           "nlist ExclusiveSum edges");
+  dev::copy_d2h_async(h_scalar_i32, d_row_ptr + nlocal, 1, stream, "nlist D2H total_edges");
+  dev::sync_stream(stream, "nlist sync");
   const int32_t total_edges = *h_scalar_i32;
 
   ensure_edge_cap(total_edges);

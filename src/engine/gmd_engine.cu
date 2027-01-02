@@ -19,6 +19,7 @@
 #ifdef GMD_HAS_CUDA
 #include "gmd_constraints.cuh"
 #include "gmd_dense_fourier.cuh"
+#include "gmd_device_runtime.hpp"
 #include "gmd_frame_pullback.cuh"
 #include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
@@ -29,8 +30,6 @@
 #include "gmd_pme.cuh"
 #include "gmd_pme_excl.cuh"
 
-#include <cub/device/device_scan.cuh>
-#include <cuda_runtime.h>
 #include <cstddef>
 
 static_assert(
@@ -55,14 +54,7 @@ static_assert(
 #include <vector>
 
 #ifdef GMD_HAS_CUDA
-#define GMD_CUDA_TRY(call)                                                                     \
-  do {                                                                                         \
-    cudaError_t _e = (call);                                                                   \
-    if (_e != cudaSuccess) {                                                                   \
-      throw std::runtime_error(std::string("CUDA error at ") + __FILE__ + ":" +                \
-                               std::to_string(__LINE__) + ": " + cudaGetErrorString(_e));      \
-    }                                                                                          \
-  } while (0)
+#define GMD_CUDA_TRY(call) gmd::dev::check_status_at((call), "engine", __FILE__, __LINE__)
 #endif
 
 namespace {
@@ -119,28 +111,10 @@ struct LoadedBundle {
   int32_t* d_model_type = nullptr;  // allocated only when n_models > 1
 
   void close() {
-    auto fr = [](auto*& p) {
-      if (p) cudaFree(p);
-      p = nullptr;
-    };
-    fr(d_sys_to_model);
-    fr(d_model_type);
-    fr(d_active_atoms);
-    fr(d_tmp_f);
-    fr(d_dprc_centers);
-    fr(d_dprc_center_x);
-    fr(d_dprc_is_center);
-    fr(d_dprc_types);
-    fr(d_dprc_count);
-    fr(d_halo_idx);
-    fr(d_halo_type);
-    fr(d_halo_x);
-    fr(d_halo_f);
-    fr(d_halo_tag);
-    fr(d_halo_map);
-    fr(d_halo_cnt);
-    fr(d_halo_row_ptr);
-    fr(d_halo_col_idx);
+    gmd::dev::free_dev_all(
+        d_sys_to_model, d_model_type, d_active_atoms, d_tmp_f, d_dprc_centers, d_dprc_center_x,
+        d_dprc_is_center, d_dprc_types, d_dprc_count, d_halo_idx, d_halo_type, d_halo_x,
+        d_halo_f, d_halo_tag, d_halo_map, d_halo_cnt, d_halo_row_ptr, d_halo_col_idx);
     cap_tmp_f = 0;
     cap_halo_edges = 0;
     if (sub_eng) {
@@ -318,16 +292,16 @@ struct gmd_engine_t {
   gmd::GpuClusterNbState cluster_nb;
   gmd::GpuWaterClusterNbState water_nb;
   gmd::GpuPmeState pme;
-  cudaStream_t pme_stream = nullptr;
-  cudaStream_t bonded_stream = nullptr;
-  cudaEvent_t ev_pme_start = nullptr;
-  cudaEvent_t ev_pme_done = nullptr;
-  cudaEvent_t ev_bonded_done = nullptr;
-  cudaGraphExec_t topo_steady_graph_exec = nullptr;
+  gmd::dev::StreamHandle pme_stream = nullptr;
+  gmd::dev::StreamHandle bonded_stream = nullptr;
+  gmd::dev::EventHandle ev_pme_start = nullptr;
+  gmd::dev::EventHandle ev_pme_done = nullptr;
+  gmd::dev::EventHandle ev_bonded_done = nullptr;
+  gmd::dev::CapturedGraph topo_steady_graph;
   bool topo_steady_graph_dirty = true;
   bool topo_steady_graph_disabled = false;
   gmd::GmdBox topo_steady_graph_cell{};
-  cudaGraphExec_t topo_whole_step_graph_exec = nullptr;
+  gmd::dev::CapturedGraph topo_whole_step_graph;
   bool topo_whole_step_dirty = true;
   bool topo_whole_step_disabled = false;
   int topo_whole_step_mode = -1;  // 0=NVE, 1=Langevin, 2=CSVR
@@ -358,8 +332,7 @@ struct gmd_engine_t {
       GmdStepCellDev tmp{};
       tmp.cell = cell;
       tmp.eff_half_skin_sq = eff_hs_sq;
-      GMD_CUDA_TRY(cudaMemcpyAsync(d_step_cell, &tmp, sizeof(GmdStepCellDev),
-                                   cudaMemcpyHostToDevice, stream));
+      gmd::dev::copy_h2d_async(d_step_cell, &tmp, 1, stream, "engine.step_cell");
     }
     if (coul_method == GMD_COUL_PME && pme.plans_ready && pme.mixed_precision) {
       pme.refresh_g_cache(cell, stream);
@@ -441,7 +414,7 @@ struct gmd_engine_t {
   // and tracked with non-timing CUDA events so thermo steps never stall the GPU stream.
   static constexpr int kThermoRingSlots = 64;
   struct AsyncThermoSlot {
-    cudaEvent_t ev = nullptr;
+    gmd::dev::EventHandle ev = nullptr;
     double* h_ev13 = nullptr;
     int64_t step = 0;
     bool in_prod = false;
@@ -458,7 +431,7 @@ struct gmd_engine_t {
 
   bool neighbors_valid = false;
   bool owns_stream = true;
-  cudaStream_t stream = nullptr;
+  gmd::dev::StreamHandle stream = nullptr;
 #endif  // GMD_HAS_CUDA
 
   ~gmd_engine_t() { destroy(); }
@@ -528,13 +501,12 @@ struct gmd_engine_t {
   }
 
   void ensure_cub_cap(int32_t max_items) {
-    size_t need = 0;
-    GMD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(nullptr, need, static_cast<int32_t*>(nullptr),
-                                               static_cast<int32_t*>(nullptr), max_items));
+    const size_t need =
+        gmd::dev::exclusive_sum_temp_bytes<int32_t>(max_items, "engine.exclusive_sum_bytes");
     if (need > cub_tmp_bytes) {
       cub_tmp_bytes = std::max<size_t>(need, 4096);
-      gmd::free_dev_ptr(d_cub_tmp);
-      GMD_CUDA_TRY(cudaMalloc(&d_cub_tmp, cub_tmp_bytes));
+      gmd::dev::free_dev(d_cub_tmp);
+      gmd::dev::alloc_bytes(d_cub_tmp, cub_tmp_bytes, "engine.cub_tmp");
     }
   }
 
@@ -563,13 +535,13 @@ struct gmd_engine_t {
       gmd::alloc_dev(ncx4, n, "cell_x4");
     }
     if (preserve_local && d_x) {
-      GMD_CUDA_TRY(cudaMemcpyAsync(nx, d_x, static_cast<size_t>(nlocal) * 3 * sizeof(double),
-                                   cudaMemcpyDeviceToDevice, stream));
-      GMD_CUDA_TRY(cudaMemcpyAsync(ntype, d_sys_type, static_cast<size_t>(nlocal) * sizeof(int32_t),
-                                   cudaMemcpyDeviceToDevice, stream));
-      GMD_CUDA_TRY(cudaMemcpyAsync(ntag, d_tag, static_cast<size_t>(nlocal) * sizeof(int32_t),
-                                   cudaMemcpyDeviceToDevice, stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+      gmd::dev::copy_d2d_async(nx, d_x, static_cast<size_t>(nlocal) * 3, stream,
+                               "engine.grow_x");
+      gmd::dev::copy_d2d_async(ntype, d_sys_type, static_cast<size_t>(nlocal), stream,
+                               "engine.grow_type");
+      gmd::dev::copy_d2d_async(ntag, d_tag, static_cast<size_t>(nlocal), stream,
+                               "engine.grow_tag");
+      gmd::dev::sync_stream(stream, "engine.grow_sync");
     }
     gmd::free_dev_all(d_x, d_f, d_sys_type, d_tag, d_atom_cell, d_cell_x4);
     d_x = nx; d_f = nf; d_sys_type = ntype; d_tag = ntag; d_atom_cell = nac; d_cell_x4 = ncx4;
@@ -596,14 +568,8 @@ struct gmd_engine_t {
   }
 
   void destroy_topo_graph() {
-    if (topo_steady_graph_exec) {
-      cudaGraphExecDestroy(topo_steady_graph_exec);
-      topo_steady_graph_exec = nullptr;
-    }
-    if (topo_whole_step_graph_exec) {
-      cudaGraphExecDestroy(topo_whole_step_graph_exec);
-      topo_whole_step_graph_exec = nullptr;
-    }
+    topo_steady_graph.reset();
+    topo_whole_step_graph.reset();
     topo_steady_graph_dirty = true;
     topo_whole_step_dirty = true;
   }
@@ -636,7 +602,7 @@ struct gmd_engine_t {
       if (solute_only && water_nb.has_water_grid && n_vsites == 0 && models.empty() &&
           !qmmm.active && boxes_equal(water_nb.cached_w_cell, cell)) {
         water_nb.wrap_and_hold_solute_only(cell, d_x, d_x_hold, d_tag, stream);
-        GMD_CUDA_TRY(cudaMemsetAsync(d_need_rebuild, 0, sizeof(int32_t), stream));
+        gmd::dev::zero_async(d_need_rebuild, 1, stream, "engine.zero_rb");
         nall = nlocal;
         if (water_nb.rebuild_solute_only(cell, nb_rcut, skin, d_x, d_q,
                                          cluster_nb.d_nb_atom_type, d_excl_row_ptr,
@@ -647,7 +613,7 @@ struct gmd_engine_t {
         }
       }
       water_nb.wrap_and_hold(cell, d_x, d_x_hold, d_tag, stream);
-      GMD_CUDA_TRY(cudaMemsetAsync(d_need_rebuild, 0, sizeof(int32_t), stream));
+      gmd::dev::zero_async(d_need_rebuild, 1, stream, "engine.zero_rb");
       nall = nlocal;
       water_nb.rebuild(cell, nb_rcut, skin, d_x, d_q, cluster_nb.d_nb_atom_type,
                        d_excl_row_ptr, d_excl_col_idx, h_scalar_i32, stream);
@@ -666,22 +632,22 @@ struct gmd_engine_t {
           n_vsites, /*update_hold=*/1, &cell.lx, &cell.inv_lx, pmask, nullptr,
           d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_x_hold, stream));
     }
-    GMD_CUDA_TRY(cudaMemsetAsync(d_need_rebuild, 0, sizeof(int32_t), stream));
+    gmd::dev::zero_async(d_need_rebuild, 1, stream, "engine.zero_rb");
 
     // 2. Build periodic ghost halo when PBC and cutoff > 0.
     int32_t nghost = 0;
     if (ghost_rcut > 0.0 && (n_img[0] > 0 || n_img[1] > 0 || n_img[2] > 0)) {
-      GMD_CUDA_TRY(cudaMemsetAsync(d_ghost_counts + nlocal, 0, sizeof(int32_t), stream));
+      gmd::dev::zero_async(d_ghost_counts + nlocal, 1, stream, "engine.zero_ghost_tail");
       gmd::ghosts_kernel<false><<<blk_n, 256, 0, stream>>>(
           nlocal, cell, n_img[0], n_img[1], n_img[2], r_list, d_x,
           nullptr, nullptr, d_ghost_counts, nullptr, nullptr);
 
       size_t tmp_bytes = cub_tmp_bytes;
-      GMD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-          d_cub_tmp, tmp_bytes, d_ghost_counts, d_ghost_off, nlocal + 1, stream));
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_scalar_i32, d_ghost_off + nlocal, sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+      gmd::dev::exclusive_sum_async(d_cub_tmp, tmp_bytes, d_ghost_counts, d_ghost_off, nlocal + 1,
+                                    stream, "engine.ghost_scan");
+      gmd::dev::copy_d2h_async(h_scalar_i32, d_ghost_off + nlocal, 1, stream,
+                               "engine.ghost_count");
+      gmd::dev::sync_stream(stream, "engine.ghost_sync");
       nghost = *h_scalar_i32;
 
       nall = nlocal + nghost;
@@ -738,8 +704,7 @@ struct gmd_engine_t {
 
   void sync_vsites_and_ghosts_before_eval(const gmd::GmdBox* d_cell = nullptr) {
     if (water_nb.active) {
-      GMD_CUDA_TRY(cudaMemsetAsync(d_f, 0, static_cast<size_t>(nlocal) * 3 * sizeof(double),
-                                   stream));
+      gmd::dev::zero_async(d_f, static_cast<size_t>(nlocal) * 3, stream, "engine.zero_f");
       return;
     }
     const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
@@ -786,7 +751,7 @@ struct gmd_engine_t {
     if (!has_constraints()) return false;
     double* d_cvir = nullptr;
     if (need_v && update_vel && dt_ps > 0.0) {
-      GMD_CUDA_TRY(cudaMemsetAsync(d_cons_vir6, 0, 6 * sizeof(double), stream));
+      gmd::dev::zero_async(d_cons_vir6, 6, stream, "engine.zero_cons_vir6");
       d_cvir = d_cons_vir6;
     }
     const double* cell_h6 = (d_cell != nullptr) ? nullptr : &cell.lx;
@@ -805,8 +770,8 @@ struct gmd_engine_t {
         (n_settle > 0 && (n_clusters > 0 || need_solute_skin) && d_cvir == nullptr &&
          bonded_stream != nullptr);
     if (overlap_rattle) {
-      GMD_CUDA_TRY(cudaEventRecord(ev_pme_start, stream));
-      GMD_CUDA_TRY(cudaStreamWaitEvent(bonded_stream, ev_pme_start, 0));
+      gmd::dev::record_event(ev_pme_start, stream, "engine.rattle_start");
+      gmd::dev::stream_wait_event(bonded_stream, ev_pme_start, "engine.rattle_wait");
     }
     if (n_settle > 0) {
       if (nb_mixed_precision) {
@@ -824,7 +789,7 @@ struct gmd_engine_t {
             nullptr, 0.0, nullptr, nullptr, 1, stream));
       }
     }
-    cudaStream_t r_stream = overlap_rattle ? bonded_stream : stream;
+    gmd::dev::StreamHandle r_stream = overlap_rattle ? bonded_stream : stream;
     if (n_clusters > 0) {
       if (nb_mixed_precision) {
         GMD_CUDA_TRY(gmd::compiled_constraints::launch_distance_graph_pos_fp32_local_frame(
@@ -846,8 +811,8 @@ struct gmd_engine_t {
           nullptr, d_half_skin_sq, water_nb.d_solute_atoms);
     }
     if (overlap_rattle) {
-      GMD_CUDA_TRY(cudaEventRecord(ev_bonded_done, bonded_stream));
-      GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
+      gmd::dev::record_event(ev_bonded_done, bonded_stream, "engine.rattle_done");
+      gmd::dev::stream_wait_event(stream, ev_bonded_done, "engine.rattle_join");
     }
     return do_fused_skin;
   }
@@ -861,8 +826,8 @@ struct gmd_engine_t {
     const bool overlap_rattle =
         (n_settle > 0 && n_clusters > 0 && bonded_stream != nullptr);
     if (overlap_rattle) {
-      GMD_CUDA_TRY(cudaEventRecord(ev_pme_start, stream));
-      GMD_CUDA_TRY(cudaStreamWaitEvent(bonded_stream, ev_pme_start, 0));
+      gmd::dev::record_event(ev_pme_start, stream, "engine.vel_rattle_start");
+      gmd::dev::stream_wait_event(bonded_stream, ev_pme_start, "engine.vel_rattle_wait");
     }
     if (n_settle > 0) {
       if (nb_mixed_precision) {
@@ -876,7 +841,7 @@ struct gmd_engine_t {
       }
     }
     if (n_clusters > 0) {
-      cudaStream_t r_stream = overlap_rattle ? bonded_stream : stream;
+      gmd::dev::StreamHandle r_stream = overlap_rattle ? bonded_stream : stream;
       if (nb_mixed_precision) {
         GMD_CUDA_TRY(gmd::compiled_constraints::launch_distance_graph_vel_fp32_local_frame(
             n_clusters, 1e-5, 128, cell_h6, cell_hinv6, pbc_mask, d_cell_h12,
@@ -888,15 +853,15 @@ struct gmd_engine_t {
       }
     }
     if (overlap_rattle) {
-      GMD_CUDA_TRY(cudaEventRecord(ev_bonded_done, bonded_stream));
-      GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
+      gmd::dev::record_event(ev_bonded_done, bonded_stream, "engine.vel_rattle_done");
+      gmd::dev::stream_wait_event(stream, ev_bonded_done, "engine.vel_rattle_join");
     }
   }
 
   void project_initial_positions() {
     if (!has_constraints()) return;
-    GMD_CUDA_TRY(cudaMemcpyAsync(d_x_prev, d_x, static_cast<size_t>(nlocal) * 3 * sizeof(double),
-                                 cudaMemcpyDeviceToDevice, stream));
+    gmd::dev::copy_d2d_async(d_x_prev, d_x, static_cast<size_t>(nlocal) * 3, stream,
+                             "engine.x_prev");
     apply_position_constraints(/*update_vel=*/false, 0.0, /*need_v=*/false);
     if (n_vsites > 0) {
       const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
@@ -909,16 +874,16 @@ struct gmd_engine_t {
   // Evaluate total potential energy, forces into d_f, and optional 6-component virial.
   // When `!need_e && !need_v`, executes 100% asynchronously on `stream` with ZERO host sync!
   // For pure classical topology MD on steady-state steps (`ago > 0 && !need_e && !need_v`),
-  // captures the entire multi-stream force graph (bonded + 1-4 + NBNxM + overlapped cuFFT PME
-  // + virtual-site redistribution) into a reusable `cudaGraphExec_t` so each step launches
+  // captures the entire multi-stream force graph (bonded + 1-4 + NBNxM + overlapped FFT PME
+  // + virtual-site redistribution) into a reusable `CapturedGraph` so each step launches
   // with a single driver call.
   void evaluate_potential(int32_t ago, bool need_e, bool need_v, double* out_pe,
                           double* out_vir6) {
     if (models.empty() && has_topology && !qmmm.active && ago > 0 && !need_e && !need_v &&
         !topo_steady_graph_disabled) {
-      if (topo_steady_graph_exec != nullptr && !topo_steady_graph_dirty &&
+      if (topo_steady_graph.valid() && !topo_steady_graph_dirty &&
           boxes_equal(topo_steady_graph_cell, cell)) {
-        GMD_CUDA_TRY(cudaGraphLaunch(topo_steady_graph_exec, stream));
+        topo_steady_graph.launch(stream, "engine.steady_graph_launch");
         return;
       }
       const char* env_tg = std::getenv("GMD_TOPO_GRAPH");
@@ -928,58 +893,19 @@ struct gmd_engine_t {
         double pe_cap = 0.0;
         double vir_cap[6] = {};
         double img_cap = 0.0;
-        cudaError_t cap_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
-        if (cap_err == cudaSuccess) {
-          try {
-            evaluate_potential_pre_qmmm(ago, false, false, pe_cap, vir_cap, img_cap);
-            evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap);
-          } catch (...) {
-            cudaGraph_t bad_g = nullptr;
-            cudaStreamEndCapture(stream, &bad_g);
-            if (bad_g) cudaGraphDestroy(bad_g);
-            cudaGetLastError();
-            destroy_topo_graph();
-            topo_steady_graph_disabled = true;
-            goto fallback_direct_eval;
-          }
-          cudaGraph_t g = nullptr;
-          cap_err = cudaStreamEndCapture(stream, &g);
-          if (cap_err == cudaSuccess && g != nullptr) {
-            bool ready = false;
-            if (topo_steady_graph_exec != nullptr) {
-              cudaGraphExecUpdateResultInfo upd_info{};
-              if (cudaGraphExecUpdate(topo_steady_graph_exec, g, &upd_info) == cudaSuccess &&
-                  upd_info.result == cudaGraphExecUpdateSuccess) {
-                ready = true;
-              } else {
-                cudaGetLastError();
-                destroy_topo_graph();
-              }
-            }
-            if (!ready) {
-              if (cudaGraphInstantiate(&topo_steady_graph_exec, g, nullptr, nullptr, 0) ==
-                      cudaSuccess &&
-                  topo_steady_graph_exec != nullptr) {
-                ready = true;
-              }
-            }
-            cudaGraphDestroy(g);
-            if (ready) {
-              topo_steady_graph_cell = cell;
-              topo_steady_graph_dirty = false;
-              GMD_CUDA_TRY(cudaGraphLaunch(topo_steady_graph_exec, stream));
-              return;
-            }
-          } else if (g != nullptr) {
-            cudaGraphDestroy(g);
-          }
+        if (topo_steady_graph.capture_or_update(stream, [&]() {
+              evaluate_potential_pre_qmmm(ago, false, false, pe_cap, vir_cap, img_cap);
+              evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap);
+            })) {
+          topo_steady_graph_cell = cell;
+          topo_steady_graph_dirty = false;
+          topo_steady_graph.launch(stream, "engine.steady_graph_launch");
+          return;
         }
-        cudaGetLastError();
         destroy_topo_graph();
         topo_steady_graph_disabled = true;
       }
     }
-  fallback_direct_eval:
     double pe_sum = 0.0;
     double vir_sum[6] = {};
     double img_alpha = 0.0;
@@ -1037,50 +963,43 @@ struct gmd_engine_t {
       if (m.dprc_mode) {
         // Dynamic DPRc center_group halo: extract QM center + MM atoms within env_cutoff
         // unwrapped around center[0], build exact compact CSR, run AOT CUDA MLIP, scatter forces.
-        GMD_CUDA_TRY(cudaMemsetAsync(m.d_dprc_count, 0, sizeof(int32_t), stream));
+        gmd::dev::zero_async(m.d_dprc_count, 1, stream, "dprc.zero_count");
         gmd::dprc_unwrap_centers_kernel<<<(m.dprc_n_center + 63) / 64, 64, 0, stream>>>(
             m.dprc_n_center, cell, m.d_dprc_centers, d_x, m.d_dprc_center_x);
         gmd::dprc_select_halo_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
             nlocal, m.dprc_n_center, m.dprc_env_cutoff * m.dprc_env_cutoff, cell,
             d_x, m.d_dprc_center_x, m.d_dprc_is_center, m.d_dprc_types,
             m.d_dprc_count, m.d_halo_idx, m.d_halo_type, m.d_halo_x);
-        GMD_CUDA_TRY(cudaMemcpyAsync(h_scalar_i32, m.d_dprc_count, sizeof(int32_t),
-                                     cudaMemcpyDeviceToHost, stream));
-        GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+        gmd::dev::copy_d2h_async(h_scalar_i32, m.d_dprc_count, 1, stream, "dprc.copy_count");
+        gmd::dev::sync_stream(stream, "dprc.sync_count");
         const int32_t nhalo = *h_scalar_i32;
         if (nhalo <= 0) continue;
 
         const double rc_m = m.info->rcut_angstrom + 1e-4;
         const double rc_m2 = rc_m * rc_m;
         const int blk_h = (nhalo + 127) / 128;
-        GMD_CUDA_TRY(cudaMemsetAsync(m.d_halo_cnt + nhalo, 0, sizeof(int32_t), stream));
+        gmd::dev::zero_async(m.d_halo_cnt + nhalo, 1, stream, "dprc.zero_tail");
         gmd::dprc_halo_csr_kernel<false><<<blk_h, 128, 0, stream>>>(
             nhalo, rc_m2, m.d_halo_x, m.d_halo_cnt, nullptr);
         ensure_cub_cap(nhalo + 1);
         size_t tmp_bytes = cub_tmp_bytes;
-        GMD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-            d_cub_tmp, tmp_bytes, m.d_halo_cnt, m.d_halo_row_ptr, nhalo + 1, stream));
-        GMD_CUDA_TRY(cudaMemcpyAsync(h_scalar_i32, m.d_halo_row_ptr + nhalo, sizeof(int32_t),
-                                     cudaMemcpyDeviceToHost, stream));
-        GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+        gmd::dev::exclusive_sum_async(d_cub_tmp, tmp_bytes, m.d_halo_cnt, m.d_halo_row_ptr,
+                                      nhalo + 1, stream, "dprc.scan");
+        gmd::dev::copy_d2h_async(h_scalar_i32, m.d_halo_row_ptr + nhalo, 1, stream,
+                                 "dprc.copy_edges");
+        gmd::dev::sync_stream(stream, "dprc.sync_edges");
         const int32_t halo_edges = *h_scalar_i32;
         if (halo_edges > m.cap_halo_edges) {
-          if (m.d_halo_col_idx) {
-            cudaFree(m.d_halo_col_idx);
-            m.d_halo_col_idx = nullptr;
-            m.cap_halo_edges = 0;
-          }
+          m.cap_halo_edges = 0;
           const int32_t new_cap = std::max(halo_edges + halo_edges / 4 + 256, 256);
-          GMD_CUDA_TRY(cudaMalloc(&m.d_halo_col_idx,
-                                  static_cast<size_t>(new_cap) * sizeof(int32_t)));
+          gmd::dev::realloc_dev(m.d_halo_col_idx, static_cast<size_t>(new_cap), "dprc.col_idx");
           m.cap_halo_edges = new_cap;
         }
         if (halo_edges > 0) {
           gmd::dprc_halo_csr_kernel<true><<<blk_h, 128, 0, stream>>>(
               nhalo, rc_m2, m.d_halo_x, m.d_halo_row_ptr, m.d_halo_col_idx);
         }
-        GMD_CUDA_TRY(cudaMemsetAsync(m.d_halo_f, 0,
-                                     static_cast<size_t>(nhalo) * 3 * sizeof(double), stream));
+        gmd::dev::zero_async(m.d_halo_f, static_cast<size_t>(nhalo) * 3, stream, "dprc.zero_f");
 
         const auto nv = gmd::make_csr_nlist_view(
             nhalo, nhalo, m.d_halo_row_ptr, m.d_halo_col_idx, halo_edges,
@@ -1088,11 +1007,10 @@ struct gmd_engine_t {
             /*ago=*/0, need_e, need_v);
 
         // Synchronize `stream` before calling `m.eval_dev` on the default stream (nullptr):
-        // AOT-compiled DPRc libraries perform dynamic offset table H2D updates (`cudaMemcpy`)
-        // on the legacy default stream, which does not implicitly order with `cudaStreamNonBlocking`
-        // handles when multiple concurrent windows saturate the GPU. Running the compact DPRc halo
-        // evaluation on stream 0 guarantees strict hardware ordering between `cudaMemcpy` and kernels.
-        GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+        // AOT-compiled DPRc libraries perform dynamic offset table H2D updates on the legacy
+        // default stream, which does not implicitly order with non-blocking streams under
+        // concurrent window saturation. Running DPRc on stream 0 guarantees strict ordering.
+        gmd::dev::sync_stream(stream, "dprc.pre_eval_sync");
         const int32_t rc = m.eval_dev(m.handle, &nv, m.d_halo_f, nullptr,
                                       need_e ? &pe_m : nullptr,
                                       need_v ? vir_m : nullptr,
@@ -1106,7 +1024,7 @@ struct gmd_engine_t {
               m.info ? m.info->precision_mode : nullptr,
               nhalo, nhalo, -1));
         }
-        GMD_CUDA_TRY(cudaStreamSynchronize(nullptr));
+        gmd::dev::sync_stream(nullptr, "dprc.post_eval_sync");
         gmd::scatter_add_vec3_kernel<false><<<blk_h, 128, 0, stream>>>(
             nhalo, m.scale, m.d_halo_idx, m.d_halo_f, d_f);
         if (need_e) pe_sum += m.scale * pe_m;
@@ -1151,13 +1069,10 @@ struct gmd_engine_t {
       }
       if (m.scale < 0.0) {
         if (nall > m.cap_tmp_f) {
-          if (m.d_tmp_f) cudaFree(m.d_tmp_f);
           m.cap_tmp_f = std::max(nall, 64);
-          GMD_CUDA_TRY(
-              cudaMalloc(&m.d_tmp_f, static_cast<size_t>(m.cap_tmp_f) * 3 * sizeof(double)));
+          gmd::dev::realloc_dev(m.d_tmp_f, static_cast<size_t>(m.cap_tmp_f) * 3, "engine.tmp_f");
         }
-        GMD_CUDA_TRY(
-            cudaMemsetAsync(m.d_tmp_f, 0, static_cast<size_t>(nall) * 3 * sizeof(double), stream));
+        gmd::dev::zero_async(m.d_tmp_f, static_cast<size_t>(nall) * 3, stream, "engine.zero_tmp_f");
         auto nv = make_view(m, ago, need_e, need_v);
         if (d_ev7_accum != nullptr && (need_e || need_v) && m.eval_dev_async != nullptr) {
           const int32_t rc = m.eval_dev_async(m.handle, &nv, m.d_tmp_f, nullptr,
@@ -1241,7 +1156,7 @@ struct gmd_engine_t {
       if (need_e || need_v) {
         double* ev7_target = (d_ev7_accum != nullptr) ? d_ev7_accum : d_topo_ev7;
         if (d_ev7_accum == nullptr) {
-          GMD_CUDA_TRY(cudaMemsetAsync(d_topo_ev7, 0, 7 * sizeof(double), stream));
+          gmd::dev::zero_async(d_topo_ev7, 7, stream, "engine.zero_topo_ev7");
         }
         if (need_e) d_pe_ptr = ev7_target;
         if (need_v) d_vir_ptr = ev7_target + 1;
@@ -1264,18 +1179,18 @@ struct gmd_engine_t {
           overlap_pme && overlap_bonded && pme.mixed_precision &&
           (pme.d_f_pme_f32 != nullptr) && (pme.cap_f_pme >= nlocal);
       const gmd::GmdBox cell_arg = (d_cell != nullptr) ? gmd::GmdBox{} : cell;
-      cudaStream_t b_stream = overlap_bonded ? bonded_stream : stream;
+      gmd::dev::StreamHandle b_stream = overlap_bonded ? bonded_stream : stream;
       if (overlap_bonded) {
-        GMD_CUDA_TRY(cudaMemsetAsync(cluster_nb.d_f_f32, 0,
-                                     static_cast<size_t>(nlocal) * 3 * sizeof(float), stream));
+        gmd::dev::zero_async(cluster_nb.d_f_f32, static_cast<size_t>(nlocal) * 3, stream,
+                             "engine.zero_f_f32");
       }
-      // Submit direct water_nb FIRST on `stream` (before cuFFT host setup on `pme_stream` and
-      // bonded kernels on `bonded_stream`) so non-graph barostat/rebuild steps overlap cuFFT
+      // Submit direct water_nb FIRST on `stream` (before FFT host setup on `pme_stream` and
+      // bonded kernels on `bonded_stream`) so non-graph barostat/rebuild steps overlap FFT
       // CPU submission latency (~70 us) with GPU W3-W3/S-S/S-W execution instead of stalling!
       const bool early_water_nb =
           overlap_bonded && enable_nonbonded && nlocal > 0 && nb_mixed_precision && water_nb.active;
       if (overlap_bonded || overlap_pme) {
-        GMD_CUDA_TRY(cudaEventRecord(ev_pme_start, stream));
+        gmd::dev::record_event(ev_pme_start, stream, "engine.pme_start");
         if (early_water_nb) {
           const double alpha_eff = (coul_method == GMD_COUL_PME) ? pme.beta : coul_alpha;
           water_nb.evaluate(cluster_nb, coul_method, disp_lrc, nb_rcut, alpha_eff, cell_arg, d_x,
@@ -1284,10 +1199,10 @@ struct gmd_engine_t {
                             /*skip_memset_f32=*/true);
         }
         if (overlap_bonded) {
-          GMD_CUDA_TRY(cudaStreamWaitEvent(bonded_stream, ev_pme_start, 0));
+          gmd::dev::stream_wait_event(bonded_stream, ev_pme_start, "engine.bonded_wait_start");
         }
         if (overlap_pme) {
-          GMD_CUDA_TRY(cudaStreamWaitEvent(pme_stream, ev_pme_start, 0));
+          gmd::dev::stream_wait_event(pme_stream, ev_pme_start, "engine.pme_wait_start");
           if (overlap_pme_gather_f32) {
             pme.eval_reciprocal_grid_and_gather_f32_phase(
                 nlocal, cell_arg, d_x, d_q, d_pe_ptr, d_vir_ptr, pme_stream, d_cell);
@@ -1352,7 +1267,7 @@ struct gmd_engine_t {
             b_stream));
       }
       if (overlap_bonded) {
-        GMD_CUDA_TRY(cudaEventRecord(ev_bonded_done, bonded_stream));
+        gmd::dev::record_event(ev_bonded_done, bonded_stream, "engine.bonded_done");
       }
       if (enable_nonbonded && nlocal > 0) {
         const double alpha_eff = (coul_method == GMD_COUL_PME) ? pme.beta : coul_alpha;
@@ -1384,7 +1299,7 @@ struct gmd_engine_t {
                              stream));
         }
         if (overlap_bonded && !overlap_pme_gather_f32) {
-          GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
+          gmd::dev::stream_wait_event(stream, ev_bonded_done, "engine.wait_bonded_done");
           if (nlocal > 0) {
             GMD_CUDA_TRY(gmd::compiled_loops::launch_merge_one_f32(
                 nlocal, cluster_nb.d_f_f32, d_f, stream));
@@ -1396,9 +1311,9 @@ struct gmd_engine_t {
           if (overlap_pme_gather_f32) {
             // Wait for bonded_stream (d_f) and pme_stream (d_f_pme_f32), then merge BOTH
             // direct NB and reciprocal PME FP32 force buffers into FP64 d_f in ONE pass!
-            GMD_CUDA_TRY(cudaEventRecord(ev_pme_done, pme_stream));
-            GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_bonded_done, 0));
-            GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_pme_done, 0));
+            gmd::dev::record_event(ev_pme_done, pme_stream, "engine.pme_done");
+            gmd::dev::stream_wait_event(stream, ev_bonded_done, "engine.wait_bonded_done");
+            gmd::dev::stream_wait_event(stream, ev_pme_done, "engine.wait_pme_done");
             if (out_deferred_f32_merge != nullptr) {
               *out_deferred_f32_merge = true;
             } else {
@@ -1409,8 +1324,8 @@ struct gmd_engine_t {
             }
             pme.compute_const_offsets(cell, pme_const_pe, pme_const_vir);
           } else if (overlap_pme) {
-            GMD_CUDA_TRY(cudaEventRecord(ev_pme_done, pme_stream));
-            GMD_CUDA_TRY(cudaStreamWaitEvent(stream, ev_pme_done, 0));
+            gmd::dev::record_event(ev_pme_done, pme_stream, "engine.pme_done");
+            gmd::dev::stream_wait_event(stream, ev_pme_done, "engine.wait_pme_done");
             pme.eval_reciprocal_gather_phase(
                 nlocal, cell, d_x, d_q,
                 overlap_bonded ? 0 : n_excl_pairs_pme,
@@ -1471,9 +1386,8 @@ struct gmd_engine_t {
           d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, d_f, d_vir_ptr, stream));
     }
     if (has_topology && (need_e || need_v) && d_ev7_accum == nullptr) {
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_topo_ev7, d_topo_ev7, 7 * sizeof(double),
-                                   cudaMemcpyDeviceToHost, stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+      gmd::dev::copy_d2h_async(h_topo_ev7, d_topo_ev7, 7, stream, "engine.copy_topo_ev7");
+      gmd::dev::sync_stream(stream, "engine.sync_topo_ev7");
       if (need_e) pe_sum += h_topo_ev7[0];
       if (need_v) {
         for (int c = 0; c < 6; ++c) vir_sum[c] += h_topo_ev7[1 + c];
@@ -1494,7 +1408,7 @@ struct gmd_engine_t {
         d_qmmm_qm_x, d_qmmm_link_u, d_qmmm_link_r, d_qmmm_link_alpha, d_qmmm_max_rad);
 
     // 2. Select near-MM point charges on GPU into compact unwrapped buffers.
-    GMD_CUDA_TRY(cudaMemsetAsync(d_qmmm_mm_count, 0, sizeof(int32_t), stream));
+    gmd::dev::zero_async(d_qmmm_mm_count, 1, stream, "qmmm.zero_mm_count");
     if (d_q != nullptr) {
       const size_t smem_bytes =
           (nqt <= 512) ? (static_cast<size_t>(3 * nqt) * sizeof(double)) : 0u;
@@ -1531,36 +1445,30 @@ struct gmd_engine_t {
       const int32_t nk = qmmm.ewald_cache.num_k();
       if (rebuilt || nk != n_qmmm_ewald_k || d_qmmm_ewald_kx == nullptr) {
         if (nk > cap_qmmm_ewald_k) {
-          auto re_free = [](double*& p) { if (p) { cudaFree(p); p = nullptr; } };
-          re_free(d_qmmm_ewald_kx);
-          re_free(d_qmmm_ewald_ky);
-          re_free(d_qmmm_ewald_kz);
-          re_free(d_qmmm_ewald_2c);
-          re_free(d_qmmm_ewald_cos);
-          re_free(d_qmmm_ewald_sin);
-          re_free(d_qmmm_ewald_sc);
-          re_free(d_qmmm_ewald_ss);
+          gmd::dev::free_dev_all(d_qmmm_ewald_kx, d_qmmm_ewald_ky, d_qmmm_ewald_kz, d_qmmm_ewald_2c,
+                                 d_qmmm_ewald_cos, d_qmmm_ewald_sin, d_qmmm_ewald_sc,
+                                 d_qmmm_ewald_ss);
           cap_qmmm_ewald_k = 0;
-          const size_t kb = static_cast<size_t>(nk) * sizeof(double);
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_kx, kb));
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_ky, kb));
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_kz, kb));
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_2c, kb));
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_cos, static_cast<size_t>(nk) * nqt * sizeof(double)));
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_sin, static_cast<size_t>(nk) * nqt * sizeof(double)));
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_sc, kb));
-          GMD_CUDA_TRY(cudaMalloc(&d_qmmm_ewald_ss, kb));
+          const size_t nks = static_cast<size_t>(nk);
+          gmd::dev::alloc_dev(d_qmmm_ewald_kx, nks, "qmmm.ewald_kx");
+          gmd::dev::alloc_dev(d_qmmm_ewald_ky, nks, "qmmm.ewald_ky");
+          gmd::dev::alloc_dev(d_qmmm_ewald_kz, nks, "qmmm.ewald_kz");
+          gmd::dev::alloc_dev(d_qmmm_ewald_2c, nks, "qmmm.ewald_2c");
+          gmd::dev::alloc_dev(d_qmmm_ewald_cos, nks * nqt, "qmmm.ewald_cos");
+          gmd::dev::alloc_dev(d_qmmm_ewald_sin, nks * nqt, "qmmm.ewald_sin");
+          gmd::dev::alloc_dev(d_qmmm_ewald_sc, nks, "qmmm.ewald_sc");
+          gmd::dev::alloc_dev(d_qmmm_ewald_ss, nks, "qmmm.ewald_ss");
           cap_qmmm_ewald_k = nk;
         }
-        const size_t kb = static_cast<size_t>(nk) * sizeof(double);
-        GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_ewald_kx, qmmm.ewald_cache.kx().data(), kb,
-                                     cudaMemcpyHostToDevice, stream));
-        GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_ewald_ky, qmmm.ewald_cache.ky().data(), kb,
-                                     cudaMemcpyHostToDevice, stream));
-        GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_ewald_kz, qmmm.ewald_cache.kz().data(), kb,
-                                     cudaMemcpyHostToDevice, stream));
-        GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_ewald_2c, qmmm.ewald_cache.two_coeff().data(), kb,
-                                     cudaMemcpyHostToDevice, stream));
+        const size_t nks = static_cast<size_t>(nk);
+        gmd::dev::copy_h2d_async(d_qmmm_ewald_kx, qmmm.ewald_cache.kx().data(), nks, stream,
+                                 "qmmm.ewald_kx");
+        gmd::dev::copy_h2d_async(d_qmmm_ewald_ky, qmmm.ewald_cache.ky().data(), nks, stream,
+                                 "qmmm.ewald_ky");
+        gmd::dev::copy_h2d_async(d_qmmm_ewald_kz, qmmm.ewald_cache.kz().data(), nks, stream,
+                                 "qmmm.ewald_kz");
+        gmd::dev::copy_h2d_async(d_qmmm_ewald_2c, qmmm.ewald_cache.two_coeff().data(), nks, stream,
+                                 "qmmm.ewald_2c");
         n_qmmm_ewald_k = nk;
       }
 
@@ -1579,37 +1487,31 @@ struct gmd_engine_t {
 
     // 4. Compact D2H copy of ONLY QM coordinates, near-MM count, and periodic APCE arrays.
     h_qmmm_qm_x.resize(static_cast<size_t>(3 * nqt));
-    GMD_CUDA_TRY(cudaMemcpyAsync(h_qmmm_mm_count, d_qmmm_mm_count, sizeof(int32_t),
-                                 cudaMemcpyDeviceToHost, stream));
-    GMD_CUDA_TRY(cudaMemcpyAsync(h_qmmm_qm_x.data(), d_qmmm_qm_x,
-                                 static_cast<size_t>(3 * nqt) * sizeof(double),
-                                 cudaMemcpyDeviceToHost, stream));
+    gmd::dev::copy_d2h_async(h_qmmm_mm_count, d_qmmm_mm_count, 1, stream, "qmmm.mm_count");
+    gmd::dev::copy_d2h_async(h_qmmm_qm_x.data(), d_qmmm_qm_x, static_cast<size_t>(3 * nqt), stream,
+                             "qmmm.qm_x");
     if (qmmm.periodic) {
       h_qmmm_shift_ha.resize(static_cast<size_t>(nqt));
       h_qmmm_resp_ha.resize(static_cast<size_t>(nqt) * nqt);
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_qmmm_shift_ha.data(), d_qmmm_shift_ha,
-                                   static_cast<size_t>(nqt) * sizeof(double),
-                                   cudaMemcpyDeviceToHost, stream));
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_qmmm_resp_ha.data(), d_qmmm_resp_ha,
-                                   static_cast<size_t>(nqt) * nqt * sizeof(double),
-                                   cudaMemcpyDeviceToHost, stream));
+      gmd::dev::copy_d2h_async(h_qmmm_shift_ha.data(), d_qmmm_shift_ha, static_cast<size_t>(nqt),
+                               stream, "qmmm.shift_ha");
+      gmd::dev::copy_d2h_async(h_qmmm_resp_ha.data(), d_qmmm_resp_ha,
+                               static_cast<size_t>(nqt) * nqt, stream, "qmmm.resp_ha");
     } else {
       h_qmmm_shift_ha.clear();
       h_qmmm_resp_ha.clear();
     }
-    GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+    gmd::dev::sync_stream(stream, "qmmm.prepare_sync");
 
     const int32_t nmm = *h_qmmm_mm_count;
     h_qmmm_mm_x.resize(static_cast<size_t>(3 * nmm));
     h_qmmm_mm_q.resize(static_cast<size_t>(nmm));
     if (nmm > 0) {
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_qmmm_mm_x.data(), d_qmmm_mm_x,
-                                   static_cast<size_t>(3 * nmm) * sizeof(double),
-                                   cudaMemcpyDeviceToHost, stream));
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_qmmm_mm_q.data(), d_qmmm_mm_q,
-                                   static_cast<size_t>(nmm) * sizeof(double),
-                                   cudaMemcpyDeviceToHost, stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+      gmd::dev::copy_d2h_async(h_qmmm_mm_x.data(), d_qmmm_mm_x, static_cast<size_t>(3 * nmm),
+                               stream, "qmmm.mm_x");
+      gmd::dev::copy_d2h_async(h_qmmm_mm_q.data(), d_qmmm_mm_q, static_cast<size_t>(nmm), stream,
+                               "qmmm.mm_q");
+      gmd::dev::sync_stream(stream, "qmmm.mm_sync");
     }
   }
 
@@ -1620,13 +1522,11 @@ struct gmd_engine_t {
 
     // 6. Upload compact QM/MM SCF forces + QM charges and assemble all periodic,
     //    real-space erf, Link-H Jacobian, and PME reaction forces entirely on GPU.
-    GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_f_qm_ha, qout.qm_forces_ha_bohr.data(),
-                                 static_cast<size_t>(3 * nqt) * sizeof(double),
-                                 cudaMemcpyHostToDevice, stream));
+    gmd::dev::copy_h2d_async(d_qmmm_f_qm_ha, qout.qm_forces_ha_bohr.data(),
+                             static_cast<size_t>(3 * nqt), stream, "qmmm.f_qm_ha");
     if (qmmm.periodic) {
-      GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_qm_q, qout.scf_charges.data(),
-                                   static_cast<size_t>(nqt) * sizeof(double),
-                                   cudaMemcpyHostToDevice, stream));
+      gmd::dev::copy_h2d_async(d_qmmm_qm_q, qout.scf_charges.data(), static_cast<size_t>(nqt),
+                               stream, "qmmm.qm_q");
       GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_ewald_project(
           n_qmmm_ewald_k, nqt, d_qmmm_ewald_cos, d_qmmm_ewald_sin, d_qmmm_qm_q,
           d_qmmm_ewald_sc, d_qmmm_ewald_ss, stream));
@@ -1645,19 +1545,13 @@ struct gmd_engine_t {
 
     if (nmm > 0) {
       if (nmm > cap_qmmm_f_mm) {
-        if (d_qmmm_f_mm_ha) {
-          cudaFree(d_qmmm_f_mm_ha);
-          d_qmmm_f_mm_ha = nullptr;
-          cap_qmmm_f_mm = 0;
-        }
+        cap_qmmm_f_mm = 0;
         const int32_t new_cap = std::max(nmm + nmm / 4 + 64, 64);
-        GMD_CUDA_TRY(
-            cudaMalloc(&d_qmmm_f_mm_ha, static_cast<size_t>(new_cap) * 3 * sizeof(double)));
+        gmd::dev::realloc_dev(d_qmmm_f_mm_ha, static_cast<size_t>(new_cap) * 3, "qmmm.f_mm_ha");
         cap_qmmm_f_mm = new_cap;
       }
-      GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_f_mm_ha, qout.mm_forces_ha_bohr.data(),
-                                   static_cast<size_t>(3 * nmm) * sizeof(double),
-                                   cudaMemcpyHostToDevice, stream));
+      gmd::dev::copy_h2d_async(d_qmmm_f_mm_ha, qout.mm_forces_ha_bohr.data(),
+                               static_cast<size_t>(3 * nmm), stream, "qmmm.f_mm_ha");
       GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_apce_grad_b_scatter(
           nmm, nqt, qmmm.periodic ? 1 : 0, qmmm.periodic ? pme.beta : 0.0,
           gmd::qmmm::kCoulombEvAng, gmd::qmmm::kHartreeBohrToEvAng, d_qmmm_qm_x, d_qmmm_qm_q,
@@ -1675,30 +1569,29 @@ struct gmd_engine_t {
   }
 
   double compute_ke_sync() {
-    GMD_CUDA_TRY(cudaMemsetAsync(d_ke, 0, sizeof(double), stream));
+    gmd::dev::zero_async(d_ke, 1, stream, "engine.zero_ke");
     GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
         nlocal, gmd::kMvv2e, d_mass, d_v, d_ke, stream));
-    GMD_CUDA_TRY(cudaMemcpyAsync(h_ke, d_ke, sizeof(double), cudaMemcpyDeviceToHost, stream));
-    GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+    gmd::dev::copy_d2h_async(h_ke, d_ke, 1, stream, "engine.copy_ke");
+    gmd::dev::sync_stream(stream, "engine.sync_ke");
     return *h_ke;
   }
 
   void compute_ke_tensor6_sync(double out6[6]) {
-    GMD_CUDA_TRY(cudaMemsetAsync(d_ke6, 0, 6 * sizeof(double), stream));
+    gmd::dev::zero_async(d_ke6, 6, stream, "engine.zero_ke6");
     GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_tensor6(
         nlocal, gmd::kMvv2e, d_mass, d_v, d_ke6, stream));
-    GMD_CUDA_TRY(cudaMemcpyAsync(h_ke6, d_ke6, 6 * sizeof(double), cudaMemcpyDeviceToHost, stream));
-    GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+    gmd::dev::copy_d2h_async(h_ke6, d_ke6, 6, stream, "engine.copy_ke6");
+    gmd::dev::sync_stream(stream, "engine.sync_ke6");
     for (int c = 0; c < 6; ++c) out6[c] = h_ke6[c];
   }
 
   void compute_fire_metrics_sync(double out4[4]) {
-    GMD_CUDA_TRY(cudaMemsetAsync(d_fire4, 0, 4 * sizeof(double), stream));
+    gmd::dev::zero_async(d_fire4, 4, stream, "engine.zero_fire4");
     GMD_CUDA_TRY(gmd::compiled_loops::launch_fire_metrics(
         nlocal, d_v, d_f, d_fire4 + 0, d_fire4 + 1, d_fire4 + 2, d_fire4 + 3, stream));
-    GMD_CUDA_TRY(cudaMemcpyAsync(h_fire4, d_fire4, 4 * sizeof(double),
-                                 cudaMemcpyDeviceToHost, stream));
-    GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+    gmd::dev::copy_d2h_async(h_fire4, d_fire4, 4, stream, "engine.copy_fire4");
+    gmd::dev::sync_stream(stream, "engine.sync_fire4");
     for (int k = 0; k < 4; ++k) out4[k] = h_fire4[k];
   }
 
@@ -1706,11 +1599,10 @@ struct gmd_engine_t {
     std::vector<double> hv(static_cast<size_t>(nlocal) * 3, 0.0);
     gmd::init_maxwell_boltzmann_host(nlocal, h_mass.data(), temp_k, seed, hv.data(),
                                      /*rescale_to_temp=*/false);
-    GMD_CUDA_TRY(cudaMemcpyAsync(d_v, hv.data(),
-                                 static_cast<size_t>(nlocal) * 3 * sizeof(double),
-                                 cudaMemcpyHostToDevice, stream));
+    gmd::dev::copy_h2d_async(d_v, hv.data(), static_cast<size_t>(nlocal) * 3, stream,
+                             "engine.mb_v");
     if (temp_k <= 0.0) {
-      GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+      gmd::dev::sync_stream(stream, "engine.mb_sync");
       return;
     }
     if (has_constraints()) apply_velocity_constraints();
@@ -1719,7 +1611,7 @@ struct gmd_engine_t {
     if (ke > 0.0) {
       GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
           nlocal, std::sqrt(target_ke / ke), nullptr, d_v, stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(stream));
+      gmd::dev::sync_stream(stream, "engine.mb_scale_sync");
     }
   }
 #endif  // GMD_HAS_CUDA
@@ -1871,10 +1763,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
         }
         use_cpu = true;
       } else {
-        int dev_count = 0;
-        const cudaError_t ce = cudaGetDeviceCount(&dev_count);
-        if (ce != cudaSuccess || dev_count <= 0) {
-          cudaGetLastError();
+        if (gmd::dev::device_count() <= 0) {
           if (pot->qmmm == nullptr) {
             use_cpu = true;
           }
@@ -1909,7 +1798,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
 #ifdef GMD_HAS_CUDA
     eng->backend_name = "cuda";
     eng->device_id = req_dev;
-    GMD_CUDA_TRY(cudaSetDevice(eng->device_id));
+    gmd::dev::set_device(eng->device_id, "engine.create");
     eng->skin = (pot->skin_ang >= 0.0) ? pot->skin_ang : 1.0;
     for (int a = 0; a < 3; ++a) {
       eng->lo[a] = sys->lo[a];
@@ -1935,7 +1824,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       for (int32_t i = 0; i < sys->n_atoms; ++i) eng->h_atom_ids[i] = i + 1;
     }
 
-    GMD_CUDA_TRY(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
+    gmd::dev::create_stream(eng->stream, /*high_priority=*/false, "engine.stream");
 
     // 1. Load compiled GQC potential .so bundle(s) if any.
     double max_rcut = 0.0;
@@ -2009,16 +1898,14 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
           throw std::runtime_error("Failed to create hybrid subset sub-engine: " +
                                    gmd::last_global_error());
         }
-        if (lb.sub_eng->stream) cudaStreamDestroy(lb.sub_eng->stream);
+        gmd::dev::destroy_stream(lb.sub_eng->stream);
         lb.sub_eng->stream = eng->stream;
         lb.sub_eng->owns_stream = false;
 
         lb.has_subset = true;
         lb.n_active = n_act;
-        GMD_CUDA_TRY(cudaMalloc(&lb.d_active_atoms, static_cast<size_t>(n_act) * sizeof(int32_t)));
-        GMD_CUDA_TRY(cudaMemcpy(lb.d_active_atoms, act.data(),
-                                static_cast<size_t>(n_act) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice));
+        gmd::dev::upload_sync(lb.d_active_atoms, act.data(), static_cast<size_t>(n_act),
+                              "engine.active_atoms");
         eng->models.push_back(lb);
         continue;
       }
@@ -2268,21 +2155,13 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
           std::vector<double> h_q_vec(eng->nlocal, 0.0);
           if (tp.charges) h_q_vec.assign(tp.charges, tp.charges + eng->nlocal);
           const bool use_spfp_pme = eng->nb_mixed_precision && (pot->qmmm == nullptr);
-          cudaStream_t pme_s = eng->stream;
+          gmd::dev::StreamHandle pme_s = eng->stream;
           if (use_spfp_pme) {
             const char* hp_env = std::getenv("GMD_PME_HI_PRIO");
             const bool pme_hi_prio = !(hp_env && hp_env[0] == '0');
-            int lo_prio = 0, hi_prio = 0;
-            if (pme_hi_prio &&
-                cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio) == cudaSuccess &&
-                hi_prio < lo_prio) {
-              GMD_CUDA_TRY(cudaStreamCreateWithPriority(&eng->pme_stream, cudaStreamNonBlocking,
-                                                        hi_prio));
-            } else {
-              GMD_CUDA_TRY(cudaStreamCreateWithFlags(&eng->pme_stream, cudaStreamNonBlocking));
-            }
-            GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_start, cudaEventDisableTiming));
-            GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_done, cudaEventDisableTiming));
+            gmd::dev::create_stream(eng->pme_stream, pme_hi_prio, "engine.pme_stream");
+            gmd::dev::create_event(eng->ev_pme_start, "engine.ev_pme_start");
+            gmd::dev::create_event(eng->ev_pme_done, "engine.ev_pme_done");
             pme_s = eng->pme_stream;
           }
           eng->pme.init(eng->cell, eng->nb_rcut, tp.coul_alpha, eng->pme_grid_spacing,
@@ -2352,10 +2231,11 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
                                      h_settle_atoms, h_settle_params, eng->h_q,
                                      ex_rp, ex_ci, eng->cluster_nb)) {
             if (!eng->ev_pme_start) {
-              GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_pme_start, cudaEventDisableTiming));
+              gmd::dev::create_event(eng->ev_pme_start, "engine.ev_pme_start");
             }
-            GMD_CUDA_TRY(cudaStreamCreateWithFlags(&eng->bonded_stream, cudaStreamNonBlocking));
-            GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->ev_bonded_done, cudaEventDisableTiming));
+            gmd::dev::create_stream(eng->bonded_stream, /*high_priority=*/false,
+                                    "engine.bonded_stream");
+            gmd::dev::create_event(eng->ev_bonded_done, "engine.ev_bonded_done");
           }
         }
       }
@@ -2444,7 +2324,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     gmd::alloc_dev(eng->d_need_rebuild, 1);
     gmd::alloc_dev(eng->d_ke, 1);
     gmd::alloc_dev(eng->d_thermo_rng_step, 1);
-    GMD_CUDA_TRY(cudaMemset(eng->d_thermo_rng_step, 0, sizeof(uint64_t)));
+    gmd::dev::zero_sync(eng->d_thermo_rng_step, 1, "engine.zero_rng_step");
     gmd::alloc_dev(eng->d_csvr_alpha, 1);
     gmd::alloc_dev(eng->d_ke6, 6);
     gmd::alloc_dev(eng->d_topo_ev7, 7);
@@ -2461,7 +2341,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     gmd::alloc_host(eng->h_thermo_ring_ev13, static_cast<size_t>(gmd_engine_t::kThermoRingSlots) * 13);
     for (int k = 0; k < gmd_engine_t::kThermoRingSlots; ++k) {
       eng->thermo_ring[k].h_ev13 = eng->h_thermo_ring_ev13 + k * 13;
-      GMD_CUDA_TRY(cudaEventCreateWithFlags(&eng->thermo_ring[k].ev, cudaEventDisableTiming));
+      gmd::dev::create_event(eng->thermo_ring[k].ev, "engine.thermo_ev");
     }
 
     std::vector<double> h_inv_m(n);
@@ -2471,24 +2351,18 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     std::vector<int32_t> h_map(n + 1, -1);
     for (int32_t t = 1; t <= n; ++t) h_map[t] = t - 1;
 
-    GMD_CUDA_TRY(cudaMemcpy(eng->d_mass, eng->h_mass.data(),
-                            static_cast<size_t>(n) * sizeof(double), cudaMemcpyHostToDevice));
-    GMD_CUDA_TRY(cudaMemcpy(eng->d_inv_mass, h_inv_m.data(),
-                            static_cast<size_t>(n) * sizeof(double), cudaMemcpyHostToDevice));
-    GMD_CUDA_TRY(cudaMemcpy(eng->d_map_array, h_map.data(),
-                            static_cast<size_t>(n + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+    gmd::dev::copy_h2d_sync(eng->d_mass, eng->h_mass.data(), ns, "engine.mass");
+    gmd::dev::copy_h2d_sync(eng->d_inv_mass, h_inv_m.data(), ns, "engine.inv_mass");
+    gmd::dev::copy_h2d_sync(eng->d_map_array, h_map.data(), ns + 1, "engine.map_array");
 
     if (sys->velocities) {
-      GMD_CUDA_TRY(cudaMemcpy(eng->d_v, sys->velocities,
-                              static_cast<size_t>(n) * 3 * sizeof(double),
-                              cudaMemcpyHostToDevice));
+      gmd::dev::copy_h2d_sync(eng->d_v, sys->velocities, ns * 3, "engine.v");
     } else {
-      GMD_CUDA_TRY(cudaMemset(eng->d_v, 0, static_cast<size_t>(n) * 3 * sizeof(double)));
+      gmd::dev::zero_sync(eng->d_v, ns * 3, "engine.zero_v");
     }
 
     eng->ensure_nall_cap(n * 2 + 256, /*preserve_local=*/false);
-    GMD_CUDA_TRY(cudaMemcpy(eng->d_x, sys->positions,
-                            static_cast<size_t>(n) * 3 * sizeof(double), cudaMemcpyHostToDevice));
+    gmd::dev::copy_h2d_sync(eng->d_x, sys->positions, ns * 3, "engine.x");
 
     std::vector<int32_t> init_types(n);
     if (eng->single_model_direct_types) {
@@ -2498,8 +2372,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     } else {
       init_types = eng->h_atom_species;
     }
-    GMD_CUDA_TRY(cudaMemcpy(eng->d_sys_type, init_types.data(),
-                            static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice));
+    gmd::dev::copy_h2d_sync(eng->d_sys_type, init_types.data(), ns, "engine.sys_type");
 
     eng->update_box_grid();
     *out_handle = eng.release();
@@ -2545,22 +2418,21 @@ int32_t gmd_engine_eval(gmd_engine_handle_t handle,
       return 0;
     }
 #ifdef GMD_HAS_CUDA
-    GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
+    gmd::dev::set_device(handle->device_id, "engine.eval");
     handle->rebuild_neighbors();
-    GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                 static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                 handle->stream));
+    gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                         "engine.eval_zero_f");
     double pe = 0.0;
     double vir6[6] = {};
     handle->evaluate_potential(/*ago=*/0, /*need_e=*/true,
                                /*need_v=*/(out_virial6_ev != nullptr), &pe,
                                out_virial6_ev ? vir6 : nullptr);
     if (out_forces_ev_ang) {
-      GMD_CUDA_TRY(cudaMemcpyAsync(out_forces_ev_ang, handle->d_f,
-                                   static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
-                                   cudaMemcpyDeviceToHost, handle->stream));
+      gmd::dev::copy_d2h_async(out_forces_ev_ang, handle->d_f,
+                               static_cast<size_t>(handle->nlocal) * 3, handle->stream,
+                               "engine.eval_f");
     }
-    GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+    gmd::dev::sync_stream(handle->stream, "engine.eval_sync");
     if (out_pe_ev) *out_pe_ev = pe;
     if (out_virial6_ev) {
       for (int c = 0; c < 6; ++c) out_virial6_ev[c] = vir6[c];
@@ -2581,7 +2453,8 @@ static int32_t copy_engine_vec3_api(gmd_engine_handle_t handle,
                                     int which /*0=x, 1=v, 2=f*/) {
   if (!handle || !host_buf) return 1;
   try {
-    const size_t bytes = static_cast<size_t>(handle->nlocal) * 3 * sizeof(double);
+    const size_t count = static_cast<size_t>(handle->nlocal) * 3;
+    const size_t bytes = count * sizeof(double);
     if (handle->cpu_eng) {
       double* cpu_ptr = (which == 0) ? handle->cpu_eng->x.data()
                                      : ((which == 1) ? handle->cpu_eng->v.data()
@@ -2595,14 +2468,14 @@ static int32_t copy_engine_vec3_api(gmd_engine_handle_t handle,
       return 0;
     }
 #ifdef GMD_HAS_CUDA
-    GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
+    gmd::dev::set_device(handle->device_id, "engine.vec3_api");
     double* dev_ptr = (which == 0) ? handle->d_x : ((which == 1) ? handle->d_v : handle->d_f);
     if (host_to_dev) {
-      GMD_CUDA_TRY(cudaMemcpyAsync(dev_ptr, host_buf, bytes, cudaMemcpyHostToDevice, handle->stream));
+      gmd::dev::copy_h2d_async(dev_ptr, host_buf, count, handle->stream, "engine.vec3_h2d");
     } else {
-      GMD_CUDA_TRY(cudaMemcpyAsync(host_buf, dev_ptr, bytes, cudaMemcpyDeviceToHost, handle->stream));
+      gmd::dev::copy_d2h_async(host_buf, dev_ptr, count, handle->stream, "engine.vec3_d2h");
     }
-    GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+    gmd::dev::sync_stream(handle->stream, "engine.vec3_sync");
     if (host_to_dev && which == 0) handle->neighbors_valid = false;
     return 0;
 #else
@@ -2661,7 +2534,7 @@ int32_t gmd_engine_set_cell(gmd_engine_handle_t handle,
     double* d_tilt = handle->cpu_eng ? handle->cpu_eng->tilt : handle->tilt;
     if (!handle->cpu_eng) {
 #ifdef GMD_HAS_CUDA
-      GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
+      gmd::dev::set_device(handle->device_id, "engine.set_cell");
 #else
       throw std::runtime_error(kNoCudaBuildMsg);
 #endif
@@ -2706,7 +2579,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       return 0;
     }
 #ifdef GMD_HAS_CUDA
-    GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
+    gmd::dev::set_device(handle->device_id, "engine.run_stage");
     const std::string ens =
         gmd::fmt_detail::to_lower(stage->ensemble ? stage->ensemble : "nve");
     const std::string sname = (stage->name && stage->name[0]) ? stage->name : ens;
@@ -2732,13 +2605,11 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         h_traj_x.resize(static_cast<size_t>(handle->nlocal) * 3);
         h_traj_v.resize(static_cast<size_t>(handle->nlocal) * 3);
       }
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_traj_x.data(), handle->d_x,
-                                   h_traj_x.size() * sizeof(double),
-                                   cudaMemcpyDeviceToHost, handle->stream));
-      GMD_CUDA_TRY(cudaMemcpyAsync(h_traj_v.data(), handle->d_v,
-                                   h_traj_v.size() * sizeof(double),
-                                   cudaMemcpyDeviceToHost, handle->stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      gmd::dev::copy_d2h_async(h_traj_x.data(), handle->d_x, h_traj_x.size(), handle->stream,
+                               "engine.traj_x");
+      gmd::dev::copy_d2h_async(h_traj_v.data(), handle->d_v, h_traj_v.size(), handle->stream,
+                               "engine.traj_v");
+      gmd::dev::sync_stream(handle->stream, "engine.traj_sync");
       const bool is_min_ens =
           (ens == "minimize" || ens == "min" || ens == "fire" || ens == "cg" ||
            ens == "lbfgs" || ens == "l-bfgs" || ens == "minimize_cg" ||
@@ -2758,14 +2629,11 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const gmd::MinimizeConfig mcfg =
           gmd::min_detail::parse_minimize_config(*stage, ens, handle->pbc);
       if (mcfg.style != "fire" || mcfg.any_cell_relax) {
-        GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
-                                     static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
-                                     handle->stream));
+        gmd::dev::zero_async(handle->d_v, static_cast<size_t>(handle->nlocal) * 3, handle->stream,
+                             "min.zero_v");
         std::vector<double> x_opt(static_cast<size_t>(handle->nlocal) * 3);
-        GMD_CUDA_TRY(cudaMemcpyAsync(x_opt.data(), handle->d_x,
-                                     x_opt.size() * sizeof(double),
-                                     cudaMemcpyDeviceToHost, handle->stream));
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        gmd::dev::copy_d2h_async(x_opt.data(), handle->d_x, x_opt.size(), handle->stream, "min.x");
+        gmd::dev::sync_stream(handle->stream, "min.init_sync");
         double lo_opt[3] = {handle->lo[0], handle->lo[1], handle->lo[2]};
         double box_opt[3] = {handle->box[0], handle->box[1], handle->box[2]};
         double tilt_opt[3] = {handle->tilt[0], handle->tilt[1], handle->tilt[2]};
@@ -2815,29 +2683,25 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
               }
             }
           }
-          GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x, x_in.data(),
-                                       x_in.size() * sizeof(double),
-                                       cudaMemcpyHostToDevice, handle->stream));
+          gmd::dev::copy_h2d_async(handle->d_x, x_in.data(), x_in.size(), handle->stream,
+                                   "min.eval_x");
           if (need_rb) {
             handle->rebuild_neighbors();
-            GMD_CUDA_TRY(cudaMemcpyAsync(x_hold_host.data(), handle->d_x,
-                                         x_hold_host.size() * sizeof(double),
-                                         cudaMemcpyDeviceToHost, handle->stream));
+            gmd::dev::copy_d2h_async(x_hold_host.data(), handle->d_x, x_hold_host.size(),
+                                     handle->stream, "min.x_hold");
             ago_g = 0;
             ++rebuilds_ref;
           } else {
             handle->sync_vsites_and_ghosts_before_eval();
             ++ago_g;
           }
-          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                       static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                       handle->stream));
+          gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                               "min.zero_f");
           handle->evaluate_potential(ago_g, /*need_e=*/true, need_v, &pe_out, vir_out);
           f_out.resize(static_cast<size_t>(handle->nlocal) * 3);
-          GMD_CUDA_TRY(cudaMemcpyAsync(f_out.data(), handle->d_f,
-                                       f_out.size() * sizeof(double),
-                                       cudaMemcpyDeviceToHost, handle->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::copy_d2h_async(f_out.data(), handle->d_f, f_out.size(), handle->stream,
+                                   "min.eval_f");
+          gmd::dev::sync_stream(handle->stream, "min.eval_sync");
         };
         auto traj_cb = [&](int64_t st_idx, double pe_now) {
           if (traj) dump_traj_frame(st_idx, 0.0, pe_now);
@@ -2850,14 +2714,12 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           handle->tilt[a] = tilt_opt[a];
         }
         handle->update_box_grid();
-        GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x, x_opt.data(),
-                                     x_opt.size() * sizeof(double),
-                                     cudaMemcpyHostToDevice, handle->stream));
-        GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
-                                     static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
-                                     handle->stream));
+        gmd::dev::copy_h2d_async(handle->d_x, x_opt.data(), x_opt.size(), handle->stream,
+                                 "min.final_x");
+        gmd::dev::zero_async(handle->d_v, static_cast<size_t>(handle->nlocal) * 3, handle->stream,
+                             "min.final_zero_v");
         handle->rebuild_neighbors();
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        gmd::dev::sync_stream(handle->stream, "min.final_sync");
         if (out_result) *out_result = res;
         return 0;
       }
@@ -2874,13 +2736,11 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const double inv_m_fire = gmd::kFtm2v / 12.0;
       int n_pos = 0;
 
-      GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
-                                   static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
-                                   handle->stream));
+      gmd::dev::zero_async(handle->d_v, static_cast<size_t>(handle->nlocal) * 3, handle->stream,
+                           "fire.zero_v");
       handle->rebuild_neighbors();
-      GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                   static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                   handle->stream));
+      gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                           "fire.zero_f");
       double pe = 0.0;
       double vir6[6] = {};
       handle->evaluate_potential(/*ago=*/0, /*need_e=*/true,
@@ -2937,14 +2797,13 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v, handle->d_need_rebuild,
             handle->stream));
 
-        GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                     sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1, handle->stream,
+                                 "fire.need_rb");
+        gmd::dev::sync_stream(handle->stream, "fire.need_rb_sync");
         if (handle->skin <= 0.0 || *handle->h_need_rebuild != 0) {
           handle->rebuild_neighbors();
-          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                       static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                       handle->stream));
+          gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                               "fire.rb_zero_f");
           ago = 0;
           ++rebuilds;
         } else {
@@ -2967,33 +2826,30 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           std::fflush(stdout);
         }
         if (prog.should_report(st, stage->steps)) {
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::sync_stream(handle->stream, "fire.prog_sync");
           const double elapsed_s =
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           if (prog.emit_no_throw(sname.c_str(), st, stage->steps, elapsed_s, 0.0)) {
             // Clear fictitious FIRE velocities before aborting so subsequent MD sees zero v.
-            GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
-                                         static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
-                                         handle->stream));
-            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            gmd::dev::zero_async(handle->d_v, static_cast<size_t>(handle->nlocal) * 3,
+                                 handle->stream, "fire.abort_zero_v");
+            gmd::dev::sync_stream(handle->stream, "fire.abort_sync");
             throw gmd::ProgressAbortedError();
           }
         }
       }
 
       // Final exact energy + fmax evaluation after loop exit.
-      GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                   static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                   handle->stream));
+      gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                           "fire.final_zero_f");
       handle->evaluate_potential(ago, /*need_e=*/true,
                                  /*need_v=*/(stage->compute_virial != 0), &pe, vir6);
       handle->compute_fire_metrics_sync(fm4);
       fmax = fm4[3];
       if (fmax <= fmax_tol) converged = true;
-      GMD_CUDA_TRY(cudaMemsetAsync(handle->d_v, 0,
-                                   static_cast<size_t>(handle->nlocal) * 3 * sizeof(double),
-                                   handle->stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      gmd::dev::zero_async(handle->d_v, static_cast<size_t>(handle->nlocal) * 3, handle->stream,
+                           "fire.final_zero_v");
+      gmd::dev::sync_stream(handle->stream, "fire.final_sync");
 
       const double wall_s =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -3051,9 +2907,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         (stage->compressibility_bar_inv > 0.0) ? stage->compressibility_bar_inv : 4.5e-5;
 
     handle->rebuild_neighbors();
-    GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                 static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                 handle->stream));
+    gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                         "md.init_zero_f");
     double pe0 = 0.0;
     double vir6[6] = {};
     const bool want_vir0 = (stage->compute_virial != 0) || use_npt;
@@ -3096,8 +2951,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     if (stage->dump_forces_path && stage->dump_forces_path[0] &&
         stage->steps == 0 && stage->warmup == 0) {
       std::vector<double> hf(static_cast<size_t>(handle->nlocal) * 3);
-      GMD_CUDA_TRY(cudaMemcpy(hf.data(), handle->d_f, hf.size() * sizeof(double),
-                              cudaMemcpyDeviceToHost));
+      gmd::dev::copy_d2h_sync(hf.data(), handle->d_f, hf.size(), "md.dump_f0");
       std::ofstream ofs(stage->dump_forces_path);
       ofs << std::setprecision(16);
       for (int32_t i = 0; i < handle->nlocal; ++i) {
@@ -3180,9 +3034,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     auto drain_thermo_ready = [&]() {
       while (thermo_tail < thermo_head) {
         const auto& sl = handle->thermo_ring[thermo_tail % gmd_engine_t::kThermoRingSlots];
-        const cudaError_t q = cudaEventQuery(sl.ev);
-        if (q == cudaErrorNotReady) break;
-        GMD_CUDA_TRY(q);
+        if (!gmd::dev::event_query_ready(sl.ev, "md.thermo_query")) break;
         consume_thermo_slot(thermo_tail);
         ++thermo_tail;
       }
@@ -3190,7 +3042,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
     auto flush_thermo_all = [&]() {
       while (thermo_tail < thermo_head) {
         const auto& sl = handle->thermo_ring[thermo_tail % gmd_engine_t::kThermoRingSlots];
-        GMD_CUDA_TRY(cudaEventSynchronize(sl.ev));
+        gmd::dev::sync_event(sl.ev, "md.thermo_sync");
         consume_thermo_slot(thermo_tail);
         ++thermo_tail;
       }
@@ -3205,7 +3057,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const int64_t st_cur = in_prod_now ? prod_step_now : step_now;
       const int64_t st_tot = in_prod_now ? stage->steps : stage->warmup;
       if (!prog.should_report(st_cur, st_tot)) return;
-      GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      gmd::dev::sync_stream(handle->stream, "md.prog_sync");
       drain_thermo_ready();
       const auto now = std::chrono::steady_clock::now();
       const double elapsed_s = std::chrono::duration<double>(
@@ -3229,7 +3081,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
 
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        gmd::dev::sync_stream(handle->stream, "md.warmup_sync");
         flush_thermo_all();
         rebuild_count = 0;
         t_prod_start = std::chrono::steady_clock::now();
@@ -3250,10 +3102,10 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       const bool async_thermo = need_thermo && !need_traj && !need_baro;
       const bool has_cons = handle->has_constraints();
 
-      // Check skin rebuild flag BEFORE choosing whole-step CUDA Graph vs rebuild path:
+      // Check skin rebuild flag BEFORE choosing whole-step CapturedGraph vs rebuild path:
       // when *h_need_rebuild == 0 on a check_every step (or immediately after a barostat
-      // rescale via `check_skin_next`), this step STILL runs inside the whole-step CUDA
-      // Graph with zero stale neighbor steps!
+      // rescale via `check_skin_next`), this step STILL runs inside the whole-step graph
+      // with zero stale neighbor steps!
       bool pre_need_rebuild = force_rebuild_next;
       bool pre_solute_only = false;
       const bool do_pre_skin_read =
@@ -3261,9 +3113,9 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           ((step % eff_check_every == 0) || check_skin_next);
       check_skin_next = false;
       if (do_pre_skin_read) {
-        GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                     sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1, handle->stream,
+                                 "md.pre_skin");
+        gmd::dev::sync_stream(handle->stream, "md.pre_skin_sync");
         const int32_t rb_mask = *handle->h_need_rebuild;
         pre_need_rebuild = (rb_mask != 0);
         pre_solute_only = (rb_mask == 2) && handle->water_nb.active &&
@@ -3271,10 +3123,10 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                           gmd_engine_t::boxes_equal(handle->water_nb.cached_w_cell, handle->cell);
       }
 
-      // Whole-step CUDA Graph fast path for pure classical topology NVE / NVT / non-barostat NPT
+      // Whole-step CapturedGraph fast path for pure classical topology NVE / NVT / non-barostat NPT
       // steady-state steps: collapses all ~22 kernels (Verlet1 + SETTLE/RATTLE + skin check +
-      // ghosts + NBNxM + overlapped cuFFT PME + bonded + Verlet2 + thermostat + velocity cons)
-      // into ONE single cudaGraphLaunch per step with ZERO host synchronizations!
+      // ghosts + NBNxM + overlapped FFT PME + bonded + Verlet2 + thermostat + velocity cons)
+      // into ONE single graph launch per step with ZERO host synchronizations!
       // On NPT barostat steps, `upload_step_cell` updates device-resident `d_step_cell` via a
       // tiny async H2D copy so the captured graph stays hot without re-capture or instantiation.
       const int graph_mode = use_langevin ? 1 : (use_csvr ? 2 : 0);
@@ -3286,13 +3138,13 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           !need_thermo && !need_traj && !need_baro &&
           !handle->topo_whole_step_disabled;
       if (can_whole_step_graph) {
-        if (handle->topo_whole_step_graph_exec != nullptr && !handle->topo_whole_step_dirty &&
+        if (handle->topo_whole_step_graph.valid() && !handle->topo_whole_step_dirty &&
             handle->topo_whole_step_mode == graph_mode &&
             handle->topo_whole_step_dt == dt_ps &&
             handle->topo_whole_step_p1 == graph_p1 &&
             handle->topo_whole_step_p2 == graph_p2 &&
             handle->topo_whole_step_seed == seed) {
-          GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
+          handle->topo_whole_step_graph.launch(handle->stream, "md.whole_step_graph_launch");
           ++ago;
           maybe_report_md_progress(step, in_prod, prod_step);
           continue;
@@ -3306,142 +3158,102 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
           double pe_cap = 0.0;
           double vir_cap[6] = {};
           double img_cap = 0.0;
-          cudaError_t cap_err =
-              cudaStreamBeginCapture(handle->stream, cudaStreamCaptureModeThreadLocal);
-          if (cap_err == cudaSuccess) {
-            try {
-              GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
-                  handle->nlocal, dt_ps, half_dt_ftm2v, 0.0, d_hs2_ptr,
-                  handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
-                  has_cons ? handle->d_x_prev : nullptr,
-                  has_cons ? nullptr : handle->d_need_rebuild,
-                  use_csvr ? handle->d_ke : nullptr, handle->stream));
-              if (has_cons) {
-                const bool skin_done = handle->apply_position_constraints(
-                    /*update_vel=*/true, dt_ps, /*need_v=*/false, d_cell_ptr,
-                    /*fuse_skin_check=*/true, 0.0, d_hs2_ptr);
-                if (!skin_done) {
-                  gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
-                      handle->nlocal, 0.0, handle->d_inv_mass,
-                      handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
-                      handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr, d_hs2_ptr);
-                }
-              }
-              handle->sync_vsites_and_ghosts_before_eval(d_cell_ptr);
-              bool deferred_f32_merge = false;
-              handle->evaluate_potential_pre_qmmm(/*ago=*/1, false, false, pe_cap, vir_cap,
-                                                  img_cap, nullptr, d_cell_ptr,
-                                                  &deferred_f32_merge);
-              handle->evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap, vir_cap,
-                                                   nullptr, d_cell_ptr);
-              if (use_langevin) {
-                if (deferred_f32_merge) {
-                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_langevin_dev(
-                      handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
-                      handle->d_thermo_rng_step, handle->cluster_nb.d_f_f32,
-                      handle->pme.d_f_pme_f32, handle->d_f, handle->d_inv_mass, handle->d_v,
-                      handle->stream));
-                } else {
-                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_langevin_dev(
-                      handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
-                      handle->d_thermo_rng_step, handle->d_inv_mass, handle->d_f, handle->d_v,
-                      handle->stream));
-                }
-                gmd::bump_u64_kernel<<<1, 1, 0, handle->stream>>>(handle->d_thermo_rng_step);
-                if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
-              } else {
-                const bool fuse_ke = use_csvr && !has_cons;
-                if (fuse_ke) {
-                  // d_ke was zeroed at t=0 by verlet_half1 (zero cudaMemsetAsync gap!).
-                  if (deferred_f32_merge) {
-                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_ke(
-                        handle->nlocal, half_dt_ftm2v, gmd::kMvv2e,
-                        handle->cluster_nb.d_f_f32, handle->pme.d_f_pme_f32,
-                        handle->d_f, handle->d_inv_mass, handle->d_v, handle->d_mass,
-                        handle->d_ke, handle->stream));
-                  } else {
-                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_ke(
-                        handle->nlocal, half_dt_ftm2v, gmd::kMvv2e, handle->d_inv_mass,
-                        handle->d_f, handle->d_v, handle->d_mass, handle->d_ke, handle->stream));
+          if (handle->topo_whole_step_graph.capture_or_update(handle->stream, [&]() {
+                GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
+                    handle->nlocal, dt_ps, half_dt_ftm2v, 0.0, d_hs2_ptr,
+                    handle->d_inv_mass, handle->d_f, handle->d_x_hold, handle->d_x, handle->d_v,
+                    has_cons ? handle->d_x_prev : nullptr,
+                    has_cons ? nullptr : handle->d_need_rebuild,
+                    use_csvr ? handle->d_ke : nullptr, handle->stream));
+                if (has_cons) {
+                  const bool skin_done = handle->apply_position_constraints(
+                      /*update_vel=*/true, dt_ps, /*need_v=*/false, d_cell_ptr,
+                      /*fuse_skin_check=*/true, 0.0, d_hs2_ptr);
+                  if (!skin_done) {
+                    gmd::check_skin_rebuild_kernel<<<blk_n, 256, 0, handle->stream>>>(
+                        handle->nlocal, 0.0, handle->d_inv_mass,
+                        handle->d_x_hold, handle->d_x, handle->d_need_rebuild,
+                        handle->water_nb.active ? handle->water_nb.d_skip_skin : nullptr,
+                        d_hs2_ptr);
                   }
-                } else if (deferred_f32_merge) {
-                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32(
-                      handle->nlocal, half_dt_ftm2v, handle->cluster_nb.d_f_f32,
-                      handle->pme.d_f_pme_f32, handle->d_f, handle->d_inv_mass, handle->d_v,
-                      handle->stream));
-                } else {
-                  GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
-                      handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
-                      handle->stream));
                 }
-                if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
-                if (use_csvr) {
-                  if (!fuse_ke) {
-                    // d_ke was zeroed at t=0 by verlet_half1 (zero cudaMemsetAsync gap!).
-                    GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
-                        handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v, handle->d_ke,
+                handle->sync_vsites_and_ghosts_before_eval(d_cell_ptr);
+                bool deferred_f32_merge = false;
+                handle->evaluate_potential_pre_qmmm(/*ago=*/1, false, false, pe_cap, vir_cap,
+                                                    img_cap, nullptr, d_cell_ptr,
+                                                    &deferred_f32_merge);
+                handle->evaluate_potential_post_qmmm(false, false, nullptr, img_cap, pe_cap,
+                                                     vir_cap, nullptr, d_cell_ptr);
+                if (use_langevin) {
+                  if (deferred_f32_merge) {
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_langevin_dev(
+                        handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
+                        handle->d_thermo_rng_step, handle->cluster_nb.d_f_f32,
+                        handle->pme.d_f_pme_f32, handle->d_f, handle->d_inv_mass, handle->d_v,
+                        handle->stream));
+                  } else {
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_langevin_dev(
+                        handle->nlocal, half_dt_ftm2v, lang_c1, lang_c2_base, seed,
+                        handle->d_thermo_rng_step, handle->d_inv_mass, handle->d_f, handle->d_v,
                         handle->stream));
                   }
-                  gmd::compute_csvr_alpha_kernel<<<1, 1, 0, handle->stream>>>(
-                      handle->d_ke, target_ke, ndof, dt_over_tau, seed,
-                      handle->d_thermo_rng_step, handle->d_csvr_alpha);
-                  GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
-                      handle->nlocal, 1.0, handle->d_csvr_alpha, handle->d_v, handle->stream));
-                }
-              }
-            } catch (...) {
-              cudaGraph_t bad_g = nullptr;
-              cudaStreamEndCapture(handle->stream, &bad_g);
-              if (bad_g) cudaGraphDestroy(bad_g);
-              cudaGetLastError();
-              handle->topo_whole_step_disabled = true;
-              goto whole_step_fallback;
-            }
-            cudaGraph_t g = nullptr;
-            cap_err = cudaStreamEndCapture(handle->stream, &g);
-            if (cap_err == cudaSuccess && g != nullptr) {
-              bool ready = false;
-              if (handle->topo_whole_step_graph_exec != nullptr) {
-                cudaGraphExecUpdateResultInfo upd_info{};
-                if (cudaGraphExecUpdate(handle->topo_whole_step_graph_exec, g, &upd_info) ==
-                        cudaSuccess &&
-                    upd_info.result == cudaGraphExecUpdateSuccess) {
-                  ready = true;
+                  gmd::bump_u64_kernel<<<1, 1, 0, handle->stream>>>(handle->d_thermo_rng_step);
+                  if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
                 } else {
-                  cudaGetLastError();
-                  cudaGraphExecDestroy(handle->topo_whole_step_graph_exec);
-                  handle->topo_whole_step_graph_exec = nullptr;
+                  const bool fuse_ke = use_csvr && !has_cons;
+                  if (fuse_ke) {
+                    // d_ke was zeroed at t=0 by verlet_half1 (zero zero_async gap!).
+                    if (deferred_f32_merge) {
+                      GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_ke(
+                          handle->nlocal, half_dt_ftm2v, gmd::kMvv2e,
+                          handle->cluster_nb.d_f_f32, handle->pme.d_f_pme_f32,
+                          handle->d_f, handle->d_inv_mass, handle->d_v, handle->d_mass,
+                          handle->d_ke, handle->stream));
+                    } else {
+                      GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_ke(
+                          handle->nlocal, half_dt_ftm2v, gmd::kMvv2e, handle->d_inv_mass,
+                          handle->d_f, handle->d_v, handle->d_mass, handle->d_ke, handle->stream));
+                    }
+                  } else if (deferred_f32_merge) {
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32(
+                        handle->nlocal, half_dt_ftm2v, handle->cluster_nb.d_f_f32,
+                        handle->pme.d_f_pme_f32, handle->d_f, handle->d_inv_mass, handle->d_v,
+                        handle->stream));
+                  } else {
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
+                        handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f,
+                        handle->d_v, handle->stream));
+                  }
+                  if (has_cons) handle->apply_velocity_constraints(d_cell_ptr);
+                  if (use_csvr) {
+                    if (!fuse_ke) {
+                      // d_ke was zeroed at t=0 by verlet_half1 (zero zero_async gap!).
+                      GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
+                          handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v, handle->d_ke,
+                          handle->stream));
+                    }
+                    gmd::compute_csvr_alpha_kernel<<<1, 1, 0, handle->stream>>>(
+                        handle->d_ke, target_ke, ndof, dt_over_tau, seed,
+                        handle->d_thermo_rng_step, handle->d_csvr_alpha);
+                    GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
+                        handle->nlocal, 1.0, handle->d_csvr_alpha, handle->d_v, handle->stream));
+                  }
                 }
-              }
-              if (!ready) {
-                if (cudaGraphInstantiate(&handle->topo_whole_step_graph_exec, g, nullptr, nullptr,
-                                         0) == cudaSuccess &&
-                    handle->topo_whole_step_graph_exec != nullptr) {
-                  ready = true;
-                }
-              }
-              cudaGraphDestroy(g);
-              if (ready) {
-                handle->topo_whole_step_mode = graph_mode;
-                handle->topo_whole_step_dt = dt_ps;
-                handle->topo_whole_step_p1 = graph_p1;
-                handle->topo_whole_step_p2 = graph_p2;
-                handle->topo_whole_step_seed = seed;
-                handle->topo_whole_step_dirty = false;
-                GMD_CUDA_TRY(cudaGraphLaunch(handle->topo_whole_step_graph_exec, handle->stream));
-                ++ago;
-                maybe_report_md_progress(step, in_prod, prod_step);
-                continue;
-              }
-            } else if (g != nullptr) {
-              cudaGraphDestroy(g);
-            }
+              })) {
+            handle->topo_whole_step_mode = graph_mode;
+            handle->topo_whole_step_dt = dt_ps;
+            handle->topo_whole_step_p1 = graph_p1;
+            handle->topo_whole_step_p2 = graph_p2;
+            handle->topo_whole_step_seed = seed;
+            handle->topo_whole_step_dirty = false;
+            handle->topo_whole_step_graph.launch(handle->stream, "md.whole_step_graph_launch");
+            ++ago;
+            maybe_report_md_progress(step, in_prod, prod_step);
+            continue;
           }
-          cudaGetLastError();
           handle->topo_whole_step_disabled = true;
         }
       }
-    whole_step_fallback:
 
       // A. Velocity Verlet first half-step (+ optional SETTLE / RATTLE position constraints).
       GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
@@ -3470,9 +3282,9 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       } else if (pre_need_rebuild) {
         do_rebuild = true;
       } else if (eff_check_every == 1) {
-        GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                     sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1, handle->stream,
+                                 "md.skin");
+        gmd::dev::sync_stream(handle->stream, "md.skin_sync");
         const int32_t rb_mask = *handle->h_need_rebuild;
         do_rebuild = (rb_mask != 0);
         post_solute_only = (rb_mask == 2) && handle->water_nb.active &&
@@ -3486,15 +3298,14 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         // cleanly to a full rebuild!
         bool do_sol_only = post_solute_only && !force_rebuild_next;
         if (!do_sol_only && pre_solute_only && !force_rebuild_next) {
-          GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                       sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1,
+                                   handle->stream, "md.sol_recheck");
+          gmd::dev::sync_stream(handle->stream, "md.sol_recheck_sync");
           do_sol_only = (*handle->h_need_rebuild == 2);
         }
         handle->rebuild_neighbors(do_sol_only);
-        GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                     static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                     handle->stream));
+        gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                             "md.rb_zero_f");
         if (!do_sol_only) {
           eff_half_skin_sq = half_skin_sq;
           force_rebuild_next = false;
@@ -3507,7 +3318,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         ++ago;
       }
 
-      // C. Potential evaluation (single CUDA Graph launch on ago > 0; zero host sync on
+      // C. Potential evaluation (single CapturedGraph launch on ago > 0; zero host sync on
       //    non-thermo steps, async thermo steps, AND fused barostat evaluation!).
       double pe = 0.0;
       double async_host_pe = 0.0;
@@ -3518,8 +3329,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         if (fused_baro_ev13) {
           flush_thermo_all();
         }
-        GMD_CUDA_TRY(
-            cudaMemsetAsync(handle->d_thermo_ev13, 0, 13 * sizeof(double), handle->stream));
+        gmd::dev::zero_async(handle->d_thermo_ev13, 13, handle->stream, "md.zero_ev13");
         handle->evaluate_potential_async_ev(
             ago, need_e, need_v, handle->d_thermo_ev13, async_host_pe, async_host_vir6,
             &fallback_deferred_f32_merge);
@@ -3534,9 +3344,9 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         handle->evaluate_potential(ago, need_e, need_v, need_e ? &pe : nullptr,
                                    need_v ? vir6 : nullptr);
         if (need_v && has_cons) {
-          GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_cons_vir6, handle->d_cons_vir6,
-                                       6 * sizeof(double), cudaMemcpyDeviceToHost, handle->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::copy_d2h_async(handle->h_cons_vir6, handle->d_cons_vir6, 6, handle->stream,
+                                   "md.cons_vir6");
+          gmd::dev::sync_stream(handle->stream, "md.cons_vir6_sync");
           for (int c = 0; c < 6; ++c) vir6[c] += handle->h_cons_vir6[c];
         }
       }
@@ -3559,7 +3369,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       } else {
         const bool fuse_ke = use_csvr && !has_cons;
         if (fuse_ke) {
-          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_ke, 0, sizeof(double), handle->stream));
+          gmd::dev::zero_async(handle->d_ke, 1, handle->stream, "md.zero_ke");
           if (fallback_deferred_f32_merge) {
             GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2_merge_two_f32_ke(
                 handle->nlocal, half_dt_ftm2v, gmd::kMvv2e,
@@ -3584,7 +3394,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         if (has_cons) handle->apply_velocity_constraints();
         if (use_csvr) {
           if (!fuse_ke) {
-            GMD_CUDA_TRY(cudaMemsetAsync(handle->d_ke, 0, sizeof(double), handle->stream));
+            gmd::dev::zero_async(handle->d_ke, 1, handle->stream, "md.zero_ke");
             GMD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
                 handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v, handle->d_ke,
                 handle->stream));
@@ -3604,15 +3414,15 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v,
             handle->d_thermo_ev13 + 7, handle->stream));
         double* h_baro_ev13 = handle->thermo_ring[0].h_ev13;
-        GMD_CUDA_TRY(cudaMemcpyAsync(h_baro_ev13, handle->d_thermo_ev13, 13 * sizeof(double),
-                                     cudaMemcpyDeviceToHost, handle->stream));
+        gmd::dev::copy_d2h_async(h_baro_ev13, handle->d_thermo_ev13, 13, handle->stream,
+                                 "md.baro_ev13");
         const bool check_skin_here =
             (handle->skin > 0.0 && eff_check_every > 1 && !do_rebuild);
         if (check_skin_here) {
-          GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                       sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
+          gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1,
+                                   handle->stream, "md.baro_skin");
         }
-        GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+        gmd::dev::sync_stream(handle->stream, "md.baro_sync");
         if (need_e) pe = async_host_pe + h_baro_ev13[0];
         for (int c = 0; c < 6; ++c) vir6[c] = async_host_vir6[c] + h_baro_ev13[1 + c];
         double ke6_now[6] = {};
@@ -3679,7 +3489,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
         drain_thermo_ready();
         if (thermo_head - thermo_tail >= gmd_engine_t::kThermoRingSlots) {
           const auto& oldest = handle->thermo_ring[thermo_tail % gmd_engine_t::kThermoRingSlots];
-          GMD_CUDA_TRY(cudaEventSynchronize(oldest.ev));
+          gmd::dev::sync_event(oldest.ev, "md.thermo_ring_sync");
           consume_thermo_slot(thermo_tail);
           ++thermo_tail;
         }
@@ -3694,9 +3504,9 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             (verbose && stage->thermo_every > 0 &&
              ((in_prod && (prod_step % stage->thermo_every == 0 || prod_step == stage->steps)) ||
               (!in_prod && step == stage->warmup)));
-        GMD_CUDA_TRY(cudaMemcpyAsync(sl.h_ev13, handle->d_thermo_ev13, 13 * sizeof(double),
-                                     cudaMemcpyDeviceToHost, handle->stream));
-        GMD_CUDA_TRY(cudaEventRecord(sl.ev, handle->stream));
+        gmd::dev::copy_d2h_async(sl.h_ev13, handle->d_thermo_ev13, 13, handle->stream,
+                                 "md.thermo_ev13");
+        gmd::dev::record_event(sl.ev, handle->stream, "md.thermo_record");
         ++thermo_head;
       } else if (need_thermo) {
         flush_thermo_all();
@@ -3734,9 +3544,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
 
     if (stage->dump_forces_path && stage->dump_forces_path[0]) {
       std::vector<double> hf(static_cast<size_t>(handle->nlocal) * 3);
-      GMD_CUDA_TRY(cudaMemcpyAsync(hf.data(), handle->d_f, hf.size() * sizeof(double),
-                                   cudaMemcpyDeviceToHost, handle->stream));
-      GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      gmd::dev::copy_d2h_async(hf.data(), handle->d_f, hf.size(), handle->stream, "md.dump_f");
+      gmd::dev::sync_stream(handle->stream, "md.dump_f_sync");
       std::ofstream ofs(stage->dump_forces_path);
       ofs << std::setprecision(16);
       for (int32_t i = 0; i < handle->nlocal; ++i) {
@@ -3745,7 +3554,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       }
     }
 
-    GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+    gmd::dev::sync_stream(handle->stream, "md.final_sync");
     flush_thermo_all();
     const double wall_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prod_start).count();
@@ -3812,7 +3621,7 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
   if (!handle || !desc || !out_bin_centers_ang || !out_bin_temp_k || !out_bin_counts) return 1;
 #ifdef GMD_HAS_CUDA
   try {
-    GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
+    gmd::dev::set_device(handle->device_id, "nemd.run");
     const int32_t ax = std::clamp(desc->axis, 0, 2);
     const int32_t geom = (desc->geometry == GMD_NEMD_FIXED_ENDS)
                              ? GMD_NEMD_FIXED_ENDS
@@ -3831,8 +3640,7 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
 
     // Assign initial static slab roles & snapshot reference positions on host.
     std::vector<double> h_x0(static_cast<size_t>(handle->nlocal) * 3);
-    GMD_CUDA_TRY(cudaMemcpy(h_x0.data(), handle->d_x, h_x0.size() * sizeof(double),
-                            cudaMemcpyDeviceToHost));
+    gmd::dev::copy_d2h_sync(h_x0.data(), handle->d_x, h_x0.size(), "nemd.x0");
     std::vector<int32_t> h_role(handle->nlocal, 0);
     std::vector<double> h_inv_m_nemd(handle->nlocal);
     for (int32_t i = 0; i < handle->nlocal; ++i) {
@@ -3854,11 +3662,11 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
 
     // Save/override d_inv_mass if fixed end walls are active, and zero velocities on fixed walls.
     std::vector<double> h_inv_m_orig(handle->nlocal);
-    GMD_CUDA_TRY(cudaMemcpy(h_inv_m_orig.data(), handle->d_inv_mass,
-                            h_inv_m_orig.size() * sizeof(double), cudaMemcpyDeviceToHost));
+    gmd::dev::copy_d2h_sync(h_inv_m_orig.data(), handle->d_inv_mass, h_inv_m_orig.size(),
+                            "nemd.save_inv_m");
     if (geom == GMD_NEMD_FIXED_ENDS) {
-      GMD_CUDA_TRY(cudaMemcpy(handle->d_inv_mass, h_inv_m_nemd.data(),
-                              h_inv_m_nemd.size() * sizeof(double), cudaMemcpyHostToDevice));
+      gmd::dev::copy_h2d_sync(handle->d_inv_mass, h_inv_m_nemd.data(), h_inv_m_nemd.size(),
+                              "nemd.set_inv_m");
     }
 
     int32_t* d_role = nullptr;
@@ -3870,15 +3678,10 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
 
     auto cleanup_nemd = [&]() {
       if (geom == GMD_NEMD_FIXED_ENDS) {
-        cudaMemcpy(handle->d_inv_mass, h_inv_m_orig.data(),
-                   h_inv_m_orig.size() * sizeof(double), cudaMemcpyHostToDevice);
+        gmd::dev::copy_h2d_nothrow(handle->d_inv_mass, h_inv_m_orig.data(), h_inv_m_orig.size());
       }
-      if (d_role) cudaFree(d_role);
-      if (d_x_ref) cudaFree(d_x_ref);
-      if (d_work2) cudaFree(d_work2);
-      if (d_bin_ke) cudaFree(d_bin_ke);
-      if (d_bin_cnt) cudaFree(d_bin_cnt);
-      if (h_work2) cudaFreeHost(h_work2);
+      gmd::dev::free_dev_all(d_role, d_x_ref, d_work2, d_bin_ke, d_bin_cnt);
+      gmd::dev::free_pinned(h_work2);
     };
 
     try {
@@ -3888,17 +3691,16 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
       gmd::alloc_dev(d_bin_ke, static_cast<size_t>(n_bins));
       gmd::alloc_dev(d_bin_cnt, static_cast<size_t>(n_bins));
       gmd::alloc_host(h_work2, 2);
-      GMD_CUDA_TRY(cudaMemsetAsync(d_work2, 0, 2 * sizeof(double), handle->stream));
-      GMD_CUDA_TRY(cudaMemsetAsync(d_bin_ke, 0, static_cast<size_t>(n_bins) * sizeof(double),
-                                   handle->stream));
-      GMD_CUDA_TRY(cudaMemsetAsync(d_bin_cnt, 0, static_cast<size_t>(n_bins) * sizeof(double),
-                                   handle->stream));
+      gmd::dev::zero_async(d_work2, 2, handle->stream, "nemd.zero_work2");
+      gmd::dev::zero_async(d_bin_ke, static_cast<size_t>(n_bins), handle->stream,
+                           "nemd.zero_bin_ke");
+      gmd::dev::zero_async(d_bin_cnt, static_cast<size_t>(n_bins), handle->stream,
+                           "nemd.zero_bin_cnt");
 
       // Initial force evaluation
       handle->rebuild_neighbors();
-      GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                   static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                   handle->stream));
+      gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                           "nemd.init_zero_f");
       handle->evaluate_potential(/*ago=*/0, /*need_e=*/false, /*need_v=*/false, nullptr, nullptr);
 
       const double c1 = std::exp(-dt_fs / tau_fs);
@@ -3916,7 +3718,7 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
           handle->lo[ax], handle->box[ax], bath_w, fix_w, seed,
           1.0, 0.0, 0.0, d_role, handle->d_x, handle->d_mass, handle->d_inv_mass,
           handle->d_v, d_work2);
-      GMD_CUDA_TRY(cudaMemsetAsync(d_work2, 0, 2 * sizeof(double), handle->stream));
+      gmd::dev::zero_async(d_work2, 2, handle->stream, "nemd.zero_work2");
 
       int32_t ago = 0;
       int64_t rebuilds = 0;
@@ -3931,12 +3733,12 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
 
       for (int64_t step = 1; step <= total_steps; ++step) {
         if (step == desc->warmup_steps + 1) {
-          GMD_CUDA_TRY(cudaMemsetAsync(d_work2, 0, 2 * sizeof(double), handle->stream));
-          GMD_CUDA_TRY(cudaMemsetAsync(d_bin_ke, 0, static_cast<size_t>(n_bins) * sizeof(double),
-                                       handle->stream));
-          GMD_CUDA_TRY(cudaMemsetAsync(d_bin_cnt, 0, static_cast<size_t>(n_bins) * sizeof(double),
-                                       handle->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::zero_async(d_work2, 2, handle->stream, "nemd.zero_work2");
+          gmd::dev::zero_async(d_bin_ke, static_cast<size_t>(n_bins), handle->stream,
+                               "nemd.zero_bin_ke");
+          gmd::dev::zero_async(d_bin_cnt, static_cast<size_t>(n_bins), handle->stream,
+                               "nemd.zero_bin_cnt");
+          gmd::dev::sync_stream(handle->stream, "nemd.warmup_sync");
           rebuilds = 0;
           t_prod_start = std::chrono::steady_clock::now();
         }
@@ -3950,17 +3752,16 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
         if (handle->skin <= 0.0) {
           do_rebuild = true;
         } else if (step % check_every == 0) {
-          GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                       sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1,
+                                   handle->stream, "nemd.skin");
+          gmd::dev::sync_stream(handle->stream, "nemd.skin_sync");
           do_rebuild = (*handle->h_need_rebuild != 0);
         }
 
         if (do_rebuild) {
           handle->rebuild_neighbors();
-          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                       static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                       handle->stream));
+          gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                               "nemd.rb_zero_f");
           ago = 0;
           ++rebuilds;
         } else {
@@ -3991,9 +3792,8 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
                 handle->d_mass, handle->d_v, d_bin_ke, d_bin_cnt);
             ++n_bin_frames;
 
-            GMD_CUDA_TRY(cudaMemcpyAsync(h_work2, d_work2, 2 * sizeof(double),
-                                         cudaMemcpyDeviceToHost, handle->stream));
-            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            gmd::dev::copy_d2h_async(h_work2, d_work2, 2, handle->stream, "nemd.work2");
+            gmd::dev::sync_stream(handle->stream, "nemd.work2_sync");
             const double t_now_ps = static_cast<double>(pstep) * dt_ps;
             ts_t.push_back(t_now_ps);
             ts_eh.push_back(h_work2[0]);
@@ -4012,7 +3812,7 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
           const int64_t st_cur = in_prod ? (step - desc->warmup_steps) : step;
           const int64_t st_tot = in_prod ? desc->production_steps : desc->warmup_steps;
           if (prog.should_report(st_cur, st_tot)) {
-            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            gmd::dev::sync_stream(handle->stream, "nemd.prog_sync");
             const auto now = std::chrono::steady_clock::now();
             const double elapsed_s = std::chrono::duration<double>(
                 now - (in_prod ? t_prod_start : t_warmup_start)).count();
@@ -4021,15 +3821,15 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
         }
       }
 
-      GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      gmd::dev::sync_stream(handle->stream, "nemd.final_sync");
       const double wall_s =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prod_start).count();
 
       std::vector<double> h_bin_ke(n_bins), h_bin_cnt(n_bins);
-      GMD_CUDA_TRY(cudaMemcpy(h_bin_ke.data(), d_bin_ke, n_bins * sizeof(double),
-                              cudaMemcpyDeviceToHost));
-      GMD_CUDA_TRY(cudaMemcpy(h_bin_cnt.data(), d_bin_cnt, n_bins * sizeof(double),
-                              cudaMemcpyDeviceToHost));
+      gmd::dev::copy_d2h_sync(h_bin_ke.data(), d_bin_ke, static_cast<size_t>(n_bins),
+                              "nemd.bin_ke");
+      gmd::dev::copy_d2h_sync(h_bin_cnt.data(), d_bin_cnt, static_cast<size_t>(n_bins),
+                              "nemd.bin_cnt");
 
       const double dz = handle->box[ax] / static_cast<double>(n_bins);
       for (int32_t b = 0; b < n_bins; ++b) {
@@ -4207,24 +4007,20 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
     double* d_tgt_buf = nullptr;
     double* d_wrk_buf = nullptr;
     auto cleanup_cv = [&]() {
-      if (d_cum_work) cudaFree(d_cum_work);
-      if (d_cv_buf) cudaFree(d_cv_buf);
-      if (d_tgt_buf) cudaFree(d_tgt_buf);
-      if (d_wrk_buf) cudaFree(d_wrk_buf);
+      gmd::dev::free_dev_all(d_cum_work, d_cv_buf, d_tgt_buf, d_wrk_buf);
     };
 
     try {
-      GMD_CUDA_TRY(cudaMalloc(&d_cum_work, sizeof(double)));
-      GMD_CUDA_TRY(cudaMalloc(&d_cv_buf, static_cast<size_t>(alloc_samples) * sizeof(double)));
-      GMD_CUDA_TRY(cudaMalloc(&d_tgt_buf, static_cast<size_t>(alloc_samples) * sizeof(double)));
-      GMD_CUDA_TRY(cudaMalloc(&d_wrk_buf, static_cast<size_t>(alloc_samples) * sizeof(double)));
-      GMD_CUDA_TRY(cudaMemsetAsync(d_cum_work, 0, sizeof(double), handle->stream));
+      gmd::dev::alloc_dev(d_cum_work, 1, "cv.cum_work");
+      gmd::dev::alloc_dev(d_cv_buf, static_cast<size_t>(alloc_samples), "cv.cv_buf");
+      gmd::dev::alloc_dev(d_tgt_buf, static_cast<size_t>(alloc_samples), "cv.tgt_buf");
+      gmd::dev::alloc_dev(d_wrk_buf, static_cast<size_t>(alloc_samples), "cv.wrk_buf");
+      gmd::dev::zero_async(d_cum_work, 1, handle->stream, "cv.zero_work");
 
       // Initial force + CV bias at target_start
       handle->rebuild_neighbors();
-      GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                   static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                   handle->stream));
+      gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                           "cv.init_zero_f");
       handle->evaluate_potential(/*ago=*/0, /*need_e=*/false, /*need_v=*/false, nullptr, nullptr);
       gmd::cv_harmonic_bias_kernel<<<1, 1, 0, handle->stream>>>(
           cv_kind, desc->atoms[0], desc->atoms[1], desc->atoms[2], desc->atoms[3],
@@ -4256,8 +4052,8 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
 
       for (int64_t step = 1; step <= total_steps; ++step) {
         if (step == desc->warmup_steps + 1) {
-          GMD_CUDA_TRY(cudaMemsetAsync(d_cum_work, 0, sizeof(double), handle->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::zero_async(d_cum_work, 1, handle->stream, "cv.zero_work");
+          gmd::dev::sync_stream(handle->stream, "cv.warmup_sync");
           rebuilds = 0;
           t_prod_start = std::chrono::steady_clock::now();
         }
@@ -4271,17 +4067,16 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
         if (handle->skin <= 0.0) {
           do_rebuild = true;
         } else if (step % check_every == 0) {
-          GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                       sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1,
+                                   handle->stream, "cv.skin");
+          gmd::dev::sync_stream(handle->stream, "cv.skin_sync");
           do_rebuild = (*handle->h_need_rebuild != 0);
         }
 
         if (do_rebuild) {
           handle->rebuild_neighbors();
-          GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                       static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                       handle->stream));
+          gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                               "cv.rb_zero_f");
           ago = 0;
           ++rebuilds;
         } else {
@@ -4325,28 +4120,27 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
         }
       }
 
-      GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      gmd::dev::sync_stream(handle->stream, "cv.final_sync");
       const double wall_s =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prod_start).count();
 
       double h_total_work = 0.0;
-      GMD_CUDA_TRY(cudaMemcpy(&h_total_work, d_cum_work, sizeof(double), cudaMemcpyDeviceToHost));
+      gmd::dev::copy_d2h_sync(&h_total_work, d_cum_work, 1, "cv.total_work");
 
       double mean_cv = 0.0;
       if (rec_idx > 0) {
         std::vector<double> tmp_cv(rec_idx);
-        GMD_CUDA_TRY(cudaMemcpy(tmp_cv.data(), d_cv_buf, rec_idx * sizeof(double),
-                                cudaMemcpyDeviceToHost));
+        gmd::dev::copy_d2h_sync(tmp_cv.data(), d_cv_buf, static_cast<size_t>(rec_idx), "cv.vals");
         for (int32_t k = 0; k < rec_idx; ++k) mean_cv += tmp_cv[k];
         mean_cv /= static_cast<double>(rec_idx);
         if (out_cv_values) std::memcpy(out_cv_values, tmp_cv.data(), rec_idx * sizeof(double));
         if (out_target_values) {
-          GMD_CUDA_TRY(cudaMemcpy(out_target_values, d_tgt_buf, rec_idx * sizeof(double),
-                                  cudaMemcpyDeviceToHost));
+          gmd::dev::copy_d2h_sync(out_target_values, d_tgt_buf, static_cast<size_t>(rec_idx),
+                                  "cv.tgts");
         }
         if (out_work_ev) {
-          GMD_CUDA_TRY(cudaMemcpy(out_work_ev, d_wrk_buf, rec_idx * sizeof(double),
-                                  cudaMemcpyDeviceToHost));
+          gmd::dev::copy_d2h_sync(out_work_ev, d_wrk_buf, static_cast<size_t>(rec_idx),
+                                  "cv.wrks");
         }
       }
 
@@ -4465,8 +4259,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
     int32_t* d_act_idx = nullptr;
     double* d_act_f = nullptr;
     auto cleanup_enh = [&]() {
-      if (d_act_idx) cudaFree(d_act_idx);
-      if (d_act_f) cudaFree(d_act_f);
+      gmd::dev::free_dev_all(d_act_idx, d_act_f);
     };
 #else
     auto cleanup_enh = [&]() {};
@@ -4478,13 +4271,12 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
     try {
 #ifdef GMD_HAS_CUDA
       if (!is_cpu) {
-        GMD_CUDA_TRY(cudaSetDevice(handle->device_id));
+        gmd::dev::set_device(handle->device_id, "enh.run");
         if (n_act > 0) {
-          GMD_CUDA_TRY(cudaMalloc(&d_act_idx, static_cast<size_t>(n_act) * sizeof(int32_t)));
-          GMD_CUDA_TRY(cudaMalloc(&d_act_f, static_cast<size_t>(n_act) * 3 * sizeof(double)));
-          GMD_CUDA_TRY(cudaMemcpyAsync(d_act_idx, ws.active_atoms.data(),
-                                       static_cast<size_t>(n_act) * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, handle->stream));
+          gmd::dev::alloc_dev(d_act_idx, static_cast<size_t>(n_act), "enh.act_idx");
+          gmd::dev::alloc_dev(d_act_f, static_cast<size_t>(n_act) * 3, "enh.act_f");
+          gmd::dev::copy_h2d_async(d_act_idx, ws.active_atoms.data(), static_cast<size_t>(n_act),
+                                   handle->stream, "enh.act_idx");
         }
       }
 
@@ -4527,14 +4319,12 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
         else {
           handle->evaluate_potential(ago, need_e, false, need_e ? &pe_val : nullptr, nullptr);
           if (n_act > 0) {
-            GMD_CUDA_TRY(cudaMemcpyAsync(hx.data(), handle->d_x, hx.size() * sizeof(double),
-                                         cudaMemcpyDeviceToHost, handle->stream));
+            gmd::dev::copy_d2h_async(hx.data(), handle->d_x, hx.size(), handle->stream, "enh.x");
             if (ws.has_abf && in_prod) {
-              GMD_CUDA_TRY(cudaMemcpyAsync(hf_sys.data(), handle->d_f,
-                                           hf_sys.size() * sizeof(double),
-                                           cudaMemcpyDeviceToHost, handle->stream));
+              gmd::dev::copy_d2h_async(hf_sys.data(), handle->d_f, hf_sys.size(), handle->stream,
+                                       "enh.f");
             }
-            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            gmd::dev::sync_stream(handle->stream, "enh.eval_sync");
           }
           double v_bias = 0.0, f_scale = 1.0;
           ws.evaluate_step(step, in_prod, pstep, desc->production_steps, pe_val,
@@ -4548,9 +4338,8 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
               h_act_f[3 * k + 2] = ws.total_bias_f_3n[3 * ia + 2];
             }
             if (n_act > 0) {
-              GMD_CUDA_TRY(cudaMemcpyAsync(d_act_f, h_act_f.data(),
-                                           static_cast<size_t>(n_act) * 3 * sizeof(double),
-                                           cudaMemcpyHostToDevice, handle->stream));
+              gmd::dev::copy_h2d_async(d_act_f, h_act_f.data(), static_cast<size_t>(n_act) * 3,
+                                       handle->stream, "enh.act_f");
             }
             if (f_scale != 1.0 && n > 0) {
               GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
@@ -4576,9 +4365,8 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
       else {
         handle->project_initial_positions();
         handle->rebuild_neighbors();
-        GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                     static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                     handle->stream));
+        gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
+                             "enh.init_zero_f");
       }
 #endif
       double pe_now = 0.0, vbias_now = 0.0;
@@ -4612,7 +4400,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
         if (step == desc->warmup_steps + 1) {
           ws.cumulative_work_ev = 0.0;
 #ifdef GMD_HAS_CUDA
-          if (!is_cpu) GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+          if (!is_cpu) gmd::dev::sync_stream(handle->stream, "enh.warmup_sync");
 #endif
           rebuilds = 0;
           t_prod_start = std::chrono::steady_clock::now();
@@ -4682,9 +4470,8 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
         else {
           const bool has_cons = handle->has_constraints();
           if (has_cons) {
-            GMD_CUDA_TRY(cudaMemcpyAsync(handle->d_x_prev, handle->d_x,
-                                         static_cast<size_t>(n) * 3 * sizeof(double),
-                                         cudaMemcpyDeviceToDevice, handle->stream));
+            gmd::dev::copy_d2d_async(handle->d_x_prev, handle->d_x, static_cast<size_t>(n) * 3,
+                                     handle->stream, "enh.x_prev");
           }
           GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
               n, dt_ps, half_dt_ftm2v, half_skin_sq, nullptr, handle->d_inv_mass, handle->d_f,
@@ -4701,16 +4488,15 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
           if (handle->skin <= 0.0) {
             do_rebuild = true;
           } else if (step % check_every == 0) {
-            GMD_CUDA_TRY(cudaMemcpyAsync(handle->h_need_rebuild, handle->d_need_rebuild,
-                                         sizeof(int32_t), cudaMemcpyDeviceToHost, handle->stream));
-            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            gmd::dev::copy_d2h_async(handle->h_need_rebuild, handle->d_need_rebuild, 1,
+                                     handle->stream, "enh.skin");
+            gmd::dev::sync_stream(handle->stream, "enh.skin_sync");
             do_rebuild = (*handle->h_need_rebuild != 0);
           }
           if (do_rebuild) {
             handle->rebuild_neighbors();
-            GMD_CUDA_TRY(cudaMemsetAsync(handle->d_f, 0,
-                                         static_cast<size_t>(handle->nall) * 3 * sizeof(double),
-                                         handle->stream));
+            gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3,
+                                 handle->stream, "enh.rb_zero_f");
             ago = 0;
             ++rebuilds;
           } else {
@@ -4750,9 +4536,9 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
           }
 #ifdef GMD_HAS_CUDA
           else {
-            GMD_CUDA_TRY(cudaMemcpyAsync(hx.data(), handle->d_x, hx.size() * sizeof(double),
-                                         cudaMemcpyDeviceToHost, handle->stream));
-            GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+            gmd::dev::copy_d2h_async(hx.data(), handle->d_x, hx.size(), handle->stream,
+                                     "enh.traj_x");
+            gmd::dev::sync_stream(handle->stream, "enh.traj_sync");
             traj->write_frame(pstep, static_cast<double>(pstep) * dt_fs, pe_now,
                               handle->lo, handle->box, handle->pbc,
                               handle->species_names, handle->h_atom_species, hx.data(), nullptr,
@@ -4775,7 +4561,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
       }
 
 #ifdef GMD_HAS_CUDA
-      if (!is_cpu) GMD_CUDA_TRY(cudaStreamSynchronize(handle->stream));
+      if (!is_cpu) gmd::dev::sync_stream(handle->stream, "enh.final_sync");
 #endif
       ws.sync_all_multi_walker_abf();
       const double wall_s =
@@ -4892,7 +4678,7 @@ int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
             "All windows in batch_eval_qmmm must share the same QM method and backend");
       }
     }
-    GMD_CUDA_TRY(cudaSetDevice(dev_id));
+    gmd::dev::set_device(dev_id, "batch_eval_qmmm");
 
     std::vector<double> pe_vec(B, 0.0);
     std::vector<std::array<double, 6>> vir_vec(B);
@@ -4902,8 +4688,7 @@ int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
     for (int32_t b = 0; b < B; ++b) {
       auto* h = handles[b];
       h->rebuild_neighbors();
-      GMD_CUDA_TRY(cudaMemsetAsync(h->d_f, 0, static_cast<size_t>(h->nall) * 3 * sizeof(double),
-                                   h->stream));
+      gmd::dev::zero_async(h->d_f, static_cast<size_t>(h->nall) * 3, h->stream, "batch.zero_f");
       h->evaluate_potential_pre_qmmm(/*ago=*/0, /*need_e=*/true, /*need_v=*/false,
                                      pe_vec[b], vir_vec[b].data(), img_alpha_vec[b]);
       qm_inputs[b] = {&h->qmmm.qm_all_z, &h->h_qmmm_qm_x, &h->h_qmmm_mm_x, &h->h_qmmm_mm_q,
@@ -4922,13 +4707,12 @@ int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
                                       pe_vec[b], vir_vec[b].data());
       if (out_pe_ev) out_pe_ev[b] = pe_vec[b];
       if (out_forces_ev_ang && out_forces_ev_ang[b]) {
-        GMD_CUDA_TRY(cudaMemcpyAsync(out_forces_ev_ang[b], h->d_f,
-                                     static_cast<size_t>(h->nlocal) * 3 * sizeof(double),
-                                     cudaMemcpyDeviceToHost, h->stream));
+        gmd::dev::copy_d2h_async(out_forces_ev_ang[b], h->d_f,
+                                 static_cast<size_t>(h->nlocal) * 3, h->stream, "batch.f");
       }
     }
     for (int32_t b = 0; b < B; ++b) {
-      GMD_CUDA_TRY(cudaStreamSynchronize(handles[b]->stream));
+      gmd::dev::sync_stream(handles[b]->stream, "batch.eval_sync");
     }
     return 0;
 #else
@@ -5007,7 +4791,7 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
             "check_every, warmup, and steps");
       }
     }
-    GMD_CUDA_TRY(cudaSetDevice(dev_id));
+    gmd::dev::set_device(dev_id, "batch_run_stage_qmmm");
 
     struct WinState {
       gmd_engine_handle_t h = nullptr;
@@ -5075,8 +4859,8 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
       }
 
       h->rebuild_neighbors();
-      GMD_CUDA_TRY(cudaMemsetAsync(h->d_f, 0, static_cast<size_t>(h->nall) * 3 * sizeof(double),
-                                   h->stream));
+      gmd::dev::zero_async(h->d_f, static_cast<size_t>(h->nall) * 3, h->stream,
+                           "batch.init_zero_f");
       h->evaluate_potential_pre_qmmm(/*ago=*/0, /*need_e=*/true, /*need_v=*/false,
                                      w.pe, w.vir6, w.img_alpha);
       qm_inputs[b] = {&h->qmmm.qm_all_z, &h->h_qmmm_qm_x, &h->h_qmmm_mm_x, &h->h_qmmm_mm_q,
@@ -5102,7 +4886,7 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == warmup + 1) {
         for (int32_t b = 0; b < B; ++b) {
-          GMD_CUDA_TRY(cudaStreamSynchronize(ws[b].h->stream));
+          gmd::dev::sync_stream(ws[b].h->stream, "batch.warmup_sync");
           ws[b].rebuilds = 0;
         }
         t_prod_start = std::chrono::steady_clock::now();
@@ -5131,9 +4915,8 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
 
         const bool has_cons = h->has_constraints();
         if (has_cons) {
-          GMD_CUDA_TRY(cudaMemcpyAsync(h->d_x_prev, h->d_x,
-                                       static_cast<size_t>(h->nlocal) * 3 * sizeof(double),
-                                       cudaMemcpyDeviceToDevice, h->stream));
+          gmd::dev::copy_d2d_async(h->d_x_prev, h->d_x, static_cast<size_t>(h->nlocal) * 3,
+                                   h->stream, "batch.x_prev");
         }
         GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
             h->nlocal, dt_ps, half_dt_ftm2v, w.half_skin_sq, nullptr, h->d_inv_mass, h->d_f,
@@ -5149,16 +4932,16 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
         if (h->skin <= 0.0) {
           do_rebuild = true;
         } else if (step % check_every == 0) {
-          GMD_CUDA_TRY(cudaMemcpyAsync(h->h_need_rebuild, h->d_need_rebuild,
-                                       sizeof(int32_t), cudaMemcpyDeviceToHost, h->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(h->stream));
+          gmd::dev::copy_d2h_async(h->h_need_rebuild, h->d_need_rebuild, 1, h->stream,
+                                   "batch.skin");
+          gmd::dev::sync_stream(h->stream, "batch.skin_sync");
           do_rebuild = (*h->h_need_rebuild != 0);
         }
 
         if (do_rebuild) {
           h->rebuild_neighbors();
-          GMD_CUDA_TRY(cudaMemsetAsync(h->d_f, 0, static_cast<size_t>(h->nall) * 3 * sizeof(double),
-                                       h->stream));
+          gmd::dev::zero_async(h->d_f, static_cast<size_t>(h->nall) * 3, h->stream,
+                               "batch.rb_zero_f");
           w.ago = 0;
           ++w.rebuilds;
         } else {
@@ -5206,13 +4989,11 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
             w.h_traj_x.resize(static_cast<size_t>(h->nlocal) * 3);
             w.h_traj_v.resize(static_cast<size_t>(h->nlocal) * 3);
           }
-          GMD_CUDA_TRY(cudaMemcpyAsync(w.h_traj_x.data(), h->d_x,
-                                       w.h_traj_x.size() * sizeof(double),
-                                       cudaMemcpyDeviceToHost, h->stream));
-          GMD_CUDA_TRY(cudaMemcpyAsync(w.h_traj_v.data(), h->d_v,
-                                       w.h_traj_v.size() * sizeof(double),
-                                       cudaMemcpyDeviceToHost, h->stream));
-          GMD_CUDA_TRY(cudaStreamSynchronize(h->stream));
+          gmd::dev::copy_d2h_async(w.h_traj_x.data(), h->d_x, w.h_traj_x.size(), h->stream,
+                                   "batch.traj_x");
+          gmd::dev::copy_d2h_async(w.h_traj_v.data(), h->d_v, w.h_traj_v.size(), h->stream,
+                                   "batch.traj_v");
+          gmd::dev::sync_stream(h->stream, "batch.traj_sync");
           w.traj->write_frame(prod_step, static_cast<double>(prod_step) * dt_fs, w.pe,
                               h->lo, h->box, h->pbc, h->species_names, h->h_atom_species,
                               w.h_traj_x.data(), w.h_traj_v.data(), h->tilt);
@@ -5233,7 +5014,7 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
     }
 
     for (int32_t b = 0; b < B; ++b) {
-      GMD_CUDA_TRY(cudaStreamSynchronize(ws[b].h->stream));
+      gmd::dev::sync_stream(ws[b].h->stream, "batch.final_sync");
     }
     const double wall_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prod_start).count();
