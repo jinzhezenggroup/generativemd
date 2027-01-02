@@ -148,16 +148,32 @@ set(GMD_INTERNAL_INCLUDE_DIRS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli"
 )
 
-set(GMD_CORE_SOURCES
+set(GMD_CORE_CUDA_SOURCES
   src/engine/gmd_engine.cu
   src/parallel/gmd_dd_engine.cu
   src/parallel/gmd_dist_dd.cu
 )
 
+# Pure host C++17 translation units (never compiled by nvcc, dramatically accelerating
+# incremental builds and isolating I/O, TOML, PIMD, enhanced sampling, comm, and QM/MM).
+set(GMD_CORE_CXX_SOURCES
+  src/io/gmd_formats.cpp
+  src/parallel/gmd_comm.cpp
+  src/engine/gmd_qmmm.cpp
+  src/engine/gmd_toml_runner.cpp
+  src/sampling/gmd_enhanced.cpp
+  src/sampling/gmd_pimd.cpp
+)
+
+set(GMD_CORE_SOURCES
+  ${GMD_CORE_CUDA_SOURCES}
+  ${GMD_CORE_CXX_SOURCES}
+)
+
 if(NOT GMD_HAS_CUDA)
   # Compile all .cu translation units as standard C++17 when CUDA is disabled or unavailable.
   set_source_files_properties(
-    ${GMD_CORE_SOURCES}
+    ${GMD_CORE_CUDA_SOURCES}
     src/cli/main.cu
     PROPERTIES LANGUAGE CXX
   )
