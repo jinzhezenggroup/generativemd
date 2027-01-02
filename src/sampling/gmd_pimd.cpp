@@ -4,13 +4,10 @@
 #include "generativemd/gmd_c_api.h"
 
 #include "gmd_comm.hpp"
+#include "gmd_device_runtime.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_internal.hpp"
 #include "gmd_pimd.hpp"
-
-#ifdef GMD_HAS_CUDA
-#include <cuda_runtime.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -144,10 +141,7 @@ int32_t gmd_pimd_create_dist(const gmd_system_desc_t* sys,
       for (int32_t j = 0; j < P; ++j) pe.owned_beads.push_back(j);
     }
 
-    int n_cuda_devs = 0;
-#ifdef GMD_HAS_CUDA
-    if (cudaGetDeviceCount(&n_cuda_devs) != cudaSuccess) n_cuda_devs = 0;
-#endif
+    const int32_t n_accel_devs = gmd::dev::device_count();
 
     pe.bead_engines.assign(P, nullptr);
     for (size_t local_idx = 0; local_idx < pe.owned_beads.size(); ++local_idx) {
@@ -157,8 +151,8 @@ int32_t gmd_pimd_create_dist(const gmd_system_desc_t* sys,
       ex.num_threads = (desc->threads_per_bead > 0) ? desc->threads_per_bead : 1;
       if (desc->n_devices > 0 && desc->device_ids) {
         ex.device_id = desc->device_ids[j % desc->n_devices];
-      } else if (pe.bead_comm && n_cuda_devs > 0) {
-        ex.device_id = pe.bead_comm->local_rank() % n_cuda_devs;
+      } else if (pe.bead_comm && n_accel_devs > 0) {
+        ex.device_id = pe.bead_comm->local_rank() % n_accel_devs;
       } else {
         ex.device_id = 0;
       }

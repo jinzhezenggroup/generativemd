@@ -21,13 +21,12 @@
 
 #ifdef GMD_HAS_CUDA
 #include <generativeqc/c_api/mlip_cuda.h>
+#include "gmd_device_runtime.hpp"
 #include "gmd_kernels.cuh"
 #include "gmd_nb_cluster.cuh"
 #include "gmd_progress.hpp"
 #include "gmd_spatial_pairs.cuh"
 
-#include <cub/device/device_scan.cuh>
-#include <cuda_runtime.h>
 #include <dlfcn.h>
 #endif
 
@@ -107,11 +106,8 @@ struct DdNonbondedHostData {
 
 #ifdef GMD_HAS_CUDA
 
-inline void dd_cuda_check(cudaError_t err, const char* ctx, const char* file, int line) {
-  if (err != cudaSuccess) {
-    throw std::runtime_error(std::string("CUDA error in ") + ctx + " at " + file + ":" +
-                             std::to_string(line) + ": " + cudaGetErrorString(err));
-  }
+inline void dd_cuda_check(dev::StatusCode err, const char* ctx, const char* file, int line) {
+  dev::check_status_at(err, ctx, file, line);
 }
 
 // Compiled GQC MLIP CUDA shared-library handle and device type-remap table
@@ -136,7 +132,7 @@ struct DdModelBundle {
     if (!so_path || !so_path[0]) {
       throw std::runtime_error("Empty model so_path in spatial DD engine");
     }
-    dd_cuda_check(cudaSetDevice(dev_id), "DdModelBundle::open", __FILE__, __LINE__);
+    dev::set_device(dev_id, "DdModelBundle::open");
     open_mlip_cuda_so(so_path, weights_path, dl, handle, info, destroy_fn, eval_dev, last_err,
                       nullptr, auto_weights_bin);
     try {
@@ -152,11 +148,8 @@ struct DdModelBundle {
 
   void close(int32_t dev_id, bool use_cuda = true) {
     if (use_cuda) {
-      cudaSetDevice(dev_id);
-      if (d_sys_to_model) cudaFree(d_sys_to_model);
-      if (d_model_type) cudaFree(d_model_type);
-      d_sys_to_model = nullptr;
-      d_model_type = nullptr;
+      dev::set_device_nothrow(dev_id);
+      dev::free_dev_all(d_sys_to_model, d_model_type);
       if (handle && destroy_fn) destroy_fn(handle);
       handle = nullptr;
     }
@@ -247,16 +240,11 @@ struct DdGpuSubdomain {
   }
 
   void ensure_cub_cap(int32_t max_items) {
-    size_t need = 0;
-    dd_cuda_check(
-        cub::DeviceScan::ExclusiveSum(nullptr, need, static_cast<int32_t*>(nullptr),
-                                      static_cast<int32_t*>(nullptr), max_items),
-        "DD ExclusiveSum size", __FILE__, __LINE__);
+    const size_t need = dev::exclusive_sum_temp_bytes<int32_t>(max_items, "DD ExclusiveSum size");
     if (need > cub_tmp_bytes) {
       cub_tmp_bytes = std::max<size_t>(need, 4096);
-      free_dev_ptr(d_cub_tmp);
-      dd_cuda_check(cudaMalloc(&d_cub_tmp, cub_tmp_bytes), "DD cudaMalloc(d_cub_tmp)",
-                    __FILE__, __LINE__);
+      dev::free_dev(d_cub_tmp);
+      dev::alloc_bytes(d_cub_tmp, cub_tmp_bytes, "DD alloc_bytes(d_cub_tmp)");
     }
   }
 
@@ -338,7 +326,7 @@ struct DdGpuSubdomain {
                                        const double bmin[3],
                                        const double bmax[3],
                                        bool single_model_direct_types,
-                                       cudaStream_t stream) {
+                                       dev::StreamHandle stream) {
     if (!single_model_direct_types && !models.empty() && nall > 0) {
       const int blk_all = (nall + 255) / 256;
       for (auto& m : models) {
@@ -384,7 +372,7 @@ struct DdGpuSubdomain {
                               const int32_t pbc[3],
                               double& pe_acc,
                               double vir_acc[6],
-                              cudaStream_t stream) {
+                              dev::StreamHandle stream) {
     if (nlocal <= 0) return;
     for (auto& m : models) {
       const auto nv = make_csr_nlist_view(
@@ -413,8 +401,7 @@ struct DdGpuSubdomain {
       double* d_pe_ptr = nullptr;
       double* d_vir_ptr = nullptr;
       if (need_e || need_v) {
-        dd_cuda_check(cudaMemsetAsync(d_topo_ev7, 0, 7 * sizeof(double), stream),
-                      "DD memset(d_topo_ev7)", __FILE__, __LINE__);
+        dev::zero_async(d_topo_ev7, 7, stream, "DD zero(d_topo_ev7)");
         if (need_e) d_pe_ptr = d_topo_ev7;
         if (need_v) d_vir_ptr = d_topo_ev7 + 1;
       }
@@ -431,10 +418,8 @@ struct DdGpuSubdomain {
               d_pe_ptr, d_vir_ptr, stream),
           "DD launch_nb_csr_lj12_fp64", __FILE__, __LINE__);
       if (need_e || need_v) {
-        dd_cuda_check(cudaMemcpyAsync(h_topo_ev7, d_topo_ev7, 7 * sizeof(double),
-                                      cudaMemcpyDeviceToHost, stream),
-                      "DD memcpy(h_topo_ev7)", __FILE__, __LINE__);
-        dd_cuda_check(cudaStreamSynchronize(stream), "DD sync(h_topo_ev7)", __FILE__, __LINE__);
+        dev::copy_d2h_async(h_topo_ev7, d_topo_ev7, 7, stream, "DD copy_d2h(h_topo_ev7)");
+        dev::sync_stream(stream, "DD sync(h_topo_ev7)");
         if (need_e) pe_acc += h_topo_ev7[0];
         if (need_v) {
           for (int c = 0; c < 6; ++c) vir_acc[c] += h_topo_ev7[1 + c];
@@ -447,7 +432,7 @@ struct DdGpuSubdomain {
     for (auto& m : models) m.close(dev_id, use_cuda);
     models.clear();
     if (use_cuda) {
-      cudaSetDevice(dev_id);
+      dev::set_device_nothrow(dev_id);
       free_dev_all(
           d_v, d_x_hold, d_mass, d_inv_mass, d_halo_df, d_nlist_cnt, d_row_ptr, d_map_array, d_x,
           d_f, d_sys_type, d_tag, d_atom_cell, d_cell_x4, d_cell_counts, d_cell_start,

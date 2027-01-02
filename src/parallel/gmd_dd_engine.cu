@@ -38,14 +38,7 @@
 #include <string>
 #include <vector>
 
-#define GMD_DD_CUDA_TRY(call)                                                                  \
-  do {                                                                                         \
-    cudaError_t _e = (call);                                                                   \
-    if (_e != cudaSuccess) {                                                                   \
-      throw std::runtime_error(std::string("CUDA error in DD engine at ") + __FILE__ + ":" +   \
-                               std::to_string(__LINE__) + ": " + cudaGetErrorString(_e));      \
-    }                                                                                          \
-  } while (0)
+#define GMD_DD_CUDA_TRY(call) gmd::dev::check_status_at((call), "DD engine", __FILE__, __LINE__)
 
 namespace {
 
@@ -73,11 +66,11 @@ struct GhostRoute {
 struct SubdomainGpu : gmd::DdGpuSubdomain {
   int32_t dom_id = 0;
   int32_t device_id = 0;
-  cudaStream_t stream = nullptr;
-  cudaEvent_t ev_pack = nullptr;
-  cudaEvent_t ev_fwd_done = nullptr;
-  cudaEvent_t ev_eval = nullptr;
-  cudaEvent_t ev_rev_done = nullptr;
+  gmd::dev::StreamHandle stream = nullptr;
+  gmd::dev::EventHandle ev_pack = nullptr;
+  gmd::dev::EventHandle ev_fwd_done = nullptr;
+  gmd::dev::EventHandle ev_eval = nullptr;
+  gmd::dev::EventHandle ev_rev_done = nullptr;
 
   int32_t nlocal = 0;
   int32_t nghost = 0;
@@ -129,7 +122,7 @@ struct SubdomainGpu : gmd::DdGpuSubdomain {
   }
 
   void destroy() {
-    cudaSetDevice(device_id);
+    gmd::dev::set_device_nothrow(device_id);
     gmd::free_dev_all(
         d_self_src_idx, d_self_shift, d_out_src_idx, d_out_shift, d_out_send_x, d_out_recv_f);
     destroy_common(device_id, /*use_cuda=*/true);
@@ -199,19 +192,19 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
     #pragma omp parallel for num_threads(n_domains) schedule(static)
     for (int32_t d = 0; d < n_domains; ++d) {
       auto& dom = *doms[d];
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+      gmd::dev::set_device(dom.device_id, "dd.gather_state");
       if (dom.nlocal > 0) {
         dom.h_x_local.resize(static_cast<size_t>(dom.nlocal) * 3);
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_x_local.data(), dom.d_x,
-                                        static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                        cudaMemcpyDeviceToHost, dom.stream));
+        gmd::dev::copy_d2h_async(dom.h_x_local.data(), dom.d_x,
+                                 static_cast<size_t>(dom.nlocal) * 3, dom.stream,
+                                 "dd.gather_x");
         if (sync_v) {
           dom.h_v_local.resize(static_cast<size_t>(dom.nlocal) * 3);
-          GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_v_local.data(), dom.d_v,
-                                          static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                          cudaMemcpyDeviceToHost, dom.stream));
+          gmd::dev::copy_d2h_async(dom.h_v_local.data(), dom.d_v,
+                                   static_cast<size_t>(dom.nlocal) * 3, dom.stream,
+                                   "dd.gather_v");
         }
-        GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+        gmd::dev::sync_stream(dom.stream, "dd.gather_sync");
         for (int32_t i = 0; i < dom.nlocal; ++i) {
           const int32_t g = dom.local_to_global[i];
           h_x[3 * g + 0] = dom.h_x_local[3 * i + 0];
@@ -310,7 +303,7 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
       dom.nghost = static_cast<int32_t>(dom.ghost_routes.size());
       dom.nall = dom.nlocal + dom.nghost;
 
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+      gmd::dev::set_device(dom.device_id, "dd.partition");
       dom.ensure_local_cap(std::max(1, dom.nlocal));
       dom.ensure_nall_cap(std::max(1, dom.nall), single_model_direct_types);
 
@@ -348,39 +341,31 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
       }
 
       if (dom.nlocal > 0) {
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_x_hold, hx_all.data(),
-                                        static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                        cudaMemcpyHostToDevice, dom.stream));
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_v, hv_loc.data(),
-                                        static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                        cudaMemcpyHostToDevice, dom.stream));
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_mass, hm_loc.data(),
-                                        static_cast<size_t>(dom.nlocal) * sizeof(double),
-                                        cudaMemcpyHostToDevice, dom.stream));
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_inv_mass, him_loc.data(),
-                                        static_cast<size_t>(dom.nlocal) * sizeof(double),
-                                        cudaMemcpyHostToDevice, dom.stream));
+        gmd::dev::copy_h2d_async(dom.d_x_hold, hx_all.data(),
+                                 static_cast<size_t>(dom.nlocal) * 3, dom.stream, "dd.x_hold");
+        gmd::dev::copy_h2d_async(dom.d_v, hv_loc.data(),
+                                 static_cast<size_t>(dom.nlocal) * 3, dom.stream, "dd.v");
+        gmd::dev::copy_h2d_async(dom.d_mass, hm_loc.data(),
+                                 static_cast<size_t>(dom.nlocal), dom.stream, "dd.mass");
+        gmd::dev::copy_h2d_async(dom.d_inv_mass, him_loc.data(),
+                                 static_cast<size_t>(dom.nlocal), dom.stream, "dd.inv_mass");
       }
       if (dom.nall > 0) {
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_x, hx_all.data(),
-                                        static_cast<size_t>(dom.nall) * 3 * sizeof(double),
-                                        cudaMemcpyHostToDevice, dom.stream));
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_sys_type, htype_all.data(),
-                                        static_cast<size_t>(dom.nall) * sizeof(int32_t),
-                                        cudaMemcpyHostToDevice, dom.stream));
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_tag, htag_all.data(),
-                                        static_cast<size_t>(dom.nall) * sizeof(int32_t),
-                                        cudaMemcpyHostToDevice, dom.stream));
+        gmd::dev::copy_h2d_async(dom.d_x, hx_all.data(),
+                                 static_cast<size_t>(dom.nall) * 3, dom.stream, "dd.x");
+        gmd::dev::copy_h2d_async(dom.d_sys_type, htype_all.data(),
+                                 static_cast<size_t>(dom.nall), dom.stream, "dd.sys_type");
+        gmd::dev::copy_h2d_async(dom.d_tag, htag_all.data(),
+                                 static_cast<size_t>(dom.nall), dom.stream, "dd.tag");
       }
-      GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_map_array, h_map.data(),
-                                      static_cast<size_t>(n_total + 1) * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice, dom.stream));
-      GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_need_rebuild, 0, sizeof(int32_t), dom.stream));
+      gmd::dev::copy_h2d_async(dom.d_map_array, h_map.data(),
+                               static_cast<size_t>(n_total + 1), dom.stream, "dd.map_array");
+      gmd::dev::zero_async(dom.d_need_rebuild, 1, dom.stream, "dd.need_rebuild");
 
       dom.remap_types_and_build_nlist_gpu(
           dom.nlocal, dom.nall, r_list, /*build_nlist=*/(ghost_rcut > 0.0), bmin, bmax,
           single_model_direct_types, dom.stream);
-      GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+      gmd::dev::sync_stream(dom.stream, "dd.partition_sync");
     }
 
     // Build GPU-resident self-periodic and cross-domain P2P halo routing tables once per rebuild.
@@ -416,14 +401,12 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
             s_sh[3 * j + 1] = gr.shift[1];
             s_sh[3 * j + 2] = gr.shift[2];
           }
-          GMD_DD_CUDA_TRY(cudaSetDevice(ddom.device_id));
+          gmd::dev::set_device(ddom.device_id, "dd.self_halo");
           ddom.ensure_self_cap(cnt);
-          GMD_DD_CUDA_TRY(cudaMemcpyAsync(ddom.d_self_src_idx, s_idx.data(),
-                                          static_cast<size_t>(cnt) * sizeof(int32_t),
-                                          cudaMemcpyHostToDevice, ddom.stream));
-          GMD_DD_CUDA_TRY(cudaMemcpyAsync(ddom.d_self_shift, s_sh.data(),
-                                          static_cast<size_t>(cnt) * 3 * sizeof(double),
-                                          cudaMemcpyHostToDevice, ddom.stream));
+          gmd::dev::copy_h2d_async(ddom.d_self_src_idx, s_idx.data(),
+                                   static_cast<size_t>(cnt), ddom.stream, "dd.self_src_idx");
+          gmd::dev::copy_h2d_async(ddom.d_self_shift, s_sh.data(),
+                                   static_cast<size_t>(cnt) * 3, ddom.stream, "dd.self_shift");
         } else {
           auto& sdom = *doms[src];
           const int32_t src_off = sdom.out_total;
@@ -449,17 +432,17 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
 
     for (int32_t src = 0; src < n_domains; ++src) {
       auto& sdom = *doms[src];
-      GMD_DD_CUDA_TRY(cudaSetDevice(sdom.device_id));
+      gmd::dev::set_device(sdom.device_id, "dd.out_halo");
       if (sdom.out_total > 0) {
         sdom.ensure_out_cap(sdom.out_total);
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(sdom.d_out_src_idx, out_idx_host[src].data(),
-                                        static_cast<size_t>(sdom.out_total) * sizeof(int32_t),
-                                        cudaMemcpyHostToDevice, sdom.stream));
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(sdom.d_out_shift, out_shift_host[src].data(),
-                                        static_cast<size_t>(sdom.out_total) * 3 * sizeof(double),
-                                        cudaMemcpyHostToDevice, sdom.stream));
+        gmd::dev::copy_h2d_async(sdom.d_out_src_idx, out_idx_host[src].data(),
+                                 static_cast<size_t>(sdom.out_total), sdom.stream,
+                                 "dd.out_src_idx");
+        gmd::dev::copy_h2d_async(sdom.d_out_shift, out_shift_host[src].data(),
+                                 static_cast<size_t>(sdom.out_total) * 3, sdom.stream,
+                                 "dd.out_shift");
       }
-      GMD_DD_CUDA_TRY(cudaStreamSynchronize(sdom.stream));
+      gmd::dev::sync_stream(sdom.stream, "dd.out_halo_sync");
     }
     has_fwd_event = false;
     has_rev_event = false;
@@ -474,10 +457,10 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
     #pragma omp parallel for num_threads(n_domains) schedule(static)
     for (int32_t d = 0; d < n_domains; ++d) {
       auto& dom = *doms[d];
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+      gmd::dev::set_device(dom.device_id, "dd.fwd_pack");
       if (has_fwd_event && !dom.out_links.empty()) {
         for (const auto& L : dom.out_links) {
-          GMD_DD_CUDA_TRY(cudaStreamWaitEvent(dom.stream, doms[L.dst_dom]->ev_fwd_done, 0));
+          gmd::dev::stream_wait_event(dom.stream, doms[L.dst_dom]->ev_fwd_done, "dd.wait_fwd");
         }
       }
       if (dom.self_count > 0) {
@@ -489,7 +472,7 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
         gmd::gather_shifted_vec3_kernel<<<(dom.out_total + 255) / 256, 256, 0, dom.stream>>>(
             dom.out_total, dom.d_x, dom.d_out_src_idx, dom.d_out_shift, 0.0, 0.0, 0.0,
             dom.d_out_send_x);
-        GMD_DD_CUDA_TRY(cudaEventRecord(dom.ev_pack, dom.stream));
+        gmd::dev::record_event(dom.ev_pack, dom.stream, "dd.record_pack");
       }
     }
 
@@ -497,23 +480,18 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
       #pragma omp parallel for num_threads(n_domains) schedule(static)
       for (int32_t dst = 0; dst < n_domains; ++dst) {
         auto& ddom = *doms[dst];
-        GMD_DD_CUDA_TRY(cudaSetDevice(ddom.device_id));
+        gmd::dev::set_device(ddom.device_id, "dd.fwd_p2p");
         for (const auto& ref : ddom.in_links) {
           const auto& sdom = *doms[ref.src_dom];
           const auto& L = sdom.out_links[ref.plan_idx];
-          GMD_DD_CUDA_TRY(cudaStreamWaitEvent(ddom.stream, sdom.ev_pack, 0));
+          gmd::dev::stream_wait_event(ddom.stream, sdom.ev_pack, "dd.wait_pack");
           double* dst_ptr = ddom.d_x + static_cast<size_t>(L.dst_slot_offset) * 3;
           const double* src_ptr = sdom.d_out_send_x + static_cast<size_t>(L.src_offset) * 3;
-          const size_t bytes = static_cast<size_t>(L.count) * 3 * sizeof(double);
-          if (ddom.device_id == sdom.device_id) {
-            GMD_DD_CUDA_TRY(
-                cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, ddom.stream));
-          } else {
-            GMD_DD_CUDA_TRY(cudaMemcpyPeerAsync(dst_ptr, ddom.device_id, src_ptr, sdom.device_id,
-                                                bytes, ddom.stream));
-          }
+          gmd::dev::copy_peer_async(dst_ptr, ddom.device_id, src_ptr, sdom.device_id,
+                                    static_cast<size_t>(L.count) * 3, ddom.stream,
+                                    "dd.fwd_peer_copy");
         }
-        GMD_DD_CUDA_TRY(cudaEventRecord(ddom.ev_fwd_done, ddom.stream));
+        gmd::dev::record_event(ddom.ev_fwd_done, ddom.stream, "dd.record_fwd_done");
       }
       has_fwd_event = true;
     }
@@ -533,15 +511,15 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
       try {
         auto& dom = *doms[d];
         if (dom.nlocal == 0) continue;
-        GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+        gmd::dev::set_device(dom.device_id, "dd.eval");
         if (has_rev_event && has_mlip_models && n_domains > 1 && !dom.in_links.empty()) {
           for (const auto& ref : dom.in_links) {
-            GMD_DD_CUDA_TRY(cudaStreamWaitEvent(dom.stream, doms[ref.src_dom]->ev_rev_done, 0));
+            gmd::dev::stream_wait_event(dom.stream, doms[ref.src_dom]->ev_rev_done,
+                                        "dd.wait_rev_done");
           }
         }
-        GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_f, 0,
-                                        static_cast<size_t>(dom.nall) * 3 * sizeof(double),
-                                        dom.stream));
+        gmd::dev::zero_async(dom.d_f, static_cast<size_t>(dom.nall) * 3, dom.stream,
+                             "dd.zero_f");
 
         double pe_dom = 0.0;
         double vir_dom[6] = {};
@@ -559,7 +537,7 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
         }
 
         if (has_mlip_models && n_domains > 1 && !dom.in_links.empty()) {
-          GMD_DD_CUDA_TRY(cudaEventRecord(dom.ev_eval, dom.stream));
+          gmd::dev::record_event(dom.ev_eval, dom.stream, "dd.record_eval");
         }
       } catch (const std::exception& ex) {
         #pragma omp critical
@@ -571,31 +549,26 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
     if (!thread_err.empty()) throw std::runtime_error(thread_err);
 
     // 2. GPU-resident reverse ghost-force folding (remote-domain MLIP edge gradients via P2P +
-    //    scatter-add on owning GPU; zero host roundtrip and zero cudaStreamSynchronize).
+    //    scatter-add on owning GPU; zero host roundtrip and zero sync_stream).
     if (has_mlip_models && n_domains > 1) {
       #pragma omp parallel for num_threads(n_domains) schedule(static)
       for (int32_t src = 0; src < n_domains; ++src) {
         auto& sdom = *doms[src];
-        GMD_DD_CUDA_TRY(cudaSetDevice(sdom.device_id));
+        gmd::dev::set_device(sdom.device_id, "dd.rev_fold");
         if (sdom.out_total > 0) {
           for (const auto& L : sdom.out_links) {
             const auto& ddom = *doms[L.dst_dom];
-            GMD_DD_CUDA_TRY(cudaStreamWaitEvent(sdom.stream, ddom.ev_eval, 0));
+            gmd::dev::stream_wait_event(sdom.stream, ddom.ev_eval, "dd.wait_eval");
             double* dst_ptr = sdom.d_out_recv_f + static_cast<size_t>(L.src_offset) * 3;
             const double* src_ptr = ddom.d_f + static_cast<size_t>(L.dst_slot_offset) * 3;
-            const size_t bytes = static_cast<size_t>(L.count) * 3 * sizeof(double);
-            if (sdom.device_id == ddom.device_id) {
-              GMD_DD_CUDA_TRY(cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice,
-                                              sdom.stream));
-            } else {
-              GMD_DD_CUDA_TRY(cudaMemcpyPeerAsync(dst_ptr, sdom.device_id, src_ptr, ddom.device_id,
-                                                  bytes, sdom.stream));
-            }
+            gmd::dev::copy_peer_async(dst_ptr, sdom.device_id, src_ptr, ddom.device_id,
+                                      static_cast<size_t>(L.count) * 3, sdom.stream,
+                                      "dd.rev_peer_copy");
           }
           gmd::scatter_add_vec3_kernel<true><<<(sdom.out_total + 255) / 256, 256, 0, sdom.stream>>>(
               sdom.out_total, 1.0, sdom.d_out_src_idx, sdom.d_out_recv_f, sdom.d_f);
         }
-        GMD_DD_CUDA_TRY(cudaEventRecord(sdom.ev_rev_done, sdom.stream));
+        gmd::dev::record_event(sdom.ev_rev_done, sdom.stream, "dd.record_rev_done");
       }
       has_rev_event = true;
     }
@@ -610,12 +583,12 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
       for (int32_t d = 0; d < n_domains; ++d) {
         auto& dom = *doms[d];
         if (dom.nlocal == 0) continue;
-        GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+        gmd::dev::set_device(dom.device_id, "dd.bonded_gather");
         dom.h_x_local.resize(static_cast<size_t>(dom.nlocal) * 3);
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_x_local.data(), dom.d_x,
-                                        static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                        cudaMemcpyDeviceToHost, dom.stream));
-        GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+        gmd::dev::copy_d2h_async(dom.h_x_local.data(), dom.d_x,
+                                 static_cast<size_t>(dom.nlocal) * 3, dom.stream,
+                                 "dd.bonded_x");
+        gmd::dev::sync_stream(dom.stream, "dd.bonded_x_sync");
         for (int32_t i = 0; i < dom.nlocal; ++i) {
           const int32_t g = dom.local_to_global[i];
           h_x[3 * g + 0] = dom.h_x_local[3 * i + 0];
@@ -654,14 +627,13 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
       for (int32_t d = 0; d < n_domains; ++d) {
         auto& dom = *doms[d];
         if (dom.nlocal == 0) continue;
-        GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+        gmd::dev::set_device(dom.device_id, "dd.bonded_upload");
         const int32_t n3 = dom.nlocal * 3;
-        GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_halo_df, dom.h_halo_df.data(),
-                                        static_cast<size_t>(n3) * sizeof(double),
-                                        cudaMemcpyHostToDevice, dom.stream));
+        gmd::dev::copy_h2d_async(dom.d_halo_df, dom.h_halo_df.data(),
+                                 static_cast<size_t>(n3), dom.stream, "dd.halo_df");
         GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_add_halo_forces(
             dom.nlocal, dom.d_halo_df, dom.d_f, dom.stream));
-        GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+        gmd::dev::sync_stream(dom.stream, "dd.bonded_sync");
       }
     }
 
@@ -682,13 +654,12 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
     for (int32_t d = 0; d < n_domains; ++d) {
       auto& dom = *doms[d];
       if (dom.nlocal == 0) continue;
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
-      GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_ke, 0, sizeof(double), dom.stream));
+      gmd::dev::set_device(dom.device_id, "dd.ke");
+      gmd::dev::zero_async(dom.d_ke, 1, dom.stream, "dd.zero_ke");
       GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_kinetic_energy(
           dom.nlocal, gmd::kMvv2e, dom.d_mass, dom.d_v, dom.d_ke, dom.stream));
-      GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_ke, dom.d_ke, sizeof(double),
-                                      cudaMemcpyDeviceToHost, dom.stream));
-      GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+      gmd::dev::copy_d2h_async(dom.h_ke, dom.d_ke, 1, dom.stream, "dd.copy_ke");
+      gmd::dev::sync_stream(dom.stream, "dd.ke_sync");
       ke_tot += *dom.h_ke;
     }
     return ke_tot;
@@ -702,7 +673,7 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
     for (int32_t d = 0; d < n_domains; ++d) {
       auto& dom = *doms[d];
       if (dom.nlocal == 0) continue;
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+      gmd::dev::set_device(dom.device_id, "dd.mb_vel");
       dom.h_v_local.resize(static_cast<size_t>(dom.nlocal) * 3);
       for (int32_t i = 0; i < dom.nlocal; ++i) {
         const int32_t g = dom.local_to_global[i];
@@ -710,10 +681,9 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
         dom.h_v_local[3 * i + 1] = h_v[3 * g + 1];
         dom.h_v_local[3 * i + 2] = h_v[3 * g + 2];
       }
-      GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_v, dom.h_v_local.data(),
-                                      static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                      cudaMemcpyHostToDevice, dom.stream));
-      GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+      gmd::dev::copy_h2d_async(dom.d_v, dom.h_v_local.data(),
+                               static_cast<size_t>(dom.nlocal) * 3, dom.stream, "dd.mb_v");
+      gmd::dev::sync_stream(dom.stream, "dd.mb_sync");
     }
   }
 };
@@ -746,8 +716,7 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
           "Use the single-system engine for triclinic cells.");
     }
     gmd::validate_dd_potential(*pot, /*is_slab_dd=*/true);
-    int ngpu = 0;
-    GMD_DD_CUDA_TRY(cudaGetDeviceCount(&ngpu));
+    const int ngpu = gmd::dev::device_count();
     if (ngpu <= 0) throw std::runtime_error("No CUDA GPUs available for gmd_dd_engine_create");
 
     dd->n_total = sys->n_atoms;
@@ -832,12 +801,8 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
       for (int32_t j = 0; j < n_domains; ++j) {
         const int32_t dev_i = dd->device_ids[i];
         const int32_t dev_j = dd->device_ids[j];
-        if (dev_i == dev_j) continue;
-        int can_access = 0;
-        if (cudaDeviceCanAccessPeer(&can_access, dev_i, dev_j) == cudaSuccess && can_access) {
-          cudaSetDevice(dev_i);
-          cudaError_t perr = cudaDeviceEnablePeerAccess(dev_j, 0);
-          if (perr == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        if (dev_i != dev_j) {
+          gmd::dev::enable_peer_access(dev_i, dev_j);
         }
       }
     }
@@ -848,12 +813,12 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
       auto dom = std::make_unique<SubdomainGpu>();
       dom->dom_id = d;
       dom->device_id = dd->device_ids[d];
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom->device_id));
-      GMD_DD_CUDA_TRY(cudaStreamCreateWithFlags(&dom->stream, cudaStreamNonBlocking));
-      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_pack, cudaEventDisableTiming));
-      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_fwd_done, cudaEventDisableTiming));
-      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_eval, cudaEventDisableTiming));
-      GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_rev_done, cudaEventDisableTiming));
+      gmd::dev::set_device(dom->device_id, "dd.create");
+      gmd::dev::create_stream(dom->stream, /*high_priority=*/false, "dd.stream");
+      gmd::dev::create_event(dom->ev_pack, "dd.ev_pack");
+      gmd::dev::create_event(dom->ev_fwd_done, "dd.ev_fwd_done");
+      gmd::dev::create_event(dom->ev_eval, "dd.ev_eval");
+      gmd::dev::create_event(dom->ev_rev_done, "dd.ev_rev_done");
       dom->init_common_scalars(dd->n_total, /*ke_count=*/1);
 
       for (int32_t m = 0; m < pot->n_models; ++m) {
@@ -969,7 +934,7 @@ int32_t gmd_dd_engine_set_velocities(gmd_dd_engine_handle_t handle, const double
     for (int32_t d = 0; d < handle->n_domains; ++d) {
       auto& dom = *handle->doms[d];
       if (dom.nlocal == 0) continue;
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+      gmd::dev::set_device(dom.device_id, "dd.set_velocities");
       dom.h_v_local.resize(static_cast<size_t>(dom.nlocal) * 3);
       for (int32_t i = 0; i < dom.nlocal; ++i) {
         const int32_t g = dom.local_to_global[i];
@@ -977,10 +942,10 @@ int32_t gmd_dd_engine_set_velocities(gmd_dd_engine_handle_t handle, const double
         dom.h_v_local[3 * i + 1] = handle->h_v[3 * g + 1];
         dom.h_v_local[3 * i + 2] = handle->h_v[3 * g + 2];
       }
-      GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.d_v, dom.h_v_local.data(),
-                                      static_cast<size_t>(dom.nlocal) * 3 * sizeof(double),
-                                      cudaMemcpyHostToDevice, dom.stream));
-      GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+      gmd::dev::copy_h2d_async(dom.d_v, dom.h_v_local.data(),
+                               static_cast<size_t>(dom.nlocal) * 3, dom.stream,
+                               "dd.set_velocities");
+      gmd::dev::sync_stream(dom.stream, "dd.set_velocities_sync");
     }
     return 0;
   } catch (const std::exception& ex) {
@@ -996,11 +961,10 @@ int32_t gmd_dd_engine_get_forces(gmd_dd_engine_handle_t handle, double* out_forc
     for (int32_t d = 0; d < handle->n_domains; ++d) {
       auto& dom = *handle->doms[d];
       if (dom.nlocal == 0) continue;
-      GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+      gmd::dev::set_device(dom.device_id, "dd.get_forces");
       std::vector<double> lf(static_cast<size_t>(dom.nlocal) * 3);
-      GMD_DD_CUDA_TRY(cudaMemcpyAsync(lf.data(), dom.d_f, lf.size() * sizeof(double),
-                                      cudaMemcpyDeviceToHost, dom.stream));
-      GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+      gmd::dev::copy_d2h_async(lf.data(), dom.d_f, lf.size(), dom.stream, "dd.get_forces");
+      gmd::dev::sync_stream(dom.stream, "dd.get_forces_sync");
       for (int32_t i = 0; i < dom.nlocal; ++i) {
         const int32_t g = dom.local_to_global[i];
         out_forces[3 * g + 0] = lf[3 * i + 0];
@@ -1124,8 +1088,8 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
         for (int32_t d = 0; d < handle->n_domains; ++d) {
-          GMD_DD_CUDA_TRY(cudaSetDevice(handle->doms[d]->device_id));
-          GMD_DD_CUDA_TRY(cudaStreamSynchronize(handle->doms[d]->stream));
+          gmd::dev::set_device(handle->doms[d]->device_id, "dd.warmup_sync");
+          gmd::dev::sync_stream(handle->doms[d]->stream, "dd.warmup_sync");
         }
         rebuild_count = 0;
         t_prod_start = std::chrono::steady_clock::now();
@@ -1148,15 +1112,15 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
       for (int32_t d = 0; d < handle->n_domains; ++d) {
         auto& dom = *handle->doms[d];
         if (dom.nlocal == 0) continue;
-        GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+        gmd::dev::set_device(dom.device_id, "dd.verlet_half1");
         GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half1(
             dom.nlocal, dt_ps, half_dt_ftm2v, half_skin_sq, nullptr,
             dom.d_inv_mass, dom.d_f, dom.d_x_hold, dom.d_x, dom.d_v,
             nullptr, dom.d_need_rebuild, nullptr, dom.stream));
         if (step % check_every == 0) {
-          GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_need_rebuild, dom.d_need_rebuild,
-                                          sizeof(int32_t), cudaMemcpyDeviceToHost, dom.stream));
-          GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
+          gmd::dev::copy_d2h_async(dom.h_need_rebuild, dom.d_need_rebuild, 1, dom.stream,
+                                   "dd.need_rebuild");
+          gmd::dev::sync_stream(dom.stream, "dd.need_rebuild_sync");
           if (*dom.h_need_rebuild != 0) any_rebuild = 1;
         }
       }
@@ -1182,7 +1146,7 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
       for (int32_t d = 0; d < handle->n_domains; ++d) {
         auto& dom = *handle->doms[d];
         if (dom.nlocal == 0) continue;
-        GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+        gmd::dev::set_device(dom.device_id, "dd.verlet_half2");
         GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
             dom.nlocal, half_dt_ftm2v, dom.d_inv_mass, dom.d_f, dom.d_v, dom.stream));
         if (use_langevin) {
@@ -1202,7 +1166,7 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
         for (int32_t d = 0; d < handle->n_domains; ++d) {
           auto& dom = *handle->doms[d];
           if (dom.nlocal == 0) continue;
-          GMD_DD_CUDA_TRY(cudaSetDevice(dom.device_id));
+          gmd::dev::set_device(dom.device_id, "dd.csvr");
           GMD_DD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
               dom.nlocal, alpha, nullptr, dom.d_v, dom.stream));
         }
@@ -1247,8 +1211,8 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
         const int64_t st_tot = in_prod ? stage->steps : stage->warmup;
         if (prog.should_report(st_cur, st_tot)) {
           for (int32_t d = 0; d < handle->n_domains; ++d) {
-            GMD_DD_CUDA_TRY(cudaSetDevice(handle->doms[d]->device_id));
-            GMD_DD_CUDA_TRY(cudaStreamSynchronize(handle->doms[d]->stream));
+            gmd::dev::set_device(handle->doms[d]->device_id, "dd.progress_sync");
+            gmd::dev::sync_stream(handle->doms[d]->stream, "dd.progress_sync");
           }
           const auto now = std::chrono::steady_clock::now();
           const double elapsed_s = std::chrono::duration<double>(
@@ -1259,8 +1223,8 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
     }
 
     for (int32_t d = 0; d < handle->n_domains; ++d) {
-      GMD_DD_CUDA_TRY(cudaSetDevice(handle->doms[d]->device_id));
-      GMD_DD_CUDA_TRY(cudaStreamSynchronize(handle->doms[d]->stream));
+      gmd::dev::set_device(handle->doms[d]->device_id, "dd.final_sync");
+      gmd::dev::sync_stream(handle->doms[d]->stream, "dd.final_sync");
     }
     const double wall_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prod_start).count();

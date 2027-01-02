@@ -19,8 +19,6 @@
 #ifndef GENERATIVEMD_GMD_NB_CLUSTER_CUH
 #define GENERATIVEMD_GMD_NB_CLUSTER_CUH
 
-#include <cub/cub.cuh>
-#include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "gmd_device_runtime.hpp"
 #include "gmd_fused_loops.cuh"
 #include "gmd_kernels.cuh"
 #include "gmd_spatial_pairs.cuh"
@@ -319,19 +318,19 @@ inline void bin_clusters_3d_gpu(int32_t n_clusters,
                                 int32_t* d_cell_start, int32_t* d_cell_write,
                                 int32_t* d_cell_clusters,
                                 void* d_tmp, size_t tmp_bytes,
-                                cudaStream_t stream,
+                                dev::StreamHandle stream,
                                 const GmdBox& cell = GmdBox{}) {
   const int32_t ncells = ncx * ncy * ncz;
-  cudaMemsetAsync(d_cell_cnt, 0, static_cast<size_t>(ncells + 1) * sizeof(int32_t), stream);
+  dev::zero_async(d_cell_cnt, static_cast<size_t>(ncells + 1), stream, "nb.bin_zero_cnt");
   if (n_clusters > 0) {
     count_cluster_cells_kernel<kFracPeriodic><<<(n_clusters + 255) / 256, 256, 0, stream>>>(
         n_clusters, ox, oy, oz, inv_hx, inv_hy, inv_hz, ncx, ncy, ncz,
         d_bbmin, d_bbmax, d_c_cell, d_cell_cnt, cell);
   }
-  size_t tb = tmp_bytes;
-  cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_cell_cnt, d_cell_start, ncells + 1, stream);
-  cudaMemcpyAsync(d_cell_write, d_cell_start,
-                  static_cast<size_t>(ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+  dev::exclusive_sum_async(d_tmp, tmp_bytes, d_cell_cnt, d_cell_start, ncells + 1, stream,
+                           "nb.bin_scan");
+  dev::copy_d2d_async(d_cell_write, d_cell_start, static_cast<size_t>(ncells), stream,
+                      "nb.bin_copy_write");
   if (n_clusters > 0) {
     scatter_cells_kernel<<<(n_clusters + 255) / 256, 256, 0, stream>>>(
         n_clusters, nullptr, d_c_cell, d_cell_write, nullptr, d_cell_clusters);
@@ -340,7 +339,7 @@ inline void bin_clusters_3d_gpu(int32_t n_clusters,
 
 // Shared dispatch helper for TensorIR-compiled 1x1 8x8 cluster-pair SPFP kernels
 // (reused by generic cluster NB and solute-solute NB in the water-decomposed engine).
-inline cudaError_t launch_nb_1x1_dispatch(
+inline dev::StatusCode launch_nb_1x1_dispatch(
     int32_t lj_form, int32_t coul_method, int32_t disp_lrc,
     int32_t n_ci, int32_t n_lj_types, const float4* d_lj_tab_f,
     compiled_pairs::Rat44Coeffs ewald_rat44,
@@ -348,14 +347,14 @@ inline cudaError_t launch_nb_1x1_dispatch(
     const int32_t* d_row_ptr, const int32_t* d_col_idx, const uint64_t* d_excl,
     const int32_t* d_c2a, const float4* d_cx4, const int32_t* d_ctype,
     float* d_f_f32, double* d_f, double* d_pe_ptr, double* d_vir_ptr,
-    const int32_t* d_inner_end, int32_t ev_mode, int32_t split_k, cudaStream_t stream) {
-  using LaunchFn = cudaError_t (*)(
+    const int32_t* d_inner_end, int32_t ev_mode, int32_t split_k, dev::StreamHandle stream) {
+  using LaunchFn = dev::StatusCode (*)(
       int32_t, int32_t, const float4*, compiled_pairs::Rat44Coeffs,
       float, float, float, float, float, float,
       const int32_t*, const int32_t*, const uint64_t*,
       const int32_t*, const float4*, const int32_t*,
       float*, double*, double*, double*,
-      const int32_t*, int32_t, int32_t, cudaStream_t);
+      const int32_t*, int32_t, int32_t, dev::StreamHandle);
   static constexpr LaunchFn kLaunch1x1[2][2][2] = {
       {{compiled_pairs::launch_nb_1x1_lj12_dsf_sf, compiled_pairs::launch_nb_1x1_lj12_dsf_lrc},
        {compiled_pairs::launch_nb_1x1_lj12_pme_sf, compiled_pairs::launch_nb_1x1_lj12_pme_lrc}},
@@ -824,12 +823,7 @@ struct GpuClusterNbState {
   uint32_t* d_max_span_bits = nullptr;  // [2]: [0]=max_cluster_span, [1]=max_excl_r2
   uint32_t* h_max_span_bits = nullptr;  // pinned [2]
 
-  static void check_cuda(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-      throw std::runtime_error(std::string("GpuClusterNbState ") + what + ": " +
-                               cudaGetErrorString(e));
-    }
-  }
+  static void check_cuda(dev::StatusCode e, const char* what) { dev::check_status(e, what); }
 
   bool init_lj_table(int32_t nlocal,
                      int32_t lj_form,
@@ -859,26 +853,25 @@ struct GpuClusterNbState {
     }
     n_local_atoms = nlocal;
     n_lj_types = T;
-    if (cudaMalloc(&d_nb_atom_type, static_cast<size_t>(nlocal) * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&d_lj_tab_f, h_tab.size() * sizeof(float4)) != cudaSuccess ||
-        cudaMalloc(&d_f_f32, static_cast<size_t>(nlocal) * 3 * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_max_span_bits, 2 * sizeof(uint32_t)) != cudaSuccess ||
-        cudaHostAlloc(&h_max_span_bits, 2 * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess) {
+    try {
+      dev::upload_sync(d_nb_atom_type, atom_type.data(), static_cast<size_t>(nlocal), "nb.atom_type");
+      dev::upload_sync(d_lj_tab_f, h_tab.data(), h_tab.size(), "nb.lj_tab_f");
+      dev::alloc_dev(d_f_f32, static_cast<size_t>(nlocal) * 3, "nb.f_f32");
+      dev::alloc_dev(d_max_span_bits, 2, "nb.max_span_bits");
+      dev::alloc_pinned(h_max_span_bits, 2, "nb.h_max_span_bits");
+    } catch (...) {
       destroy();
       return false;
     }
-    cudaMemcpy(d_nb_atom_type, atom_type.data(),
-               static_cast<size_t>(nlocal) * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_lj_tab_f, h_tab.data(), h_tab.size() * sizeof(float4), cudaMemcpyHostToDevice);
     active = true;
     return true;
   }
 
   void ensure_tmp_bytes(size_t req) {
     if (req > sort_tmp_bytes) {
-      if (d_sort_tmp) cudaFree(d_sort_tmp);
+      dev::free_dev(d_sort_tmp);
       sort_tmp_bytes = std::max(req + 4096, static_cast<size_t>(65536));
-      check_cuda(cudaMalloc(&d_sort_tmp, sort_tmp_bytes), "cudaMalloc(d_sort_tmp)");
+      dev::alloc_bytes(d_sort_tmp, sort_tmp_bytes, "nb.d_sort_tmp");
     }
   }
 
@@ -904,11 +897,9 @@ struct GpuClusterNbState {
       realloc_dev(d_bkt_c_off, b + 1, "bkt_c_off");
       realloc_dev(d_bkt_write, b, "bkt_write");
     }
-    size_t req_sort = 0, req_scan = 0;
-    cub::DeviceRadixSort::SortPairs(nullptr, req_sort, d_keys_in, d_keys_out,
-                                    d_idx_in, d_idx_out, std::max(need_local, 1), 0, 32);
-    cub::DeviceScan::ExclusiveSum(nullptr, req_scan, d_bkt_cnt, d_bkt_a_off,
-                                  std::max(need_buckets + 1, 2));
+    const size_t req_sort =
+        dev::radix_sort_pairs_temp_bytes<uint32_t, int32_t>(std::max(need_local, 1), 0, 32);
+    const size_t req_scan = dev::exclusive_sum_temp_bytes<int32_t>(std::max(need_buckets + 1, 2));
     ensure_tmp_bytes(std::max(req_sort, req_scan));
   }
 
@@ -928,10 +919,7 @@ struct GpuClusterNbState {
       realloc_dev(d_cp_cnt, c + 1, "cp_cnt");
       realloc_dev(d_cp_row_ptr, c + 1, "cp_row_ptr");
     }
-    size_t req_scan = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, req_scan, d_cp_cnt, d_cp_row_ptr,
-                                  std::max(need_clusters + 1, 2));
-    ensure_tmp_bytes(req_scan);
+    ensure_tmp_bytes(dev::exclusive_sum_temp_bytes<int32_t>(std::max(need_clusters + 1, 2)));
   }
 
   void ensure_cell_cap(int32_t ncells) {
@@ -941,9 +929,7 @@ struct GpuClusterNbState {
       realloc_dev(d_cell_cnt, c + 1, "cell_cnt");
       realloc_dev(d_cell_start, c + 1, "cell_start");
       realloc_dev(d_cell_write, c, "cell_write");
-      size_t req = 0;
-      cub::DeviceScan::ExclusiveSum(nullptr, req, d_cell_cnt, d_cell_start, cap_cells + 1);
-      ensure_tmp_bytes(req);
+      ensure_tmp_bytes(dev::exclusive_sum_temp_bytes<int32_t>(cap_cells + 1));
     }
   }
 
@@ -957,7 +943,7 @@ struct GpuClusterNbState {
     }
   }
 
-  void pack_coords(const GmdBox& cell, const double* d_x, cudaStream_t stream) {
+  void pack_coords(const GmdBox& cell, const double* d_x, dev::StreamHandle stream) {
     const int32_t total_slots = n_call * 8;
     if (total_slots <= 0) return;
     pack_cluster_x4_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
@@ -974,7 +960,7 @@ struct GpuClusterNbState {
                const int32_t* d_excl_row_ptr,
                const int32_t* d_excl_col_idx,
                int32_t* h_scalar_i32,
-               cudaStream_t stream) {
+               dev::StreamHandle stream) {
     const int32_t nghost = nall - nlocal;
     double loc_min[3], loc_max[3];
     cell.ghost_aabb(0.0, loc_min, loc_max);
@@ -1007,26 +993,22 @@ struct GpuClusterNbState {
     // 1. Sort local atoms by (2D column, z) and count exact per-column cluster offsets.
     n_ci = 0;
     if (nlocal > 0) {
-      cudaMemsetAsync(d_bkt_cnt, 0, static_cast<size_t>(n_cols + 1) * sizeof(int32_t), stream);
+      dev::zero_async(d_bkt_cnt, static_cast<size_t>(n_cols + 1), stream, "nb.zero_col_cnt");
       compute_col_z_keys_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
           nlocal, 1, loc_min[0], loc_min[1], loc_min[2],
           1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
           nx, ny, nullptr, d_x, d_keys_in, d_idx_in, d_bkt_cnt);
-      size_t tmp_b = sort_tmp_bytes;
-      cub::DeviceRadixSort::SortPairs(
-          d_sort_tmp, tmp_b, d_keys_in, d_keys_out, d_idx_in, d_idx_out, nlocal, 0, 32, stream);
-      tmp_b = sort_tmp_bytes;
-      cub::DeviceScan::ExclusiveSum(
-          d_sort_tmp, tmp_b, d_bkt_cnt, d_bkt_a_off, n_cols + 1, stream);
+      dev::radix_sort_pairs_async(d_sort_tmp, sort_tmp_bytes, d_keys_in, d_keys_out,
+                                  d_idx_in, d_idx_out, nlocal, 0, 32, stream, "nb.sort_local");
+      dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_bkt_cnt, d_bkt_a_off, n_cols + 1,
+                               stream, "nb.scan_col_a");
       counts_to_cluster_counts_kernel<<<(n_cols + 255) / 256, 256, 0, stream>>>(
           n_cols, d_bkt_cnt, d_bkt_c_cnt);
-      cudaMemsetAsync(d_bkt_c_cnt + n_cols, 0, sizeof(int32_t), stream);
-      tmp_b = sort_tmp_bytes;
-      cub::DeviceScan::ExclusiveSum(
-          d_sort_tmp, tmp_b, d_bkt_c_cnt, d_bkt_c_off, n_cols + 1, stream);
-      cudaMemcpyAsync(h_scalar_i32, d_bkt_c_off + n_cols, sizeof(int32_t),
-                      cudaMemcpyDeviceToHost, stream);
-      cudaStreamSynchronize(stream);
+      dev::zero_async(d_bkt_c_cnt + n_cols, 1, stream, "nb.zero_col_sentinel");
+      dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_bkt_c_cnt, d_bkt_c_off, n_cols + 1,
+                               stream, "nb.scan_col_c");
+      dev::copy_d2h_async(h_scalar_i32, d_bkt_c_off + n_cols, 1, stream, "nb.d2h_nci");
+      dev::sync_stream(stream, "nb.sync_nci");
       n_ci = *h_scalar_i32;
     }
 
@@ -1034,7 +1016,7 @@ struct GpuClusterNbState {
     n_cg = 0;
     if (nghost > 0) {
       ensure_cell_cap(n_gcells);
-      cudaMemsetAsync(d_cell_cnt, 0, static_cast<size_t>(n_gcells + 1) * sizeof(int32_t), stream);
+      dev::zero_async(d_cell_cnt, static_cast<size_t>(n_gcells + 1), stream, "nb.zero_gcell");
       count_ghost_3d_cells_kernel<<<(nghost + 255) / 256, 256, 0, stream>>>(
           nlocal, nghost, aabb_min[0], aabb_min[1], aabb_min[2],
           static_cast<double>(gx) / span[0],
@@ -1043,13 +1025,11 @@ struct GpuClusterNbState {
           gx, gy, gz, d_x, d_ghost_cell, d_cell_cnt);
       counts_to_cluster_counts_kernel<<<(n_gcells + 255) / 256, 256, 0, stream>>>(
           n_gcells, d_cell_cnt, d_bkt_c_cnt);
-      cudaMemsetAsync(d_bkt_c_cnt + n_gcells, 0, sizeof(int32_t), stream);
-      size_t tmp_b = sort_tmp_bytes;
-      cub::DeviceScan::ExclusiveSum(
-          d_sort_tmp, tmp_b, d_bkt_c_cnt, d_cell_start, n_gcells + 1, stream);
-      cudaMemcpyAsync(h_scalar_i32, d_cell_start + n_gcells, sizeof(int32_t),
-                      cudaMemcpyDeviceToHost, stream);
-      cudaStreamSynchronize(stream);
+      dev::zero_async(d_bkt_c_cnt + n_gcells, 1, stream, "nb.zero_gcell_sentinel");
+      dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_bkt_c_cnt, d_cell_start,
+                               n_gcells + 1, stream, "nb.scan_gcell");
+      dev::copy_d2h_async(h_scalar_i32, d_cell_start + n_gcells, 1, stream, "nb.d2h_ncg");
+      dev::sync_stream(stream, "nb.sync_ncg");
       n_cg = *h_scalar_i32;
     }
 
@@ -1065,7 +1045,7 @@ struct GpuClusterNbState {
           d_tag, d_nb_atom_type, d_q, d_c2a, d_c_owner, d_ctype, d_c_q);
     }
     if (nghost > 0) {
-      cudaMemsetAsync(d_cell_write, 0, static_cast<size_t>(n_gcells) * sizeof(int32_t), stream);
+      dev::zero_async(d_cell_write, static_cast<size_t>(n_gcells), stream, "nb.zero_gwrite");
       scatter_ghost_3d_clusters_kernel<<<(nghost + 255) / 256, 256, 0, stream>>>(
           nlocal, nghost, n_ci, d_ghost_cell, d_cell_write, d_cell_start,
           d_tag, d_nb_atom_type, d_q, d_c2a, d_c_owner, d_ctype, d_c_q);
@@ -1074,7 +1054,7 @@ struct GpuClusterNbState {
     // 3. Pack FP32 cluster coordinates, compute exact tight cluster AABBs + max cluster span,
     //    and exact global max exclusion distance squared (piggybacked on the same D2H read!).
     pack_coords(cell, d_x, stream);
-    cudaMemsetAsync(d_max_span_bits, 0, 2 * sizeof(uint32_t), stream);
+    dev::zero_async(d_max_span_bits, 2, stream, "nb.zero_span_bits");
     if (n_call > 0) {
       compute_cluster_bbox_kernel<<<(n_call * 8 + 255) / 256, 256, 0, stream>>>(
           n_call, d_c2a, d_cx4, d_bbmin, d_bbmax, d_max_span_bits);
@@ -1083,9 +1063,8 @@ struct GpuClusterNbState {
       compute_max_excl_dist2_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
           nlocal, cell, d_x, d_excl_row_ptr, d_excl_col_idx, d_max_span_bits + 1);
     }
-    cudaMemcpyAsync(h_max_span_bits, d_max_span_bits, 2 * sizeof(uint32_t),
-                    cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    dev::copy_d2h_async(h_max_span_bits, d_max_span_bits, 2, stream, "nb.d2h_span_bits");
+    dev::sync_stream(stream, "nb.sync_span_bits");
 
     float max_span = 0.0f;
     float max_excl_r2 = 0.0f;
@@ -1116,19 +1095,17 @@ struct GpuClusterNbState {
     // 5. Count & fill interacting cluster pairs + precompute 64-bit exclusion bitmasks.
     const float r_list_f = static_cast<float>(r_list) + 1e-3f;
     const float r_list_sq = r_list_f * r_list_f;
-    cudaMemsetAsync(d_cp_cnt + n_ci, 0, sizeof(int32_t), stream);
+    dev::zero_async(d_cp_cnt + n_ci, 1, stream, "nb.zero_cp_sentinel");
     const int blk_ci = n_ci;
     if (n_ci > 0) {
       cluster_pairs_kernel<false><<<blk_ci, 128, 0, stream>>>(
           n_ci, ncx, ncy, ncz, r_list_sq,
           d_c_cell, d_cell_start, d_cell_clusters, d_bbmin, d_bbmax, d_cp_cnt, nullptr, nullptr);
     }
-    size_t tmp_b = sort_tmp_bytes;
-    cub::DeviceScan::ExclusiveSum(
-        d_sort_tmp, tmp_b, d_cp_cnt, d_cp_row_ptr, n_ci + 1, stream);
-    cudaMemcpyAsync(h_scalar_i32, d_cp_row_ptr + n_ci, sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_cp_cnt, d_cp_row_ptr, n_ci + 1, stream,
+                             "nb.scan_cp");
+    dev::copy_d2h_async(h_scalar_i32, d_cp_row_ptr + n_ci, 1, stream, "nb.d2h_pairs");
+    dev::sync_stream(stream, "nb.sync_pairs");
     total_pairs = *h_scalar_i32;
 
     ensure_pair_cap(total_pairs);
@@ -1144,7 +1121,7 @@ struct GpuClusterNbState {
     }
   }
 
-  void ensure_ewald_g_tab(double alpha_d, double rcut_d, cudaStream_t stream) {
+  void ensure_ewald_g_tab(double alpha_d, double rcut_d, dev::StreamHandle stream) {
     (void)stream;
     if (ewald_g_alpha == alpha_d && ewald_g_rcut == rcut_d) return;
     if (alpha_d <= 0.0) {
@@ -1185,7 +1162,7 @@ struct GpuClusterNbState {
                 double* d_pe_ptr,
                 double* d_vir_ptr,
                 int32_t ago,
-                cudaStream_t stream) {
+                dev::StreamHandle stream) {
     if (n_ci <= 0 || total_pairs <= 0) return;
     ensure_ewald_g_tab(alpha_d, rcut_d, stream);
     if (ago > 0) {
@@ -1200,7 +1177,7 @@ struct GpuClusterNbState {
 
     const int ev_mode = (d_pe_ptr != nullptr) ? 2 : ((d_vir_ptr != nullptr) ? 1 : 0);
     const int split_k = (n_ci <= 600) ? 8 : ((n_ci <= 1600) ? 4 : ((n_ci <= 4000) ? 2 : 1));
-    cudaMemsetAsync(d_f_f32, 0, static_cast<size_t>(n_local_atoms) * 3 * sizeof(float), stream);
+    dev::zero_async(d_f_f32, static_cast<size_t>(n_local_atoms) * 3, stream, "nb.zero_f32");
 
     check_cuda(
         launch_nb_1x1_dispatch(
