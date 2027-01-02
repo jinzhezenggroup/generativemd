@@ -7,10 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(GMD_ENABLE_CUDA "Build CUDA GPU backend when CUDA toolkit is available" ON)
 option(GMD_ENABLE_MPI "Enable native MPI multi-node distributed backend when MPI is available" ON)
 
-find_program(GMD_CCACHE_PROGRAM ccache)
-if(GMD_CCACHE_PROGRAM)
+find_program(GMD_COMPILER_CACHE_PROGRAM NAMES sccache ccache)
+if(GMD_COMPILER_CACHE_PROGRAM)
   if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${GMD_CCACHE_PROGRAM}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${GMD_COMPILER_CACHE_PROGRAM}")
   endif()
 endif()
 
@@ -30,8 +30,8 @@ if(GMD_ENABLE_CUDA)
       endif()
       set(CMAKE_CUDA_STANDARD 17)
       set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-      if(GMD_CCACHE_PROGRAM AND NOT DEFINED CMAKE_CUDA_COMPILER_LAUNCHER)
-        set(CMAKE_CUDA_COMPILER_LAUNCHER "${GMD_CCACHE_PROGRAM}")
+      if(GMD_COMPILER_CACHE_PROGRAM AND NOT DEFINED CMAKE_CUDA_COMPILER_LAUNCHER)
+        set(CMAKE_CUDA_COMPILER_LAUNCHER "${GMD_COMPILER_CACHE_PROGRAM}")
       endif()
       enable_language(CUDA)
       set(GMD_HAS_CUDA ON)
@@ -65,30 +65,76 @@ if(GMD_ENABLE_MPI)
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-set(GMD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
-set(GMD_GEN_HEADERS
-  "${GMD_GEN_DIR}/gmd_indexed_kernels.cuh"
-  "${GMD_GEN_DIR}/gmd_pme_excl.cuh"
-  "${GMD_GEN_DIR}/gmd_particle_mesh.cuh"
-  "${GMD_GEN_DIR}/gmd_constraints.cuh"
-  "${GMD_GEN_DIR}/gmd_fused_loops.cuh"
-  "${GMD_GEN_DIR}/gmd_spatial_pairs.cuh"
-  "${GMD_GEN_DIR}/gmd_frame_pullback.cuh"
-  "${GMD_GEN_DIR}/gmd_periodic_spline2d.cuh"
+set(GMD_CODEGEN_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/compile_kernels.py")
+
+# Fail fast at configure time if `generative-compiler` is missing or lacks required modules.
+execute_process(
+  COMMAND "${Python3_EXECUTABLE}" "${GMD_CODEGEN_SCRIPT}" --check-compiler
+  RESULT_VARIABLE GMD_COMPILER_CHECK_RC
+  OUTPUT_VARIABLE GMD_COMPILER_CHECK_OUT
+  ERROR_VARIABLE GMD_COMPILER_CHECK_ERR
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_STRIP_TRAILING_WHITESPACE
 )
-add_custom_command(
-  OUTPUT ${GMD_GEN_HEADERS}
-  COMMAND "${Python3_EXECUTABLE}"
-          "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/compile_kernels.py"
-          --out-dir "${GMD_GEN_DIR}"
-  DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/compile_kernels.py"
+if(NOT GMD_COMPILER_CHECK_RC EQUAL 0)
+  message(FATAL_ERROR
+    "GenerativeMD requires a compatible `generative-compiler` at build time.\n"
+    "${GMD_COMPILER_CHECK_ERR}"
+  )
+endif()
+message(STATUS "${GMD_COMPILER_CHECK_OUT}")
+
+set(GMD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(GMD_GEN_HEADERS)
+
+# Fine-grained per-spec codegen rules so editing one specification only regenerates
+# its own headers and allows parallel build-time code generation.
+function(gmd_add_codegen_group TARGET_NAME)
+  cmake_parse_arguments(CG "" "" "OUTPUTS;SPEC_DEPENDS" ${ARGN})
+  add_custom_command(
+    OUTPUT ${CG_OUTPUTS}
+    COMMAND "${Python3_EXECUTABLE}" "${GMD_CODEGEN_SCRIPT}"
+            --out-dir "${GMD_GEN_DIR}" --target "${TARGET_NAME}"
+    DEPENDS "${GMD_CODEGEN_SCRIPT}" ${CG_SPEC_DEPENDS}
+    COMMENT "Generating TensorIR CUDA/C++17 header group '${TARGET_NAME}' via generative-compiler"
+    VERBATIM
+  )
+  set(GMD_GEN_HEADERS ${GMD_GEN_HEADERS} ${CG_OUTPUTS} PARENT_SCOPE)
+endfunction()
+
+gmd_add_codegen_group(indexed
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_indexed_kernels.cuh"
+    "${GMD_GEN_DIR}/gmd_pme_excl.cuh"
+  SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/topology_specs.py"
+)
+gmd_add_codegen_group(particle_mesh
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_particle_mesh.cuh"
+)
+gmd_add_codegen_group(constraints
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_constraints.cuh"
+)
+gmd_add_codegen_group(loops
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_fused_loops.cuh"
+  SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/integrator_specs.py"
+)
+gmd_add_codegen_group(pairs
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_spatial_pairs.cuh"
+  SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/pair_specs.py"
+)
+gmd_add_codegen_group(frames
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_frame_pullback.cuh"
+    "${GMD_GEN_DIR}/gmd_periodic_spline2d.cuh"
+  SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/frame_specs.py"
-  COMMENT "Generating TensorIR-compiled CUDA/C++17 headers via generative-compiler"
-  VERBATIM
 )
 add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS})
 
