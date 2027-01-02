@@ -57,25 +57,20 @@ class CommitteeEvaluator:
 
     def evaluate(self, system: System) -> ModelDeviation:
         """Evaluate all committee models on GPU and compute per-atom force deviation."""
-        k_mod = len(self.bundles)
-        enes = np.empty(k_mod, dtype=np.float64)
-        forces = np.empty((k_mod, system.n_atoms, 3), dtype=np.float64)
-
+        enes = np.empty(len(self.bundles), dtype=np.float64)
+        forces = np.empty((len(self.bundles), system.n_atoms, 3), dtype=np.float64)
         for idx, bnd in enumerate(self.bundles):
             with Simulation(system, bnd) as sim:
-                pe, f_k, _ = sim.eval(compute_virial=False)
-                enes[idx] = pe
-                forces[idx] = f_k
+                enes[idx], forces[idx], _ = sim.eval(compute_virial=False)
 
-        mean_e = float(np.mean(enes))
-        std_e_atom = float(np.std(enes / float(system.n_atoms)))
         mean_f = np.mean(forces, axis=0)
-        # Exact DP-GEN definition: sigma_{F,i} = sqrt( (1/K) sum_k ||F_i^(k) - <F_i>||^2 )
-        diff_sq = np.sum((forces - mean_f[None, :, :]) ** 2, axis=-1)  # (K, N)
-        atom_devi = np.sqrt(np.mean(diff_sq, axis=0))
+        # DP-GEN definition: sigma_{F,i} = sqrt((1/K) sum_k ||F_i^(k) - <F_i>||^2)
+        atom_devi = np.sqrt(
+            np.mean(np.sum((forces - mean_f[None, :, :]) ** 2, axis=-1), axis=0)
+        )
         return ModelDeviation(
-            mean_energy_ev=mean_e,
-            std_energy_per_atom_ev=std_e_atom,
+            mean_energy_ev=float(np.mean(enes)),
+            std_energy_per_atom_ev=float(np.std(enes / float(system.n_atoms))),
             mean_forces_ev_ang=mean_f,
             atom_force_devi_ev_ang=atom_devi,
             max_devi_f=float(np.max(atom_devi)),
@@ -93,11 +88,7 @@ class CommitteeEvaluator:
     ) -> ActiveLearningSelection:
         """Classify trajectory frames into accurate, DFT-labeling candidates, and unphysical."""
         devis: list[ModelDeviation] = []
-        acc_idx: list[int] = []
-        cand_idx: list[int] = []
-        fail_idx: list[int] = []
-        cands: list[System] = []
-
+        acc_idx, cand_idx, fail_idx, cands = [], [], [], []
         for idx, frame in enumerate(frames):
             md = self.evaluate(frame)
             devis.append(md)
@@ -111,11 +102,4 @@ class CommitteeEvaluator:
                     cands.append(tagged)
             else:
                 fail_idx.append(idx)
-
-        return ActiveLearningSelection(
-            deviations=devis,
-            accurate_indices=acc_idx,
-            candidate_indices=cand_idx,
-            failed_indices=fail_idx,
-            candidate_systems=cands,
-        )
+        return ActiveLearningSelection(devis, acc_idx, cand_idx, fail_idx, cands)
