@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
-from typing import TYPE_CHECKING
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _has_tensor_codegen_backends() -> bool:
@@ -116,3 +115,67 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
         "step_pair_nb_csr_lj9_fp64",
     ):
         assert sym in pair_hdr
+
+
+@pytest.mark.skipif(
+    not _has_tensor_codegen_backends(),
+    reason="Requires generative-compiler with tensor.indexed_kernel and tensor.fused_loop",
+)
+def test_codegen_compiler_contract_and_idempotent_incremental_write(
+    tmp_path: Path,
+) -> None:
+    """Verify --check-compiler contract probe and mtime-preserving incremental writes."""
+    from generativemd._codegen.compile_kernels import (
+        check_compiler_contract,
+        generate_all_headers,
+        main,
+    )
+
+    assert check_compiler_contract() == []
+    assert main(["--check-compiler"]) == 0
+
+    first = generate_all_headers(tmp_path)
+    assert first["written"] == 8
+    mtimes_before = {p.name: p.stat().st_mtime_ns for p in tmp_path.glob("*.cuh")}
+
+    second = generate_all_headers(tmp_path)
+    assert second["written"] == 0
+    mtimes_after = {p.name: p.stat().st_mtime_ns for p in tmp_path.glob("*.cuh")}
+    assert mtimes_after == mtimes_before
+
+
+def test_modular_c_api_headers_compile_standalone(tmp_path: Path) -> None:
+    """Verify each layered public C ABI header compiles standalone under strict C++17."""
+    cxx = shutil.which("c++") or shutil.which("g++")
+    if cxx is None:
+        pytest.skip("C++ compiler unavailable")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    inc_dir = repo_root / "include"
+    for hdr in (
+        "generativemd/gmd_abi.h",
+        "generativemd/gmd_types.h",
+        "generativemd/gmd_engine_api.h",
+        "generativemd/gmd_parallel_api.h",
+        "generativemd/gmd_sampling_api.h",
+        "generativemd/gmd_c_api.h",
+    ):
+        src = tmp_path / f"check_{Path(hdr).stem}.cpp"
+        src.write_text(
+            f'#include "{hdr}"\nint main() {{ return 0; }}\n', encoding="utf-8"
+        )
+        res = subprocess.run(
+            [
+                cxx,
+                "-std=c++17",
+                "-fsyntax-only",
+                "-Wall",
+                "-Wextra",
+                f"-I{inc_dir}",
+                str(src),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"{hdr} failed standalone check:\n{res.stderr}"
