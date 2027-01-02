@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -301,6 +302,96 @@ def test_integrator_loops_multitarget_low_ir_backends(tmp_path: Path) -> None:
     # CLI --low-ir-target emission smoke test
     assert main(["--out-dir", str(tmp_path), "--low-ir-target", "hip"]) == 0
     assert (tmp_path / "gmd_fused_loops_hip.hip").is_file()
+
+
+def _has_apple_metal_compiler() -> bool:
+    if sys.platform != "darwin":
+        return False
+    xcrun = shutil.which("xcrun")
+    if xcrun is None:
+        return False
+    probe = subprocess.run(
+        [xcrun, "-sdk", "macosx", "metal", "--version"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(
+    not _has_tensor_codegen_backends() or not _has_apple_metal_compiler(),
+    reason="Requires macOS with Apple Metal shader compiler (xcrun -sdk macosx metal)",
+)
+def test_macos_metal_aot_shader_compilation(tmp_path: Path) -> None:
+    """AOT-compile all MD low_ir Metal shaders (FP32 and Dekker df64) via xcrun metal."""
+    from generative_compiler.low_ir.target_backend import (
+        APPLE_M3_CAPABILITIES,
+        APPLE_M3_DF64_CAPABILITIES,
+    )
+    from generativemd._codegen.compile_kernels import (
+        compile_integrator_loops_for_target,
+        main,
+    )
+
+    xcrun = shutil.which("xcrun")
+    assert xcrun is not None
+
+    def _compile_msl(tag: str, source: str) -> None:
+        msl_path = tmp_path / f"gmd_loops_{tag}.metal"
+        air_path = tmp_path / f"gmd_loops_{tag}.air"
+        lib_path = tmp_path / f"gmd_loops_{tag}.metallib"
+        msl_path.write_text(source, encoding="utf-8")
+
+        comp = subprocess.run(
+            [
+                xcrun,
+                "-sdk",
+                "macosx",
+                "metal",
+                "-c",
+                str(msl_path),
+                "-o",
+                str(air_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, f"Metal AOT compile ({tag}) failed:\n{comp.stderr}"
+        assert air_path.is_file() and air_path.stat().st_size > 0
+
+        link = subprocess.run(
+            [xcrun, "-sdk", "macosx", "metallib", str(air_path), "-o", str(lib_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert link.returncode == 0, f"metallib link ({tag}) failed:\n{link.stderr}"
+        assert lib_path.is_file() and lib_path.stat().st_size > 0
+
+    res_fp32 = compile_integrator_loops_for_target(
+        "metal", capabilities=APPLE_M3_CAPABILITIES
+    )
+    assert len(res_fp32["compiled_specs"]) >= 13
+    _compile_msl("fp32", res_fp32["artifact"].source)
+
+    res_df64 = compile_integrator_loops_for_target(
+        "metal", capabilities=APPLE_M3_DF64_CAPABILITIES, atomic_free_only=True
+    )
+    assert len(res_df64["compiled_specs"]) >= 9
+    assert (
+        sum(r.fp64_dekker_lowered for r in res_df64["artifact"].legalization_reports)
+        > 0
+    )
+    _compile_msl("df64", res_df64["artifact"].source)
+
+    # Also verify CLI `--low-ir-target metal` produces a valid Apple Metal shader file.
+    cli_dir = tmp_path / "cli_metal"
+    assert main(["--out-dir", str(cli_dir), "--low-ir-target", "metal"]) == 0
+    cli_msl = cli_dir / "gmd_fused_loops_metal.metal"
+    assert cli_msl.is_file()
+    _compile_msl("cli", cli_msl.read_text(encoding="utf-8"))
 
 
 def test_modular_c_api_headers_compile_standalone(tmp_path: Path) -> None:
