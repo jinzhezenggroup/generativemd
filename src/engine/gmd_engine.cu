@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #ifdef GMD_HAS_CUDA
 #include "gmd_constraints.cuh"
+#include "gmd_dense_fourier.cuh"
 #include "gmd_frame_pullback.cuh"
 #include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
@@ -1515,9 +1516,10 @@ struct gmd_engine_t {
       const double bg_ev =
           -(gmd::qmmm::kPi * gmd::qmmm::kCoulombEvAng * pme.total_q) / (pme.beta * pme.beta * vol);
       pme.eval_phi_and_efield_at_sites(nqt, cell, d_qmmm_qm_x, d_qmmm_phi, d_qmmm_efield, stream);
-      gmd::qmmm_apce_shift_kernel<<<nqt, 256, 0, stream>>>(
-          nqt, d_qmmm_mm_count, pme.beta, bg_ev, d_qmmm_qm_x, d_qmmm_phi, d_qmmm_mm_x, d_qmmm_mm_q,
-          d_qmmm_shift_ha);
+      GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_apce_potential(
+          nqt, d_qmmm_mm_count, 0, pme.beta, -gmd::qmmm::kCoulombEvAng, bg_ev,
+          1.0 / gmd::qmmm::kHartreeToEv, d_qmmm_qm_x, d_qmmm_phi, d_qmmm_mm_x, d_qmmm_mm_q,
+          d_qmmm_shift_ha, stream));
 
       img_alpha = (qmmm.image_alpha_override > 0.0) ? qmmm.image_alpha_override
                                                     : (10.0 / std::cbrt(vol));
@@ -1562,16 +1564,16 @@ struct gmd_engine_t {
         n_qmmm_ewald_k = nk;
       }
 
-      const int32_t nk_qm = n_qmmm_ewald_k * nqt;
-      gmd::qmmm_ewald_trig_kernel<<<(nk_qm + 255) / 256, 256, 0, stream>>>(
+      GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_ewald_trig(
           n_qmmm_ewald_k, nqt, d_qmmm_ewald_kx, d_qmmm_ewald_ky, d_qmmm_ewald_kz, d_qmmm_qm_x,
-          d_qmmm_ewald_cos, d_qmmm_ewald_sin);
+          d_qmmm_ewald_cos, d_qmmm_ewald_sin, stream));
 
-      const int32_t n_pairs = nqt * (nqt + 1) / 2;
       const double bg_term = -gmd::qmmm::kPi / (img_alpha * img_alpha * vol);
-      gmd::qmmm_ewald_response_kernel<<<n_pairs, 128, 0, stream>>>(
-          n_qmmm_ewald_k, nqt, n_pairs, img_alpha, bg_term, d_qmmm_ewald_2c, d_qmmm_ewald_cos,
-          d_qmmm_ewald_sin, d_qmmm_qm_x, d_qmmm_resp_ha);
+      const double diag_shift = -2.0 * img_alpha / gmd::qmmm::kSqrtPi;
+      GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_ewald_gram(
+          n_qmmm_ewald_k, nqt, img_alpha, bg_term, diag_shift, gmd::qmmm::kBohrToAng,
+          d_qmmm_ewald_2c, d_qmmm_ewald_cos, d_qmmm_ewald_sin, d_qmmm_qm_x, d_qmmm_resp_ha,
+          stream));
     }
     out_img_alpha = img_alpha;
 
@@ -1625,17 +1627,21 @@ struct gmd_engine_t {
       GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_qm_q, qout.scf_charges.data(),
                                    static_cast<size_t>(nqt) * sizeof(double),
                                    cudaMemcpyHostToDevice, stream));
-      gmd::qmmm_ewald_force_k_reduce_kernel<<<(n_qmmm_ewald_k + 255) / 256, 256, 0, stream>>>(
+      GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_ewald_project(
           n_qmmm_ewald_k, nqt, d_qmmm_ewald_cos, d_qmmm_ewald_sin, d_qmmm_qm_q,
-          d_qmmm_ewald_sc, d_qmmm_ewald_ss);
+          d_qmmm_ewald_sc, d_qmmm_ewald_ss, stream));
     }
 
-    gmd::qmmm_finalize_qm_forces_kernel<<<nqt, 256, 0, stream>>>(
-        nqt, qmmm.periodic ? 1 : 0, n_qmmm_ewald_k, d_qmmm_mm_count, img_alpha,
-        qmmm.periodic ? pme.beta : 0.0, d_qmmm_qm_x, d_qmmm_qm_q, d_qmmm_f_qm_ha, d_qmmm_efield,
+    GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_ewald_grad(
+        n_qmmm_ewald_k, nqt, qmmm.periodic ? 1 : 0, img_alpha, gmd::qmmm::kCoulombEvAng,
+        gmd::qmmm::kHartreeBohrToEvAng, d_qmmm_qm_x, d_qmmm_qm_q, d_qmmm_f_qm_ha, d_qmmm_efield,
         d_qmmm_ewald_kx, d_qmmm_ewald_ky, d_qmmm_ewald_kz, d_qmmm_ewald_2c, d_qmmm_ewald_cos,
-        d_qmmm_ewald_sin, d_qmmm_ewald_sc, d_qmmm_ewald_ss, d_qmmm_mm_x, d_qmmm_mm_q,
-        d_qmmm_f_qm_ev);
+        d_qmmm_ewald_sin, d_qmmm_ewald_sc, d_qmmm_ewald_ss, d_qmmm_f_qm_ev, stream));
+    if (qmmm.periodic) {
+      GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_apce_grad_a(
+          nqt, d_qmmm_mm_count, 0, pme.beta, gmd::qmmm::kCoulombEvAng, d_qmmm_qm_x, d_qmmm_qm_q,
+          d_qmmm_mm_x, d_qmmm_mm_q, d_qmmm_f_qm_ev, stream));
+    }
 
     if (nmm > 0) {
       if (nmm > cap_qmmm_f_mm) {
@@ -1652,9 +1658,10 @@ struct gmd_engine_t {
       GMD_CUDA_TRY(cudaMemcpyAsync(d_qmmm_f_mm_ha, qout.mm_forces_ha_bohr.data(),
                                    static_cast<size_t>(3 * nmm) * sizeof(double),
                                    cudaMemcpyHostToDevice, stream));
-      gmd::qmmm_finalize_mm_forces_kernel<<<(nmm + 255) / 256, 256, 0, stream>>>(
-          nmm, nqt, qmmm.periodic ? 1 : 0, qmmm.periodic ? pme.beta : 0.0, d_qmmm_qm_x,
-          d_qmmm_qm_q, d_qmmm_mm_idx, d_qmmm_mm_x, d_qmmm_mm_q, d_qmmm_f_mm_ha, d_f);
+      GMD_CUDA_TRY(gmd::compiled_dense_fourier::launch_qmmm_apce_grad_b_scatter(
+          nmm, nqt, qmmm.periodic ? 1 : 0, qmmm.periodic ? pme.beta : 0.0,
+          gmd::qmmm::kCoulombEvAng, gmd::qmmm::kHartreeBohrToEvAng, d_qmmm_qm_x, d_qmmm_qm_q,
+          d_qmmm_mm_idx, d_qmmm_mm_x, d_qmmm_mm_q, d_qmmm_f_mm_ha, d_f, stream));
     }
 
     gmd::qmmm_project_links_and_scatter_qm_kernel<<<1, 128, 0, stream>>>(

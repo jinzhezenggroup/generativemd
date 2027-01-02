@@ -2,6 +2,7 @@
 // Native QM/MM implementation (DirectEwald, BSE JSON/BasisSet, xtbloom, GenerativeQC, QmmmManager),
 // compiled once as pure C++17 (no CUDA/nvcc dependency).
 
+#include "gmd_dense_fourier.cuh"
 #include "gmd_qmmm.hpp"
 
 #include <dlfcn.h>
@@ -124,80 +125,46 @@ bool DirectEwald::setup(const CellMatrix& cell, double alpha, const std::array<i
   }
 
 void DirectEwald::response(const std::vector<double>& x, std::vector<double>& matrix) const {
-    const int n = static_cast<int>(x.size() / 3);
-    matrix.assign(static_cast<std::size_t>(n) * n, -kPi / (alpha_ * alpha_ * volume_));
-
-    // O(N_k * N_QM) trigonometric factorization of cos(k . (r_I - r_J)).
-    std::vector<double> c_vec(n), s_vec(n);
-    const std::size_t nk = kx_.size();
-    for (std::size_t k = 0; k < nk; ++k) {
-      const double two_c = two_coeff_[k];
-      const double k0 = kx_[k], k1 = ky_[k], k2 = kz_[k];
-      for (int i = 0; i < n; ++i) {
-        const double ph = k0 * x[3 * i] + k1 * x[3 * i + 1] + k2 * x[3 * i + 2];
-        c_vec[i] = std::cos(ph);
-        s_vec[i] = std::sin(ph);
-      }
-      for (int i = 0; i < n; ++i) {
-        const double ci = two_c * c_vec[i];
-        const double si = two_c * s_vec[i];
-        double* row = matrix.data() + static_cast<std::size_t>(i) * n;
-        for (int j = 0; j <= i; ++j) {
-          row[j] += ci * c_vec[j] + si * s_vec[j];
-        }
-      }
-    }
-
-    for (int i = 0; i < n; ++i) {
-      matrix[static_cast<std::size_t>(i) * n + i] -= 2.0 * alpha_ / kSqrtPi;
-      for (int j = 0; j < i; ++j) {
+    const int32_t n = static_cast<int32_t>(x.size() / 3);
+    for (int32_t i = 0; i < n; ++i) {
+      for (int32_t j = 0; j < i; ++j) {
         const double dx = x[3 * i] - x[3 * j];
         const double dy = x[3 * i + 1] - x[3 * j + 1];
         const double dz = x[3 * i + 2] - x[3 * j + 2];
-        const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (r <= 1e-12) throw std::invalid_argument("DirectEwald: coincident QM atoms");
-        const double val = matrix[static_cast<std::size_t>(i) * n + j] - std::erf(alpha_ * r) / r;
-        matrix[static_cast<std::size_t>(i) * n + j] = val;
-        matrix[static_cast<std::size_t>(j) * n + i] = val;
+        if (dx * dx + dy * dy + dz * dz <= 1e-24) {
+          throw std::invalid_argument("DirectEwald: coincident QM atoms");
+        }
       }
     }
+    const int32_t nk = static_cast<int32_t>(kx_.size());
+    std::vector<double> cos_tab(static_cast<std::size_t>(nk) * n);
+    std::vector<double> sin_tab(static_cast<std::size_t>(nk) * n);
+    matrix.resize(static_cast<std::size_t>(n) * n);
+    gmd::compiled_dense_fourier::eval_qmmm_ewald_trig_fp64(
+        nk, n, kx_.data(), ky_.data(), kz_.data(), x.data(), cos_tab.data(), sin_tab.data());
+    gmd::compiled_dense_fourier::eval_qmmm_ewald_gram_fp64(
+        nk, n, alpha_, -kPi / (alpha_ * alpha_ * volume_), -2.0 * alpha_ / kSqrtPi, 1.0,
+        two_coeff_.data(), cos_tab.data(), sin_tab.data(), x.data(), matrix.data());
   }
 
   // Accumulate periodic QM-QM image force -d/dR [0.5 * q^T A q] [e^2 / Angstrom^2].
   // Multiply result by kCoulombEvAng to obtain eV/Angstrom.
 void DirectEwald::add_force(const std::vector<double>& x, const std::vector<double>& q,
                  std::vector<double>& force) const {
-    const int n = static_cast<int>(q.size());
+    const int32_t n = static_cast<int32_t>(q.size());
     if (force.size() != x.size()) force.assign(x.size(), 0.0);
-
-    for (int i = 0; i < n; ++i) {
-      for (int j = 0; j < i; ++j) {
-        add_erf_pair_force(&x[3 * i], &x[3 * j], q[i], q[j], alpha_, &force[3 * i], &force[3 * j]);
-      }
-    }
-
-    std::vector<double> c_vec(n), s_vec(n);
-    const std::size_t nk = kx_.size();
-    for (std::size_t k = 0; k < nk; ++k) {
-      const double k0 = kx_[k], k1 = ky_[k], k2 = kz_[k];
-      const double two_c = two_coeff_[k];
-      double sc = 0.0, ss = 0.0;
-      for (int i = 0; i < n; ++i) {
-        const double ph = k0 * x[3 * i] + k1 * x[3 * i + 1] + k2 * x[3 * i + 2];
-        const double ci = std::cos(ph);
-        const double si = std::sin(ph);
-        c_vec[i] = ci;
-        s_vec[i] = si;
-        sc += q[i] * ci;
-        ss += q[i] * si;
-      }
-      for (int i = 0; i < n; ++i) {
-        const double s = two_c * q[i] * (s_vec[i] * sc - c_vec[i] * ss);
-        force[3 * i + 0] += s * k0;
-        force[3 * i + 1] += s * k1;
-        force[3 * i + 2] += s * k2;
-      }
-    }
+    const int32_t nk = static_cast<int32_t>(kx_.size());
+    std::vector<double> cos_tab(static_cast<std::size_t>(nk) * n);
+    std::vector<double> sin_tab(static_cast<std::size_t>(nk) * n);
+    std::vector<double> sc(nk), ss(nk);
+    gmd::compiled_dense_fourier::eval_qmmm_ewald_trig_fp64(
+        nk, n, kx_.data(), ky_.data(), kz_.data(), x.data(), cos_tab.data(), sin_tab.data());
+    gmd::compiled_dense_fourier::eval_qmmm_ewald_project_fp64(
+        nk, n, cos_tab.data(), sin_tab.data(), q.data(), sc.data(), ss.data());
+    gmd::compiled_dense_fourier::eval_qmmm_ewald_grad_fp64(
+        nk, n, alpha_, 1.0, x.data(), q.data(), kx_.data(), ky_.data(), kz_.data(),
+        two_coeff_.data(), cos_tab.data(), sin_tab.data(), sc.data(), ss.data(), force.data(),
+        /*accumulate=*/true);
   }
 
   // Exact analytical pair force for U(r) = -q_i * q_j * erf(alpha * r) / r [e^2 / Angstrom^2].

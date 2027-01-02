@@ -136,6 +136,12 @@ gmd_add_codegen_group(frames
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/frame_specs.py"
 )
+gmd_add_codegen_group(dense_fourier
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_dense_fourier.cuh"
+  SPEC_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/qmmm_specs.py"
+)
 add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS})
 
 set(GMD_INTERNAL_INCLUDE_DIRS

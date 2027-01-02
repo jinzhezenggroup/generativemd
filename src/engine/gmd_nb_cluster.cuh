@@ -65,13 +65,25 @@ inline __global__ void compute_col_z_keys_kernel(
   if (d_col_cnt != nullptr) atomicAdd(d_col_cnt + col, 1);
 }
 
+template <bool kFromBounds = false>
 inline __global__ void counts_to_cluster_counts_kernel(
     int32_t n_buckets,
-    const int32_t* __restrict__ d_cnt,
-    int32_t* __restrict__ d_c_cnt) {
+    const int32_t* __restrict__ d_cnt_or_off,
+    int32_t* __restrict__ d_c_cnt,
+    const int32_t* __restrict__ d_seg_id_1b = nullptr) {
   const int32_t b = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= n_buckets) return;
-  d_c_cnt[b] = (d_cnt[b] + 7) >> 3;
+  if constexpr (kFromBounds) {
+    const int32_t n_segs = __ldg(d_seg_id_1b + n_buckets - 1);
+    if (b < n_segs) {
+      const int32_t cnt = __ldg(d_cnt_or_off + b + 1) - __ldg(d_cnt_or_off + b);
+      d_c_cnt[b] = (cnt + 7) >> 3;
+    } else {
+      d_c_cnt[b] = 0;
+    }
+  } else {
+    d_c_cnt[b] = (d_cnt_or_off[b] + 7) >> 3;
+  }
 }
 
 // Unified cluster slot initializer supporting generic atom clusters (d_c_owner/d_ctype/d_c_q),
@@ -251,7 +263,10 @@ inline __global__ void compute_cluster_bbox_kernel(
   }
 }
 
-// Bin cluster centers into a 3D cell grid of dimensions (ncx, ncy, ncz).
+// Bin cluster centers into a 3D cell grid of dimensions (ncx, ncy, ncz),
+// either in Cartesian AABB coordinates (kFracPeriodic=false) or fractional
+// periodic [0, 1)^3 coordinates (kFracPeriodic=true, exact for triclinic cells).
+template <bool kFracPeriodic = false>
 inline __global__ void count_cluster_cells_kernel(
     int32_t n_clusters,
     float ox, float oy, float oz,
@@ -260,20 +275,101 @@ inline __global__ void count_cluster_cells_kernel(
     const float4* __restrict__ d_bbmin,
     const float4* __restrict__ d_bbmax,
     int32_t* __restrict__ d_c_cell,
-    int32_t* __restrict__ d_cell_cnt) {
+    int32_t* __restrict__ d_cell_cnt,
+    GmdBox cell = GmdBox{}) {
   const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (c >= n_clusters) return;
   const float4 bmin = __ldg(d_bbmin + c);
   const float4 bmax = __ldg(d_bbmax + c);
-  const float cx = 0.5f * (bmin.x + bmax.x);
-  const float cy = 0.5f * (bmin.y + bmax.y);
-  const float cz = 0.5f * (bmin.z + bmax.z);
-  const int32_t ix = min(ncx - 1, max(0, static_cast<int32_t>(floorf((cx - ox) * inv_hx))));
-  const int32_t iy = min(ncy - 1, max(0, static_cast<int32_t>(floorf((cy - oy) * inv_hy))));
-  const int32_t iz = min(ncz - 1, max(0, static_cast<int32_t>(floorf((cz - oz) * inv_hz))));
+  int32_t ix, iy, iz;
+  if constexpr (kFracPeriodic) {
+    const double cx = 0.5 * static_cast<double>(bmin.x + bmax.x);
+    const double cy = 0.5 * static_cast<double>(bmin.y + bmax.y);
+    const double cz = 0.5 * static_cast<double>(bmin.z + bmax.z);
+    double fx, fy, fz;
+    cell.cart_to_frac(cx, cy, cz, fx, fy, fz);
+    fx -= floor(fx);
+    fy -= floor(fy);
+    fz -= floor(fz);
+    ix = min(ncx - 1, max(0, static_cast<int32_t>(floor(fx * static_cast<double>(ncx)))));
+    iy = min(ncy - 1, max(0, static_cast<int32_t>(floor(fy * static_cast<double>(ncy)))));
+    iz = min(ncz - 1, max(0, static_cast<int32_t>(floor(fz * static_cast<double>(ncz)))));
+  } else {
+    const float cx = 0.5f * (bmin.x + bmax.x);
+    const float cy = 0.5f * (bmin.y + bmax.y);
+    const float cz = 0.5f * (bmin.z + bmax.z);
+    ix = min(ncx - 1, max(0, static_cast<int32_t>(floorf((cx - ox) * inv_hx))));
+    iy = min(ncy - 1, max(0, static_cast<int32_t>(floorf((cy - oy) * inv_hy))));
+    iz = min(ncz - 1, max(0, static_cast<int32_t>(floorf((cz - oz) * inv_hz))));
+  }
   const int32_t cid = (ix * ncy + iy) * ncz + iz;
   d_c_cell[c] = cid;
   atomicAdd(d_cell_cnt + cid, 1);
+}
+
+// Shared GPU 3D cell-grid binning pipeline (count -> ExclusiveSum -> scatter)
+// reused by both generic atom-cluster NB and water/solute cluster NB engines.
+template <bool kFracPeriodic = false>
+inline void bin_clusters_3d_gpu(int32_t n_clusters,
+                                int32_t ncx, int32_t ncy, int32_t ncz,
+                                float ox, float oy, float oz,
+                                float inv_hx, float inv_hy, float inv_hz,
+                                const float4* d_bbmin, const float4* d_bbmax,
+                                int32_t* d_c_cell, int32_t* d_cell_cnt,
+                                int32_t* d_cell_start, int32_t* d_cell_write,
+                                int32_t* d_cell_clusters,
+                                void* d_tmp, size_t tmp_bytes,
+                                cudaStream_t stream,
+                                const GmdBox& cell = GmdBox{}) {
+  const int32_t ncells = ncx * ncy * ncz;
+  cudaMemsetAsync(d_cell_cnt, 0, static_cast<size_t>(ncells + 1) * sizeof(int32_t), stream);
+  if (n_clusters > 0) {
+    count_cluster_cells_kernel<kFracPeriodic><<<(n_clusters + 255) / 256, 256, 0, stream>>>(
+        n_clusters, ox, oy, oz, inv_hx, inv_hy, inv_hz, ncx, ncy, ncz,
+        d_bbmin, d_bbmax, d_c_cell, d_cell_cnt, cell);
+  }
+  size_t tb = tmp_bytes;
+  cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_cell_cnt, d_cell_start, ncells + 1, stream);
+  cudaMemcpyAsync(d_cell_write, d_cell_start,
+                  static_cast<size_t>(ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
+  if (n_clusters > 0) {
+    scatter_cells_kernel<<<(n_clusters + 255) / 256, 256, 0, stream>>>(
+        n_clusters, nullptr, d_c_cell, d_cell_write, nullptr, d_cell_clusters);
+  }
+}
+
+// Shared dispatch helper for TensorIR-compiled 1x1 8x8 cluster-pair SPFP kernels
+// (reused by generic cluster NB and solute-solute NB in the water-decomposed engine).
+inline cudaError_t launch_nb_1x1_dispatch(
+    int32_t lj_form, int32_t coul_method, int32_t disp_lrc,
+    int32_t n_ci, int32_t n_lj_types, const float4* d_lj_tab_f,
+    compiled_pairs::Rat44Coeffs ewald_rat44,
+    float rcut, float kcoul, float rcut_coul, float alpha, float A_rc, float B_rc,
+    const int32_t* d_row_ptr, const int32_t* d_col_idx, const uint64_t* d_excl,
+    const int32_t* d_c2a, const float4* d_cx4, const int32_t* d_ctype,
+    float* d_f_f32, double* d_f, double* d_pe_ptr, double* d_vir_ptr,
+    const int32_t* d_inner_end, int32_t ev_mode, int32_t split_k, cudaStream_t stream) {
+  using LaunchFn = cudaError_t (*)(
+      int32_t, int32_t, const float4*, compiled_pairs::Rat44Coeffs,
+      float, float, float, float, float, float,
+      const int32_t*, const int32_t*, const uint64_t*,
+      const int32_t*, const float4*, const int32_t*,
+      float*, double*, double*, double*,
+      const int32_t*, int32_t, int32_t, cudaStream_t);
+  static constexpr LaunchFn kLaunch1x1[2][2][2] = {
+      {{compiled_pairs::launch_nb_1x1_lj12_dsf_sf, compiled_pairs::launch_nb_1x1_lj12_dsf_lrc},
+       {compiled_pairs::launch_nb_1x1_lj12_pme_sf, compiled_pairs::launch_nb_1x1_lj12_pme_lrc}},
+      {{compiled_pairs::launch_nb_1x1_lj9_dsf_sf, compiled_pairs::launch_nb_1x1_lj9_dsf_lrc},
+       {compiled_pairs::launch_nb_1x1_lj9_pme_sf, compiled_pairs::launch_nb_1x1_lj9_pme_lrc}},
+  };
+  const int i_lj = (lj_form == 1) ? 1 : 0;
+  const int i_coul = (coul_method == 1) ? 1 : 0;
+  const int i_lrc = disp_lrc ? 1 : 0;
+  return kLaunch1x1[i_lj][i_coul][i_lrc](
+      n_ci, n_lj_types, d_lj_tab_f, ewald_rat44,
+      rcut, kcoul, rcut_coul, alpha, A_rc, B_rc,
+      d_row_ptr, d_col_idx, d_excl, d_c2a, d_cx4, d_ctype,
+      d_f_f32, d_f, d_pe_ptr, d_vir_ptr, d_inner_end, ev_mode, split_k, stream);
 }
 
 __device__ __forceinline__ float aabb_dist2(const float4& a_min, const float4& a_max,
@@ -1013,21 +1109,9 @@ struct GpuClusterNbState {
     const float inv_hy = static_cast<float>(static_cast<double>(ncy) / span[1]);
     const float inv_hz = static_cast<float>(static_cast<double>(ncz) / span[2]);
 
-    cudaMemsetAsync(d_cell_cnt, 0, static_cast<size_t>(ncells + 1) * sizeof(int32_t), stream);
-    if (n_call > 0) {
-      count_cluster_cells_kernel<<<(n_call + 255) / 256, 256, 0, stream>>>(
-          n_call, ox, oy, oz, inv_hx, inv_hy, inv_hz, ncx, ncy, ncz,
-          d_bbmin, d_bbmax, d_c_cell, d_cell_cnt);
-    }
-    size_t tmp_b = sort_tmp_bytes;
-    cub::DeviceScan::ExclusiveSum(
-        d_sort_tmp, tmp_b, d_cell_cnt, d_cell_start, ncells + 1, stream);
-    cudaMemcpyAsync(d_cell_write, d_cell_start,
-                    static_cast<size_t>(ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
-    if (n_call > 0) {
-      scatter_cells_kernel<<<(n_call + 255) / 256, 256, 0, stream>>>(
-          n_call, nullptr, d_c_cell, d_cell_write, nullptr, d_cell_clusters);
-    }
+    bin_clusters_3d_gpu(n_call, ncx, ncy, ncz, ox, oy, oz, inv_hx, inv_hy, inv_hz,
+                        d_bbmin, d_bbmax, d_c_cell, d_cell_cnt, d_cell_start, d_cell_write,
+                        d_cell_clusters, d_sort_tmp, sort_tmp_bytes, stream);
 
     // 5. Count & fill interacting cluster pairs + precompute 64-bit exclusion bitmasks.
     const float r_list_f = static_cast<float>(r_list) + 1e-3f;
@@ -1039,7 +1123,7 @@ struct GpuClusterNbState {
           n_ci, ncx, ncy, ncz, r_list_sq,
           d_c_cell, d_cell_start, d_cell_clusters, d_bbmin, d_bbmax, d_cp_cnt, nullptr, nullptr);
     }
-    tmp_b = sort_tmp_bytes;
+    size_t tmp_b = sort_tmp_bytes;
     cub::DeviceScan::ExclusiveSum(
         d_sort_tmp, tmp_b, d_cp_cnt, d_cp_row_ptr, n_ci + 1, stream);
     cudaMemcpyAsync(h_scalar_i32, d_cp_row_ptr + n_ci, sizeof(int32_t),
@@ -1118,25 +1202,9 @@ struct GpuClusterNbState {
     const int split_k = (n_ci <= 600) ? 8 : ((n_ci <= 1600) ? 4 : ((n_ci <= 4000) ? 2 : 1));
     cudaMemsetAsync(d_f_f32, 0, static_cast<size_t>(n_local_atoms) * 3 * sizeof(float), stream);
 
-    using LaunchFn = cudaError_t (*)(
-        int32_t, int32_t, const float4*, compiled_pairs::Rat44Coeffs,
-        float, float, float, float, float, float,
-        const int32_t*, const int32_t*, const uint64_t*,
-        const int32_t*, const float4*, const int32_t*,
-        float*, double*, double*, double*,
-        const int32_t*, int32_t, int32_t, cudaStream_t);
-    static constexpr LaunchFn kLaunch1x1[2][2][2] = {
-        {{compiled_pairs::launch_nb_1x1_lj12_dsf_sf, compiled_pairs::launch_nb_1x1_lj12_dsf_lrc},
-         {compiled_pairs::launch_nb_1x1_lj12_pme_sf, compiled_pairs::launch_nb_1x1_lj12_pme_lrc}},
-        {{compiled_pairs::launch_nb_1x1_lj9_dsf_sf, compiled_pairs::launch_nb_1x1_lj9_dsf_lrc},
-         {compiled_pairs::launch_nb_1x1_lj9_pme_sf, compiled_pairs::launch_nb_1x1_lj9_pme_lrc}},
-    };
-    const int i_lj = (lj_form == 1) ? 1 : 0;
-    const int i_coul = (coul_method == 1) ? 1 : 0;
-    const int i_lrc = disp_lrc ? 1 : 0;
     check_cuda(
-        kLaunch1x1[i_lj][i_coul][i_lrc](
-            n_ci, n_lj_types, d_lj_tab_f, ewald_rat44,
+        launch_nb_1x1_dispatch(
+            lj_form, coul_method, disp_lrc, n_ci, n_lj_types, d_lj_tab_f, ewald_rat44,
             rcut, static_cast<float>(kCoulombEvAng), rcut, alpha, A_rc, B_rc,
             d_cp_row_ptr, d_cp_col_idx, d_cp_excl, d_c2a, d_cx4, d_ctype,
             d_f_f32, d_f, d_pe_ptr, d_vir_ptr, nullptr, ev_mode, split_k, stream),
