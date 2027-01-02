@@ -50,11 +50,6 @@ EV_TO_KCAL_MOL = 23.06054783061903
 _MVV2E = 1.0364269656262174e-4
 _BIAS_FORMAT_VERSION = 1
 
-CV_DISTANCE = 0
-CV_ANGLE = 1
-CV_DIHEDRAL = 2
-
-BIAS_NONE = 0
 BIAS_HARMONIC = 1
 BIAS_WALLS = 2
 BIAS_METAD = 3
@@ -159,24 +154,6 @@ def _get_enh_lib() -> ctypes.CDLL:
     global _ENH_BOUND
     lib = _load_core_lib()
     if not _ENH_BOUND:
-        lib.gmd_engine_run_enhanced.argtypes = [
-            c_void_p,
-            POINTER(_CEnhancedDesc),
-            POINTER(c_double),
-            POINTER(c_double),
-            POINTER(c_double),
-            POINTER(c_double),
-            c_int64,
-            POINTER(c_double),
-            POINTER(c_double),
-            c_int64,
-            POINTER(c_double),
-            POINTER(c_double),
-            POINTER(c_double),
-            c_int32,
-            POINTER(_CEnhancedResult),
-        ]
-        lib.gmd_engine_run_enhanced.restype = c_int32
         lib.gmd_engine_run_enhanced_dist.argtypes = [
             c_void_p,
             c_void_p,
@@ -200,10 +177,12 @@ def _get_enh_lib() -> ctypes.CDLL:
     return lib
 
 
+def _is_multi_rank(comm: DistributedContext | None) -> bool:
+    return comm is not None and int(getattr(comm, "size", 1)) > 1
+
+
 def _coerce_cvs(cvs: CV | Sequence[CV]) -> tuple[CV, ...]:
-    if isinstance(cvs, CV):
-        return (cvs,)
-    return tuple(cvs)
+    return (cvs,) if isinstance(cvs, CV) else tuple(cvs)
 
 
 def _as_1d_f64(x: float | Sequence[float] | np.ndarray, dim: int) -> np.ndarray:
@@ -221,17 +200,20 @@ def _wrap_cv_diff(diff: float | np.ndarray, cv_obj: CV) -> float | np.ndarray:
     return diff
 
 
+def _wrap_cv_diffs(diff: np.ndarray, cvs: Sequence[CV]) -> np.ndarray:
+    """Wrap periodic coordinates along the trailing CV dimension in-place."""
+    for d_i, c_obj in enumerate(cvs):
+        if c_obj.is_periodic and c_obj.period > 0.0:
+            diff[..., d_i] -= c_obj.period * np.round(diff[..., d_i] / c_obj.period)
+    return diff
+
+
 def _encode_ndarray(arr: np.ndarray) -> dict[str, object]:
     """Encode a NumPy array losslessly (exact IEEE-754 bits) for JSON persistence."""
     dt = np.dtype(arr.dtype)
-    if dt.kind == "f":
-        norm_dt = np.dtype("<f8")
-    elif dt.kind == "i":
-        norm_dt = np.dtype("<i8")
-    elif dt.kind == "b":
-        norm_dt = np.dtype("?")
-    else:
-        norm_dt = dt
+    norm_dt = {"f": np.dtype("<f8"), "i": np.dtype("<i8"), "b": np.dtype("?")}.get(
+        dt.kind, dt
+    )
     raw = np.ascontiguousarray(arr, dtype=norm_dt)
     return {
         "__ndarray__": True,
@@ -249,6 +231,43 @@ def _decode_ndarray(obj: Any, *, dtype: Any = np.float64) -> np.ndarray:
         arr = np.frombuffer(buf, dtype=np.dtype(str(obj["dtype"]))).reshape(shape)
         return np.ascontiguousarray(arr, dtype=dtype).copy()
     return np.ascontiguousarray(obj, dtype=dtype)
+
+
+def _encode_opt_ndarray(arr: np.ndarray | None) -> dict[str, object] | None:
+    return _encode_ndarray(arr) if arr is not None else None
+
+
+def _decode_opt_ndarray(obj: Any, *, dtype: Any = np.float64) -> np.ndarray | None:
+    return _decode_ndarray(obj, dtype=dtype) if obj is not None else None
+
+
+def _normalize_log_weights(log_w: np.ndarray, *, normalize: bool = True) -> np.ndarray:
+    shifted = log_w - float(np.max(log_w))
+    w = np.exp(np.clip(shifted, -700.0, 0.0))
+    if normalize and float(np.sum(w)) > 0.0:
+        w /= float(np.sum(w))
+    return w
+
+
+def _normalize_umbrella_params(
+    centers: Sequence[float] | Sequence[Sequence[float]] | np.ndarray,
+    sigma: float | Sequence[float] | np.ndarray,
+    dim: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Coerce umbrella `(centers, sigma)` into matching `(K, dim)` float64 arrays."""
+    c_arr = np.asarray(centers, dtype=np.float64)
+    if c_arr.ndim == 1:
+        c_arr = c_arr.reshape(-1, dim)
+    if c_arr.ndim != 2 or c_arr.shape[1] != dim:
+        raise ValueError(f"Expected centers shape (K, {dim}), got {c_arr.shape}")
+    sig_raw = np.asarray(sigma, dtype=np.float64)
+    if sig_raw.ndim <= 1:
+        sig_mat = np.broadcast_to(_as_1d_f64(sig_raw, dim)[None, :], c_arr.shape).copy()
+    else:
+        sig_mat = np.ascontiguousarray(sig_raw, dtype=np.float64)
+        if sig_mat.shape != c_arr.shape:
+            raise ValueError(f"Expected sigma shape {c_arr.shape}, got {sig_mat.shape}")
+    return c_arr, sig_mat
 
 
 def _accumulate_cv_derivatives(
@@ -270,7 +289,7 @@ def _accumulate_cv_derivatives(
         if d_du != 0.0:
             d_bias_d_u += dv * d_du
         if grad_pos is not None:
-            bias_forces -= dv * grad_pos
+            bias_forces[:] -= dv * grad_pos
     return d_bias_d_u
 
 
@@ -300,21 +319,73 @@ def _recompute_opes_zed(
     n_ker = int(weights.size)
     if n_ker == 0 or sum_weights <= 0.0:
         return 1.0
-    d_dim = int(sigma.size)
-    norm_g = 1.0
-    for d in range(d_dim):
-        norm_g *= 1.0 / (math.sqrt(2.0 * math.pi) * float(sigma[d]))
-    # Vectorized pairwise (N, N, D) evaluation
-    diff = centers[:, None, :] - centers[None, :, :]
-    for d, cv_obj in enumerate(cvs):
-        if cv_obj.is_periodic and cv_obj.period > 0.0:
-            diff[:, :, d] -= cv_obj.period * np.round(diff[:, :, d] / cv_obj.period)
+    norm_g = float(np.prod(1.0 / (math.sqrt(2.0 * math.pi) * sigma)))
+    diff = _wrap_cv_diffs(centers[:, None, :] - centers[None, :, :], cvs)
     arg = 0.5 * np.sum((diff / sigma[None, None, :]) ** 2, axis=2)
-    mask = arg < 32.0
-    kern = np.where(mask, np.exp(-np.minimum(arg, 32.0)), 0.0)
+    kern = np.where(arg < 32.0, np.exp(-np.minimum(arg, 32.0)), 0.0)
     pm = (kern @ weights) * norm_g
-    z_acc = float(np.sum(pm / sum_weights))
-    return max(z_acc / float(n_ker), 1e-12)
+    return max(float(np.sum(pm / sum_weights)) / float(n_ker), 1e-12)
+
+
+@dataclass(frozen=True)
+class _StepContext:
+    """Internal per-step evaluation context passed from `BiasPotential.evaluate_step` to `_eval_step`."""
+
+    step: int
+    in_prod: bool
+    prod_step: int
+    total_prod_steps: int
+    system: System
+    potential_energy_ev: float | None
+    unbiased_forces: np.ndarray | None
+    temp_k: float
+    cv_cache: dict[int, tuple[float, np.ndarray, float]]
+    allow_deposit: bool = True
+    comm: DistributedContext | None = None
+
+    def cv_values(self, cvs: Sequence[CV]) -> np.ndarray:
+        return np.array([self.cv_cache[id(c)][0] for c in cvs], dtype=np.float64)
+
+    def should_deposit(self, frozen: bool, pace_steps: int) -> bool:
+        return (
+            self.allow_deposit
+            and not frozen
+            and self.in_prod
+            and self.prod_step > 0
+            and (self.prod_step % pace_steps == 0)
+        )
+
+
+def _finalize_cv_eval(
+    cvs: Sequence[CV],
+    v_bias: float,
+    dv_dxi: Sequence[float] | np.ndarray,
+    ctx: _StepContext,
+    *,
+    dv_du_direct: float = 0.0,
+) -> BiasEvaluation:
+    """Back-propagate `dV/dxi` through CVs into atomic forces and `dV/dU` force scaling."""
+    f_bias = np.zeros_like(ctx.system.positions, dtype=np.float64)
+    d_du = dv_du_direct + _accumulate_cv_derivatives(cvs, dv_dxi, ctx.cv_cache, f_bias)
+    return BiasEvaluation(v_bias, f_bias, 1.0 + d_du, d_du)
+
+
+def _eval_harmonic(
+    cvs: Sequence[CV],
+    targets: np.ndarray,
+    k_spring: np.ndarray,
+    ctx: _StepContext,
+) -> tuple[float, np.ndarray]:
+    """Evaluate `0.5 * sum_d k_d * wrap(xi_d - target_d)^2` and its CV derivatives."""
+    dv_dxi = np.zeros(len(cvs), dtype=np.float64)
+    v_bias = 0.0
+    for d_i, c_obj in enumerate(cvs):
+        xi = ctx.cv_cache[id(c_obj)][0]
+        dxi = float(_wrap_cv_diff(xi - float(targets[d_i]), c_obj))
+        k = float(k_spring[d_i])
+        v_bias += 0.5 * k * dxi * dxi
+        dv_dxi[d_i] = k * dxi
+    return v_bias, dv_dxi
 
 
 @dataclass(frozen=True)
@@ -355,7 +426,10 @@ class BiasPotential:
     evaluation (`evaluate(...)`), and additive composition (`b1 + b2`).
     """
 
-    def __init__(self, *, frozen: bool = False) -> None:
+    _needs_cv_cache: bool = True
+
+    def __init__(self, *, cvs: CV | Sequence[CV] = (), frozen: bool = False) -> None:
+        self._cvs: tuple[CV, ...] = _coerce_cvs(cvs) if cvs else ()
         self._frozen = bool(frozen)
 
     @property
@@ -369,12 +443,12 @@ class BiasPotential:
 
     def freeze(self) -> Self:
         """Freeze this bias so subsequent MD/REMD steps evaluate it statically without deposits."""
-        self._frozen = True
+        self.frozen = True
         return self
 
     def unfreeze(self) -> Self:
         """Unfreeze this bias so adaptive deposition/updates resume."""
-        self._frozen = False
+        self.frozen = False
         return self
 
     def flatten(self) -> tuple[BiasPotential, ...]:
@@ -382,7 +456,7 @@ class BiasPotential:
 
     @property
     def cvs(self) -> tuple[CV, ...]:
-        return ()
+        return self._cvs
 
     @property
     def has_state(self) -> bool:
@@ -418,8 +492,31 @@ class BiasPotential:
         comm: DistributedContext | None = None,
     ) -> BiasEvaluation:
         """Evaluate bias energy, additive forces, and `dV/dU` force scaling for one step."""
+        if cv_cache is not None:
+            cache = cv_cache
+        elif self._needs_cv_cache:
+            cache = _eval_cv_cache(self.cvs, system, potential_energy_ev)
+        else:
+            cache = {}
+        return self._eval_step(
+            _StepContext(
+                step=step,
+                in_prod=in_prod,
+                prod_step=prod_step,
+                total_prod_steps=total_prod_steps,
+                system=system,
+                potential_energy_ev=potential_energy_ev,
+                unbiased_forces=unbiased_forces,
+                temp_k=temp_k,
+                cv_cache=cache,
+                allow_deposit=allow_deposit,
+                comm=comm,
+            )
+        )
+
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
         raise NotImplementedError(
-            f"{type(self).__name__} must implement `evaluate_step`"
+            f"{type(self).__name__} must implement `evaluate_step` or `_eval_step`"
         )
 
     def evaluate(
@@ -462,6 +559,14 @@ class BiasPotential:
         return self.evaluate(
             system, potential_energy_ev=potential_energy_ev, temp_k=temp_k, step=step
         ).bias_energy_ev
+
+    def _base_dict(self) -> dict[str, Any]:
+        """Common serialized header shared by `BiasPotential` subclasses."""
+        return {
+            "type": type(self).__name__,
+            "frozen": bool(self._frozen),
+            "cvs": [c.to_dict() for c in self._cvs],
+        }
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize parameters and accumulated state to a JSON-compatible dictionary."""
@@ -563,14 +668,6 @@ class CompositeBias(BiasPotential):
         for comp in self.components:
             comp.frozen = flag
 
-    def freeze(self) -> Self:
-        self.frozen = True
-        return self
-
-    def unfreeze(self) -> Self:
-        self.frozen = False
-        return self
-
     def flatten(self) -> tuple[BiasPotential, ...]:
         return self.components
 
@@ -591,44 +688,29 @@ class CompositeBias(BiasPotential):
     def is_native_cpp(self) -> bool:
         return all(comp.is_native_cpp for comp in self.components)
 
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self.cvs, system, potential_energy_ev)
-        )
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
         v_tot = 0.0
-        f_tot = np.zeros_like(system.positions, dtype=np.float64)
+        f_tot = np.zeros_like(ctx.system.positions, dtype=np.float64)
         d_du_tot = 0.0
         vir_tot: np.ndarray | None = None
         for comp in self.components:
-            ev = comp.evaluate_step(
-                step=step,
-                in_prod=in_prod,
-                prod_step=prod_step,
-                total_prod_steps=total_prod_steps,
-                system=system,
-                potential_energy_ev=potential_energy_ev,
-                unbiased_forces=unbiased_forces,
-                temp_k=temp_k,
-                cv_cache=cache,
-                allow_deposit=allow_deposit,
-                comm=comm,
-            )
+            # Dispatch through `evaluate_step` for subclasses like `PlumedBias` that override it.
+            if type(comp).evaluate_step is BiasPotential.evaluate_step:
+                ev = comp._eval_step(ctx)
+            else:
+                ev = comp.evaluate_step(
+                    step=ctx.step,
+                    in_prod=ctx.in_prod,
+                    prod_step=ctx.prod_step,
+                    total_prod_steps=ctx.total_prod_steps,
+                    system=ctx.system,
+                    potential_energy_ev=ctx.potential_energy_ev,
+                    unbiased_forces=ctx.unbiased_forces,
+                    temp_k=ctx.temp_k,
+                    cv_cache=ctx.cv_cache,
+                    allow_deposit=ctx.allow_deposit,
+                    comm=ctx.comm,
+                )
             v_tot += ev.bias_energy_ev
             f_tot += ev.bias_forces_ev_ang
             d_du_tot += ev.d_bias_d_u
@@ -656,16 +738,12 @@ class CompositeBias(BiasPotential):
         # Share identical CV objects across sibling components so CompositeBias.cvs stays deduplicated
         cv_dedup: dict[str, CV] = {}
         for comp in comps:
-            raw_cvs = getattr(comp, "_cvs", None)
-            if isinstance(raw_cvs, tuple) and raw_cvs:
+            if comp._cvs:
                 new_cvs: list[CV] = []
-                for c_obj in raw_cvs:
+                for c_obj in comp._cvs:
                     key = json.dumps(c_obj.to_dict(), sort_keys=True)
-                    if key not in cv_dedup:
-                        cv_dedup[key] = c_obj
-                    new_cvs.append(cv_dedup[key])
-                comp_mut: Any = comp
-                comp_mut._cvs = tuple(new_cvs)
+                    new_cvs.append(cv_dedup.setdefault(key, c_obj))
+                comp._cvs = tuple(new_cvs)
         return cls(comps)
 
     def clone(self) -> CompositeBias:
@@ -684,59 +762,23 @@ class HarmonicRestraint(BiasPotential):
         *,
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
-        self._cvs = _coerce_cvs(cvs)
+        super().__init__(cvs=cvs, frozen=frozen)
         d = len(self._cvs)
         self.centers = _as_1d_f64(centers, d)
         self.k_spring = _as_1d_f64(k_spring, d)
-
-    @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
 
     @property
     def is_native_cpp(self) -> bool:
         # HarmonicRestraint has no deposition, so `frozen` does not alter C++ semantics.
         return all(c.is_native_cpp for c in self.cvs)
 
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
-        d = len(self._cvs)
-        dv_dxi = np.zeros(d, dtype=np.float64)
-        v_bias = 0.0
-        for d_i, c_obj in enumerate(self._cvs):
-            xi = cache[id(c_obj)][0]
-            dxi = float(_wrap_cv_diff(xi - self.centers[d_i], c_obj))
-            k = float(self.k_spring[d_i])
-            v_bias += 0.5 * k * dxi * dxi
-            dv_dxi[d_i] = k * dxi
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
-        d_du = _accumulate_cv_derivatives(self._cvs, dv_dxi, cache, f_bias)
-        return BiasEvaluation(v_bias, f_bias, 1.0 + d_du, d_du)
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        v_bias, dv_dxi = _eval_harmonic(self._cvs, self.centers, self.k_spring, ctx)
+        return _finalize_cv_eval(self._cvs, v_bias, dv_dxi, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "type": "HarmonicRestraint",
-            "frozen": bool(self._frozen),
-            "cvs": [c.to_dict() for c in self._cvs],
+            **self._base_dict(),
             "centers": _encode_ndarray(self.centers),
             "k_spring": _encode_ndarray(self.k_spring),
         }
@@ -765,8 +807,7 @@ class MovingRestraint(BiasPotential):
         frozen: bool = False,
         frozen_fraction: float = 0.0,
     ) -> None:
-        super().__init__(frozen=frozen)
-        self._cvs = _coerce_cvs(cvs)
+        super().__init__(cvs=cvs, frozen=frozen)
         d = len(self._cvs)
         self.target_start = _as_1d_f64(target_start, d)
         self.target_end = _as_1d_f64(target_end, d)
@@ -774,69 +815,29 @@ class MovingRestraint(BiasPotential):
         self.frozen_fraction = float(frozen_fraction)
         self.cumulative_work_ev = 0.0
 
-    @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
-
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
-        if self._frozen or not allow_deposit:
-            frac = self.frozen_fraction
-            d_frac = 0.0
-        else:
-            frac = (
-                float(prod_step) / float(total_prod_steps)
-                if (in_prod and total_prod_steps > 0)
-                else 0.0
-            )
-            d_frac = (
-                1.0 / float(total_prod_steps)
-                if (in_prod and total_prod_steps > 0)
-                else 0.0
-            )
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        if self._frozen or not ctx.allow_deposit:
+            frac, d_frac = self.frozen_fraction, 0.0
+        elif ctx.in_prod and ctx.total_prod_steps > 0:
+            inv_n = 1.0 / float(ctx.total_prod_steps)
+            frac, d_frac = float(ctx.prod_step) * inv_n, inv_n
             self.frozen_fraction = frac
-        d = len(self._cvs)
-        dv_dxi = np.zeros(d, dtype=np.float64)
-        v_bias = 0.0
-        for d_i, c_obj in enumerate(self._cvs):
-            xi = cache[id(c_obj)][0]
-            span = float(self.target_end[d_i] - self.target_start[d_i])
-            tgt = float(self.target_start[d_i]) + frac * span
-            dxi = float(_wrap_cv_diff(xi - tgt, c_obj))
-            k = float(self.k_spring[d_i])
-            v_bias += 0.5 * k * dxi * dxi
-            dv_dxi[d_i] = k * dxi
-            if allow_deposit and not self._frozen and d_frac != 0.0:
-                self.cumulative_work_ev -= dv_dxi[d_i] * (d_frac * span)
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
-        d_du = _accumulate_cv_derivatives(self._cvs, dv_dxi, cache, f_bias)
-        return BiasEvaluation(v_bias, f_bias, 1.0 + d_du, d_du)
+        else:
+            frac, d_frac = 0.0, 0.0
+            self.frozen_fraction = 0.0
+        span = self.target_end - self.target_start
+        v_bias, dv_dxi = _eval_harmonic(
+            self._cvs, self.target_start + frac * span, self.k_spring, ctx
+        )
+        if d_frac != 0.0:
+            self.cumulative_work_ev -= float(np.dot(dv_dxi, d_frac * span))
+        return _finalize_cv_eval(self._cvs, v_bias, dv_dxi, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "type": "MovingRestraint",
-            "frozen": bool(self._frozen),
+            **self._base_dict(),
             "frozen_fraction": float(self.frozen_fraction),
             "cumulative_work_ev": float(self.cumulative_work_ev),
-            "cvs": [c.to_dict() for c in self._cvs],
             "target_start": _encode_ndarray(self.target_start),
             "target_end": _encode_ndarray(self.target_end),
             "k_spring": _encode_ndarray(self.k_spring),
@@ -869,64 +870,35 @@ class FlatBottomWall(BiasPotential):
         upper: float | Sequence[float] | np.ndarray | None = None,
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
-        self._cvs = _coerce_cvs(cvs)
+        super().__init__(cvs=cvs, frozen=frozen)
         d = len(self._cvs)
         self.k_spring = _as_1d_f64(k_spring, d)
         self.lower = _as_1d_f64(lower, d) if lower is not None else np.full(d, -1e30)
         self.upper = _as_1d_f64(upper, d) if upper is not None else np.full(d, +1e30)
 
     @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
-
-    @property
     def is_native_cpp(self) -> bool:
         return all(c.is_native_cpp for c in self.cvs)
 
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
-        d = len(self._cvs)
-        dv_dxi = np.zeros(d, dtype=np.float64)
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        dv_dxi = np.zeros(len(self._cvs), dtype=np.float64)
         v_bias = 0.0
         for d_i, c_obj in enumerate(self._cvs):
-            xi = cache[id(c_obj)][0]
+            xi = ctx.cv_cache[id(c_obj)][0]
             k = float(self.k_spring[d_i])
-            if xi < float(self.lower[d_i]):
-                diff = xi - float(self.lower[d_i])
-                v_bias += 0.5 * k * diff * diff
-                dv_dxi[d_i] += k * diff
-            if xi > float(self.upper[d_i]):
-                diff = xi - float(self.upper[d_i])
-                v_bias += 0.5 * k * diff * diff
-                dv_dxi[d_i] += k * diff
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
-        d_du = _accumulate_cv_derivatives(self._cvs, dv_dxi, cache, f_bias)
-        return BiasEvaluation(v_bias, f_bias, 1.0 + d_du, d_du)
+            for bound, active in (
+                (float(self.lower[d_i]), xi < float(self.lower[d_i])),
+                (float(self.upper[d_i]), xi > float(self.upper[d_i])),
+            ):
+                if active:
+                    diff = xi - bound
+                    v_bias += 0.5 * k * diff * diff
+                    dv_dxi[d_i] += k * diff
+        return _finalize_cv_eval(self._cvs, v_bias, dv_dxi, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "type": "FlatBottomWall",
-            "frozen": bool(self._frozen),
-            "cvs": [c.to_dict() for c in self._cvs],
+            **self._base_dict(),
             "k_spring": _encode_ndarray(self.k_spring),
             "lower": _encode_ndarray(self.lower),
             "upper": _encode_ndarray(self.upper),
@@ -943,8 +915,103 @@ class FlatBottomWall(BiasPotential):
         )
 
 
+class _KernelBiasMixin:
+    """Shared Gaussian-kernel storage, evaluation, deposition, and serialization for MetaD & OPES.
+
+    Kept as a mixin (not a `BiasPotential` subclass) so `BiasPotential.__subclasses__()`
+    introspection in `generativemd.catalog.discover_biases` lists only concrete biases.
+    """
+
+    _cvs: tuple[CV, ...]
+    _frozen: bool
+
+    def _init_kernel_state(
+        self,
+        sigma: float | Sequence[float] | np.ndarray,
+        *,
+        bias_factor: float | None,
+        pace_steps: int,
+    ) -> None:
+        d = len(self._cvs)
+        self.sigma = _as_1d_f64(sigma, d)
+        self.bias_factor = float(bias_factor) if bias_factor is not None else 0.0
+        self.pace_steps = max(1, int(pace_steps))
+        self.kernel_centers: np.ndarray = np.zeros((0, d), dtype=np.float64)
+        self.kernel_heights: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.temp_k: float | None = None
+
+    @property
+    def has_state(self) -> bool:
+        return int(self.kernel_heights.size) > 0
+
+    def _eval_gaussian_kernels(
+        self, xi_vec: np.ndarray, *, prefactor: float = 1.0
+    ) -> tuple[float, np.ndarray]:
+        """Evaluate `sum_k w_k * prefactor * exp(-0.5 * ||(xi - c_k) / sigma||^2)` and its gradient."""
+        d = len(self._cvs)
+        if self.kernel_heights.size == 0:
+            return 0.0, np.zeros(d, dtype=np.float64)
+        diff = _wrap_cv_diffs(xi_vec[None, :] - self.kernel_centers, self._cvs)
+        inv_s = 1.0 / self.sigma
+        arg = 0.5 * np.sum((diff * inv_s[None, :]) ** 2, axis=1)
+        mask = arg < 32.0
+        if not np.any(mask):
+            return 0.0, np.zeros(d, dtype=np.float64)
+        g_val = self.kernel_heights[mask] * prefactor * np.exp(-arg[mask])
+        grad = -np.sum(
+            g_val[:, None] * diff[mask] * (inv_s * inv_s)[None, :],
+            axis=0,
+        )
+        return float(np.sum(g_val)), grad
+
+    def _deposit_kernel(
+        self,
+        xi_vec: np.ndarray,
+        weight: float,
+        comm: DistributedContext | None,
+    ) -> np.ndarray:
+        """Append one kernel (or allgathered multi-walker kernels) and return newly added weights."""
+        d = len(self._cvs)
+        if _is_multi_rank(comm):
+            assert comm is not None
+            all_pkts = comm.allgather(np.concatenate([xi_vec, [weight]]))
+            new_c = np.ascontiguousarray(all_pkts[:, :d], dtype=np.float64)
+            new_w = np.ascontiguousarray(all_pkts[:, d], dtype=np.float64)
+        else:
+            new_c = np.ascontiguousarray(xi_vec.reshape(1, d), dtype=np.float64)
+            new_w = np.array([weight], dtype=np.float64)
+        if self.kernel_heights.size == 0:
+            self.kernel_centers = new_c
+            self.kernel_heights = new_w
+        else:
+            self.kernel_centers = np.vstack([self.kernel_centers, new_c])
+            self.kernel_heights = np.concatenate([self.kernel_heights, new_w])
+        return new_w
+
+    def _kernel_state_dict(self) -> dict[str, Any]:
+        return {
+            **cast("BiasPotential", self)._base_dict(),
+            "sigma": _encode_ndarray(self.sigma),
+            "bias_factor": float(self.bias_factor),
+            "pace_steps": int(self.pace_steps),
+            "temp_k": self.temp_k,
+            "kernel_centers": _encode_ndarray(self.kernel_centers),
+            "kernel_heights": _encode_ndarray(self.kernel_heights),
+        }
+
+    def _restore_kernels_from_dict(self, data: dict[str, Any]) -> None:
+        d = len(self._cvs)
+        self.temp_k = float(data["temp_k"]) if data.get("temp_k") is not None else None
+        self.kernel_centers = _decode_ndarray(
+            data.get("kernel_centers", np.zeros((0, d)))
+        ).reshape(-1, d)
+        self.kernel_heights = _decode_ndarray(
+            data.get("kernel_heights", np.zeros(0))
+        ).reshape(-1)
+
+
 @_register_bias_type
-class Metadynamics(BiasPotential):
+class Metadynamics(_KernelBiasMixin, BiasPotential):
     """1D..ND Standard (`bias_factor=None`) or Well-Tempered (`bias_factor > 1`) Metadynamics."""
 
     def __init__(
@@ -957,152 +1024,48 @@ class Metadynamics(BiasPotential):
         pace_steps: int = 50,
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
-        self._cvs = _coerce_cvs(cvs)
-        d = len(self._cvs)
-        self.sigma = _as_1d_f64(sigma, d)
+        BiasPotential.__init__(self, cvs=cvs, frozen=frozen)
+        self._init_kernel_state(sigma, bias_factor=bias_factor, pace_steps=pace_steps)
         self.height_ev = float(height_ev)
-        self.bias_factor = float(bias_factor) if bias_factor is not None else 0.0
-        self.pace_steps = max(1, int(pace_steps))
-        self.kernel_centers: np.ndarray = np.zeros((0, d), dtype=np.float64)
-        self.kernel_heights: np.ndarray = np.zeros(0, dtype=np.float64)
-        self.temp_k: float | None = None
 
-    @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        self.temp_k = float(ctx.temp_k)
+        xi_vec = ctx.cv_values(self._cvs)
+        v_meta, dv_dxi = self._eval_gaussian_kernels(xi_vec)
 
-    @property
-    def has_state(self) -> bool:
-        return int(self.kernel_heights.size) > 0
-
-    def _deposit_hills(
-        self, centers_list: list[np.ndarray], heights_list: list[float]
-    ) -> None:
-        d = len(self._cvs)
-        new_c = np.asarray(centers_list, dtype=np.float64).reshape(-1, d)
-        new_h = np.asarray(heights_list, dtype=np.float64).reshape(-1)
-        if self.kernel_heights.size == 0:
-            self.kernel_centers = new_c
-            self.kernel_heights = new_h
-        else:
-            self.kernel_centers = np.vstack([self.kernel_centers, new_c])
-            self.kernel_heights = np.concatenate([self.kernel_heights, new_h])
-
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        self.temp_k = float(temp_k)
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
-        d = len(self._cvs)
-        xi_vec = np.array([cache[id(c)][0] for c in self._cvs], dtype=np.float64)
-        v_meta = 0.0
-        dv_dxi = np.zeros(d, dtype=np.float64)
-
-        if self.kernel_heights.size > 0:
-            diff = xi_vec[None, :] - self.kernel_centers
-            for d_i, c_obj in enumerate(self._cvs):
-                if c_obj.is_periodic and c_obj.period > 0.0:
-                    diff[:, d_i] -= c_obj.period * np.round(diff[:, d_i] / c_obj.period)
-            inv_s = 1.0 / self.sigma
-            arg = 0.5 * np.sum((diff * inv_s[None, :]) ** 2, axis=1)
-            mask = arg < 32.0
-            if np.any(mask):
-                g_val = self.kernel_heights[mask] * np.exp(-arg[mask])
-                v_meta = float(np.sum(g_val))
-                dv_dxi = -np.sum(
-                    g_val[:, None] * diff[mask] * (inv_s * inv_s)[None, :],
-                    axis=0,
-                )
-
-        if (
-            allow_deposit
-            and not self._frozen
-            and in_prod
-            and prod_step > 0
-            and (prod_step % self.pace_steps == 0)
-        ):
-            kbt = max(BOLTZ_EV * max(float(temp_k), 1.0), 1e-8)
+        if ctx.should_deposit(self._frozen, self.pace_steps):
+            kbt = max(BOLTZ_EV * max(float(ctx.temp_k), 1.0), 1e-8)
             h_now = self.height_ev
             if self.bias_factor > 1.0:
                 h_now *= math.exp(-v_meta / (kbt * (self.bias_factor - 1.0)))
-            if comm is not None and int(getattr(comm, "size", 1)) > 1:
-                pkt = np.concatenate([xi_vec, [h_now]])
-                all_pkts = comm.allgather(pkt)
-                self._deposit_hills(
-                    [all_pkts[w, :d] for w in range(all_pkts.shape[0])],
-                    [float(all_pkts[w, d]) for w in range(all_pkts.shape[0])],
-                )
-                v_meta += float(all_pkts[int(getattr(comm, "rank", 0)), d])
-            else:
-                self._deposit_hills([xi_vec], [h_now])
-                v_meta += h_now
+            new_w = self._deposit_kernel(xi_vec, h_now, ctx.comm)
+            rank_idx = (
+                int(getattr(ctx.comm, "rank", 0)) if _is_multi_rank(ctx.comm) else 0
+            )
+            v_meta += float(new_w[rank_idx])
 
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
-        d_du = _accumulate_cv_derivatives(self._cvs, dv_dxi, cache, f_bias)
-        return BiasEvaluation(v_meta, f_bias, 1.0 + d_du, d_du)
+        return _finalize_cv_eval(self._cvs, v_meta, dv_dxi, ctx)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": type(self).__name__,
-            "frozen": bool(self._frozen),
-            "cvs": [c.to_dict() for c in self._cvs],
-            "sigma": _encode_ndarray(self.sigma),
-            "height_ev": float(self.height_ev),
-            "bias_factor": float(self.bias_factor),
-            "pace_steps": int(self.pace_steps),
-            "temp_k": self.temp_k,
-            "kernel_centers": _encode_ndarray(self.kernel_centers),
-            "kernel_heights": _encode_ndarray(self.kernel_heights),
-        }
+        return {**self._kernel_state_dict(), "height_ev": float(self.height_ev)}
 
     @classmethod
     def _from_dict_impl(cls, data: dict[str, Any]) -> Metadynamics:
         bf_raw = float(data.get("bias_factor", 0.0))
-        bf: float | None = bf_raw if bf_raw > 0.0 else None
-        cvs = [CV.from_dict(c) for c in data["cvs"]]
-        if cls is WellTemperedMetadynamics:
-            obj: Metadynamics = WellTemperedMetadynamics(
-                cvs,
-                sigma=_decode_ndarray(data["sigma"]),
-                height_ev=float(data["height_ev"]),
-                bias_factor=bf if bf is not None else 10.0,
-                pace_steps=int(data["pace_steps"]),
-                frozen=bool(data.get("frozen", False)),
-            )
-        else:
-            obj = cls(
-                cvs,
-                sigma=_decode_ndarray(data["sigma"]),
-                height_ev=float(data["height_ev"]),
-                bias_factor=bf,
-                pace_steps=int(data["pace_steps"]),
-                frozen=bool(data.get("frozen", False)),
-            )
-        obj.temp_k = float(data["temp_k"]) if data.get("temp_k") is not None else None
-        d = len(cvs)
-        obj.kernel_centers = _decode_ndarray(
-            data.get("kernel_centers", np.zeros((0, d)))
-        ).reshape(-1, d)
-        obj.kernel_heights = _decode_ndarray(
-            data.get("kernel_heights", np.zeros(0))
-        ).reshape(-1)
+        bf: float | None = (
+            bf_raw
+            if bf_raw > 0.0
+            else (10.0 if cls is WellTemperedMetadynamics else None)
+        )
+        obj = cls(
+            [CV.from_dict(c) for c in data["cvs"]],
+            sigma=_decode_ndarray(data["sigma"]),
+            height_ev=float(data["height_ev"]),
+            bias_factor=bf,
+            pace_steps=int(data["pace_steps"]),
+            frozen=bool(data.get("frozen", False)),
+        )
+        obj._restore_kernels_from_dict(data)
         return obj
 
 
@@ -1133,7 +1096,7 @@ class WellTemperedMetadynamics(Metadynamics):
 
 
 @_register_bias_type
-class OPES(BiasPotential):
+class OPES(_KernelBiasMixin, BiasPotential):
     """On-the-fly Probability Enhanced Sampling (Invernizzi & Parrinello, J. Phys. Chem. Lett. 2020)."""
 
     def __init__(
@@ -1146,53 +1109,16 @@ class OPES(BiasPotential):
         pace_steps: int = 50,
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
-        self._cvs = _coerce_cvs(cvs)
-        d = len(self._cvs)
-        self.sigma = _as_1d_f64(sigma, d)
+        BiasPotential.__init__(self, cvs=cvs, frozen=frozen)
+        self._init_kernel_state(sigma, bias_factor=bias_factor, pace_steps=pace_steps)
         self.barrier_ev = float(barrier_ev)
-        self.bias_factor = float(bias_factor) if bias_factor is not None else 0.0
-        self.pace_steps = max(1, int(pace_steps))
-        self.kernel_centers: np.ndarray = np.zeros((0, d), dtype=np.float64)
-        self.kernel_heights: np.ndarray = np.zeros(
-            0, dtype=np.float64
-        )  # OPES weights w_k
         self.opes_sum_weights: float = 0.0
         self.opes_zed: float = 1.0
-        self.temp_k: float | None = None
 
-    @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
-
-    @property
-    def has_state(self) -> bool:
-        return int(self.kernel_heights.size) > 0
-
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        self.temp_k = float(temp_k)
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
-        d = len(self._cvs)
-        xi_vec = np.array([cache[id(c)][0] for c in self._cvs], dtype=np.float64)
-        kbt = max(BOLTZ_EV * max(float(temp_k), 1.0), 1e-8)
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        self.temp_k = float(ctx.temp_k)
+        xi_vec = ctx.cv_values(self._cvs)
+        kbt = max(BOLTZ_EV * max(float(ctx.temp_k), 1.0), 1e-8)
         gamma = (
             self.bias_factor
             if self.bias_factor > 1.0
@@ -1200,56 +1126,19 @@ class OPES(BiasPotential):
         )
         pref = (1.0 - 1.0 / gamma) * kbt
         eps_reg = math.exp(-self.barrier_ev / max(pref, 1e-8))
-        norm_g = 1.0
-        for d_i in range(d):
-            norm_g *= 1.0 / (math.sqrt(2.0 * math.pi) * float(self.sigma[d_i]))
+        norm_g = float(np.prod(1.0 / (math.sqrt(2.0 * math.pi) * self.sigma)))
 
         v_opes = 0.0
-        dv_dxi = np.zeros(d, dtype=np.float64)
+        dv_dxi = np.zeros(len(self._cvs), dtype=np.float64)
         if self.kernel_heights.size > 0 and self.opes_sum_weights > 0.0:
-            diff = xi_vec[None, :] - self.kernel_centers
-            for d_i, c_obj in enumerate(self._cvs):
-                if c_obj.is_periodic and c_obj.period > 0.0:
-                    diff[:, d_i] -= c_obj.period * np.round(diff[:, d_i] / c_obj.period)
-            inv_s = 1.0 / self.sigma
-            arg = 0.5 * np.sum((diff * inv_s[None, :]) ** 2, axis=1)
-            mask = arg < 32.0
-            p_sum = 0.0
-            dp_dxi = np.zeros(d, dtype=np.float64)
-            if np.any(mask):
-                g_val = self.kernel_heights[mask] * norm_g * np.exp(-arg[mask])
-                p_sum = float(np.sum(g_val))
-                dp_dxi = -np.sum(
-                    g_val[:, None] * diff[mask] * (inv_s * inv_s)[None, :],
-                    axis=0,
-                )
+            p_sum, dp_dxi = self._eval_gaussian_kernels(xi_vec, prefactor=norm_g)
             inv_wz = 1.0 / (self.opes_sum_weights * max(self.opes_zed, 1e-12))
             denom = p_sum * inv_wz + eps_reg
             v_opes = pref * math.log(max(denom, 1e-300))
             dv_dxi = pref * (dp_dxi * inv_wz) / denom
 
-        if (
-            allow_deposit
-            and not self._frozen
-            and in_prod
-            and prod_step > 0
-            and (prod_step % self.pace_steps == 0)
-        ):
-            w_k = math.exp(min(v_opes / kbt, 50.0))
-            if comm is not None and int(getattr(comm, "size", 1)) > 1:
-                pkt = np.concatenate([xi_vec, [w_k]])
-                all_pkts = comm.allgather(pkt)
-                new_c = all_pkts[:, :d]
-                new_w = all_pkts[:, d]
-            else:
-                new_c = xi_vec.reshape(1, d)
-                new_w = np.array([w_k], dtype=np.float64)
-            if self.kernel_heights.size == 0:
-                self.kernel_centers = np.ascontiguousarray(new_c, dtype=np.float64)
-                self.kernel_heights = np.ascontiguousarray(new_w, dtype=np.float64)
-            else:
-                self.kernel_centers = np.vstack([self.kernel_centers, new_c])
-                self.kernel_heights = np.concatenate([self.kernel_heights, new_w])
+        if ctx.should_deposit(self._frozen, self.pace_steps):
+            self._deposit_kernel(xi_vec, math.exp(min(v_opes / kbt, 50.0)), ctx.comm)
             self.opes_sum_weights = float(np.sum(self.kernel_heights))
             self.opes_zed = _recompute_opes_zed(
                 self.kernel_centers,
@@ -1259,22 +1148,12 @@ class OPES(BiasPotential):
                 self.opes_sum_weights,
             )
 
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
-        d_du = _accumulate_cv_derivatives(self._cvs, dv_dxi, cache, f_bias)
-        return BiasEvaluation(v_opes, f_bias, 1.0 + d_du, d_du)
+        return _finalize_cv_eval(self._cvs, v_opes, dv_dxi, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "type": "OPES",
-            "frozen": bool(self._frozen),
-            "cvs": [c.to_dict() for c in self._cvs],
-            "sigma": _encode_ndarray(self.sigma),
+            **self._kernel_state_dict(),
             "barrier_ev": float(self.barrier_ev),
-            "bias_factor": float(self.bias_factor),
-            "pace_steps": int(self.pace_steps),
-            "temp_k": self.temp_k,
-            "kernel_centers": _encode_ndarray(self.kernel_centers),
-            "kernel_heights": _encode_ndarray(self.kernel_heights),
             "opes_sum_weights": float(self.opes_sum_weights),
             "opes_zed": float(self.opes_zed),
         }
@@ -1282,23 +1161,15 @@ class OPES(BiasPotential):
     @classmethod
     def _from_dict_impl(cls, data: dict[str, Any]) -> OPES:
         bf_raw = float(data.get("bias_factor", 0.0))
-        cvs = [CV.from_dict(c) for c in data["cvs"]]
         obj = cls(
-            cvs,
+            [CV.from_dict(c) for c in data["cvs"]],
             sigma=_decode_ndarray(data["sigma"]),
             barrier_ev=float(data["barrier_ev"]),
             bias_factor=bf_raw if bf_raw > 0.0 else None,
             pace_steps=int(data["pace_steps"]),
             frozen=bool(data.get("frozen", False)),
         )
-        obj.temp_k = float(data["temp_k"]) if data.get("temp_k") is not None else None
-        d = len(cvs)
-        obj.kernel_centers = _decode_ndarray(
-            data.get("kernel_centers", np.zeros((0, d)))
-        ).reshape(-1, d)
-        obj.kernel_heights = _decode_ndarray(
-            data.get("kernel_heights", np.zeros(0))
-        ).reshape(-1)
+        obj._restore_kernels_from_dict(data)
         obj.opes_sum_weights = float(
             data.get("opes_sum_weights", float(np.sum(obj.kernel_heights)))
         )
@@ -1332,11 +1203,10 @@ class OPESExpanded(BiasPotential):
         initial_delta_f: Sequence[float] | np.ndarray | None = None,
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
+        super().__init__(cvs=cvs, frozen=frozen)
         self.temp_k = float(temp_k)
         if self.temp_k <= 0.0:
             raise ValueError("OPESExpanded requires strictly positive `temp_k`")
-        self._cvs = _coerce_cvs(cvs) if cvs else ()
         self.pace_steps = max(1, int(pace_steps))
 
         self._custom_expansion_fn: (
@@ -1431,17 +1301,7 @@ class OPESExpanded(BiasPotential):
     ) -> OPESExpanded:
         """Build a joint Multithermal-Multiumbrella expanded ensemble (Cartesian product of T x umbrellas)."""
         cv_tuple = _coerce_cvs(cvs)
-        d = len(cv_tuple)
-        c_arr = np.asarray(centers, dtype=np.float64)
-        if c_arr.ndim == 1:
-            c_arr = c_arr.reshape(-1, d)
-        if c_arr.shape[1] != d:
-            raise ValueError(f"Expected centers shape (K, {d}), got {c_arr.shape}")
-        sig_arr = (
-            _as_1d_f64(sigma, d)
-            if np.asarray(sigma).ndim <= 1
-            else np.asarray(sigma, dtype=np.float64)
-        )
+        c_arr, sig_mat = _normalize_umbrella_params(centers, sigma, len(cv_tuple))
         temps = (
             np.asarray(temperatures, dtype=np.float64).reshape(-1)
             if temperatures is not None
@@ -1449,13 +1309,11 @@ class OPESExpanded(BiasPotential):
                 float(temp_min), float(temp_max), max(2, int(n_temp_steps))
             )
         )
-        exps: list[dict[str, Any]] = []
-        for t_k in temps:
-            for u_idx in range(c_arr.shape[0]):
-                sig_u = sig_arr[u_idx] if sig_arr.ndim == 2 else sig_arr
-                exps.append(
-                    {"temp_k": float(t_k), "center": c_arr[u_idx], "sigma": sig_u}
-                )
+        exps = [
+            {"temp_k": float(t_k), "center": c_arr[u_idx], "sigma": sig_mat[u_idx]}
+            for t_k in temps
+            for u_idx in range(c_arr.shape[0])
+        ]
         return cls(
             exps,
             temp_k=float(temp_ref),
@@ -1463,10 +1321,6 @@ class OPESExpanded(BiasPotential):
             pace_steps=pace_steps,
             frozen=frozen,
         )
-
-    @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
 
     @property
     def is_native_cpp(self) -> bool:
@@ -1506,12 +1360,7 @@ class OPESExpanded(BiasPotential):
         """Compute exact canonical reweighting weights `w(t) = exp(beta_ref * V(r_t, U_t))`."""
         vb = np.asarray(bias_ev, dtype=np.float64).reshape(-1)
         beta = 1.0 / (BOLTZ_EV * float(temp_k if temp_k is not None else self.temp_k))
-        log_w = beta * vb
-        log_w -= float(np.max(log_w))
-        w = np.exp(np.clip(log_w, -700.0, 0.0))
-        if normalize and float(np.sum(w)) > 0.0:
-            w /= float(np.sum(w))
-        return w
+        return _normalize_log_weights(beta * vb, normalize=normalize)
 
     def reweight_to_temperature(
         self,
@@ -1526,12 +1375,9 @@ class OPESExpanded(BiasPotential):
         vb = np.asarray(bias_ev, dtype=np.float64).reshape(-1)
         beta_0 = self.beta_ref
         beta_t = 1.0 / (BOLTZ_EV * float(target_temp_k))
-        log_w = beta_0 * vb - (beta_t - beta_0) * u
-        log_w -= float(np.max(log_w))
-        w = np.exp(np.clip(log_w, -700.0, 0.0))
-        if normalize and float(np.sum(w)) > 0.0:
-            w /= float(np.sum(w))
-        return w
+        return _normalize_log_weights(
+            beta_0 * vb - (beta_t - beta_0) * u, normalize=normalize
+        )
 
     def _compute_expansions(
         self,
@@ -1563,16 +1409,12 @@ class OPESExpanded(BiasPotential):
             u_ref = (
                 self._u_ref if self._u_ref is not None else float(potential_energy_ev)
             )
-            betas_k = 1.0 / (BOLTZ_EV * self._state_temps_k)
-            dbeta = betas_k - self.beta_ref
+            dbeta = (1.0 / (BOLTZ_EV * self._state_temps_k)) - self.beta_ref
             du += dbeta * (float(potential_energy_ev) - u_ref)
             ddu_du += dbeta
 
         if self._state_centers is not None and self._state_sigmas is not None:
-            diff = cv_vals[None, :] - self._state_centers
-            for d_i, c_obj in enumerate(self._cvs):
-                if c_obj.is_periodic and c_obj.period > 0.0:
-                    diff[:, d_i] -= c_obj.period * np.round(diff[:, d_i] / c_obj.period)
+            diff = _wrap_cv_diffs(cv_vals[None, :] - self._state_centers, self._cvs)
             inv_s2 = 1.0 / (self._state_sigmas * self._state_sigmas)
             du += 0.5 * np.sum((diff * diff) * inv_s2, axis=1)
             ddu_dcv += diff * inv_s2
@@ -1598,29 +1440,8 @@ class OPESExpanded(BiasPotential):
         dv_du = float(np.dot(p_k, ddu_du)) / beta_0
         return v_bias, dv_dcv, dv_du
 
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
-        cv_vals = np.array([cache[id(c)][0] for c in self._cvs], dtype=np.float64)
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
-
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        cv_vals = ctx.cv_values(self._cvs)
         v_bias = 0.0
         dv_dcv = np.zeros(len(self._cvs), dtype=np.float64)
         dv_du_direct = 0.0
@@ -1629,86 +1450,62 @@ class OPESExpanded(BiasPotential):
         du_cur: np.ndarray | None = None
         if self._initialized or self.n_updates > 0:
             du_cur, ddu_dcv, ddu_du = self._compute_expansions(
-                system, cv_vals, potential_energy_ev
+                ctx.system, cv_vals, ctx.potential_energy_ev
             )
             v_bias, dv_dcv, dv_du_direct = self._eval_v_and_derivs(
                 du_cur, ddu_dcv, ddu_du
             )
 
         # Iterative log-space Delta F_k update (Invernizzi, Piaggi & Parrinello, PRX 2020)
-        if (
-            allow_deposit
-            and not self._frozen
-            and in_prod
-            and prod_step > 0
-            and (prod_step % self.pace_steps == 0)
-        ):
+        if ctx.should_deposit(self._frozen, self.pace_steps):
             if self._state_temps_k is not None and self._u_ref is None:
-                if potential_energy_ev is None:
+                if ctx.potential_energy_ev is None:
                     raise ValueError(
                         "Thermal OPESExpanded requires `potential_energy_ev`"
                     )
-                self._u_ref = float(potential_energy_ev)
+                self._u_ref = float(ctx.potential_energy_ev)
             if du_cur is None:
                 du_cur, _, _ = self._compute_expansions(
-                    system, cv_vals, potential_energy_ev
+                    ctx.system, cv_vals, ctx.potential_energy_ev
                 )
 
             log_w = self.beta_ref * v_bias
-            if comm is not None and int(getattr(comm, "size", 1)) > 1:
-                pkt = np.concatenate([[log_w], du_cur])
-                all_pkts = comm.allgather(pkt)
-                for w_i in range(all_pkts.shape[0]):
-                    lw_i = float(all_pkts[w_i, 0])
-                    du_i = all_pkts[w_i, 1:]
-                    self._log_sum_w = float(np.logaddexp(self._log_sum_w, lw_i))
-                    self._log_sum_k = np.logaddexp(self._log_sum_k, lw_i - du_i)
-                    self._log_sample_w = float(np.logaddexp(self._log_sample_w, lw_i))
-                    self._log_sample_w2 = float(
-                        np.logaddexp(self._log_sample_w2, 2.0 * lw_i)
-                    )
-                    self.n_updates += 1
+            if _is_multi_rank(ctx.comm):
+                assert ctx.comm is not None
+                all_pkts = ctx.comm.allgather(np.concatenate([[log_w], du_cur]))
+                samples = [
+                    (float(all_pkts[w_i, 0]), all_pkts[w_i, 1:])
+                    for w_i in range(all_pkts.shape[0])
+                ]
             else:
-                self._log_sum_w = float(np.logaddexp(self._log_sum_w, log_w))
-                self._log_sum_k = np.logaddexp(self._log_sum_k, log_w - du_cur)
-                self._log_sample_w = float(np.logaddexp(self._log_sample_w, log_w))
+                samples = [(log_w, du_cur)]
+            for lw_i, du_i in samples:
+                self._log_sum_w = float(np.logaddexp(self._log_sum_w, lw_i))
+                self._log_sum_k = np.logaddexp(self._log_sum_k, lw_i - du_i)
+                self._log_sample_w = float(np.logaddexp(self._log_sample_w, lw_i))
                 self._log_sample_w2 = float(
-                    np.logaddexp(self._log_sample_w2, 2.0 * log_w)
+                    np.logaddexp(self._log_sample_w2, 2.0 * lw_i)
                 )
                 self.n_updates += 1
             self.delta_f = self._log_sum_w - self._log_sum_k
             self._initialized = True
 
-        d_du_from_cvs = _accumulate_cv_derivatives(self._cvs, dv_dcv, cache, f_bias)
-        d_du_tot = dv_du_direct + d_du_from_cvs
-        return BiasEvaluation(v_bias, f_bias, 1.0 + d_du_tot, d_du_tot)
+        return _finalize_cv_eval(
+            self._cvs, v_bias, dv_dcv, ctx, dv_du_direct=dv_du_direct
+        )
 
-    def _base_state_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         if self._custom_expansion_fn is not None:
             raise TypeError(
                 "Cannot serialize OPESExpanded backed by a Python callable expansion"
             )
         return {
-            "type": type(self).__name__,
-            "frozen": bool(self._frozen),
+            **self._base_dict(),
             "temp_k": float(self.temp_k),
             "pace_steps": int(self.pace_steps),
-            "cvs": [c.to_dict() for c in self._cvs],
-            "state_temps_k": (
-                _encode_ndarray(self._state_temps_k)
-                if self._state_temps_k is not None
-                else None
-            ),
-            "state_centers": (
-                _encode_ndarray(self._state_centers)
-                if self._state_centers is not None
-                else None
-            ),
-            "state_sigmas": (
-                _encode_ndarray(self._state_sigmas)
-                if self._state_sigmas is not None
-                else None
-            ),
+            "state_temps_k": _encode_opt_ndarray(self._state_temps_k),
+            "state_centers": _encode_opt_ndarray(self._state_centers),
+            "state_sigmas": _encode_opt_ndarray(self._state_sigmas),
             "u_ref": self._u_ref,
             "initialized": bool(self._initialized),
             "delta_f": _encode_ndarray(self.delta_f),
@@ -1725,9 +1522,6 @@ class OPESExpanded(BiasPotential):
             "n_updates": int(self.n_updates),
         }
 
-    def to_dict(self) -> dict[str, Any]:
-        return self._base_state_dict()
-
     def _restore_state_from_dict(self, data: dict[str, Any]) -> None:
         self._u_ref = float(data["u_ref"]) if data.get("u_ref") is not None else None
         self._initialized = bool(data.get("initialized", False))
@@ -1743,21 +1537,9 @@ class OPESExpanded(BiasPotential):
     @classmethod
     def _from_dict_impl(cls, data: dict[str, Any]) -> OPESExpanded:
         cvs = [CV.from_dict(c) for c in data.get("cvs", ())]
-        temps = (
-            _decode_ndarray(data["state_temps_k"])
-            if data.get("state_temps_k") is not None
-            else None
-        )
-        centers = (
-            _decode_ndarray(data["state_centers"])
-            if data.get("state_centers") is not None
-            else None
-        )
-        sigmas = (
-            _decode_ndarray(data["state_sigmas"])
-            if data.get("state_sigmas") is not None
-            else None
-        )
+        temps = _decode_opt_ndarray(data.get("state_temps_k"))
+        centers = _decode_opt_ndarray(data.get("state_centers"))
+        sigmas = _decode_opt_ndarray(data.get("state_sigmas"))
         k_cnt = (
             int(temps.size)
             if temps is not None
@@ -1812,11 +1594,10 @@ class OPESMultithermal(OPESExpanded):
             )
         self.temp_min = float(np.min(t_ladder))
         self.temp_max = float(np.max(t_ladder))
-        exps = [{"temp_k": float(t_k)} for t_k in t_ladder]
         super().__init__(
-            exps,
+            [{"temp_k": float(t_k)} for t_k in t_ladder],
             temp_k=float(temp_ref),
-            cvs=_coerce_cvs(monitor_cvs) if monitor_cvs else (),
+            cvs=monitor_cvs,
             pace_steps=pace_steps,
             initial_delta_f=initial_delta_f,
             frozen=frozen,
@@ -1830,14 +1611,13 @@ class OPESMultithermal(OPESExpanded):
     @classmethod
     def _from_dict_impl(cls, data: dict[str, Any]) -> OPESMultithermal:
         temps = _decode_ndarray(data["state_temps_k"])
-        cvs = [CV.from_dict(c) for c in data.get("cvs", ())]
         obj = cls(
             temp_ref=float(data["temp_k"]),
             temp_min=float(np.min(temps)),
             temp_max=float(np.max(temps)),
             temperatures=temps,
             pace_steps=int(data["pace_steps"]),
-            monitor_cvs=cvs,
+            monitor_cvs=[CV.from_dict(c) for c in data.get("cvs", ())],
             frozen=bool(data.get("frozen", False)),
         )
         obj._restore_state_from_dict(data)
@@ -1860,30 +1640,9 @@ class OPESMultiumbrella(OPESExpanded):
         frozen: bool = False,
     ) -> None:
         cv_tuple = _coerce_cvs(cvs)
-        d = len(cv_tuple)
-        c_arr = np.asarray(centers, dtype=np.float64)
-        if c_arr.ndim == 1:
-            if d == 1:
-                c_arr = c_arr.reshape(-1, 1)
-            else:
-                c_arr = c_arr.reshape(-1, d)
-        if c_arr.shape[1] != d:
-            raise ValueError(f"Expected centers shape (K, {d}), got {c_arr.shape}")
-        sig_raw = np.asarray(sigma, dtype=np.float64)
-        if sig_raw.ndim <= 1:
-            sig_row = _as_1d_f64(sig_raw, d)
-            sig_mat = np.broadcast_to(sig_row[None, :], c_arr.shape).copy()
-        else:
-            sig_mat = np.ascontiguousarray(sig_raw, dtype=np.float64)
-            if sig_mat.shape != c_arr.shape:
-                raise ValueError(
-                    f"Expected sigma shape {c_arr.shape}, got {sig_mat.shape}"
-                )
-        exps = [
-            {"center": c_arr[k], "sigma": sig_mat[k]} for k in range(c_arr.shape[0])
-        ]
+        c_arr, sig_mat = _normalize_umbrella_params(centers, sigma, len(cv_tuple))
         super().__init__(
-            exps,
+            [{"center": c_arr[k], "sigma": sig_mat[k]} for k in range(c_arr.shape[0])],
             temp_k=float(temp_k),
             cvs=cv_tuple,
             pace_steps=pace_steps,
@@ -1903,13 +1662,10 @@ class OPESMultiumbrella(OPESExpanded):
 
     @classmethod
     def _from_dict_impl(cls, data: dict[str, Any]) -> OPESMultiumbrella:
-        cvs = [CV.from_dict(c) for c in data["cvs"]]
-        centers = _decode_ndarray(data["state_centers"])
-        sigmas = _decode_ndarray(data["state_sigmas"])
         obj = cls(
-            cvs,
-            centers=centers,
-            sigma=sigmas,
+            [CV.from_dict(c) for c in data["cvs"]],
+            centers=_decode_ndarray(data["state_centers"]),
+            sigma=_decode_ndarray(data["state_sigmas"]),
             temp_k=float(data["temp_k"]),
             pace_steps=int(data["pace_steps"]),
             frozen=bool(data.get("frozen", False)),
@@ -1933,8 +1689,7 @@ class ABF(BiasPotential):
         pace_steps: int = 25,
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
-        self._cvs = _coerce_cvs(cv)
+        super().__init__(cvs=cv, frozen=frozen)
         if len(self._cvs) != 1:
             raise ValueError("ABF currently operates on a 1D collective variable")
         self.grid_min = float(grid_min)
@@ -1947,10 +1702,6 @@ class ABF(BiasPotential):
         self._pending_counts: np.ndarray = np.zeros(self.grid_bins, dtype=np.int64)
         self._pending_force_sum: np.ndarray = np.zeros(self.grid_bins, dtype=np.float64)
         self.temp_k: float | None = None
-
-    @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
 
     @property
     def has_state(self) -> bool:
@@ -1979,31 +1730,12 @@ class ABF(BiasPotential):
         pmf -= float(np.min(pmf))
         return pmf
 
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        self.temp_k = float(temp_k)
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        self.temp_k = float(ctx.temp_k)
         c_obj = self._cvs[0]
-        xi, grad_xi, _ = cache[id(c_obj)]
+        xi, grad_xi, _ = ctx.cv_cache[id(c_obj)]
         dx_bin = (self.grid_max - self.grid_min) / float(self.grid_bins)
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
+        f_bias = np.zeros_like(ctx.system.positions, dtype=np.float64)
         v_est = 0.0
 
         if self.grid_min <= xi < self.grid_max and dx_bin > 0.0:
@@ -2013,37 +1745,39 @@ class ABF(BiasPotential):
                 )
             )
             if (
-                allow_deposit
+                ctx.allow_deposit
                 and not self._frozen
-                and in_prod
-                and unbiased_forces is not None
+                and ctx.in_prod
+                and ctx.unbiased_forces is not None
             ):
                 g2 = float(np.sum(grad_xi * grad_xi))
                 if g2 > 1e-20:
-                    kbt = max(BOLTZ_EV * max(float(temp_k), 1.0), 1e-8)
+                    kbt = max(BOLTZ_EV * max(float(ctx.temp_k), 1.0), 1e-8)
                     lap_xi = 0.0
                     for w_t, sp in c_obj.terms:
                         if sp.kind == CV_OP_DISTANCE:
-                            r_val, _ = sp.evaluate_python(system)
+                            r_val, _ = sp.evaluate_python(ctx.system)
                             lap_xi += w_t * (4.0 / max(r_val, 1e-12))
                     f_inst = (
-                        float(np.sum(grad_xi * unbiased_forces)) + kbt * lap_xi
+                        float(np.sum(grad_xi * ctx.unbiased_forces)) + kbt * lap_xi
                     ) / g2
                     self.abf_counts[b_idx] += 1
                     self.abf_force_sum[b_idx] += f_inst
-                    if comm is not None and int(getattr(comm, "size", 1)) > 1:
+                    if _is_multi_rank(ctx.comm):
                         self._pending_counts[b_idx] += 1
                         self._pending_force_sum[b_idx] += f_inst
                 if (
-                    comm is not None
-                    and int(getattr(comm, "size", 1)) > 1
-                    and prod_step > 0
-                    and (prod_step % self.pace_steps == 0)
+                    _is_multi_rank(ctx.comm)
+                    and ctx.prod_step > 0
+                    and (ctx.prod_step % self.pace_steps == 0)
                 ):
+                    assert ctx.comm is not None
                     self.abf_counts -= self._pending_counts
                     self.abf_force_sum -= self._pending_force_sum
-                    self.abf_counts += comm.allreduce_sum(self._pending_counts)
-                    self.abf_force_sum += comm.allreduce_sum(self._pending_force_sum)
+                    self.abf_counts += ctx.comm.allreduce_sum(self._pending_counts)
+                    self.abf_force_sum += ctx.comm.allreduce_sum(
+                        self._pending_force_sum
+                    )
                     self._pending_counts.fill(0)
                     self._pending_force_sum.fill(0.0)
 
@@ -2058,9 +1792,7 @@ class ABF(BiasPotential):
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "type": "ABF",
-            "frozen": bool(self._frozen),
-            "cvs": [c.to_dict() for c in self._cvs],
+            **self._base_dict(),
             "grid_min": float(self.grid_min),
             "grid_max": float(self.grid_max),
             "grid_bins": int(self.grid_bins),
@@ -2096,6 +1828,8 @@ class ABF(BiasPotential):
 class GaMD(BiasPotential):
     """CV-Free Gaussian Accelerated Molecular Dynamics (Miao et al., J. Chem. Theory Comput. 2015)."""
 
+    _needs_cv_cache: bool = False
+
     def __init__(
         self,
         *,
@@ -2104,10 +1838,9 @@ class GaMD(BiasPotential):
         monitor_cvs: Sequence[CV] = (),
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
+        super().__init__(cvs=monitor_cvs, frozen=frozen)
         self.sigma0_ev = float(sigma0_ev) if sigma0_ev is not None else 0.0
         self.search_steps = max(10, int(search_steps))
-        self._cvs = _coerce_cvs(monitor_cvs) if monitor_cvs else ()
         self.gamd_n: int = 0
         self.gamd_u_min: float = 1e300
         self.gamd_u_max: float = -1e300
@@ -2119,55 +1852,38 @@ class GaMD(BiasPotential):
         self.temp_k: float | None = None
 
     @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
-
-    @property
     def has_state(self) -> bool:
         return self.gamd_active or self.gamd_n > 0
 
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        self.temp_k = float(temp_k)
-        f_bias = np.zeros_like(system.positions, dtype=np.float64)
-        if potential_energy_ev is None:
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        self.temp_k = float(ctx.temp_k)
+        f_bias = np.zeros_like(ctx.system.positions, dtype=np.float64)
+        if ctx.potential_energy_ev is None:
             return BiasEvaluation(0.0, f_bias, 1.0, 0.0)
-        u_ev = float(potential_energy_ev)
+        u_ev = float(ctx.potential_energy_ev)
 
-        if allow_deposit and not self._frozen and not self.gamd_active:
+        if ctx.allow_deposit and not self._frozen and not self.gamd_active:
             self.gamd_n += 1
             self.gamd_u_min = min(self.gamd_u_min, u_ev)
             self.gamd_u_max = max(self.gamd_u_max, u_ev)
             self.gamd_u_sum += u_ev
             self.gamd_u_sq_sum += u_ev * u_ev
             if self.gamd_n >= self.search_steps:
-                if comm is not None and int(getattr(comm, "size", 1)) > 1:
-                    self.gamd_n = int(comm.allreduce_sum(self.gamd_n).item())
-                    sums_g = comm.allreduce_sum(
+                if _is_multi_rank(ctx.comm):
+                    assert ctx.comm is not None
+                    self.gamd_n = int(ctx.comm.allreduce_sum(self.gamd_n).item())
+                    sums_g = ctx.comm.allreduce_sum(
                         np.array([self.gamd_u_sum, self.gamd_u_sq_sum])
                     )
                     self.gamd_u_sum = float(sums_g[0])
                     self.gamd_u_sq_sum = float(sums_g[1])
-                    ext_g = comm.allreduce_max(
+                    ext_g = ctx.comm.allreduce_max(
                         np.array([-self.gamd_u_min, self.gamd_u_max])
                     )
                     self.gamd_u_min = float(-ext_g[0])
                     self.gamd_u_max = float(ext_g[1])
                 if self.gamd_n >= 2 and self.gamd_u_max > self.gamd_u_min + 1e-9:
-                    kbt = max(BOLTZ_EV * max(float(temp_k), 1.0), 1e-8)
+                    kbt = max(BOLTZ_EV * max(float(ctx.temp_k), 1.0), 1e-8)
                     sig0 = self.sigma0_ev if self.sigma0_ev > 0.0 else (6.0 * kbt)
                     u_avg = self.gamd_u_sum / float(self.gamd_n)
                     var_u = max(
@@ -2192,9 +1908,7 @@ class GaMD(BiasPotential):
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "type": "GaMD",
-            "frozen": bool(self._frozen),
-            "cvs": [c.to_dict() for c in self._cvs],
+            **self._base_dict(),
             "sigma0_ev": float(self.sigma0_ev),
             "search_steps": int(self.search_steps),
             "temp_k": self.temp_k,
@@ -2218,14 +1932,17 @@ class GaMD(BiasPotential):
             frozen=bool(data.get("frozen", False)),
         )
         obj.temp_k = float(data["temp_k"]) if data.get("temp_k") is not None else None
-        obj.gamd_n = int(data.get("gamd_n", 0))
-        obj.gamd_u_min = float(data.get("gamd_u_min", 1e300))
-        obj.gamd_u_max = float(data.get("gamd_u_max", -1e300))
-        obj.gamd_u_sum = float(data.get("gamd_u_sum", 0.0))
-        obj.gamd_u_sq_sum = float(data.get("gamd_u_sq_sum", 0.0))
-        obj.gamd_active = bool(data.get("gamd_active", False))
-        obj.gamd_e_thresh = float(data.get("gamd_e_thresh", 0.0))
-        obj.gamd_k = float(data.get("gamd_k", 0.0))
+        for attr, caster, default in (
+            ("gamd_n", int, 0),
+            ("gamd_u_min", float, 1e300),
+            ("gamd_u_max", float, -1e300),
+            ("gamd_u_sum", float, 0.0),
+            ("gamd_u_sq_sum", float, 0.0),
+            ("gamd_active", bool, False),
+            ("gamd_e_thresh", float, 0.0),
+            ("gamd_k", float, 0.0),
+        ):
+            setattr(obj, attr, caster(data.get(attr, default)))
         return obj
 
 
@@ -2239,43 +1956,18 @@ class CustomBias(BiasPotential):
         cvs: Sequence[CV] = (),
         frozen: bool = False,
     ) -> None:
-        super().__init__(frozen=frozen)
+        super().__init__(cvs=cvs, frozen=frozen)
         self.fn = fn
-        self._cvs = _coerce_cvs(cvs) if cvs else ()
-
-    @property
-    def cvs(self) -> tuple[CV, ...]:
-        return self._cvs
 
     @property
     def is_native_cpp(self) -> bool:
         return False
 
-    def evaluate_step(
-        self,
-        *,
-        step: int,
-        in_prod: bool,
-        prod_step: int,
-        total_prod_steps: int,
-        system: System,
-        potential_energy_ev: float | None,
-        unbiased_forces: np.ndarray | None,
-        temp_k: float,
-        cv_cache: dict[int, tuple[float, np.ndarray, float]] | None = None,
-        allow_deposit: bool = True,
-        comm: DistributedContext | None = None,
-    ) -> BiasEvaluation:
-        cache = (
-            cv_cache
-            if cv_cache is not None
-            else _eval_cv_cache(self._cvs, system, potential_energy_ev)
-        )
-        sub_v = np.array([cache[id(c)][0] for c in self._cvs], dtype=np.float64)
-        vb, fb = self.fn(step, system, sub_v)
+    def _eval_step(self, ctx: _StepContext) -> BiasEvaluation:
+        vb, fb = self.fn(ctx.step, ctx.system, ctx.cv_values(self._cvs))
         return BiasEvaluation(
             float(vb),
-            np.asarray(fb, dtype=np.float64).reshape(system.n_atoms, 3),
+            np.asarray(fb, dtype=np.float64).reshape(ctx.system.n_atoms, 3),
             1.0,
             0.0,
         )
@@ -2324,22 +2016,22 @@ class EnhancedSamplingResult:
         meta_b = next((b for b in comps if isinstance(b, Metadynamics)), None)
         if meta_b is not None and self.kernel_heights.size > 0:
             c_col = self.kernel_centers[:, cv_index]
+            sig = float(meta_b.sigma[cv_index])
             lo = (
-                float(np.min(c_col) - 2.0 * meta_b.sigma[cv_index])
+                float(np.min(c_col) - 2.0 * sig)
                 if grid_min is None
                 else float(grid_min)
             )
             hi = (
-                float(np.max(c_col) + 2.0 * meta_b.sigma[cv_index])
+                float(np.max(c_col) + 2.0 * sig)
                 if grid_max is None
                 else float(grid_max)
             )
             grid = np.linspace(lo, hi, n_bins)
-            cv_obj = meta_b.cvs[cv_index]
-            diff = grid[:, None] - c_col[None, :]
-            if cv_obj.is_periodic and cv_obj.period > 0.0:
-                diff -= cv_obj.period * np.round(diff / cv_obj.period)
-            sig = meta_b.sigma[cv_index]
+            diff = np.asarray(
+                _wrap_cv_diff(grid[:, None] - c_col[None, :], meta_b.cvs[cv_index]),
+                dtype=np.float64,
+            )
             v_grid = np.sum(
                 self.kernel_heights[None, :] * np.exp(-0.5 * (diff / sig) ** 2),
                 axis=1,
@@ -2367,6 +2059,30 @@ class EnhancedSamplingResult:
         )
 
 
+def _make_1d_grid(
+    xi: np.ndarray,
+    grid_min: float | None,
+    grid_max: float | None,
+    n_bins: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    lo = float(np.min(xi)) if grid_min is None else float(grid_min)
+    hi = float(np.max(xi)) if grid_max is None else float(grid_max)
+    edges = np.linspace(lo - 1e-8, hi + 1e-8, n_bins + 1)
+    return edges, 0.5 * (edges[:-1] + edges[1:])
+
+
+def _walker_exec_params(
+    comm: DistributedContext | None, seed: int, device_id: int
+) -> tuple[int, int]:
+    eff_dev_id = (
+        int(getattr(comm, "local_rank", device_id))
+        if (comm is not None and device_id == 0)
+        else int(device_id)
+    )
+    walker_seed = int(seed) + int(getattr(comm, "rank", 0)) * 104729
+    return eff_dev_id, walker_seed
+
+
 def reweight_boltzmann_1d(
     cv_samples: np.ndarray,
     bias_ev: np.ndarray,
@@ -2380,14 +2096,10 @@ def reweight_boltzmann_1d(
     xi = np.asarray(cv_samples, dtype=np.float64).reshape(-1)
     vb = np.asarray(bias_ev, dtype=np.float64).reshape(-1)
     kbt = BOLTZ_EV * float(temp_k)
-    beta = 1.0 / kbt
-    lo = float(np.min(xi)) if grid_min is None else float(grid_min)
-    hi = float(np.max(xi)) if grid_max is None else float(grid_max)
-    edges = np.linspace(lo - 1e-8, hi + 1e-8, n_bins + 1)
-    centers = 0.5 * (edges[:-1] + edges[1:])
+    edges, centers = _make_1d_grid(xi, grid_min, grid_max, n_bins)
 
     vb_shift = vb - float(np.max(vb))
-    weights = np.exp(np.clip(beta * vb_shift, -500.0, 50.0))
+    weights = np.exp(np.clip(vb_shift / kbt, -500.0, 50.0))
     hist, _ = np.histogram(xi, bins=edges, weights=weights)
     pmf = np.full(n_bins, np.nan, dtype=np.float64)
     mask = hist > 0.0
@@ -2415,20 +2127,18 @@ def reweight_cumulant_2nd_order(
     dv = np.asarray(boost_ev, dtype=np.float64).reshape(-1)
     kbt = BOLTZ_EV * float(temp_k)
     beta = 1.0 / kbt
-    lo = float(np.min(xi)) if grid_min is None else float(grid_min)
-    hi = float(np.max(xi)) if grid_max is None else float(grid_max)
-    edges = np.linspace(lo - 1e-8, hi + 1e-8, n_bins + 1)
-    centers = 0.5 * (edges[:-1] + edges[1:])
+    edges, centers = _make_1d_grid(xi, grid_min, grid_max, n_bins)
     bin_ids = np.clip(np.digitize(xi, edges) - 1, 0, n_bins - 1)
 
     pmf = np.full(n_bins, np.nan, dtype=np.float64)
     for b in range(n_bins):
         sel = dv[bin_ids == b]
         if sel.size >= min_bin_count:
-            f_star = -kbt * math.log(float(sel.size))
-            c1 = float(np.mean(sel))
-            c2 = float(np.var(sel))
-            pmf[b] = f_star - c1 - 0.5 * beta * c2
+            pmf[b] = (
+                -kbt * math.log(float(sel.size))
+                - float(np.mean(sel))
+                - 0.5 * beta * float(np.var(sel))
+            )
 
     valid = ~np.isnan(pmf)
     if np.any(valid):
@@ -2518,66 +2228,64 @@ def run_enhanced_md(
             else None
         )
         keepalive.extend([ga, gb, ref])
-        c_prims[p_idx].kind = int(sp.kind)
-        c_prims[p_idx].n_group_a = ga.size
-        c_prims[p_idx].group_a = _ptr_i32(ga)
-        c_prims[p_idx].n_group_b = gb.size
-        c_prims[p_idx].group_b = _ptr_i32(gb)
-        c_prims[p_idx].r0_ang = float(sp.r0_ang)
-        c_prims[p_idx].nn_power = int(sp.nn_power)
-        c_prims[p_idx].mm_power = int(sp.mm_power)
-        c_prims[p_idx].ref_positions = _ptr_f64(ref)
+        c_prims[p_idx] = _CCvPrimDesc(
+            kind=int(sp.kind),
+            n_group_a=ga.size,
+            group_a=_ptr_i32(ga),
+            n_group_b=gb.size,
+            group_b=_ptr_i32(gb),
+            r0_ang=float(sp.r0_ang),
+            nn_power=int(sp.nn_power),
+            mm_power=int(sp.mm_power),
+            ref_positions=_ptr_f64(ref),
+        )
 
     c_macros = (_CMacroCvDesc * max(1, len(all_cvs)))()
     for m_idx, cv_obj in enumerate(all_cvs):
-        c_macros[m_idx].n_terms = macro_prim_ids[m_idx].size
-        c_macros[m_idx].prim_indices = _ptr_i32(macro_prim_ids[m_idx])
-        c_macros[m_idx].weights = _ptr_f64(macro_weights[m_idx])
-        c_macros[m_idx].offset = float(cv_obj.offset)
-        c_macros[m_idx].is_periodic = 1 if cv_obj.is_periodic else 0
-        c_macros[m_idx].period = float(cv_obj.period)
+        c_macros[m_idx] = _CMacroCvDesc(
+            n_terms=macro_prim_ids[m_idx].size,
+            prim_indices=_ptr_i32(macro_prim_ids[m_idx]),
+            weights=_ptr_f64(macro_weights[m_idx]),
+            offset=float(cv_obj.offset),
+            is_periodic=1 if cv_obj.is_periodic else 0,
+            period=float(cv_obj.period),
+        )
 
     c_biases = (_CBiasSpec * max(1, len(comps)))()
-    max_kernels = 0
-    ker_dim = 1
-    abf_bins = 0
+    max_kernels, ker_dim, abf_bins = 0, 1, 0
     for b_idx, comp in enumerate(comps):
         cids = np.array([all_cvs.index(c) for c in comp.cvs], dtype=np.int32)
         keepalive.append(cids)
         cb = c_biases[b_idx]
         cb.n_cvs = cids.size
         cb.cv_indices = _ptr_i32(cids)
-        if isinstance(comp, HarmonicRestraint):
+        if isinstance(comp, (HarmonicRestraint, MovingRestraint)):
+            t_start = (
+                comp.centers
+                if isinstance(comp, HarmonicRestraint)
+                else comp.target_start
+            )
+            t_end = (
+                comp.centers if isinstance(comp, HarmonicRestraint) else comp.target_end
+            )
             cb.kind = BIAS_HARMONIC
             cb.k_spring = _ptr_f64(comp.k_spring)
-            cb.target_start = _ptr_f64(comp.centers)
-            cb.target_end = _ptr_f64(comp.centers)
-            keepalive.extend([comp.k_spring, comp.centers])
-        elif isinstance(comp, MovingRestraint):
-            cb.kind = BIAS_HARMONIC
-            cb.k_spring = _ptr_f64(comp.k_spring)
-            cb.target_start = _ptr_f64(comp.target_start)
-            cb.target_end = _ptr_f64(comp.target_end)
-            keepalive.extend([comp.k_spring, comp.target_start, comp.target_end])
+            cb.target_start = _ptr_f64(t_start)
+            cb.target_end = _ptr_f64(t_end)
+            keepalive.extend([comp.k_spring, t_start, t_end])
         elif isinstance(comp, FlatBottomWall):
             cb.kind = BIAS_WALLS
             cb.k_spring = _ptr_f64(comp.k_spring)
             cb.lower_wall = _ptr_f64(comp.lower)
             cb.upper_wall = _ptr_f64(comp.upper)
             keepalive.extend([comp.k_spring, comp.lower, comp.upper])
-        elif isinstance(comp, Metadynamics):
-            cb.kind = BIAS_METAD
+        elif isinstance(comp, _KernelBiasMixin):
+            cb.kind = BIAS_METAD if isinstance(comp, Metadynamics) else BIAS_OPES
             cb.sigma = _ptr_f64(comp.sigma)
-            cb.height_ev = float(comp.height_ev)
-            cb.bias_factor = float(comp.bias_factor)
-            cb.pace_steps = int(comp.pace_steps)
-            max_kernels = max(max_kernels, int(steps) // comp.pace_steps + 2)
-            ker_dim = max(1, cids.size)
-            keepalive.append(comp.sigma)
-        elif isinstance(comp, OPES):
-            cb.kind = BIAS_OPES
-            cb.sigma = _ptr_f64(comp.sigma)
-            cb.barrier_ev = float(comp.barrier_ev)
+            if isinstance(comp, Metadynamics):
+                cb.height_ev = float(comp.height_ev)
+            else:
+                cb.barrier_ev = float(cast("OPES", comp).barrier_ev)
             cb.bias_factor = float(comp.bias_factor)
             cb.pace_steps = int(comp.pace_steps)
             max_kernels = max(max_kernels, int(steps) // comp.pace_steps + 2)
@@ -2601,26 +2309,26 @@ def run_enhanced_md(
     ens_b = ensemble.encode("utf-8")
     traj_b = str(traj).encode("utf-8") if traj is not None else None
     samp_ev = max(1, int(sample_every))
-
-    edesc = _CEnhancedDesc()
-    edesc.n_primitives = len(prim_list)
-    edesc.primitives = c_prims if prim_list else None
-    edesc.n_macro_cvs = len(all_cvs)
-    edesc.macro_cvs = c_macros if all_cvs else None
-    edesc.n_biases = len(comps)
-    edesc.biases = c_biases if comps else None
-    edesc.ensemble = ens_b
-    edesc.warmup_steps = int(warmup_steps)
-    edesc.production_steps = int(steps)
-    edesc.sample_every = samp_ev
-    edesc.check_every = max(1, int(check_every))
-    edesc.dt_fs = float(dt_fs)
-    edesc.temp_k = float(temp)
-    edesc.tau_fs = float(tau_fs)
-    edesc.seed = int(seed)
-    edesc.traj_path = traj_b
-    edesc.traj_every = int(traj_every) if traj is not None else 0
-    edesc.verbose = 1 if verbose else 0
+    edesc = _CEnhancedDesc(
+        n_primitives=len(prim_list),
+        primitives=c_prims if prim_list else None,
+        n_macro_cvs=len(all_cvs),
+        macro_cvs=c_macros if all_cvs else None,
+        n_biases=len(comps),
+        biases=c_biases if comps else None,
+        ensemble=ens_b,
+        warmup_steps=int(warmup_steps),
+        production_steps=int(steps),
+        sample_every=samp_ev,
+        check_every=max(1, int(check_every)),
+        dt_fs=float(dt_fs),
+        temp_k=float(temp),
+        tau_fs=float(tau_fs),
+        seed=int(seed),
+        traj_path=traj_b,
+        traj_every=int(traj_every) if traj is not None else 0,
+        verbose=1 if verbose else 0,
+    )
 
     n_walkers = int(getattr(comm, "size", 1)) if comm is not None else 1
     max_kernels = max(0, max_kernels * max(1, n_walkers))
@@ -2638,12 +2346,7 @@ def run_enhanced_md(
     abf_p = np.zeros(max(1, abf_bins), dtype=np.float64)
     cres = _CEnhancedResult()
 
-    eff_dev_id = (
-        int(getattr(comm, "local_rank", device_id))
-        if (comm is not None and device_id == 0)
-        else int(device_id)
-    )
-    walker_seed = int(seed) + int(getattr(comm, "rank", 0)) * 104729
+    eff_dev_id, walker_seed = _walker_exec_params(comm, seed, device_id)
 
     with Simulation(
         system,
@@ -2683,39 +2386,28 @@ def run_enhanced_md(
 
     n_rec = min(int(cres.n_samples_recorded), max_s)
     n_ker = min(int(cres.n_kernels_deposited), max_kernels)
-    kc_out = (
-        kc_arr[:n_ker].copy() if n_ker > 0 else np.zeros((0, ker_dim), dtype=np.float64)
-    )
-    kh_out = kh_arr[:n_ker].copy() if n_ker > 0 else np.zeros(0, dtype=np.float64)
-    abf_c_out = (
-        abf_c[:abf_bins].copy() if abf_bins > 0 else np.zeros(0, dtype=np.float64)
-    )
-    abf_f_out = (
-        abf_f[:abf_bins].copy() if abf_bins > 0 else np.zeros(0, dtype=np.float64)
-    )
-    abf_p_out = (
-        abf_p[:abf_bins].copy() if abf_bins > 0 else np.zeros(0, dtype=np.float64)
+    kc_out = kc_arr[:n_ker].copy()
+    kh_out = kh_arr[:n_ker].copy()
+    abf_c_out, abf_f_out, abf_p_out = (
+        arr[:abf_bins].copy() for arr in (abf_c, abf_f, abf_p)
     )
 
     # Sync C++-accumulated hills/kernels/grids/GaMD stats back onto the BiasPotential objects
     # so `bias.save(path)` and `bias.freeze()` work seamlessly right after a native C++ run.
     for comp in comps:
-        if isinstance(comp, Metadynamics) and n_ker > 0:
+        if isinstance(comp, _KernelBiasMixin) and n_ker > 0:
             comp.kernel_centers = kc_out[:, : len(comp.cvs)].copy()
             comp.kernel_heights = kh_out.copy()
             comp.temp_k = float(temp)
-        elif isinstance(comp, OPES) and n_ker > 0:
-            comp.kernel_centers = kc_out[:, : len(comp.cvs)].copy()
-            comp.kernel_heights = kh_out.copy()
-            comp.opes_sum_weights = float(np.sum(kh_out))
-            comp.opes_zed = _recompute_opes_zed(
-                comp.kernel_centers,
-                comp.kernel_heights,
-                comp.sigma,
-                comp.cvs,
-                comp.opes_sum_weights,
-            )
-            comp.temp_k = float(temp)
+            if isinstance(comp, OPES):
+                comp.opes_sum_weights = float(np.sum(kh_out))
+                comp.opes_zed = _recompute_opes_zed(
+                    comp.kernel_centers,
+                    comp.kernel_heights,
+                    comp.sigma,
+                    comp.cvs,
+                    comp.opes_sum_weights,
+                )
         elif isinstance(comp, ABF) and abf_bins > 0:
             populated = np.abs(abf_f_out) > 0.0
             comp.abf_counts = np.where(populated, int(comp.full_samples), 0).astype(
@@ -2927,17 +2619,12 @@ def _run_enhanced_python_hook(
     seed: int,
 ) -> EnhancedSamplingResult:
     """Unified Python enhanced-sampling driver supporting all `BiasPotential` and `CV` types."""
-    walker_seed = int(seed) + int(getattr(comm, "rank", 0)) * 104729
+    eff_dev_id, walker_seed = _walker_exec_params(comm, seed, device_id)
     rng = np.random.default_rng(walker_seed)
     cur_sys = system.copy()
     all_cvs = bias.cvs
     comps = bias.flatten()
 
-    eff_dev_id = (
-        int(getattr(comm, "local_rank", device_id))
-        if (comm is not None and device_id == 0)
-        else int(device_id)
-    )
     with Simulation(
         cur_sys,
         potential,
@@ -2976,18 +2663,18 @@ def _run_enhanced_python_hook(
     gamd_k = 0.0
     gamd_e = 0.0
     for comp in comps:
-        if isinstance(comp, (Metadynamics, OPES)) and comp.kernel_heights.size > 0:
-            kc_out = comp.kernel_centers.copy()
-            kh_out = comp.kernel_heights.copy()
+        if isinstance(comp, _KernelBiasMixin) and comp.kernel_heights.size > 0:
+            kc_out, kh_out = comp.kernel_centers.copy(), comp.kernel_heights.copy()
         elif isinstance(comp, ABF):
-            abf_c = comp.bin_centers.copy()
-            abf_f = comp.mean_force.copy()
-            abf_p = comp.pmf_ev.copy()
+            abf_c, abf_f, abf_p = (
+                comp.bin_centers.copy(),
+                comp.mean_force.copy(),
+                comp.pmf_ev.copy(),
+            )
         elif isinstance(comp, MovingRestraint):
             tot_work += float(comp.cumulative_work_ev)
         elif isinstance(comp, GaMD) and comp.gamd_active:
-            gamd_k = float(comp.gamd_k)
-            gamd_e = float(comp.gamd_e_thresh)
+            gamd_k, gamd_e = float(comp.gamd_k), float(comp.gamd_e_thresh)
 
     return EnhancedSamplingResult(
         times_ps=np.array(trace["times_out"], dtype=np.float64),
@@ -3068,12 +2755,7 @@ def solve_wham_1d(
     if m_win < 2:
         raise ValueError("WHAM requires at least 2 umbrella windows")
     centers = np.asarray(window_centers, dtype=np.float64).reshape(m_win)
-    ks_arr = np.asarray(window_ks, dtype=np.float64)
-    ks = (
-        np.full(m_win, float(ks_arr.item()), dtype=np.float64)
-        if ks_arr.ndim == 0
-        else ks_arr.reshape(m_win)
-    )
+    ks = _as_1d_f64(window_ks, m_win)
     kbt = BOLTZ_EV * float(temp_k)
     beta = 1.0 / kbt
 
@@ -3089,10 +2771,9 @@ def solve_wham_1d(
     bin_c = 0.5 * (edges[:-1] + edges[1:])
 
     n_i = np.array([len(s) for s in window_samples], dtype=np.float64)
-    counts_b = np.zeros(n_bins, dtype=np.float64)
-    for s in window_samples:
-        h, _ = np.histogram(s, bins=edges)
-        counts_b += h
+    counts_b = np.sum(
+        [np.histogram(s, bins=edges)[0] for s in window_samples], axis=0
+    ).astype(np.float64)
 
     active = counts_b > 0
     if not np.any(active):
@@ -3101,32 +2782,29 @@ def solve_wham_1d(
     diff = bin_c[None, :] - centers[:, None]
     if periodic_period is not None and periodic_period > 0.0:
         diff -= periodic_period * np.round(diff / periodic_period)
-    beta_u = 0.5 * beta * ks[:, None] * (diff * diff)
-
+    beta_u_act = 0.5 * beta * ks[:, None] * (diff * diff)[:, active]
     log_n_i = np.log(n_i)
     log_c_act = np.log(counts_b[active])
-    beta_u_act = beta_u[:, active]
+
+    def _wham_log_p(f_vec: np.ndarray) -> np.ndarray:
+        log_p = log_c_act - _logsumexp(
+            log_n_i[:, None] + f_vec[:, None] - beta_u_act, axis=0
+        )
+        return log_p - _logsumexp(log_p)
 
     f_i = np.zeros(m_win, dtype=np.float64)
-    converged = False
-    it_done = 0
+    converged, it_done = False, 0
     for it in range(1, max_iter + 1):
-        denom_b = _logsumexp(log_n_i[:, None] + f_i[:, None] - beta_u_act, axis=0)
-        log_p_act = log_c_act - denom_b
-        log_p_act -= _logsumexp(log_p_act)
-
+        log_p_act = _wham_log_p(f_i)
         f_new = -_logsumexp(log_p_act[None, :] - beta_u_act, axis=1)
         f_new -= f_new[0]
         err = float(np.max(np.abs(f_new - f_i)))
-        f_i = f_new
-        it_done = it
+        f_i, it_done = f_new, it
         if err < tol:
             converged = True
             break
 
-    denom_b = _logsumexp(log_n_i[:, None] + f_i[:, None] - beta_u_act, axis=0)
-    log_p_act = log_c_act - denom_b
-    log_p_act -= _logsumexp(log_p_act)
+    log_p_act = _wham_log_p(f_i)
 
     prob = np.zeros(n_bins, dtype=np.float64)
     prob[active] = np.exp(log_p_act)
@@ -3182,9 +2860,7 @@ def run_steered_md(
     )
     cv_v = res.cv_values[:, 0]
     tgt_v = np.linspace(target_start, target_end, cv_v.size)
-    diff = tgt_v - cv_v
-    if cv.is_periodic and cv.period > 0.0:
-        diff -= cv.period * np.round(diff / cv.period)
+    diff = np.asarray(_wrap_cv_diff(tgt_v - cv_v, cv), dtype=np.float64)
     return SMDResult(
         cv_values=cv_v,
         target_values=tgt_v,
@@ -3227,10 +2903,11 @@ def run_umbrella_pmf(
         raise ValueError("Umbrella Sampling WHAM requires at least 2 windows")
 
     dev_ids = tuple(int(d) for d in devices) if devices else (0,)
-    if comm is not None and int(comm.size) > 1:
-        rank = int(comm.rank)
-        size = int(comm.size)
-        local_indices = [i for i in range(n_win) if (i % size) == rank]
+    if _is_multi_rank(comm):
+        assert comm is not None
+        local_indices = [
+            i for i in range(n_win) if (i % int(comm.size)) == int(comm.rank)
+        ]
         if devices is None:
             dev_ids = (int(comm.local_rank),)
     else:
@@ -3268,7 +2945,8 @@ def run_umbrella_pmf(
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             local_pairs = list(pool.map(_run_window, range(len(local_indices))))
 
-    if comm is not None and int(comm.size) > 1:
+    if _is_multi_rank(comm):
+        assert comm is not None
         # Allgather fixed-length window sample arrays across ranks via allreduce_sum on a dense matrix
         n_samp = max(1, int(production_steps) // max(1, int(sample_every)))
         local_mat = np.zeros((n_win, n_samp), dtype=np.float64)

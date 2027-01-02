@@ -39,7 +39,6 @@ import pickle
 import sys
 import typing
 import zipfile
-from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +53,12 @@ from generative_compiler.mlip.spec import (
     MlipModelSpec,
     trace_dense_nlist_mlip,
     trace_edge_mlip,
+)
+
+from ._deepmd_common import (
+    eval_pairtab_cubic_spline,
+    resolve_species_mapping,
+    select_unaliased_trace_dims,
 )
 
 if typing.TYPE_CHECKING:
@@ -145,31 +150,20 @@ def _precompute_isolated_atom_energy_baseline(am: typing.Any) -> np.ndarray | No
     ):
         return None
     isolated_batch = np.asarray(isolated_builder(1))
-    isolated_table = isolated_batch[0]
     nt = len(atom_ener)
     isolated_atype = np.arange(nt, dtype=np.int64)
-    if hasattr(fitting_net, "call_graph"):
-        isolated_ret = fitting_net.call_graph(
-            isolated_table,
-            isolated_atype,
-            gr=None,
-            g2=None,
-            h2=None,
-            fparam=None,
-            aparam=None,
-        )
-        baseline_by_type = np.asarray(isolated_ret["energy"], dtype=np.float64)
-    else:
-        isolated_ret = fitting_net(
-            isolated_batch,
-            isolated_atype.reshape(1, -1),
-            gr=None,
-            g2=None,
-            h2=None,
-            fparam=None,
-            aparam=None,
-        )
-        baseline_by_type = np.asarray(isolated_ret["energy"][0], dtype=np.float64)
+    has_graph = hasattr(fitting_net, "call_graph")
+    isolated_ret = (fitting_net.call_graph if has_graph else fitting_net)(
+        isolated_batch[0] if has_graph else isolated_batch,
+        isolated_atype if has_graph else isolated_atype.reshape(1, -1),
+        gr=None,
+        g2=None,
+        h2=None,
+        fparam=None,
+        aparam=None,
+    )
+    raw_e = isolated_ret["energy"] if has_graph else isolated_ret["energy"][0]
+    baseline_by_type = np.asarray(raw_e, dtype=np.float64)
     active = np.asarray([value is not None for value in atom_ener], dtype=bool)
     baseline_by_type = np.where(active[:, None], baseline_by_type.reshape(nt, -1), 0.0)
     return np.ascontiguousarray(baseline_by_type)
@@ -264,56 +258,43 @@ def _patch_deepmd_trace_helpers(
     ) -> typing.Any:
         del slot_weight
         dt = logits.dtype
-        neg_big = tr.full(
-            logits.shape, -1.0e9 if dt == "float32" else -1.0e30, dtype=dt
-        )
+        neg_val = -1.0e9 if dt == "float32" else -1.0e30
         if mask is not None:
             mask_b = (
                 tr.reshape(mask, (mask.shape[0],) + (1,) * (logits.ndim - 1))
                 if mask.ndim < logits.ndim
                 else mask
             )
-            masked = tr.where(mask_b, logits, neg_big)
+            masked = tr.where(mask_b, logits, tr.full(logits.shape, neg_val, dtype=dt))
         else:
-            mask_b = None
-            masked = logits
-        init_max = tr.full(
-            (num_segments, *logits.shape[1:]),
-            -1.0e9 if dt == "float32" else -1.0e30,
-            dtype=dt,
+            mask_b, masked = None, logits
+        seg_shape = (num_segments, *logits.shape[1:])
+        seg_max = tr.scatter_max(
+            tr.full(seg_shape, neg_val, dtype=dt), segment_ids, masked
         )
-        seg_max = tr.scatter_max(init_max, segment_ids, masked)
-        if phantom_count is not None:
+        ph_val = (
+            tr.full(seg_shape, float(phantom_logit), dtype=dt)
+            if phantom_count is not None
+            else None
+        )
+        if phantom_count is not None and ph_val is not None:
             pc = tr.astype(
-                tr.reshape(
-                    phantom_count,
-                    (num_segments,) + (1,) * (logits.ndim - 1),
-                ),
+                tr.reshape(phantom_count, (num_segments,) + (1,) * (logits.ndim - 1)),
                 dt,
             )
             pc_pos = tr.maximum(pc, tr.zeros_like(pc))
-            ph_val = tr.full(seg_max.shape, float(phantom_logit), dtype=dt)
             seg_max = tr.where(pc_pos > 0.0, tr.maximum(seg_max, ph_val), seg_max)
         # Softmax is shift-invariant; stop_gradient on the stabilizing max avoids
         # differentiating through scatter_max while preserving exact gradients.
         seg_max_sg = tr.stop_gradient(seg_max)
-        shifted = masked - tr.take(seg_max_sg, segment_ids, axis=0)
-        ex = tr.exp(tr.clip(shifted, -80.0, 0.0))
+        ex = tr.exp(
+            tr.clip(masked - tr.take(seg_max_sg, segment_ids, axis=0), -80.0, 0.0)
+        )
         if mask_b is not None:
             ex = tr.where(mask_b, ex, tr.zeros_like(ex))
-        denom = tr.scatter_add(
-            tr.zeros((num_segments, *logits.shape[1:]), dtype=dt), segment_ids, ex
-        )
-        if phantom_count is not None:
-            ph_term = pc_pos * tr.exp(
-                tr.clip(
-                    tr.full(seg_max_sg.shape, float(phantom_logit), dtype=dt)
-                    - seg_max_sg,
-                    -80.0,
-                    0.0,
-                )
-            )
-            denom = denom + ph_term
+        denom = tr.scatter_add(tr.zeros(seg_shape, dtype=dt), segment_ids, ex)
+        if phantom_count is not None and ph_val is not None:
+            denom = denom + pc_pos * tr.exp(tr.clip(ph_val - seg_max_sg, -80.0, 0.0))
         denom_safe = tr.where(denom > 0.0, denom, tr.ones_like(denom))
         return ex / tr.take(denom_safe, segment_ids, axis=0)
 
@@ -342,33 +323,41 @@ def _patch_deepmd_trace_helpers(
         rr: typing.Any,
     ) -> typing.Any:
         # Lower PairTabAtomicModel's cubic-spline table directly to TensorIR cubic_spline_1d.
-        nframes, nloc, nnei = nlist.shape
         rmin = float(self.tab_info[0])
         hh = float(self.tab_info[1])
         nspline = round(float(self.tab_info[2]))
-        raw_tab = np.asarray(self.tab_data[...], dtype=np.float64)[..., ::-1]
-        nt = int(raw_tab.shape[0])
-        coeffs = np.ascontiguousarray(
-            raw_tab.reshape(nt * nt, nspline, 4).transpose(1, 0, 2)
+        return eval_pairtab_cubic_spline(
+            tr,
+            self.tab_data[...],
+            rmin=rmin,
+            hh=hh,
+            nspline=nspline,
+            r_upper=min(float(self.rcut), rmin + nspline * hh),
+            rr=rr,
+            i_type=i_type,
+            j_type=j_type,
+            valid_mask=nlist != -1,
+            limit_denom=10_000_000,
         )
-        dt = rr.dtype
-        tbl = tr.asarray(coeffs.astype(np.dtype(dt), copy=False), dtype=dt)
-        rr_flat = tr.reshape(rr, (nframes * nloc * nnei,))
-        all_e = tr.cubic_spline_1d(
-            rr_flat,
-            tbl,
-            lower=Fraction(rmin).limit_denominator(10_000_000),
-            inv_step=Fraction(1.0 / hh).limit_denominator(10_000_000),
-            deriv=0,
-        )
-        all_e = tr.reshape(all_e, (nframes, nloc, nnei, nt, nt))
-        eye_sym = tr.asarray(np.eye(nt, dtype=np.dtype(dt)), dtype=dt)
-        i_oh = tr.take(eye_sym, i_type, axis=0)[:, :, None, :]
-        j_oh = tr.take(eye_sym, j_type, axis=0)
-        ener = tr.sum(tr.sum(all_e * j_oh[:, :, :, None, :], axis=-1) * i_oh, axis=-1)
-        r_upper = min(float(self.rcut), rmin + nspline * hh)
-        ener = tr.where(rr < r_upper, ener, tr.zeros_like(ener))
-        return tr.where(nlist != -1, ener, tr.zeros_like(ener))
+
+    def _pair_allowed_mask(
+        mask_obj: typing.Any,
+        t_row: typing.Any,
+        t_col: typing.Any,
+        *,
+        expand_col_axis: int | None = None,
+    ) -> typing.Any:
+        nt = int(mask_obj.ntypes)
+        tm_np = np.asarray(mask_obj.type_mask, dtype=np.float32).reshape(
+            nt + 1, nt + 1
+        )[:nt, :nt]
+        tm_sym = tr.asarray(np.ascontiguousarray(tm_np), dtype="float32")
+        eye_sym = tr.asarray(np.eye(nt, dtype=np.float32), dtype="float32")
+        row_sel = tr.take(tm_sym, t_row, axis=0)
+        col_oh = tr.take(eye_sym, t_col, axis=0)
+        if expand_col_axis is not None:
+            col_oh = tr.expand_dims(col_oh, axis=expand_col_axis)
+        return tr.sum(row_sel * col_oh, axis=-1)
 
     def _build_type_exclude_mask(
         self: typing.Any, nlist: typing.Any, atype_ext: typing.Any
@@ -376,12 +365,6 @@ def _patch_deepmd_trace_helpers(
         if len(self.exclude_types) == 0:
             return tr.ones(nlist.shape, dtype="float32")
         nf, nloc, nnei = nlist.shape
-        nt = int(self.ntypes)
-        tm_np = np.asarray(self.type_mask, dtype=np.float32).reshape(nt + 1, nt + 1)[
-            :nt, :nt
-        ]
-        tm_sym = tr.asarray(np.ascontiguousarray(tm_np), dtype="float32")
-        eye_sym = tr.asarray(np.eye(nt, dtype=np.float32), dtype="float32")
         ti = atype_ext[:, :nloc]
         nlist_safe = tr.where(nlist != -1, nlist, 0)
         tj = tr.reshape(
@@ -392,9 +375,7 @@ def _patch_deepmd_trace_helpers(
             ),
             (nf, nloc, nnei),
         )
-        ti_oh = tr.take(eye_sym, ti, axis=0)[:, :, None, :]
-        row_j = tr.take(tm_sym, tj, axis=0)
-        allowed = tr.sum(row_j * ti_oh, axis=-1)
+        allowed = _pair_allowed_mask(self, tj, ti, expand_col_axis=2)
         return tr.where(nlist != -1, allowed, tr.zeros_like(allowed))
 
     def _build_edge_exclude_mask(
@@ -407,20 +388,9 @@ def _patch_deepmd_trace_helpers(
         """
         if len(self.exclude_types) == 0:
             return tr.ones((edge_index.shape[1],), dtype="bool")
-        nt = int(self.ntypes)
-        tm_np = np.asarray(self.type_mask, dtype=np.float32).reshape(nt + 1, nt + 1)[
-            :nt, :nt
-        ]
-        tm_sym = tr.asarray(np.ascontiguousarray(tm_np), dtype="float32")
-        eye_sym = tr.asarray(np.eye(nt, dtype=np.float32), dtype="float32")
-        src = edge_index[0]
-        dst = edge_index[1]
-        t_src = tr.take(atype, src, axis=0)
-        t_dst = tr.take(atype, dst, axis=0)
-        row_src = tr.take(tm_sym, t_src, axis=0)
-        dst_oh = tr.take(eye_sym, t_dst, axis=0)
-        allowed = tr.sum(row_src * dst_oh, axis=-1)
-        return allowed > 0.5
+        t_src = tr.take(atype, edge_index[0], axis=0)
+        t_dst = tr.take(atype, edge_index[1], axis=0)
+        return _pair_allowed_mask(self, t_src, t_dst) > 0.5
 
     # Avoid data-dependent Python int(xp.sum(atype_loc == ti)) ONLY when SeA has type_one_side=False.
     orig_sea_call = None
@@ -588,18 +558,17 @@ def _patch_deepmd_trace_helpers(
                         dtype: typing.Any = None,
                     ) -> typing.Any:
                         del charge_spin
+                        dt_cs = dtype or "float32"
                         c_emb = tr.take(
                             tr.asarray(
-                                self.charge_embedding.adam_type_embedding,
-                                dtype=dtype or "float32",
+                                self.charge_embedding.adam_type_embedding, dtype=dt_cs
                             ),
                             charge_idx,
                             axis=0,
                         )
                         s_emb = tr.take(
                             tr.asarray(
-                                self.spin_embedding.adam_type_embedding,
-                                dtype=dtype or "float32",
+                                self.spin_embedding.adam_type_embedding, dtype=dt_cs
                             ),
                             spin_idx,
                             axis=0,
@@ -673,23 +642,37 @@ def _trace_dpmodel_universal(
 
     arch = _infer_architecture_name(dp_model)
     full_type_map = tuple(str(s) for s in am.get_type_map())
+    nt_full = len(full_type_map)
+    rcut = float(am.get_rcut())
+
+    uses_graph = bool(
+        hasattr(am, "uses_graph_lower")
+        and am.uses_graph_lower()
+        and hasattr(am, "forward_common_atomic_graph")
+    )
+    sel_list: list[int] = []
+    mixed_types = False
+    if not uses_graph:
+        raw_sel = am.get_sel()
+        sel_list = (
+            [int(raw_sel)] if isinstance(raw_sel, int) else [int(s) for s in raw_sel]
+        )
+        mixed_types = bool(am.mixed_types()) if hasattr(am, "mixed_types") else False
+
+    active_species, sel_idx = resolve_species_mapping(
+        full_type_map,
+        species,
+        require_full_order=(not uses_graph and not mixed_types),
+        model_label=f"dense-nlist model {arch!r}",
+    )
     # Prevent symbolic-shape aliasing between dynamic atom count `N` and static
     # padded type tables of length `ntypes` or `ntypes + 1` (e.g. 16-type DPRc).
-    nt_full = len(full_type_map)
-    if trace_n_atoms in (nt_full, nt_full + 1):
-        for cand in (19, 23, 31, 41, 43, 47):
-            if cand not in (nt_full, nt_full + 1, trace_n_edges, trace_n_pairs):
-                trace_n_atoms = cand
-                break
-    rcut = float(am.get_rcut())
-    if species is not None:
-        active_species = tuple(str(s) for s in species)
-        sel_idx = np.array(
-            [full_type_map.index(s) for s in active_species], dtype=np.int64
-        )
-    else:
-        active_species = full_type_map
-        sel_idx = None
+    trace_n_atoms, n_all_eff = select_unaliased_trace_dims(
+        trace_n_atoms,
+        trace_n_all,
+        forbidden_atoms={nt_full, nt_full + 1},
+        extra_forbidden_candidates={trace_n_edges, trace_n_pairs},
+    )
 
     cs_desc = _find_charge_spin_descriptor(am)
     if cs_desc is not None:
@@ -709,11 +692,44 @@ def _trace_dpmodel_universal(
         chg_bin = 0
         spin_bin = 0
 
-    uses_graph = bool(
-        hasattr(am, "uses_graph_lower")
-        and am.uses_graph_lower()
-        and hasattr(am, "forward_common_atomic_graph")
-    )
+    def _prepare_sym_inputs(
+        tr: ArrayApiTracer, raw_atype: typing.Any
+    ) -> tuple[typing.Any, typing.Any, typing.Any, typing.Any, typing.Any]:
+        mapped_atype = (
+            tr.take(tr.asarray(sel_idx, dtype="int64"), raw_atype, axis=0)
+            if sel_idx is not None
+            else raw_atype
+        )
+        charge_idx_c = (
+            tr.asarray(np.array([chg_bin], dtype=np.int64), dtype="int64")
+            if cs_desc is not None
+            else None
+        )
+        spin_idx_c = (
+            tr.asarray(np.array([spin_bin], dtype=np.int64), dtype="int64")
+            if cs_desc is not None
+            else None
+        )
+        fp_sym = (
+            tr.asarray(
+                np.asarray(fparam, dtype=np.dtype(edge_dtype)).reshape(1, -1),
+                dtype=edge_dtype,
+            )
+            if fparam is not None
+            else None
+        )
+        ap_sym = (
+            tr.asarray(np.asarray(aparam, dtype=np.dtype(edge_dtype)), dtype=edge_dtype)
+            if aparam is not None
+            else None
+        )
+        return mapped_atype, charge_idx_c, spin_idx_c, fp_sym, ap_sym
+
+    def _pack_energy_outputs(
+        tr: ArrayApiTracer, ret: dict[str, typing.Any], n_atoms: int
+    ) -> tuple[typing.Any, typing.Any]:
+        atom_energy = tr.reshape(ret["energy"], (n_atoms,))
+        return tr.sum(atom_energy, axis=0), atom_energy
 
     if uses_graph:
         NeighborGraph = importlib.import_module(
@@ -723,35 +739,8 @@ def _trace_dpmodel_universal(
         def _graph_energy_fn(g: EdgeGraphInputs) -> tuple[typing.Any, typing.Any]:
             tr = g.tracer
             assert g.src_idx is not None
-            if sel_idx is not None:
-                sel_t = tr.asarray(sel_idx, dtype="int64")
-                atype_n = tr.take(sel_t, g.dst_type, axis=0)
-            else:
-                atype_n = g.dst_type
-            charge_idx_c = (
-                tr.asarray(np.array([chg_bin], dtype=np.int64), dtype="int64")
-                if cs_desc is not None
-                else None
-            )
-            spin_idx_c = (
-                tr.asarray(np.array([spin_bin], dtype=np.int64), dtype="int64")
-                if cs_desc is not None
-                else None
-            )
-            fp_sym = (
-                tr.asarray(
-                    np.asarray(fparam, dtype=np.dtype(edge_dtype)).reshape(1, -1),
-                    dtype=edge_dtype,
-                )
-                if fparam is not None
-                else None
-            )
-            ap_sym = (
-                tr.asarray(
-                    np.asarray(aparam, dtype=np.dtype(edge_dtype)), dtype=edge_dtype
-                )
-                if aparam is not None
-                else None
+            atype_n, charge_idx_c, spin_idx_c, fp_sym, ap_sym = _prepare_sym_inputs(
+                tr, g.dst_type
             )
             edge_index = tr.stack((g.src_idx, g.dst_idx), axis=0)
             with _patch_deepmd_trace_helpers(
@@ -788,9 +777,7 @@ def _trace_dpmodel_universal(
                     aparam=ap_sym,
                     charge_spin=charge_spin if cs_desc is not None else None,
                 )
-            atom_energy = tr.reshape(ret["energy"], (g.n_atoms,))
-            total_energy = tr.sum(atom_energy, axis=0)
-            return total_energy, atom_energy
+            return _pack_energy_outputs(tr, ret, g.n_atoms)
 
         return trace_edge_mlip(
             _graph_energy_fn,
@@ -810,52 +797,10 @@ def _trace_dpmodel_universal(
 
     # Universal dense-nlist path: covers se_e2_a, se_e2_r, se_e3, se_e3_tebd,
     # dpa3, hybrid, pairtab, zbl, linear, and any future deepmd-kit model.
-    raw_sel = am.get_sel()
-    sel_list = [int(raw_sel)] if isinstance(raw_sel, int) else [int(s) for s in raw_sel]
-    mixed_types = bool(am.mixed_types()) if hasattr(am, "mixed_types") else False
-    if (
-        sel_idx is not None
-        and not mixed_types
-        and (
-            len(sel_idx) != len(full_type_map)
-            or not np.array_equal(sel_idx, np.arange(len(full_type_map)))
-        )
-    ):
-        raise ValueError(
-            f"Per-type dense-nlist model {arch!r} requires full species order "
-            f"{full_type_map!r}, got {active_species!r}"
-        )
-    n_all_eff = int(trace_n_all) if trace_n_all is not None else int(trace_n_atoms) + 6
-
     def _dense_energy_fn(d: DenseNlistInputs) -> tuple[typing.Any, typing.Any]:
         tr = d.tracer
-        if sel_idx is not None:
-            sel_t = tr.asarray(sel_idx, dtype="int64")
-            ext_atype = tr.take(sel_t, d.extended_atype, axis=0)
-        else:
-            ext_atype = d.extended_atype
-        charge_idx_c = (
-            tr.asarray(np.array([chg_bin], dtype=np.int64), dtype="int64")
-            if cs_desc is not None
-            else None
-        )
-        spin_idx_c = (
-            tr.asarray(np.array([spin_bin], dtype=np.int64), dtype="int64")
-            if cs_desc is not None
-            else None
-        )
-        fp_sym = (
-            tr.asarray(
-                np.asarray(fparam, dtype=np.dtype(edge_dtype)).reshape(1, -1),
-                dtype=edge_dtype,
-            )
-            if fparam is not None
-            else None
-        )
-        ap_sym = (
-            tr.asarray(np.asarray(aparam, dtype=np.dtype(edge_dtype)), dtype=edge_dtype)
-            if aparam is not None
-            else None
+        ext_atype, charge_idx_c, spin_idx_c, fp_sym, ap_sym = _prepare_sym_inputs(
+            tr, d.extended_atype
         )
         with _patch_deepmd_trace_helpers(
             tr,
@@ -872,9 +817,7 @@ def _trace_dpmodel_universal(
                 aparam=ap_sym,
                 charge_spin=charge_spin if cs_desc is not None else None,
             )
-        atom_energy = tr.reshape(ret["energy"], (d.n_atoms,))
-        total_energy = tr.sum(atom_energy, axis=0)
-        return total_energy, atom_energy
+        return _pack_energy_outputs(tr, ret, d.n_atoms)
 
     return trace_dense_nlist_mlip(
         _dense_energy_fn,
@@ -922,30 +865,30 @@ def _select_multitask_head(model_dict: dict[str, typing.Any], head: str | None) 
     return min(model_dict)
 
 
-def _coerce_dpmodel_variables(obj: typing.Any) -> typing.Any:
+def _coerce_dpmodel_variables(obj: typing.Any, *, _in_vars: bool = False) -> typing.Any:
     """Convert JSON-decoded leaves inside ``@variables`` dicts back to NumPy arrays."""
     if isinstance(obj, dict):
         if obj.get("@class") == "np.ndarray" and "value" in obj:
-            dtype = obj.get("dtype")
-            return np.asarray(obj["value"], dtype=dtype if dtype else None)
-        out: dict[str, typing.Any] = {}
-        for k, v in obj.items():
-            if k == "@variables" and isinstance(v, dict):
-                out[k] = {
-                    vk: (
-                        np.asarray(vv["value"], dtype=vv.get("dtype") or None)
-                        if isinstance(vv, dict)
-                        and vv.get("@class") == "np.ndarray"
-                        and "value" in vv
-                        else (np.asarray(vv) if isinstance(vv, list) else vv)
-                    )
+            return np.asarray(obj["value"], dtype=obj.get("dtype") or None)
+        if _in_vars:
+            return obj
+        return {
+            k: (
+                {
+                    vk: _coerce_dpmodel_variables(vv, _in_vars=True)
                     for vk, vv in v.items()
                 }
-            else:
-                out[k] = _coerce_dpmodel_variables(v)
-        return out
+                if k == "@variables" and isinstance(v, dict)
+                else _coerce_dpmodel_variables(v)
+            )
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
-        return [_coerce_dpmodel_variables(item) for item in obj]
+        return (
+            np.asarray(obj)
+            if _in_vars
+            else [_coerce_dpmodel_variables(item) for item in obj]
+        )
     return obj
 
 
@@ -1000,28 +943,16 @@ def _deserialize_dpmodel_dict(model_dict: dict[str, typing.Any]) -> typing.Any:
 
 def _load_pt2_embedded_dpmodel(path: Path) -> dict[str, typing.Any] | None:
     """Return embedded ``extra/model.json`` (or ``extra_files/model.json``) from a DeePMD ``.pt2``/``.pte`` archive."""
-    if not zipfile.is_zipfile(path):
-        return None
+    from ._pt2_aoti import inspect_pt2_file
+
     try:
+        info = inspect_pt2_file(path)
+        if info.deepmd_model_json_entry is None:
+            return None
         with zipfile.ZipFile(path, "r") as zf:
-            names = zf.namelist()
-            for cand in (
-                "model/extra/model.json",
-                "extra/model.json",
-                "extra_files/model.json",
-            ):
-                if cand in names:
-                    return json.loads(zf.read(cand).decode("utf-8"))
-            matches = [
-                n
-                for n in names
-                if n.endswith(("/extra/model.json", "/extra_files/model.json"))
-            ]
-            if matches:
-                return json.loads(zf.read(min(matches, key=len)).decode("utf-8"))
-    except (zipfile.BadZipFile, KeyError, json.JSONDecodeError):
+            return json.loads(zf.read(info.deepmd_model_json_entry).decode("utf-8"))
+    except (ValueError, zipfile.BadZipFile, KeyError, json.JSONDecodeError):
         return None
-    return None
 
 
 def _is_torchscript_archive(path: Path) -> bool:
@@ -1116,9 +1047,11 @@ def load_and_trace_deepmd(
     # 2. Serialized dpmodel (.dp / .json / .yaml / .jax).
     if path.is_dir() or suf in (".dp", ".json", ".yaml", ".yml", ".jax"):
         if path.is_dir() or suf == ".jax":
-            flax_nnx: typing.Any = importlib.import_module("flax.nnx")
+            flax_nnx = importlib.import_module("flax.nnx")
             if not hasattr(flax_nnx.Variable, "set_value"):
-                flax_nnx.Variable.set_value = lambda self, v: setattr(self, "value", v)
+                typing.cast("typing.Any", flax_nnx.Variable).set_value = (
+                    lambda self, v: setattr(self, "value", v)
+                )
             raw = importlib.import_module(
                 "deepmd.jax.utils.serialization"
             ).serialize_from_file(str(path))
