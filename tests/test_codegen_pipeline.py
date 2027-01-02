@@ -184,7 +184,7 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
 
     hip_dir = tmp_path / "hip_only"
     hip_stats = generate_all_headers(hip_dir, device_target="hip")
-    assert hip_stats["written"] == 14
+    assert hip_stats["written"] == 28
     for hdr_name in expected_headers:
         text = (hip_dir / hdr_name).read_text(encoding="utf-8")
         assert "#ifdef __HIPCC__" in text or "#if defined(__HIPCC__)" in text, (
@@ -227,7 +227,7 @@ def test_codegen_compiler_contract_and_idempotent_incremental_write(
     assert main(["--check-compiler"]) == 0
 
     first = generate_all_headers(tmp_path)
-    assert first["written"] == 14
+    assert first["written"] == 28
     mtimes_before = {p.name: p.stat().st_mtime_ns for p in tmp_path.glob("*.cuh")}
 
     second = generate_all_headers(tmp_path)
@@ -365,6 +365,13 @@ def test_integrator_loops_multitarget_low_ir_backends(tmp_path: Path) -> None:
     assert len(art_ops_df64.kernel_stats) == 10
     assert sum(r.fp64_dekker_lowered for r in art_ops_df64.legalization_reports) > 0
 
+    art_aux_df64 = compile_lowir_aux_for_target(
+        "metal", capabilities=APPLE_M3_DF64_CAPABILITIES, atomic_free_only=True
+    )
+    assert len(art_aux_df64.kernel_stats) == 8
+    assert sum(r.fp64_dekker_lowered for r in art_aux_df64.legalization_reports) > 0
+    assert "threadgroup float*" in art_aux_df64.source
+
 
 def _has_apple_metal_compiler() -> bool:
     if sys.platform != "darwin":
@@ -477,6 +484,12 @@ def test_macos_metal_aot_shader_compilation(tmp_path: Path) -> None:
     aux_fp32 = compile_lowir_aux_for_target("metal", capabilities=APPLE_M3_CAPABILITIES)
     assert len(aux_fp32.kernel_stats) == 11
     _compile_msl("aux_md_fp32", aux_fp32.source)
+
+    aux_df64 = compile_lowir_aux_for_target(
+        "metal", capabilities=APPLE_M3_DF64_CAPABILITIES, atomic_free_only=True
+    )
+    assert len(aux_df64.kernel_stats) == 8
+    _compile_msl("aux_md_df64", aux_df64.source)
 
     sp_fp32 = compile_lowir_spatial_for_target(
         "metal", capabilities=APPLE_M3_CAPABILITIES

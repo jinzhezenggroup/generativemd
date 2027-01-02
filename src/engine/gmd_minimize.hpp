@@ -3,7 +3,7 @@
 // and Nocedal two-loop L-BFGS) with optional selective / anisotropic / coupled
 // / triclinic variable-cell relaxation (`fix box/relax` equivalent).
 //
-// Consumed identically by both the CUDA GPU engine (`gmd_engine.cu`) and the
+// Consumed identically by both the GPU engine (`gmd_engine.cpp`) and the
 // multi-core OpenMP CPU engine (`gmd_cpu_engine.hpp`) via an engine-provided
 // evaluation callback so fixed-box and variable-cell relaxation exhibit exact
 // parity across GPU and CPU backends.

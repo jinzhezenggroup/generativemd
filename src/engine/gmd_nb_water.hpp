@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "gmd_device_runtime.hpp"
-#include "gmd_nb_cluster.cuh"
+#include "gmd_nb_cluster.hpp"
 #include "gmd_lowir_water_nb.cuh"
 
 namespace gmd {
@@ -57,7 +57,7 @@ struct GpuWaterClusterNbState {
   float qq_OO = 0.0f;
   float qq_OH = 0.0f;
   float qq_HH = 0.0f;
-  float4 lj_OO = {0.0f, 0.0f, 0.0f, 0.0f};
+  dev::Vec4f lj_OO = {0.0f, 0.0f, 0.0f, 0.0f};
 
   int32_t* d_water_atoms = nullptr;   // [3 * n_water]
   int32_t* d_solute_atoms = nullptr;  // [n_solute]
@@ -69,17 +69,17 @@ struct GpuWaterClusterNbState {
   int32_t* d_w_gcnt = nullptr;
   int32_t* d_w_goff = nullptr;
   int32_t* d_wg_owner = nullptr;
-  int4* d_wg_shift = nullptr;
+  dev::Vec4i* d_wg_shift = nullptr;
   int32_t* d_wg_cell = nullptr;
   int32_t* d_wc2w = nullptr;
-  int4* d_wc_shift = nullptr;
-  float4* d_wxO = nullptr;
-  float4* d_wxH1 = nullptr;
-  float4* d_wxH2 = nullptr;
-  float4* d_wbbmin = nullptr;
-  float4* d_wbbmax = nullptr;
-  float4* d_wbbmin_live = nullptr;
-  float4* d_wbbmax_live = nullptr;
+  dev::Vec4i* d_wc_shift = nullptr;
+  dev::Vec4f* d_wxO = nullptr;
+  dev::Vec4f* d_wxH1 = nullptr;
+  dev::Vec4f* d_wxH2 = nullptr;
+  dev::Vec4f* d_wbbmin = nullptr;
+  dev::Vec4f* d_wbbmax = nullptr;
+  dev::Vec4f* d_wbbmin_live = nullptr;
+  dev::Vec4f* d_wbbmax_live = nullptr;
   int32_t* d_wc_cell = nullptr;
   int32_t* d_wcell_cnt = nullptr;
   int32_t* d_wcell_start = nullptr;
@@ -98,17 +98,17 @@ struct GpuWaterClusterNbState {
   int32_t* d_s_gcnt = nullptr;
   int32_t* d_s_goff = nullptr;
   int32_t* d_sg_owner = nullptr;
-  int4* d_sg_shift = nullptr;
+  dev::Vec4i* d_sg_shift = nullptr;
   int32_t* d_sg_cell = nullptr;
   int32_t* d_sc2a = nullptr;
-  int4* d_sc_shift = nullptr;
+  dev::Vec4i* d_sc_shift = nullptr;
   int32_t* d_sctype = nullptr;
   float* d_sc_q = nullptr;
-  float4* d_scx4 = nullptr;
-  float4* d_sbbmin = nullptr;
-  float4* d_sbbmax = nullptr;
-  float4* d_sbbmin_live = nullptr;
-  float4* d_sbbmax_live = nullptr;
+  dev::Vec4f* d_scx4 = nullptr;
+  dev::Vec4f* d_sbbmin = nullptr;
+  dev::Vec4f* d_sbbmax = nullptr;
+  dev::Vec4f* d_sbbmin_live = nullptr;
+  dev::Vec4f* d_sbbmax_live = nullptr;
   int32_t* d_sc_cell = nullptr;
   int32_t* d_scell_cnt = nullptr;
   int32_t* d_scell_start = nullptr;
@@ -189,7 +189,7 @@ struct GpuWaterClusterNbState {
 
     // Download atom types & LJ table once from cluster_nb on host for exact verification.
     std::vector<int32_t> h_type(static_cast<size_t>(nlocal_in));
-    std::vector<float4> h_lj(static_cast<size_t>(cluster_nb.n_lj_types) * cluster_nb.n_lj_types);
+    std::vector<dev::Vec4f> h_lj(static_cast<size_t>(cluster_nb.n_lj_types) * cluster_nb.n_lj_types);
     try {
       dev::copy_d2h_sync(h_type.data(), cluster_nb.d_nb_atom_type, h_type.size(), "nbw.type_d2h");
       dev::copy_d2h_sync(h_lj.data(), cluster_nb.d_lj_tab_f, h_lj.size(), "nbw.lj_d2h");
@@ -273,7 +273,7 @@ struct GpuWaterClusterNbState {
     if (ref_tO >= 0) {
       lj_OO = h_lj[static_cast<size_t>(ref_tO) * cluster_nb.n_lj_types + ref_tO];
     } else {
-      lj_OO = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      lj_OO = dev::make_vec4f(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
     dev::upload_sync(d_water_atoms, h_settle_atoms.data(), h_settle_atoms.size(), "water_atoms");
@@ -1597,10 +1597,10 @@ struct GpuWaterClusterNbState {
                      : ((n_wi <= 2400) ? 8 : ((n_wi <= 5000) ? 4 : ((n_wi <= 9000) ? 2 : 1)));
       if (env_sk_w > 0) sk_w = env_sk_w;
       using Launch3x3Fn = dev::StatusCode (*)(
-          int32_t, float4, float, float, float, compiled_pairs::Rat44Coeffs,
+          int32_t, dev::Vec4f, float, float, float, compiled_pairs::Rat44Coeffs,
           float, float, float, float, float, float,
           const int32_t*, const int32_t*, const int32_t*, const int32_t*,
-          const float4*, const float4*, const float4*,
+          const dev::Vec4f*, const dev::Vec4f*, const dev::Vec4f*,
           float*, double*, double*,
           bool, const double*, const double*, const double*, const int32_t*,
           int32_t, int32_t, dev::StreamHandle);
@@ -1635,12 +1635,12 @@ struct GpuWaterClusterNbState {
       if (env_sk_sw > 0) sk_sw = env_sk_sw;
       using Launch1x3Fn = dev::StatusCode (*)(
           int32_t, int32_t, int32_t, float, float, float,
-          const float4*, compiled_pairs::Rat44Coeffs,
+          const dev::Vec4f*, compiled_pairs::Rat44Coeffs,
           float, float, float, float, float, float,
           const int32_t*, const int32_t*,
-          const int32_t*, const float4*, const int32_t*,
+          const int32_t*, const dev::Vec4f*, const int32_t*,
           const int32_t*, const int32_t*,
-          const float4*, const float4*, const float4*,
+          const dev::Vec4f*, const dev::Vec4f*, const dev::Vec4f*,
           float*, double*, double*,
           bool, const double*, const double*, const double*, const int32_t*,
           int32_t, int32_t, dev::StreamHandle);

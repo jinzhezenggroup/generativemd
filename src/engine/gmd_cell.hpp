@@ -26,12 +26,6 @@
 
 #include "generativemd/gmd_c_api.h"
 
-#ifdef __CUDACC__
-#define GMD_HD __host__ __device__ __forceinline__
-#else
-#define GMD_HD inline
-#endif
-
 namespace gmd {
 
 // Exact CODATA 2018 `metal` unit conversion constants shared across CPU and CUDA backends:
@@ -115,10 +109,10 @@ struct GmdBox {
     r_voronoi_sq = (h_min < 1e29) ? (0.25 * h_min * h_min - 1e-12) : 1e300;
   }
 
-  GMD_HD double volume() const { return lx * ly * lz; }
+  inline double volume() const { return lx * ly * lz; }
 
   // Cartesian displacement -> fractional displacement: s = H^{-1} r
-  GMD_HD void cart_to_frac(double rx, double ry, double rz,
+  inline void cart_to_frac(double rx, double ry, double rz,
                            double& sx, double& sy, double& sz) const {
     if (!is_triclinic) {
       sx = rx * inv_lx;
@@ -132,7 +126,7 @@ struct GmdBox {
   }
 
   // Fractional displacement -> Cartesian displacement: r = H s
-  GMD_HD void frac_to_cart(double sx, double sy, double sz,
+  inline void frac_to_cart(double sx, double sy, double sz,
                            double& rx, double& ry, double& rz) const {
     if (!is_triclinic) {
       rx = lx * sx;
@@ -146,7 +140,7 @@ struct GmdBox {
   }
 
   // Wrap Cartesian point into primary cell fractional domain [0, 1)^3 on periodic axes.
-  GMD_HD void wrap_point(double& x, double& y, double& z) const {
+  inline void wrap_point(double& x, double& y, double& z) const {
     if (!is_triclinic) {
       if (pbc[0] && lx > 0.0) {
         x -= lx * floor((x - lo[0]) * inv_lx);
@@ -188,7 +182,7 @@ struct GmdBox {
   // (r^2 < (0.5 * min h_perp)^2); fallback: greedy lattice reduction over {-1, 0, +1}^3
   // so skewed hexagonal (60/120 deg) and sheared triclinic cells always return the true
   // shortest periodic image vector.
-  GMD_HD void mic_delta(double ax, double ay, double az,
+  inline void mic_delta(double ax, double ay, double az,
                         double bx, double by, double bz,
                         double& dx, double& dy, double& dz) const {
     dx = bx - ax;
@@ -244,7 +238,7 @@ struct GmdBox {
 
   // Check whether a pair displacement (dx, dy, dz) corresponds to the minimum-image pair
   // (used to exclude intramolecular 1-2/1-3/1-4 pairs only on their true nearest image).
-  GMD_HD bool is_nearest_image(double dx, double dy, double dz) const {
+  inline bool is_nearest_image(double dx, double dy, double dz) const {
     if (!is_triclinic) {
       return (!pbc[0] || fabs(dx) <= 0.5 * lx + 1e-6) &&
              (!pbc[1] || fabs(dy) <= 0.5 * ly + 1e-6) &&
@@ -896,7 +890,5 @@ inline double compute_dispersion_lrc_from_sums(int32_t lj_form,
 }
 
 }  // namespace gmd
-
-#undef GMD_HD
 
 #endif  // GENERATIVEMD_GMD_CELL_HPP

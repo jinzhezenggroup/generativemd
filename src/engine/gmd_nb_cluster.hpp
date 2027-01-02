@@ -31,7 +31,7 @@
 
 #include "gmd_device_runtime.hpp"
 #include "gmd_fused_loops.cuh"
-#include "gmd_kernels.cuh"
+#include "gmd_kernels.hpp"
 #include "gmd_spatial_pairs.cuh"
 #include "gmd_lowir_cluster_nb.cuh"
 
@@ -47,7 +47,7 @@ inline void bin_clusters_3d_gpu(int32_t n_clusters,
                                 int32_t ncx, int32_t ncy, int32_t ncz,
                                 float ox, float oy, float oz,
                                 float inv_hx, float inv_hy, float inv_hz,
-                                const float4* d_bbmin, const float4* d_bbmax,
+                                const dev::Vec4f* d_bbmin, const dev::Vec4f* d_bbmax,
                                 int32_t* d_c_cell, int32_t* d_cell_cnt,
                                 int32_t* d_cell_start, int32_t* d_cell_write,
                                 int32_t* d_cell_clusters,
@@ -91,18 +91,18 @@ inline void bin_clusters_3d_gpu(int32_t n_clusters,
 // (reused by generic cluster NB and solute-solute NB in the water-decomposed engine).
 inline dev::StatusCode launch_nb_1x1_dispatch(
     int32_t lj_form, int32_t coul_method, int32_t disp_lrc,
-    int32_t n_ci, int32_t n_lj_types, const float4* d_lj_tab_f,
+    int32_t n_ci, int32_t n_lj_types, const dev::Vec4f* d_lj_tab_f,
     compiled_pairs::Rat44Coeffs ewald_rat44,
     float rcut, float kcoul, float rcut_coul, float alpha, float A_rc, float B_rc,
     const int32_t* d_row_ptr, const int32_t* d_col_idx, const uint64_t* d_excl,
-    const int32_t* d_c2a, const float4* d_cx4, const int32_t* d_ctype,
+    const int32_t* d_c2a, const dev::Vec4f* d_cx4, const int32_t* d_ctype,
     float* d_f_f32, double* d_f, double* d_pe_ptr, double* d_vir_ptr,
     const int32_t* d_inner_end, int32_t ev_mode, int32_t split_k, dev::StreamHandle stream) {
   using LaunchFn = dev::StatusCode (*)(
-      int32_t, int32_t, const float4*, compiled_pairs::Rat44Coeffs,
+      int32_t, int32_t, const dev::Vec4f*, compiled_pairs::Rat44Coeffs,
       float, float, float, float, float, float,
       const int32_t*, const int32_t*, const uint64_t*,
-      const int32_t*, const float4*, const int32_t*,
+      const int32_t*, const dev::Vec4f*, const int32_t*,
       float*, double*, double*, double*,
       const int32_t*, int32_t, int32_t, dev::StreamHandle);
   static constexpr LaunchFn kLaunch1x1[2][2][2] = {
@@ -259,7 +259,7 @@ struct GpuClusterNbState {
   int32_t n_local_atoms = 0;
   int32_t n_lj_types = 0;
   int32_t* d_nb_atom_type = nullptr;  // [nlocal], -1 for zero-LJ atoms
-  float4* d_lj_tab_f = nullptr;       // [T * T]: (c6, c12_or_c9, u_rc, f_rc)
+  dev::Vec4f* d_lj_tab_f = nullptr;       // [T * T]: (c6, c12_or_c9, u_rc, f_rc)
   compiled_pairs::Rat44Coeffs ewald_rat44{};
   double ewald_g_alpha = -1.0;
   double ewald_g_rcut = -1.0;
@@ -293,9 +293,9 @@ struct GpuClusterNbState {
   int32_t* d_c_owner = nullptr;      // [cap_clusters * 8]
   int32_t* d_ctype = nullptr;        // [cap_clusters * 8]
   float* d_c_q = nullptr;            // [cap_clusters * 8]
-  float4* d_cx4 = nullptr;           // [cap_clusters * 8]
-  float4* d_bbmin = nullptr;         // [cap_clusters]
-  float4* d_bbmax = nullptr;         // [cap_clusters]
+  dev::Vec4f* d_cx4 = nullptr;           // [cap_clusters * 8]
+  dev::Vec4f* d_bbmin = nullptr;         // [cap_clusters]
+  dev::Vec4f* d_bbmax = nullptr;         // [cap_clusters]
   int32_t* d_c_cell = nullptr;       // [cap_clusters]
   int32_t* d_cell_cnt = nullptr;     // [cap_cells + 1]
   int32_t* d_cell_start = nullptr;   // [cap_cells + 1]
@@ -330,9 +330,9 @@ struct GpuClusterNbState {
                             h_sigma, h_epsilon, T, atom_type, tab4_f64)) {
       return false;
     }
-    std::vector<float4> h_tab(static_cast<size_t>(T) * T);
+    std::vector<dev::Vec4f> h_tab(static_cast<size_t>(T) * T);
     for (size_t k = 0; k < h_tab.size(); ++k) {
-      h_tab[k] = make_float4(static_cast<float>(tab4_f64[4 * k + 0]),
+      h_tab[k] = dev::make_vec4f(static_cast<float>(tab4_f64[4 * k + 0]),
                              static_cast<float>(tab4_f64[4 * k + 1]),
                              static_cast<float>(tab4_f64[4 * k + 2]),
                              static_cast<float>(tab4_f64[4 * k + 3]));

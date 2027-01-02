@@ -17,16 +17,16 @@
 //     multi-core OpenMP CPU (`backend="cpu"`, hybrid MPI/TCP + OpenMP) execution per rank.
 
 #include "generativemd/gmd_c_api.h"
-#include "gmd_dd_core.cuh"
+#include "gmd_dd_core.hpp"
 #include "gmd_dd_potential.hpp"
 
 #include "gmd_comm.hpp"
 #include "gmd_cpu_engine.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_progress.hpp"
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 #include "gmd_fused_loops.cuh"
-#include "gmd_pme.cuh"
+#include "gmd_pme.hpp"
 #endif
 #include <omp.h>
 
@@ -45,7 +45,7 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 #define GMD_DIST_CUDA_TRY(call) \
   gmd::dev::check_status_at((call), "DistDD engine", __FILE__, __LINE__)
 #endif
@@ -138,7 +138,7 @@ void choose_3d_brick_grid(int32_t P,
 // Multi-Node 3D Brick Spatial Domain Decomposition Engine (`gmd_dist_dd_t`)
 // ============================================================================
 struct gmd_dist_dd_t : gmd::DdNonbondedHostData
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
                      , gmd::DdGpuSubdomain
 #endif
 {
@@ -148,7 +148,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
   bool use_cuda = false;
   int32_t device_id = 0;
   int32_t num_threads = 1;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   gmd::dev::StreamHandle stream = nullptr;
 #endif
 
@@ -206,7 +206,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
   std::vector<int32_t> active_pairs14;
 
   // Optional PME reciprocal engine on root rank (PP-PME offload for exact Smooth PME parity)
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   std::unique_ptr<gmd::GpuPmeState> root_pme_gpu;
 #endif
   std::vector<int32_t> pme_excl_pairs;
@@ -234,7 +234,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
   std::vector<int32_t> cpu_row_ptr;
   std::vector<int32_t> cpu_col_idx;
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   // Plimpton swap-specific GPU buffers (common subdomain buffers live in `gmd::DdGpuSubdomain`).
   bool use_gpu_direct_mpi = false;
   int32_t cap_swap_idx = 0;
@@ -280,7 +280,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
     }
   }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   void ensure_gpu_swap_caps(int32_t req_idx, int32_t req_dev_atoms, int32_t req_pin_atoms) {
     if (!use_cuda) return;
     gmd::dev::set_device(device_id, "dist.swap_caps");
@@ -305,7 +305,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
 #endif
 
   void destroy() {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     root_pme_gpu.reset();
     if (use_cuda) {
       gmd::dev::set_device_nothrow(device_id);
@@ -322,7 +322,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
   // Pull live local `x, v` from GPU (or CPU arrays) back into `owned[0..nlocal)` prior to migration.
   void pull_local_state_into_owned(bool sync_v) {
     if (nlocal <= 0) return;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda) {
       gmd::dev::set_device(device_id, "dist.pull_local");
       gmd::dev::copy_d2h_async(h_x_all.data(), d_x, static_cast<size_t>(nlocal) * 3, stream,
@@ -360,7 +360,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
           owner_coord(2, wx[2]) == coords[2]) {
         OwnedAtomRecord rec{};
         rec.global_idx = g;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         rec.species = single_model_direct_types ? models[0].sys_to_model[h_atom_species[g]]
                                                 : h_atom_species[g];
 #else
@@ -636,7 +636,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
       sort_uniq(active_pairs14);
     }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda) {
       gmd::dev::set_device(device_id, "dist.rebuild");
       ensure_local_cap(std::max(1, nlocal), "dist");
@@ -780,7 +780,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
   //   - Remote cross-rank swaps pack ONLY the O((N/P)^{2/3}) boundary surface on GPU and transfer
   //     either directly via CUDA-aware MPI (zero host staging) or via pinned surface-only staging.
   void exchange_forward_ghost_positions() {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda) {
       if (swaps.empty()) return;
       gmd::dev::set_device(device_id, "dist.fwd_halo");
@@ -952,7 +952,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
     double pe_local = 0.0;
     double vir_local[6] = {};
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda) {
       gmd::dev::set_device(device_id, "dist.eval");
       if (nall > 0) {
@@ -1109,7 +1109,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
         has_bonded || (enable_nonbonded && coul_method == GMD_COUL_PME);
     const bool need_cpu_mlip_reverse = (!use_cuda && has_mlip_models);
     if (need_cpu_mlip_reverse || need_host_bonded_or_pme) {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       if (use_cuda && nall > 0) {
         gmd::dev::set_device(device_id, "dist.host_bonded_x");
         gmd::dev::copy_d2h_async(h_x_all.data(), d_x, static_cast<size_t>(nall) * 3, stream,
@@ -1151,7 +1151,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
       }
 
       if (nlocal > 0) {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         if (use_cuda) {
           const int32_t n3 = nlocal * 3;
           gmd::dev::copy_h2d_async(d_halo_df, h_df_all.data(), static_cast<size_t>(n3), stream,
@@ -1228,7 +1228,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
         gx[3 * g + 2] = pts[k].x[2];
       }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       if (use_cuda && root_pme_gpu) {
         gmd::dev::set_device(device_id, "dist.root_pme");
         struct PmeTmpBufs {
@@ -1311,7 +1311,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
 
   void compute_global_ke_tensor6(double ke6_glob[6]) {
     double ke6_loc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda) {
       if (nlocal > 0) {
         gmd::dev::set_device(device_id, "dist.ke6");
@@ -1350,7 +1350,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
 
   double compute_global_ke() {
     double ke_loc = 0.0;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda) {
       if (nlocal > 0) {
         gmd::dev::set_device(device_id, "dist.ke");
@@ -1383,7 +1383,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
       double v[3];
     };
     std::vector<IdVec3> my_items(nlocal);
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda && nlocal > 0) {
       gmd::dev::set_device(device_id, "dist.gather_array");
       const double* src_d = (mode_xvf == 0) ? d_x : ((mode_xvf == 1) ? d_v : d_f);
@@ -1434,7 +1434,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
         owned[i].v[0] = owned[i].v[1] = owned[i].v[2] = 0.0;
         h_v_loc[3 * i + 0] = h_v_loc[3 * i + 1] = h_v_loc[3 * i + 2] = 0.0;
       }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       if (use_cuda && nlocal > 0) {
         gmd::dev::set_device(device_id, "dist.zero_v");
         gmd::dev::zero_async(d_v, static_cast<size_t>(nlocal) * 3, stream, "dist.zero_v");
@@ -1457,7 +1457,7 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
         h_v_loc[3 * i + a] = gv[3 * g + a];
       }
     }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (use_cuda && nlocal > 0) {
       gmd::dev::set_device(device_id, "dist.mb_v");
       gmd::dev::copy_h2d_async(d_v, h_v_loc.data(), static_cast<size_t>(nlocal) * 3, stream,
@@ -1506,7 +1506,7 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
     std::string req_be = (desc && desc->backend && desc->backend[0])
                              ? gmd::fmt_detail::to_lower(desc->backend)
                              : "auto";
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     const int n_cuda_devs = gmd::dev::device_count();
 
     if (req_be == "auto") {
@@ -1596,7 +1596,7 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
 
     // Load compiled GQC MLIP `.so` models on rank GPU
     double max_rcut = 0.0;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (pot->n_models > 0 && pot->models) {
       eng->has_mlip_models = true;
       eng->models.resize(pot->n_models);
@@ -1635,7 +1635,7 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
               GMD_LJ_12_6, eng->nb_rcut, 1.0, c6_sum, c12_sum, eng->lrc_vir_coeff);
         }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         if (eng->coul_method == GMD_COUL_PME && eng->use_cuda && eng->comm->rank() == 0) {
           eng->root_pme_gpu = std::make_unique<gmd::GpuPmeState>();
           eng->root_pme_gpu->init(eng->box, eng->nb_rcut, eng->coul_alpha,
@@ -1684,7 +1684,7 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
     eng->ghost_rcut = static_cast<double>(eng->halo_layers) * max_rcut;
 
     // Allocate persistent GPU metadata & scalar reduction buffers
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (eng->use_cuda) {
       gmd::dev::set_device(eng->device_id, "dist.init_scalars");
       eng->init_common_scalars(eng->n_total, /*ke_count=*/6);
@@ -1816,7 +1816,7 @@ int32_t gmd_dist_dd_set_velocities(gmd_dist_dd_handle_t handle, const double* ve
         handle->h_v_loc[3 * i + a] = gv[3 * g + a];
       }
     }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (handle->use_cuda && handle->nlocal > 0) {
       gmd::dev::set_device(handle->device_id, "dist.set_velocities");
       gmd::dev::copy_h2d_async(handle->d_v, handle->h_v_loc.data(),
@@ -1968,7 +1968,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
 
       auto compute_global_fmax = [&]() -> double {
         double loc_fmax = 0.0;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         if (handle->use_cuda && handle->nlocal > 0) {
           gmd::dev::set_device(handle->device_id, "dist.min_fmax");
           std::vector<double> hf(static_cast<size_t>(handle->nlocal) * 3);
@@ -2003,7 +2003,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       for (int64_t step = 1; step <= stage->steps && !converged; ++step) {
         // Pull forces to host on GPU for clean exact global FIRE dot-products & step clamp
         std::vector<double> hf_loc;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         if (handle->use_cuda && handle->nlocal > 0) {
           hf_loc.resize(static_cast<size_t>(handle->nlocal) * 3);
           gmd::dev::set_device(handle->device_id, "dist.fire_f");
@@ -2086,7 +2086,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           handle->h_x_all[3 * i + 2] = handle->owned[i].x[2];
         }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         if (handle->use_cuda && handle->nlocal > 0) {
           gmd::dev::set_device(handle->device_id, "dist.fire_upload");
           gmd::dev::copy_h2d_async(handle->d_x, handle->h_x_all.data(),
@@ -2272,7 +2272,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
 
     for (int64_t step = 1; step <= total_steps; ++step) {
       if (step == stage->warmup + 1) {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         if (handle->use_cuda) {
           gmd::dev::set_device(handle->device_id, "dist.warmup_sync");
           gmd::dev::sync_stream(handle->stream, "dist.warmup_sync");
@@ -2298,7 +2298,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       const bool do_skin_check = (step % check_every == 0) || need_baro || check_skin_next;
       check_skin_next = false;
       int32_t local_rebuild = (handle->skin <= 0.0 || force_rebuild_next) ? 1 : 0;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       if (handle->use_cuda) {
         if (handle->nlocal > 0) {
           gmd::dev::set_device(handle->device_id, "dist.verlet_half1");
@@ -2362,7 +2362,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
 
       // D. Second half-step velocity kick + optional tag-seeded Langevin / global CSVR / C-rescale NPT.
       const uint64_t step_seed = seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL);
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       if (handle->use_cuda) {
         if (handle->nlocal > 0) {
           gmd::dev::set_device(handle->device_id, "dist.verlet_half2");
@@ -2419,7 +2419,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
           alpha = gmd::bussi_csvr_alpha(ke_now, target_ke, ndof, dt_over_tau, rng);
         }
         handle->comm->bcast_raw(&alpha, sizeof(double), /*root=*/0);
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         if (handle->use_cuda) {
           if (handle->nlocal > 0) {
             gmd::dev::set_device(handle->device_id, "dist.csvr");
@@ -2461,7 +2461,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
             for (int a = 0; a < 3; ++a) sw.shift[a] *= mu3[a];
           }
           const double im0 = 1.0 / mu3[0], im1 = 1.0 / mu3[1], im2 = 1.0 / mu3[2];
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
           if (handle->use_cuda) {
             if (handle->nlocal > 0) {
               gmd::dev::set_device(handle->device_id, "dist.barostat");
@@ -2576,7 +2576,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
         const int64_t st_cur = in_prod ? prod_step : step;
         const int64_t st_tot = in_prod ? stage->steps : stage->warmup;
         if (prog.should_report(st_cur, st_tot)) {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
           if (handle->use_cuda) {
             gmd::dev::set_device(handle->device_id, "dist.progress_sync");
             gmd::dev::sync_stream(handle->stream, "dist.progress_sync");
@@ -2596,7 +2596,7 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       }
     }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     if (handle->use_cuda) {
       gmd::dev::set_device(handle->device_id, "dist.final_sync");
       gmd::dev::sync_stream(handle->stream, "dist.final_sync");

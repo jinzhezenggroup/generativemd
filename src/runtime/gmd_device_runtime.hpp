@@ -31,16 +31,12 @@
 
 #ifdef GMD_HAS_CUDA
 #include <cuda_runtime.h>
-#ifdef __CUDACC__
-#include <cub/device/device_radix_sort.cuh>
-#include <cub/device/device_scan.cuh>
-#endif
 #elif defined(GMD_HAS_HIP)
 #include <hip/hip_runtime.h>
-#ifdef __HIPCC__
-#include <hipcub/device/device_radix_sort.hpp>
-#include <hipcub/device/device_scan.hpp>
 #endif
+
+#if (defined(GMD_HAS_CUDA) || defined(GMD_HAS_HIP)) && !defined(GMD_HAS_GPU)
+#define GMD_HAS_GPU 1
 #endif
 
 namespace gmd::dev {
@@ -58,6 +54,8 @@ using StreamHandle = cudaStream_t;
 using EventHandle = cudaEvent_t;
 using StatusCode = cudaError_t;
 inline constexpr StatusCode kStatusOk = cudaSuccess;
+using Vec4f = float4;
+using Vec4i = int4;
 #elif defined(GMD_HAS_HIP)
 inline constexpr BackendKind kActiveBackend = BackendKind::Hip;
 inline constexpr bool kHasGpuBackend = true;
@@ -65,6 +63,8 @@ using StreamHandle = hipStream_t;
 using EventHandle = hipEvent_t;
 using StatusCode = hipError_t;
 inline constexpr StatusCode kStatusOk = hipSuccess;
+using Vec4f = float4;
+using Vec4i = int4;
 #else
 inline constexpr BackendKind kActiveBackend = BackendKind::Cpu;
 inline constexpr bool kHasGpuBackend = false;
@@ -72,7 +72,21 @@ using StreamHandle = void*;
 using EventHandle = void*;
 using StatusCode = int32_t;
 inline constexpr StatusCode kStatusOk = 0;
+struct alignas(16) Vec4f {
+  float x, y, z, w;
+};
+struct alignas(16) Vec4i {
+  int32_t x, y, z, w;
+};
 #endif
+
+inline constexpr Vec4f make_vec4f(float x, float y, float z, float w) noexcept {
+  return Vec4f{x, y, z, w};
+}
+
+inline constexpr Vec4i make_vec4i(int32_t x, int32_t y, int32_t z, int32_t w) noexcept {
+  return Vec4i{x, y, z, w};
+}
 
 inline constexpr const char* backend_name() noexcept {
   if constexpr (kActiveBackend == BackendKind::Cuda) {
@@ -835,26 +849,50 @@ struct CapturedGraph {
 };
 
 // ----------------------------------------------------------------------------
-// Parallel device scan & radix-sort primitives (CUB on CUDA, hipCUB on HIP, C++17 on CPU)
+// Parallel device scan & radix-sort primitives (out-of-line CUB/hipCUB on GPU,
+// pure C++17 fallback on CPU). Callable from standard host C++17 .cpp files.
 // ----------------------------------------------------------------------------
 
-#if (!defined(GMD_HAS_CUDA) && !defined(GMD_HAS_HIP)) || defined(__CUDACC__) || defined(__HIPCC__)
+#ifdef GMD_HAS_GPU
+namespace detail {
+size_t exclusive_sum_i32_temp_bytes(int32_t n, const char* what);
+void exclusive_sum_i32_async(void* d_tmp,
+                             size_t& tmp_bytes,
+                             const int32_t* d_in,
+                             int32_t* d_out,
+                             int32_t n,
+                             StreamHandle stream,
+                             const char* what);
+size_t inclusive_sum_i32_temp_bytes(int32_t n);
+void inclusive_sum_i32_async(void* d_tmp,
+                             size_t& tmp_bytes,
+                             const int32_t* d_in,
+                             int32_t* d_out,
+                             int32_t n,
+                             StreamHandle stream,
+                             const char* what);
+size_t radix_sort_pairs_u32_i32_temp_bytes(int32_t n, int begin_bit, int end_bit);
+void radix_sort_pairs_u32_i32_async(void* d_tmp,
+                                    size_t& tmp_bytes,
+                                    const uint32_t* d_keys_in,
+                                    uint32_t* d_keys_out,
+                                    const int32_t* d_vals_in,
+                                    int32_t* d_vals_out,
+                                    int32_t n,
+                                    int begin_bit,
+                                    int end_bit,
+                                    StreamHandle stream,
+                                    const char* what);
+}  // namespace detail
+#endif
 
 template <typename T>
 inline size_t exclusive_sum_temp_bytes(int32_t n, const char* what = "exclusive_sum_temp_bytes") {
   if (n <= 0) return 0;
-#ifdef GMD_HAS_CUDA
-  size_t need = 0;
-  check_status(cub::DeviceScan::ExclusiveSum(nullptr, need, static_cast<const T*>(nullptr),
-                                             static_cast<T*>(nullptr), n),
-               what);
-  return need;
-#elif defined(GMD_HAS_HIP)
-  size_t need = 0;
-  check_status(hipcub::DeviceScan::ExclusiveSum(nullptr, need, static_cast<const T*>(nullptr),
-                                                static_cast<T*>(nullptr), n),
-               what);
-  return need;
+#ifdef GMD_HAS_GPU
+  static_assert(std::is_same_v<T, int32_t>,
+                "GPU exclusive_sum_temp_bytes is instantiated for int32_t in gmd_device_primitives.cu");
+  return detail::exclusive_sum_i32_temp_bytes(n, what);
 #else
   (void)what;
   return 0;
@@ -870,12 +908,10 @@ inline void exclusive_sum_async(void* d_tmp,
                                 StreamHandle stream,
                                 const char* what = "exclusive_sum_async") {
   if (n <= 0) return;
-#ifdef GMD_HAS_CUDA
-  size_t tb = tmp_bytes;
-  check_status(cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
-#elif defined(GMD_HAS_HIP)
-  size_t tb = tmp_bytes;
-  check_status(hipcub::DeviceScan::ExclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
+#ifdef GMD_HAS_GPU
+  static_assert(std::is_same_v<T, int32_t>,
+                "GPU exclusive_sum_async is instantiated for int32_t in gmd_device_primitives.cu");
+  detail::exclusive_sum_i32_async(d_tmp, tmp_bytes, d_in, d_out, n, stream, what);
 #else
   (void)d_tmp;
   (void)tmp_bytes;
@@ -893,18 +929,10 @@ inline void exclusive_sum_async(void* d_tmp,
 template <typename T>
 inline size_t inclusive_sum_temp_bytes(int32_t n) {
   if (n <= 0) return 0;
-#ifdef GMD_HAS_CUDA
-  size_t need = 0;
-  check_status(cub::DeviceScan::InclusiveSum(nullptr, need, static_cast<const T*>(nullptr),
-                                             static_cast<T*>(nullptr), n),
-               "inclusive_sum_temp_bytes");
-  return need;
-#elif defined(GMD_HAS_HIP)
-  size_t need = 0;
-  check_status(hipcub::DeviceScan::InclusiveSum(nullptr, need, static_cast<const T*>(nullptr),
-                                                static_cast<T*>(nullptr), n),
-               "inclusive_sum_temp_bytes");
-  return need;
+#ifdef GMD_HAS_GPU
+  static_assert(std::is_same_v<T, int32_t>,
+                "GPU inclusive_sum_temp_bytes is instantiated for int32_t in gmd_device_primitives.cu");
+  return detail::inclusive_sum_i32_temp_bytes(n);
 #else
   return 0;
 #endif
@@ -919,12 +947,10 @@ inline void inclusive_sum_async(void* d_tmp,
                                 StreamHandle stream,
                                 const char* what = "inclusive_sum_async") {
   if (n <= 0) return;
-#ifdef GMD_HAS_CUDA
-  size_t tb = tmp_bytes;
-  check_status(cub::DeviceScan::InclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
-#elif defined(GMD_HAS_HIP)
-  size_t tb = tmp_bytes;
-  check_status(hipcub::DeviceScan::InclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
+#ifdef GMD_HAS_GPU
+  static_assert(std::is_same_v<T, int32_t>,
+                "GPU inclusive_sum_async is instantiated for int32_t in gmd_device_primitives.cu");
+  detail::inclusive_sum_i32_async(d_tmp, tmp_bytes, d_in, d_out, n, stream, what);
 #else
   (void)d_tmp;
   (void)tmp_bytes;
@@ -941,22 +967,10 @@ inline void inclusive_sum_async(void* d_tmp,
 template <typename K, typename V>
 inline size_t radix_sort_pairs_temp_bytes(int32_t n, int begin_bit = 0, int end_bit = sizeof(K) * 8) {
   if (n <= 0) return 0;
-#ifdef GMD_HAS_CUDA
-  size_t need = 0;
-  check_status(cub::DeviceRadixSort::SortPairs(nullptr, need, static_cast<const K*>(nullptr),
-                                               static_cast<K*>(nullptr),
-                                               static_cast<const V*>(nullptr),
-                                               static_cast<V*>(nullptr), n, begin_bit, end_bit),
-               "radix_sort_pairs_temp_bytes");
-  return need;
-#elif defined(GMD_HAS_HIP)
-  size_t need = 0;
-  check_status(hipcub::DeviceRadixSort::SortPairs(nullptr, need, static_cast<const K*>(nullptr),
-                                                  static_cast<K*>(nullptr),
-                                                  static_cast<const V*>(nullptr),
-                                                  static_cast<V*>(nullptr), n, begin_bit, end_bit),
-               "radix_sort_pairs_temp_bytes");
-  return need;
+#ifdef GMD_HAS_GPU
+  static_assert(std::is_same_v<K, uint32_t> && std::is_same_v<V, int32_t>,
+                "GPU radix_sort_pairs_temp_bytes is instantiated for (uint32_t, int32_t)");
+  return detail::radix_sort_pairs_u32_i32_temp_bytes(n, begin_bit, end_bit);
 #else
   (void)begin_bit;
   (void)end_bit;
@@ -977,16 +991,11 @@ inline void radix_sort_pairs_async(void* d_tmp,
                                    StreamHandle stream,
                                    const char* what = "radix_sort_pairs_async") {
   if (n <= 0) return;
-#ifdef GMD_HAS_CUDA
-  size_t tb = tmp_bytes;
-  check_status(cub::DeviceRadixSort::SortPairs(d_tmp, tb, d_keys_in, d_keys_out, d_vals_in,
-                                               d_vals_out, n, begin_bit, end_bit, stream),
-               what);
-#elif defined(GMD_HAS_HIP)
-  size_t tb = tmp_bytes;
-  check_status(hipcub::DeviceRadixSort::SortPairs(d_tmp, tb, d_keys_in, d_keys_out, d_vals_in,
-                                                  d_vals_out, n, begin_bit, end_bit, stream),
-               what);
+#ifdef GMD_HAS_GPU
+  static_assert(std::is_same_v<K, uint32_t> && std::is_same_v<V, int32_t>,
+                "GPU radix_sort_pairs_async is instantiated for (uint32_t, int32_t)");
+  detail::radix_sort_pairs_u32_i32_async(d_tmp, tmp_bytes, d_keys_in, d_keys_out, d_vals_in,
+                                         d_vals_out, n, begin_bit, end_bit, stream, what);
 #else
   (void)d_tmp;
   (void)tmp_bytes;
@@ -1012,58 +1021,6 @@ inline void radix_sort_pairs_async(void* d_tmp,
   std::memcpy(d_vals_out, sorted_v.data(), static_cast<size_t>(n) * sizeof(V));
 #endif
 }
-
-#endif  // (!defined(GMD_HAS_CUDA) && !defined(GMD_HAS_HIP)) || defined(__CUDACC__) || defined(__HIPCC__)
-
-// ----------------------------------------------------------------------------
-// Portable device-side subgroup / virtual-warp primitives (CUDA 32-lane warp
-// & AMD ROCm HIP 32/64-lane wavefront with explicit sub-group width).
-// ----------------------------------------------------------------------------
-
-#if defined(__CUDACC__) || defined(__HIPCC__)
-
-template <typename T>
-__device__ __forceinline__ T shfl_sync(unsigned mask, T val, int src_lane, int width = 32) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  (void)mask;
-  return __shfl(val, src_lane, width);
-#else
-  return __shfl_sync(mask, val, src_lane, width);
-#endif
-}
-
-template <typename T>
-__device__ __forceinline__ T shfl_down_sync(unsigned mask, T val, int delta, int width = 32) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  (void)mask;
-  return __shfl_down(val, delta, width);
-#else
-  return __shfl_down_sync(mask, val, delta, width);
-#endif
-}
-
-template <typename T>
-__device__ __forceinline__ T shfl_xor_sync(unsigned mask, T val, int lane_mask, int width = 32) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  (void)mask;
-  return __shfl_xor(val, lane_mask, width);
-#else
-  return __shfl_xor_sync(mask, val, lane_mask, width);
-#endif
-}
-
-// 32-lane virtual-warp ballot: identical bit mask across 32-lane CUDA/RDNA3 and 64-lane CDNA.
-__device__ __forceinline__ uint32_t warp32_ballot(bool pred) {
-#if defined(__HIP_DEVICE_COMPILE__)
-  const uint64_t full = __ballot(pred);
-  const int base = (static_cast<int>(threadIdx.x) & (warpSize - 1)) & ~31;
-  return static_cast<uint32_t>((full >> base) & 0xFFFFFFFFull);
-#else
-  return __ballot_sync(0xFFFFFFFFu, pred);
-#endif
-}
-
-#endif  // defined(__CUDACC__) || defined(__HIPCC__)
 
 }  // namespace gmd::dev
 
