@@ -25,3 +25,4 @@ repos:
     hooks:
       - id: zizmor
         args: ["--no-online-audits", "--min-severity", "low"]
+        files: ^\.github/workflows/.*\.ya?ml$
