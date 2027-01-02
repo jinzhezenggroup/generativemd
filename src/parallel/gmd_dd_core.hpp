@@ -19,11 +19,11 @@
 #include <string>
 #include <vector>
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 #include <generativeqc/c_api/mlip_cuda.h>
 #include "gmd_device_runtime.hpp"
-#include "gmd_kernels.cuh"
-#include "gmd_nb_cluster.cuh"
+#include "gmd_kernels.hpp"
+#include "gmd_nb_cluster.hpp"
 #include "gmd_progress.hpp"
 #include "gmd_spatial_pairs.cuh"
 
@@ -104,7 +104,7 @@ struct DdNonbondedHostData {
   }
 };
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 
 inline void dd_cuda_check(dev::StatusCode err, const char* ctx, const char* file, int line) {
   dev::check_status_at(err, ctx, file, line);
@@ -192,7 +192,7 @@ struct DdGpuSubdomain {
   int32_t* d_sys_type = nullptr;
   int32_t* d_tag = nullptr;
   int32_t* d_atom_cell = nullptr;
-  float4* d_cell_x4 = nullptr;
+  dev::Vec4f* d_cell_x4 = nullptr;
 
   // Device cell-list CSR buffers
   int32_t* d_cell_counts = nullptr;
@@ -447,7 +447,7 @@ struct DdGpuSubdomain {
   }
 };
 
-#endif  // GMD_HAS_CUDA
+#endif  // GMD_HAS_GPU
 
 }  // namespace gmd
 

@@ -237,22 +237,32 @@ def test_vendor_runtime_apis_isolated_to_src_runtime() -> None:
 
 
 def test_device_runtime_hal_declares_cuda_hip_and_cpu_backends() -> None:
-    """Verify the HAL headers provide complete CUDA, AMD ROCm HIP, and CPU branches."""
+    """Verify the HAL headers and primitives provide CUDA, AMD ROCm HIP, and CPU branches."""
     dev_hdr = (RUNTIME_DIR / "gmd_device_runtime.hpp").read_text(encoding="utf-8")
+    prim_cu = (RUNTIME_DIR / "gmd_device_primitives.cu").read_text(encoding="utf-8")
     fft_hdr = (RUNTIME_DIR / "gmd_fft_runtime.hpp").read_text(encoding="utf-8")
 
     for tok in (
         "BackendKind::Cpu",
         "BackendKind::Cuda",
         "BackendKind::Hip",
+        "GMD_HAS_GPU",
         "GMD_HAS_HIP",
+        "Vec4f",
+        "Vec4i",
         "<hip/hip_runtime.h>",
-        "hipcub::DeviceScan::ExclusiveSum",
-        "hipcub::DeviceRadixSort::SortPairs",
         "hipGraphExecUpdate",
     ):
         assert tok in dev_hdr, (
-            f"Missing HIP HAL symbol {tok!r} in gmd_device_runtime.hpp"
+            f"Missing HIP/GPU HAL symbol {tok!r} in gmd_device_runtime.hpp"
+        )
+
+    for tok in (
+        "hipcub::DeviceScan::ExclusiveSum",
+        "hipcub::DeviceRadixSort::SortPairs",
+    ):
+        assert tok in prim_cu, (
+            f"Missing hipCUB primitive {tok!r} in gmd_device_primitives.cu"
         )
 
     for tok in (
@@ -289,4 +299,39 @@ def test_src_has_zero_handwritten_global_kernels() -> None:
         "All GPU device kernels and launches in generativemd/src/ must be compiled via "
         "generative-compiler (0 hand-written __global__ kernels or <<< launches allowed):\n"
         + "\n".join(offenders)
+    )
+
+
+def test_host_engine_and_parallel_are_pure_cpp17() -> None:
+    """Enforce that all host engine/parallel/sampling/io/cli sources are pure C++17.
+
+    Device compilation under ``src/`` is restricted solely to ``src/runtime/``.
+    All files outside ``src/runtime/`` must use ``.cpp``/``.hpp`` extensions,
+    ``GMD_HAS_GPU`` (not ``GMD_HAS_CUDA``), and ``gmd::dev::Vec4f``/``Vec4i``
+    (not raw CUDA ``float4``/``int4``).
+    """
+    bad_ext: list[str] = []
+    bad_tokens: list[str] = []
+    forbidden = re.compile(
+        r"\b(GMD_HAS_CUDA|__CUDACC__|__HIPCC__|float4|int4|make_float4|make_int4)\b"
+    )
+    for path in sorted(SRC_DIR.rglob("*")):
+        if not path.is_file() or RUNTIME_DIR in path.parents:
+            continue
+        if path.suffix in {".cu", ".cuh"}:
+            bad_ext.append(str(path.relative_to(ROOT)))
+        if path.suffix not in {".h", ".hpp", ".c", ".cpp"}:
+            continue
+        cleaned = _strip_cpp_comments_and_strings(path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            m = forbidden.search(line)
+            if m:
+                bad_tokens.append(f"{path.relative_to(ROOT)}:{lineno}: {m.group(0)}")
+    assert not bad_ext, (
+        "Only src/runtime/ may contain .cu/.cuh files; host code must be pure .cpp/.hpp:\n"
+        + "\n".join(bad_ext)
+    )
+    assert not bad_tokens, (
+        "Host code outside src/runtime/ must use GMD_HAS_GPU and gmd::dev::Vec4f/Vec4i:\n"
+        + "\n".join(bad_tokens)
     )

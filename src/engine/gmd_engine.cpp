@@ -16,18 +16,18 @@
 #include "gmd_internal.hpp"
 #include <generativeqc/c_api/mlip_cuda.h>
 #include <dlfcn.h>
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 #include "gmd_constraints.cuh"
 #include "gmd_dense_fourier.cuh"
 #include "gmd_device_runtime.hpp"
 #include "gmd_frame_pullback.cuh"
 #include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
-#include "gmd_kernels.cuh"
-#include "gmd_nb_cluster.cuh"
-#include "gmd_nb_water.cuh"
+#include "gmd_kernels.hpp"
+#include "gmd_nb_cluster.hpp"
+#include "gmd_nb_water.hpp"
 #include "gmd_periodic_spline2d.cuh"
-#include "gmd_pme.cuh"
+#include "gmd_pme.hpp"
 #include "gmd_pme_excl.cuh"
 
 #include <cstddef>
@@ -53,18 +53,18 @@ static_assert(
 #include <string>
 #include <vector>
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 #define GMD_CUDA_TRY(call) gmd::dev::check_status_at((call), "engine", __FILE__, __LINE__)
 #endif
 
 namespace {
 
-#ifndef GMD_HAS_CUDA
+#ifndef GMD_HAS_GPU
 constexpr const char* kNoCudaBuildMsg =
     "CUDA backend was not enabled in this CPU-only build of libgmd_core";
 #endif
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 struct LoadedBundle {
   void* dl = nullptr;
   const gqc_mlip_cuda_info_t* info = nullptr;
@@ -182,7 +182,7 @@ struct gmd_engine_t {
   bool single_model_direct_types = false;
   int32_t n_vsites = 0;
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   int32_t n_img[3] = {0, 0, 0};
   int32_t nc[3] = {1, 1, 1};
   double cell_origin[3] = {};
@@ -207,11 +207,11 @@ struct gmd_engine_t {
   int32_t* d_sys_type = nullptr;  // directly holds model-0 type when single_model_direct_types
   int32_t* d_tag = nullptr;
   int32_t* d_atom_cell = nullptr;
-  float4* d_cell_x4 = nullptr;
+  gmd::dev::Vec4f* d_cell_x4 = nullptr;
 
   // Ghost metadata [cap_ghosts]
   int32_t* d_ghost_owner = nullptr;
-  int4* d_ghost_shift = nullptr;
+  gmd::dev::Vec4i* d_ghost_shift = nullptr;
 
   // Cell-list & CSR neighbor list
   int32_t* d_cell_counts = nullptr;
@@ -432,11 +432,11 @@ struct gmd_engine_t {
   bool neighbors_valid = false;
   bool owns_stream = true;
   gmd::dev::StreamHandle stream = nullptr;
-#endif  // GMD_HAS_CUDA
+#endif  // GMD_HAS_GPU
 
   ~gmd_engine_t() { destroy(); }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   void update_box_grid() {
     sync_cell();
     const double r_list = ghost_rcut + skin;
@@ -525,7 +525,7 @@ struct gmd_engine_t {
     const size_t n = static_cast<size_t>(new_cap);
     double *nx = nullptr, *nf = nullptr;
     int32_t *ntype = nullptr, *ntag = nullptr, *nac = nullptr;
-    float4* ncx4 = nullptr;
+    gmd::dev::Vec4f* ncx4 = nullptr;
     gmd::alloc_dev(nx, n * 3, "x");
     gmd::alloc_dev(nf, n * 3, "f");
     gmd::alloc_dev(ntype, n, "sys_type");
@@ -1638,11 +1638,11 @@ struct gmd_engine_t {
       gmd::dev::sync_stream(stream, "engine.mb_scale_sync");
     }
   }
-#endif  // GMD_HAS_CUDA
+#endif  // GMD_HAS_GPU
 
   void destroy() {
     cpu_eng.reset();
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     destroy_topo_graph();
     pme.destroy();
     water_nb.destroy();
@@ -1680,7 +1680,7 @@ struct gmd_engine_t {
                        h_scalar_i32, h_topo_ev7, h_fire4, h_cons_vir6);
     if (owns_stream) gmd::destroy_streams_all(stream);
     stream = nullptr;
-#endif  // GMD_HAS_CUDA
+#endif  // GMD_HAS_GPU
   }
 };
 
@@ -1689,7 +1689,7 @@ extern "C" {
 uint32_t gmd_api_version(void) { return GMD_C_API_VERSION; }
 
 int32_t gmd_has_cuda(void) {
-#if defined(GMD_HAS_CUDA) && GMD_HAS_CUDA
+#if defined(GMD_HAS_GPU) && GMD_HAS_GPU
   return 1;
 #else
   return 0;
@@ -1739,7 +1739,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
     }
 
     bool use_cpu = false;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     // Probe whether any supplied MLIP .so is CPU-only (HOST_EVAL without DEVICE_EVAL)
     // so `backend="auto"` transparently dispatches CPU-compiled MLIPs to CpuEngine.
     bool any_cpu_only_mlip = false;
@@ -1819,7 +1819,7 @@ int32_t gmd_engine_create_ex(const gmd_system_desc_t* sys,
       return 0;
     }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     eng->backend_name = "cuda";
     eng->device_id = req_dev;
     gmd::dev::set_device(eng->device_id, "engine.create");
@@ -2442,7 +2442,7 @@ int32_t gmd_engine_eval(gmd_engine_handle_t handle,
       }
       return 0;
     }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     gmd::dev::set_device(handle->device_id, "engine.eval");
     handle->rebuild_neighbors();
     gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
@@ -2492,7 +2492,7 @@ static int32_t copy_engine_vec3_api(gmd_engine_handle_t handle,
       }
       return 0;
     }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     gmd::dev::set_device(handle->device_id, "engine.vec3_api");
     double* dev_ptr = (which == 0) ? handle->d_x : ((which == 1) ? handle->d_v : handle->d_f);
     if (host_to_dev) {
@@ -2558,7 +2558,7 @@ int32_t gmd_engine_set_cell(gmd_engine_handle_t handle,
     double* d_box = handle->cpu_eng ? handle->cpu_eng->box : handle->box;
     double* d_tilt = handle->cpu_eng ? handle->cpu_eng->tilt : handle->tilt;
     if (!handle->cpu_eng) {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       gmd::dev::set_device(handle->device_id, "engine.set_cell");
 #else
       throw std::runtime_error(kNoCudaBuildMsg);
@@ -2574,7 +2574,7 @@ int32_t gmd_engine_set_cell(gmd_engine_handle_t handle,
       handle->cpu_eng->sync_cell();
       handle->cpu_eng->rebuild_neighbors();
     } else {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       handle->update_box_grid();
       handle->invalidate_topo_graph();
       handle->has_cell_hold = false;
@@ -2603,7 +2603,7 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
       if (out_result) *out_result = res;
       return 0;
     }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     gmd::dev::set_device(handle->device_id, "engine.run_stage");
     const std::string ens =
         gmd::fmt_detail::to_lower(stage->ensemble ? stage->ensemble : "nve");
@@ -3649,7 +3649,7 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
                             int64_t max_samples,
                             gmd_nemd_result_t* out_result) {
   if (!handle || !desc || !out_bin_centers_ang || !out_bin_temp_k || !out_bin_counts) return 1;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   try {
     gmd::dev::set_device(handle->device_id, "nemd.run");
     const int32_t ax = std::clamp(desc->axis, 0, 2);
@@ -4006,7 +4006,7 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
                                 int64_t max_samples,
                                 gmd_cv_stage_result_t* out_result) {
   if (!handle || !desc) return 1;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
   try {
     const int32_t cv_kind = std::clamp(desc->cv_kind, 0, 2);
     const int n_req = (cv_kind == 0) ? 2 : ((cv_kind == 1) ? 3 : 4);
@@ -4272,7 +4272,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
     const int32_t n = handle->nlocal;
     const int64_t ndof =
         is_cpu ? handle->cpu_eng->constrained_ndof()
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
                : handle->constrained_ndof();
 #else
                : std::max<int64_t>(1, 3LL * std::max<int32_t>(1, n - handle->n_vsites) - 3LL);
@@ -4288,7 +4288,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
       traj = std::make_unique<gmd::TrajectoryWriter>(desc->traj_path, n, dt_fs, false);
     }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     int32_t* d_act_idx = nullptr;
     double* d_act_f = nullptr;
     auto cleanup_enh = [&]() {
@@ -4302,7 +4302,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
 #endif
 
     try {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       if (!is_cpu) {
         gmd::dev::set_device(handle->device_id, "enh.run");
         if (n_act > 0) {
@@ -4348,7 +4348,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
           out_pe = pe_val;
           out_vbias = v_bias;
         }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         else {
           handle->evaluate_potential(ago, need_e, false, need_e ? &pe_val : nullptr, nullptr);
           if (n_act > 0) {
@@ -4395,7 +4395,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
         handle->cpu_eng->project_initial_positions();
         handle->cpu_eng->rebuild_neighbors();
       }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       else {
         handle->project_initial_positions();
         handle->rebuild_neighbors();
@@ -4409,7 +4409,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
 
       std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
       const double half_dt_ftm2v = 0.5 * dt_ps * gmd::kFtm2v;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       const double skin_val = is_cpu ? handle->cpu_eng->skin : handle->skin;
       const double half_skin_sq = (0.5 * skin_val) * (0.5 * skin_val);
       const int blk_n = (n + 255) / 256;
@@ -4433,7 +4433,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
       for (int64_t step = 1; step <= total_steps; ++step) {
         if (step == desc->warmup_steps + 1) {
           ws.cumulative_work_ev = 0.0;
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
           if (!is_cpu) gmd::dev::sync_stream(handle->stream, "enh.warmup_sync");
 #endif
           rebuilds = 0;
@@ -4500,7 +4500,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
             for (double& vk : ce.v) vk *= alpha;
           }
         }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
         else {
           const bool has_cons = handle->has_constraints();
           if (has_cons) {
@@ -4569,7 +4569,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
                               ce.lo, ce.box, ce.pbc, ce.species_names, ce.atom_species,
                               ce.x.data(), ce.v.data(), ce.tilt);
           }
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
           else {
             gmd::dev::copy_d2h_async(hx.data(), handle->d_x, hx.size(), handle->stream,
                                      "enh.traj_x");
@@ -4595,7 +4595,7 @@ int32_t gmd_engine_run_enhanced_dist(gmd_engine_handle_t handle,
         }
       }
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
       if (!is_cpu) gmd::dev::sync_stream(handle->stream, "enh.final_sync");
 #endif
       ws.sync_all_multi_walker_abf();
@@ -4684,7 +4684,7 @@ int32_t gmd_engine_batch_eval_qmmm(gmd_engine_handle_t* handles,
                                    double** out_forces_ev_ang) {
   if (!handles || n_handles <= 0) return 1;
   try {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     const int32_t B = n_handles;
     const int32_t dev_id = handles[0] ? handles[0]->device_id : 0;
     const auto* ref_qm = handles[0] ? &handles[0]->qmmm : nullptr;
@@ -4768,7 +4768,7 @@ int32_t gmd_engine_batch_run_stage_qmmm(gmd_engine_handle_t* handles,
                                         gmd_stage_result_t* out_results) {
   if (!handles || n_handles <= 0 || !stages) return 1;
   try {
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
     const int32_t B = n_handles;
     const int32_t dev_id = handles[0] ? handles[0]->device_id : 0;
     const auto* ref_qm = handles[0] ? &handles[0]->qmmm : nullptr;

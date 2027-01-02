@@ -3,7 +3,7 @@
 //
 // Isolates vendor FFT loading and execution (lazily dlopen'd cuFFT under CUDA,
 // lazily dlopen'd hipFFT under AMD ROCm HIP, extensible to VkFFT / PocketFFT
-// without changing `gmd_pme.cuh`).
+// without changing `gmd_pme.hpp`).
 
 #ifndef GENERATIVEMD_GMD_FFT_RUNTIME_HPP
 #define GENERATIVEMD_GMD_FFT_RUNTIME_HPP

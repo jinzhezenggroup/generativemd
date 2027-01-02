@@ -459,7 +459,7 @@ def _preload_nvidia_cufft() -> None:
 
     ``libgmd_core.so`` intentionally has zero hard ``DT_NEEDED`` dependency on ``libcufft.so`` so
     a single universal wheel loads cleanly on CPU-only Linux machines. Preloading the pip-installed
-    ``nvidia.cufft`` shared library with ``RTLD_GLOBAL`` lets ``gmd_pme.cuh`` resolve cuFFT symbols
+    ``nvidia.cufft`` shared library with ``RTLD_GLOBAL`` lets ``gmd_pme.hpp`` resolve cuFFT symbols
     automatically on GPU hosts without requiring ``LD_LIBRARY_PATH`` configuration.
     """
     candidates: list[Path] = []

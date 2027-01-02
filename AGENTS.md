@@ -28,7 +28,7 @@ When resolving issues or implementing new features, **do not work around compile
 
 ## Build, Test, and ABI Guidelines
 
-- **Keep C ABI synchronized**: Any change to `include/generativemd/gmd_c_api.h` must be mirrored in `python/generativemd/core/simulation.py` (`ctypes` struct fields/types) and verified against both GPU (`src/engine/gmd_engine.cu`) and CPU (`src/engine/gmd_cpu_engine.hpp`) engines.
+- **Keep C ABI synchronized**: Any change to `include/generativemd/gmd_c_api.h` must be mirrored in `python/generativemd/core/simulation.py` (`ctypes` struct fields/types) and verified against both GPU (`src/engine/gmd_engine.cpp`) and CPU (`src/engine/gmd_cpu_engine.hpp`) engines.
 - **Compilation cache**: Prefer `ccache` (`CMAKE_CXX_COMPILER_LAUNCHER=ccache`, `CMAKE_CUDA_COMPILER_LAUNCHER=ccache`) for CMake builds.
 - **GPU execution**: On Slurm clusters, run all real-GPU tests, benchmarks, and sanitizers through `srun` with an explicit finite `--time` and compatible `--gres`; do not bypass Slurm device visibility.
 - **CPU parity**: New MD features (minimizers, barostats, MLIP evaluation) should work on both the CUDA GPU backend and the OpenMP CPU backend whenever feasible, including CPU-only builds (`-DGMD_ENABLE_CUDA=OFF`).

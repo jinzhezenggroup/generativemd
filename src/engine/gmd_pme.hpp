@@ -20,7 +20,7 @@
 
 #include "gmd_device_runtime.hpp"
 #include "gmd_fft_runtime.hpp"
-#include "gmd_kernels.cuh"
+#include "gmd_kernels.hpp"
 #include "gmd_particle_mesh.cuh"
 #include "gmd_pme_excl.cuh"
 

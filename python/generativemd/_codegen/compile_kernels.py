@@ -59,6 +59,7 @@ REQUIRED_COMPILER_CONTRACT: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
         (
             "compile_low_ir_for_target",
             "emit_low_ir_dual_header",
+            "split_gpu_dual_header",
         ),
     ),
 )
@@ -112,6 +113,27 @@ def _write_if_changed(path: Path, content: str) -> bool:
     return True
 
 
+def _write_dual_and_device_tu(
+    out_dir: Path,
+    stem: str,
+    raw_header: str,
+    *,
+    namespace: str,
+) -> int:
+    """Write ``<stem>.cuh`` (host+dual header) and ``<stem>_device.cu`` (compiled device TU)."""
+    from generative_compiler.low_ir.target_backend import split_gpu_dual_header
+
+    host_hdr, device_cu = split_gpu_dual_header(
+        raw_header,
+        namespace=namespace,
+        cuda_macro="GMD_HAS_CUDA",
+        hip_macro="GMD_HAS_HIP",
+    )
+    w_hdr = _write_if_changed(out_dir / f"{stem}.cuh", host_hdr)
+    w_dev = _write_if_changed(out_dir / f"{stem}_device.cu", device_cu)
+    return int(w_hdr) + int(w_dev)
+
+
 def generate_target_headers(
     out_dir: Path,
     target: str,
@@ -140,7 +162,12 @@ def generate_target_headers(
             block_threads=128,
             device_target=device_target,
         )
-        w1 = _write_if_changed(out_dir / "gmd_indexed_kernels.cuh", stencil_hdr)
+        w1 = _write_dual_and_device_tu(
+            out_dir,
+            "gmd_indexed_kernels",
+            stencil_hdr,
+            namespace="gmd::compiled_stencils",
+        )
 
         pme_excl_hdr, _, _ = emit_indexed_stencil_header(
             all_pme_excl_stencil_specs(),
@@ -151,8 +178,13 @@ def generate_target_headers(
             block_threads=128,
             device_target=device_target,
         )
-        w2 = _write_if_changed(out_dir / "gmd_pme_excl.cuh", pme_excl_hdr)
-        return {"sincos_fused": n_sincos, "written": int(w1) + int(w2)}
+        w2 = _write_dual_and_device_tu(
+            out_dir,
+            "gmd_pme_excl",
+            pme_excl_hdr,
+            namespace="gmd::compiled_pme_excl",
+        )
+        return {"sincos_fused": n_sincos, "written": w1 + w2}
 
     if target == "particle_mesh":
         from generative_compiler.tensor.particle_mesh import (
@@ -166,8 +198,10 @@ def generate_target_headers(
             symbol_prefix="gmd_pm",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_particle_mesh.cuh", pm_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_particle_mesh", pm_hdr, namespace="gmd::compiled_pm"
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "constraints":
         from generative_compiler.tensor.constraint_kernel import (
@@ -183,8 +217,10 @@ def generate_target_headers(
             symbol_prefix="gmd_cons",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_constraints.cuh", cons_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_constraints", cons_hdr, namespace="gmd::compiled_constraints"
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "loops":
         from generative_compiler.tensor.fused_loop import emit_fused_loop_header
@@ -198,8 +234,10 @@ def generate_target_headers(
             block_threads=256,
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_fused_loops.cuh", loop_hdr)
-        return {"sincos_fused": n_loop_sincos, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_fused_loops", loop_hdr, namespace="gmd::compiled_loops"
+        )
+        return {"sincos_fused": n_loop_sincos, "written": w}
 
     if target == "pairs":
         from generative_compiler.tensor.spatial_tile_pair import (
@@ -214,8 +252,10 @@ def generate_target_headers(
             symbol_prefix="gmd_pair",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_spatial_pairs.cuh", pair_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_spatial_pairs", pair_hdr, namespace="gmd::compiled_pairs"
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "frames":
         from generative_compiler.tensor.frame_pullback import emit_frame_pullback_header
@@ -234,7 +274,9 @@ def generate_target_headers(
             symbol_prefix="gmd_frame",
             device_target=device_target,
         )
-        w1 = _write_if_changed(out_dir / "gmd_frame_pullback.cuh", frame_hdr)
+        w1 = _write_dual_and_device_tu(
+            out_dir, "gmd_frame_pullback", frame_hdr, namespace="gmd::compiled_frames"
+        )
 
         spline_hdr = emit_periodic_spline_2d_header(
             all_periodic_spline_2d_specs(),
@@ -242,8 +284,13 @@ def generate_target_headers(
             symbol_prefix="gmd_sp2d",
             device_target=device_target,
         )
-        w2 = _write_if_changed(out_dir / "gmd_periodic_spline2d.cuh", spline_hdr)
-        return {"sincos_fused": 0, "written": int(w1) + int(w2)}
+        w2 = _write_dual_and_device_tu(
+            out_dir,
+            "gmd_periodic_spline2d",
+            spline_hdr,
+            namespace="gmd::compiled_spline2d",
+        )
+        return {"sincos_fused": 0, "written": w1 + w2}
 
     if target == "dense_fourier":
         from generative_compiler.tensor.dense_fourier_pair import (
@@ -262,8 +309,13 @@ def generate_target_headers(
             symbol_prefix="gmd_dfp",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_dense_fourier.cuh", dfp_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir,
+            "gmd_dense_fourier",
+            dfp_hdr,
+            namespace="gmd::compiled_dense_fourier",
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "lowir_ops":
         from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
@@ -275,8 +327,10 @@ def generate_target_headers(
             namespace="gmd::compiled_ops",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_lowir_ops.cuh", ops_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_lowir_ops", ops_hdr, namespace="gmd::compiled_ops"
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "lowir_aux":
         from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
@@ -288,8 +342,10 @@ def generate_target_headers(
             namespace="gmd::compiled_aux",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_lowir_aux.cuh", aux_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_lowir_aux", aux_hdr, namespace="gmd::compiled_aux"
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "lowir_spatial":
         from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
@@ -303,8 +359,10 @@ def generate_target_headers(
             namespace="gmd::compiled_spatial",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_lowir_spatial.cuh", sp_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_lowir_spatial", sp_hdr, namespace="gmd::compiled_spatial"
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "lowir_cluster_nb":
         from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
@@ -316,8 +374,13 @@ def generate_target_headers(
             namespace="gmd::compiled_cluster_nb",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_lowir_cluster_nb.cuh", cl_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir,
+            "gmd_lowir_cluster_nb",
+            cl_hdr,
+            namespace="gmd::compiled_cluster_nb",
+        )
+        return {"sincos_fused": 0, "written": w}
 
     if target == "lowir_water_nb":
         from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
@@ -329,8 +392,10 @@ def generate_target_headers(
             namespace="gmd::compiled_water_nb",
             device_target=device_target,
         )
-        w = _write_if_changed(out_dir / "gmd_lowir_water_nb.cuh", wt_hdr)
-        return {"sincos_fused": 0, "written": int(w)}
+        w = _write_dual_and_device_tu(
+            out_dir, "gmd_lowir_water_nb", wt_hdr, namespace="gmd::compiled_water_nb"
+        )
+        return {"sincos_fused": 0, "written": w}
 
     msg = f"Unknown codegen target {target!r}; expected one of {CODEGEN_TARGETS}"
     raise ValueError(msg)

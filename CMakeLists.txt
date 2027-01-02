@@ -108,50 +108,63 @@ message(STATUS "${GMD_COMPILER_CHECK_OUT}")
 
 set(GMD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(GMD_GEN_HEADERS)
+set(GMD_GEN_DEVICE_SOURCES)
 if(NOT DEFINED GMD_CODEGEN_DEVICE_TARGET OR GMD_CODEGEN_DEVICE_TARGET STREQUAL "")
   set(GMD_CODEGEN_DEVICE_TARGET "dual_gpu")
 endif()
 
 # Fine-grained per-spec codegen rules so editing one specification only regenerates
-# its own headers and allows parallel build-time code generation.
+# its own headers + device TU and allows parallel build-time code generation.
 function(gmd_add_codegen_group TARGET_NAME)
-  cmake_parse_arguments(CG "" "" "OUTPUTS;SPEC_DEPENDS" ${ARGN})
+  cmake_parse_arguments(CG "" "" "OUTPUTS;DEVICE_OUTPUTS;SPEC_DEPENDS" ${ARGN})
   add_custom_command(
-    OUTPUT ${CG_OUTPUTS}
+    OUTPUT ${CG_OUTPUTS} ${CG_DEVICE_OUTPUTS}
     COMMAND "${Python3_EXECUTABLE}" "${GMD_CODEGEN_SCRIPT}"
             --out-dir "${GMD_GEN_DIR}" --target "${TARGET_NAME}"
             --device-target "${GMD_CODEGEN_DEVICE_TARGET}"
     DEPENDS "${GMD_CODEGEN_SCRIPT}" ${CG_SPEC_DEPENDS}
-    COMMENT "Generating TensorIR CUDA/HIP/C++17 header group '${TARGET_NAME}' (${GMD_CODEGEN_DEVICE_TARGET}) via generative-compiler"
+    COMMENT "Generating TensorIR CUDA/HIP/C++17 header+device group '${TARGET_NAME}' (${GMD_CODEGEN_DEVICE_TARGET}) via generative-compiler"
     VERBATIM
   )
   set(GMD_GEN_HEADERS ${GMD_GEN_HEADERS} ${CG_OUTPUTS} PARENT_SCOPE)
+  set(GMD_GEN_DEVICE_SOURCES ${GMD_GEN_DEVICE_SOURCES} ${CG_DEVICE_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
 gmd_add_codegen_group(indexed
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_indexed_kernels.cuh"
     "${GMD_GEN_DIR}/gmd_pme_excl.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_indexed_kernels_device.cu"
+    "${GMD_GEN_DIR}/gmd_pme_excl_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/topology_specs.py"
 )
 gmd_add_codegen_group(particle_mesh
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_particle_mesh.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_particle_mesh_device.cu"
 )
 gmd_add_codegen_group(constraints
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_constraints.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_constraints_device.cu"
 )
 gmd_add_codegen_group(loops
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_fused_loops.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_fused_loops_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/integrator_specs.py"
 )
 gmd_add_codegen_group(pairs
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_spatial_pairs.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_spatial_pairs_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/pair_specs.py"
 )
@@ -159,18 +172,25 @@ gmd_add_codegen_group(frames
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_frame_pullback.cuh"
     "${GMD_GEN_DIR}/gmd_periodic_spline2d.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_frame_pullback_device.cu"
+    "${GMD_GEN_DIR}/gmd_periodic_spline2d_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/frame_specs.py"
 )
 gmd_add_codegen_group(dense_fourier
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_dense_fourier.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_dense_fourier_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/qmmm_specs.py"
 )
 gmd_add_codegen_group(lowir_ops
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_lowir_ops.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_ops_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/tier1_specs.py"
@@ -178,6 +198,8 @@ gmd_add_codegen_group(lowir_ops
 gmd_add_codegen_group(lowir_aux
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_lowir_aux.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_aux_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/aux_md_specs.py"
@@ -185,6 +207,8 @@ gmd_add_codegen_group(lowir_aux
 gmd_add_codegen_group(lowir_spatial
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_lowir_spatial.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_spatial_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/spatial_nlist_specs.py"
@@ -192,6 +216,8 @@ gmd_add_codegen_group(lowir_spatial
 gmd_add_codegen_group(lowir_cluster_nb
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_lowir_cluster_nb.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_cluster_nb_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/cluster_nb_specs.py"
@@ -199,11 +225,13 @@ gmd_add_codegen_group(lowir_cluster_nb
 gmd_add_codegen_group(lowir_water_nb
   OUTPUTS
     "${GMD_GEN_DIR}/gmd_lowir_water_nb.cuh"
+  DEVICE_OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_water_nb_device.cu"
   SPEC_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/water_nb_specs.py"
 )
-add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS})
+add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS} ${GMD_GEN_DEVICE_SOURCES})
 
 set(GMD_INTERNAL_INCLUDE_DIRS
   "${GMD_GEN_DIR}"
@@ -216,38 +244,38 @@ set(GMD_INTERNAL_INCLUDE_DIRS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli"
 )
 
-set(GMD_CORE_CUDA_SOURCES
-  src/engine/gmd_engine.cu
-  src/parallel/gmd_dd_engine.cu
-  src/parallel/gmd_dist_dd.cu
-)
-
-# Pure host C++17 translation units (never compiled by nvcc, dramatically accelerating
-# incremental builds and isolating I/O, TOML, PIMD, enhanced sampling, comm, and QM/MM).
+# 100% pure C++17 host engine, parallel DD, I/O, TOML, PIMD, enhanced sampling, and QM/MM
+# translation units — NEVER compiled by nvcc/hipcc.
 set(GMD_CORE_CXX_SOURCES
-  src/io/gmd_formats.cpp
-  src/parallel/gmd_comm.cpp
+  src/engine/gmd_engine.cpp
   src/engine/gmd_qmmm.cpp
   src/engine/gmd_toml_runner.cpp
+  src/parallel/gmd_comm.cpp
+  src/parallel/gmd_dd_engine.cpp
+  src/parallel/gmd_dist_dd.cpp
+  src/io/gmd_formats.cpp
   src/sampling/gmd_enhanced.cpp
   src/sampling/gmd_pimd.cpp
 )
 
-set(GMD_CORE_SOURCES
-  ${GMD_CORE_CUDA_SOURCES}
-  ${GMD_CORE_CXX_SOURCES}
-)
-
-if(GMD_HAS_HIP)
-  set_source_files_properties(${GMD_CORE_CUDA_SOURCES} PROPERTIES LANGUAGE HIP)
-elseif(NOT GMD_HAS_CUDA)
-  # Compile all .cu translation units as standard C++17 when no GPU backend is enabled.
-  set_source_files_properties(
-    ${GMD_CORE_CUDA_SOURCES}
-    src/cli/main.cu
-    PROPERTIES LANGUAGE CXX
+# Device-only translation units compiled once by nvcc (CUDA) or hipcc (ROCm HIP):
+#   - src/runtime/gmd_device_primitives.cu: CUB / hipCUB scan & radix sort
+#   - ${GMD_GEN_DEVICE_SOURCES}: compiler-generated GPU kernels & launchers
+set(GMD_CORE_DEVICE_SOURCES)
+if(GMD_HAS_CUDA OR GMD_HAS_HIP)
+  set(GMD_CORE_DEVICE_SOURCES
+    src/runtime/gmd_device_primitives.cu
+    ${GMD_GEN_DEVICE_SOURCES}
   )
+  if(GMD_HAS_HIP)
+    set_source_files_properties(${GMD_CORE_DEVICE_SOURCES} PROPERTIES LANGUAGE HIP)
+  endif()
 endif()
+
+set(GMD_CORE_SOURCES
+  ${GMD_CORE_CXX_SOURCES}
+  ${GMD_CORE_DEVICE_SOURCES}
+)
 
 # Shared GPU + Multi-Core OpenMP + Multi-GPU / Multi-Node DD core library (`libgmd_core.so`).
 add_library(gmd_core SHARED ${GMD_CORE_SOURCES})
@@ -270,7 +298,7 @@ target_link_libraries(gmd_core PUBLIC
   ${CMAKE_DL_LIBS}
 )
 if(GMD_HAS_CUDA)
-  target_compile_definitions(gmd_core PUBLIC GMD_HAS_CUDA=1)
+  target_compile_definitions(gmd_core PUBLIC GMD_HAS_GPU=1 GMD_HAS_CUDA=1)
   target_include_directories(gmd_core PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   target_compile_options(gmd_core PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -Xcompiler=-fopenmp>
@@ -279,7 +307,7 @@ if(GMD_HAS_CUDA)
     ${GMD_CUDART_LIBS}
   )
 elseif(GMD_HAS_HIP)
-  target_compile_definitions(gmd_core PUBLIC GMD_HAS_HIP=1)
+  target_compile_definitions(gmd_core PUBLIC GMD_HAS_GPU=1 GMD_HAS_HIP=1)
   target_compile_options(gmd_core PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3 -fopenmp>
   )
@@ -293,10 +321,9 @@ if(GMD_ENABLE_MPI AND MPI_CXX_FOUND)
 endif()
 
 # Standalone HPC executable (`gmd`), linked against `gmd_core` so the multi-arch
-# CUDA fatbin is compiled and stored only once (~2x faster build & ~2x smaller wheel).
-set_source_files_properties(src/cli/main.cu PROPERTIES LANGUAGE CXX)
+# GPU fatbin is compiled and stored only once (~2x faster build & ~2x smaller wheel).
 add_executable(gmd
-  src/cli/main.cu
+  src/cli/main.cpp
 )
 
 target_include_directories(gmd PRIVATE ${GMD_INTERNAL_INCLUDE_DIRS})

@@ -76,7 +76,7 @@ inline int32_t build_gpu_csr_nlist(
     double r_list,
     const double* d_x,
     int32_t* d_atom_cell, int32_t* d_cell_counts, int32_t* d_cell_start,
-    int32_t* d_cell_write, float4* d_cell_x4,
+    int32_t* d_cell_write, dev::Vec4f* d_cell_x4,
     int32_t* d_nlist_cnt, int32_t* d_row_ptr, int32_t*& d_col_idx,
     void* d_cub_tmp, size_t cub_tmp_bytes,
     int32_t* h_scalar_i32,

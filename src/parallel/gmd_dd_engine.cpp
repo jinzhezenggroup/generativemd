@@ -13,10 +13,10 @@
 //   6. GPU-local Velocity Verlet / FIRE / CSVR / Langevin integration + automatic atom migration
 
 #include "generativemd/gmd_c_api.h"
-#include "gmd_dd_core.cuh"
+#include "gmd_dd_core.hpp"
 #include "gmd_dd_potential.hpp"
 
-#ifdef GMD_HAS_CUDA
+#ifdef GMD_HAS_GPU
 
 #include "gmd_formats.hpp"
 #include "gmd_fused_loops.cuh"
@@ -1288,7 +1288,7 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t handle,
 
 }  // extern "C"
 
-#else  // !GMD_HAS_CUDA
+#else  // !GMD_HAS_GPU
 
 #include <string>
 
@@ -1342,4 +1342,4 @@ int32_t gmd_dd_engine_run_stage(gmd_dd_engine_handle_t h, const gmd_stage_desc_t
 
 }  // extern "C"
 
-#endif  // GMD_HAS_CUDA
+#endif  // GMD_HAS_GPU
