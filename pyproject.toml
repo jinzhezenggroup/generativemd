@@ -35,7 +35,6 @@ sevennet = ["torch>=2.4", "sevenn"]
 orb = ["torch>=2.4", "orb-models"]
 deepmd = ["torch>=2.4", "deepmd-kit>=3.2"]
 dev = [
-    "actionlint-py>=1.7.12",
     "deptry>=0.24.0",
     "pytest>=8.0",
     "pytest-cov>=5.0",
@@ -250,7 +249,6 @@ orb-models = "orb_models"
 # CLI/dev/docs tooling, native CUDA runtime library, and optional MLIP extras
 # imported lazily inside optional adapters or invoked via CLI.
 DEP002 = [
-    "actionlint-py",
     "deptry",
     "mace-torch",
     "myst-parser",

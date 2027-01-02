@@ -92,6 +92,7 @@ jobs:
       - name: Dependency and workflow security/lint checks (deptry, actionlint, zizmor)
         run: |
           deptry python/generativemd
+          python -m pip install --quiet actionlint-py
           actionlint .github/workflows/*.yml
           zizmor --no-online-audits --min-severity low .github/workflows/
 
@@ -217,7 +218,7 @@ jobs:
 
       - name: Ensure Apple Metal shader compiler toolchain is available
         run: |
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             if xcrun -sdk macosx metal --version; then
               exit 0
             fi
