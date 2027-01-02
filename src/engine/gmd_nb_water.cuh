@@ -33,649 +33,12 @@
 
 #include "gmd_device_runtime.hpp"
 #include "gmd_nb_cluster.cuh"
+#include "gmd_lowir_water_nb.cuh"
 
 namespace gmd {
 
-// Molecule-coherent PBC wrap + x_hold snapshot for rigid 3-site waters (O, H1, H2):
-// wraps O into [0, 1)^3 fractional cell and places H1, H2 via minimum-image displacement
-// from O so water molecules NEVER split across periodic boundaries.
-inline __global__ void wrap_and_hold_waters_kernel(
-    int32_t n_water,
-    GmdBox cell,
-    const int32_t* __restrict__ d_water_atoms,
-    double* __restrict__ d_x,
-    double* __restrict__ d_x_hold,
-    int32_t* __restrict__ d_tag) {
-  const int32_t w = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (w >= n_water) return;
-  const int32_t io = __ldg(d_water_atoms + 3 * w + 0);
-  const int32_t ih1 = __ldg(d_water_atoms + 3 * w + 1);
-  const int32_t ih2 = __ldg(d_water_atoms + 3 * w + 2);
-
-  double ox = d_x[3 * io + 0];
-  double oy = d_x[3 * io + 1];
-  double oz = d_x[3 * io + 2];
-  double d1x, d1y, d1z, d2x, d2y, d2z;
-  mic_delta(ox, oy, oz, d_x[3 * ih1 + 0], d_x[3 * ih1 + 1], d_x[3 * ih1 + 2],
-            cell, d1x, d1y, d1z);
-  mic_delta(ox, oy, oz, d_x[3 * ih2 + 0], d_x[3 * ih2 + 1], d_x[3 * ih2 + 2],
-            cell, d2x, d2y, d2z);
-  cell.wrap_point(ox, oy, oz);
-
-  const double h1x = ox + d1x, h1y = oy + d1y, h1z = oz + d1z;
-  const double h2x = ox + d2x, h2y = oy + d2y, h2z = oz + d2z;
-
-  d_x[3 * io + 0] = ox;  d_x[3 * io + 1] = oy;  d_x[3 * io + 2] = oz;
-  d_x[3 * ih1 + 0] = h1x; d_x[3 * ih1 + 1] = h1y; d_x[3 * ih1 + 2] = h1z;
-  d_x[3 * ih2 + 0] = h2x; d_x[3 * ih2 + 1] = h2y; d_x[3 * ih2 + 2] = h2z;
-
-  d_x_hold[3 * io + 0] = ox;  d_x_hold[3 * io + 1] = oy;  d_x_hold[3 * io + 2] = oz;
-  d_x_hold[3 * ih1 + 0] = h1x; d_x_hold[3 * ih1 + 1] = h1y; d_x_hold[3 * ih1 + 2] = h1z;
-  d_x_hold[3 * ih2 + 0] = h2x; d_x_hold[3 * ih2 + 1] = h2y; d_x_hold[3 * ih2 + 2] = h2z;
-
-  d_tag[io] = io + 1;
-  d_tag[ih1] = ih1 + 1;
-  d_tag[ih2] = ih2 + 1;
-}
-
-// Mark starts of contiguous column+z-gap segments along the sorted array (1 = new segment).
-inline __global__ void mark_col_z_segments_kernel(
-    int32_t n_items,
-    int32_t stride,
-    double z_gap_cut,
-    const uint32_t* __restrict__ d_sorted_keys,
-    const int32_t* __restrict__ d_sorted_idx,
-    const int32_t* __restrict__ d_items,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_seg_flags) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= n_items) return;
-  if (k == 0) {
-    d_seg_flags[0] = 1;
-    return;
-  }
-  const uint32_t col_cur = __ldg(d_sorted_keys + k) >> 16;
-  const uint32_t col_prev = __ldg(d_sorted_keys + k - 1) >> 16;
-  if (col_cur != col_prev) {
-    d_seg_flags[k] = 1;
-    return;
-  }
-  const int32_t a_cur = __ldg(d_items + stride * __ldg(d_sorted_idx + k));
-  const int32_t a_prev = __ldg(d_items + stride * __ldg(d_sorted_idx + k - 1));
-  const double dz = __ldg(d_x + 3 * a_cur + 2) - __ldg(d_x + 3 * a_prev + 2);
-  d_seg_flags[k] = (fabs(dz) > z_gap_cut) ? 1 : 0;
-}
-
-// Record start index of each 0-based segment `seg` into `d_seg_a_off[seg]`, plus sentinel
-// `d_seg_a_off[n_segs] = n_items` (zero atomics, zero host sync!).
-inline __global__ void write_seg_bounds_kernel(
-    int32_t n_items,
-    const int32_t* __restrict__ d_seg_flags,
-    const int32_t* __restrict__ d_seg_id_1b,
-    int32_t* __restrict__ d_seg_a_off) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= n_items) return;
-  const int32_t seg = __ldg(d_seg_id_1b + k) - 1;
-  if (__ldg(d_seg_flags + k) != 0) {
-    d_seg_a_off[seg] = k;
-  }
-  if (k == n_items - 1) {
-    d_seg_a_off[seg + 1] = n_items;
-  }
-}
-
-template <bool kSolute>
-inline __global__ void scatter_seg_clusters_kernel(
-    int32_t n_items,
-    const int32_t* __restrict__ d_item_atoms,
-    const int32_t* __restrict__ d_seg_id_1b,
-    const int32_t* __restrict__ d_sorted_idx,
-    const int32_t* __restrict__ d_seg_a_off,
-    const int32_t* __restrict__ d_seg_c_off,
-    const int32_t* __restrict__ d_nb_atom_type,
-    const double* __restrict__ d_q,
-    int32_t* __restrict__ d_c2item,
-    int4* __restrict__ d_c_shift,
-    int32_t* __restrict__ d_ctype,
-    float* __restrict__ d_c_q) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= n_items) return;
-  const int32_t seg = __ldg(d_seg_id_1b + k) - 1;
-  const int32_t rank = k - __ldg(d_seg_a_off + seg);
-  const int32_t slot = (__ldg(d_seg_c_off + seg) + (rank >> 3)) * 8 + (rank & 7);
-  const int32_t idx = __ldg(d_sorted_idx + k);
-  const int32_t val = kSolute ? __ldg(d_item_atoms + idx) : idx;
-  d_c2item[slot] = val;
-  d_c_shift[slot] = make_int4(0, 0, 0, 0);
-  if constexpr (kSolute) {
-    d_ctype[slot] = __ldg(d_nb_atom_type + val);
-    d_c_q[slot] = static_cast<float>(__ldg(d_q + val));
-  }
-}
-
-// Unified periodic-image ghost counter (kFill=false) and fused ghost-fill +
-// 3D-cell bucketer (kFill=true) for water (stride=3) or solute (stride=1) subsets.
-template <bool kFill>
-inline __global__ void subset_ghosts_kernel(
-    int32_t n_items,
-    int32_t stride,
-    GmdBox cell,
-    int32_t n_img_x, int32_t n_img_y, int32_t n_img_z,
-    double r_list,
-    double ox, double oy, double oz,
-    double inv_hx, double inv_hy, double inv_hz,
-    int32_t gx_n, int32_t gy_n, int32_t gz_n,
-    const int32_t* __restrict__ d_item_atoms,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_counts_or_off,
-    int32_t* __restrict__ d_g_owner,
-    int4* __restrict__ d_g_shift,
-    int32_t* __restrict__ d_g_cell,
-    int32_t* __restrict__ d_gcell_cnt) {
-  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_items) return;
-  const int32_t a = __ldg(d_item_atoms + idx * stride);
-  const double x = __ldg(d_x + 3 * a + 0);
-  const double y = __ldg(d_x + 3 * a + 1);
-  const double z = __ldg(d_x + 3 * a + 2);
-  double ux, uy, uz, hx, hy, hz;
-  if (!cell.is_triclinic) {
-    ux = x - cell.lo[0]; uy = y - cell.lo[1]; uz = z - cell.lo[2];
-    hx = cell.lx; hy = cell.ly; hz = cell.lz;
-  } else {
-    double sxf, syf, szf;
-    cell.cart_to_frac(x - cell.lo[0], y - cell.lo[1], z - cell.lo[2], sxf, syf, szf);
-    hx = cell.h_perp[0]; hy = cell.h_perp[1]; hz = cell.h_perp[2];
-    ux = sxf * hx; uy = syf * hy; uz = szf * hz;
-  }
-  const double r_pad = r_list + 1e-6;
-
-  int32_t pos = kFill ? __ldg(d_counts_or_off + idx) : 0;
-  for (int32_t sz = -n_img_z; sz <= n_img_z; ++sz) {
-    if (!image_in_slab(uz, hz, sz, r_pad)) continue;
-    for (int32_t sy = -n_img_y; sy <= n_img_y; ++sy) {
-      if (!image_in_slab(uy, hy, sy, r_pad)) continue;
-      for (int32_t sx = -n_img_x; sx <= n_img_x; ++sx) {
-        if (sx == 0 && sy == 0 && sz == 0) continue;
-        if (!image_in_slab(ux, hx, sx, r_pad)) continue;
-        if constexpr (kFill) {
-          double shx, shy, shz;
-          cell.frac_to_cart(static_cast<double>(sx), static_cast<double>(sy),
-                            static_cast<double>(sz), shx, shy, shz);
-          const int32_t ix = min(gx_n - 1, max(0, static_cast<int32_t>(floor((x + shx - ox) * inv_hx))));
-          const int32_t iy = min(gy_n - 1, max(0, static_cast<int32_t>(floor((y + shy - oy) * inv_hy))));
-          const int32_t iz = min(gz_n - 1, max(0, static_cast<int32_t>(floor((z + shz - oz) * inv_hz))));
-          const int32_t cid = (ix * gy_n + iy) * gz_n + iz;
-          // For waters (stride==3), store water index `idx`; for solute (stride==1), store atom `a`.
-          d_g_owner[pos] = (stride == 3) ? idx : a;
-          d_g_shift[pos] = make_int4(sx, sy, sz, 0);
-          d_g_cell[pos] = cid;
-          atomicAdd(d_gcell_cnt + cid, 1);
-        }
-        ++pos;
-      }
-    }
-  }
-  if constexpr (!kFill) {
-    d_counts_or_off[idx] = pos;
-  }
-}
-
-template <bool kSolute>
-inline __global__ void scatter_ghost_clusters_kernel(
-    int32_t n_ghost,
-    int32_t n_local_clusters,
-    const int32_t* __restrict__ d_g_owner,
-    const int4* __restrict__ d_g_shift,
-    const int32_t* __restrict__ d_g_cell,
-    int32_t* __restrict__ d_gcell_write,
-    const int32_t* __restrict__ d_gcell_c_off,
-    const int32_t* __restrict__ d_nb_atom_type,
-    const double* __restrict__ d_q,
-    int32_t* __restrict__ d_c2item,
-    int4* __restrict__ d_c_shift,
-    int32_t* __restrict__ d_ctype,
-    float* __restrict__ d_c_q) {
-  const int32_t g = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (g >= n_ghost) return;
-  const int32_t cid = d_g_cell[g];
-  const int32_t rank = atomicAdd(d_gcell_write + cid, 1);
-  const int32_t slot = (n_local_clusters + __ldg(d_gcell_c_off + cid) + (rank >> 3)) * 8 + (rank & 7);
-  const int32_t owner = d_g_owner[g];
-  d_c2item[slot] = owner;
-  d_c_shift[slot] = d_g_shift[g];
-  if constexpr (kSolute) {
-    d_ctype[slot] = __ldg(d_nb_atom_type + owner);
-    d_c_q[slot] = static_cast<float>(__ldg(d_q + owner));
-  }
-}
-
-// Per-step coalesced water coordinate packer: reads local O/H1/H2 from d_x, applies
-// periodic shift directly for ghost slots, and packs into float4(x, y, z, 0).
-// Empty slots receive O=(1e12f, 1e12f, 1e12f) so r2_OO >= r2_cull culls them branch-free!
-inline __global__ void pack_water_coords_kernel(
-    int32_t total_slots,
-    int32_t local_slots,
-    GmdBox cell,
-    const int32_t* __restrict__ d_wc2w,
-    const int4* __restrict__ d_wc_shift,
-    const int32_t* __restrict__ d_water_atoms,
-    const double* __restrict__ d_x,
-    float4* __restrict__ d_wxO,
-    float4* __restrict__ d_wxH1,
-    float4* __restrict__ d_wxH2,
-    const GmdBox* __restrict__ d_cell = nullptr,
-    float4* __restrict__ d_wbbmin_live = nullptr,
-    float4* __restrict__ d_wbbmax_live = nullptr) {
-  if (d_cell != nullptr) cell = *d_cell;
-  const int32_t slot = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (slot >= total_slots) return;
-  const int32_t w = __ldg(d_wc2w + slot);
-  float xmin = 1e30f, ymin = 1e30f, zmin = 1e30f;
-  float xmax = -1e30f, ymax = -1e30f, zmax = -1e30f;
-  if (w < 0) {
-    d_wxO[slot] = make_float4(1e12f, 1e12f, 1e12f, 0.0f);
-    d_wxH1[slot] = make_float4(1e12f, 1e12f, 1e12f, 0.0f);
-    d_wxH2[slot] = make_float4(1e12f, 1e12f, 1e12f, 0.0f);
-  } else {
-    const int32_t io = __ldg(d_water_atoms + 3 * w + 0);
-    const int32_t ih1 = __ldg(d_water_atoms + 3 * w + 1);
-    const int32_t ih2 = __ldg(d_water_atoms + 3 * w + 2);
-    double shx = -cell.lo[0], shy = -cell.lo[1], shz = -cell.lo[2];
-    if (slot >= local_slots) {
-      const int4 s = __ldg(d_wc_shift + slot);
-      double dx_s, dy_s, dz_s;
-      cell.frac_to_cart(static_cast<double>(s.x), static_cast<double>(s.y),
-                        static_cast<double>(s.z), dx_s, dy_s, dz_s);
-      shx += dx_s;
-      shy += dy_s;
-      shz += dz_s;
-    }
-    const float4 o = make_float4(static_cast<float>(__ldg(d_x + 3 * io + 0) + shx),
-                                 static_cast<float>(__ldg(d_x + 3 * io + 1) + shy),
-                                 static_cast<float>(__ldg(d_x + 3 * io + 2) + shz), 0.0f);
-    const float4 h1 = make_float4(static_cast<float>(__ldg(d_x + 3 * ih1 + 0) + shx),
-                                  static_cast<float>(__ldg(d_x + 3 * ih1 + 1) + shy),
-                                  static_cast<float>(__ldg(d_x + 3 * ih1 + 2) + shz), 0.0f);
-    const float4 h2 = make_float4(static_cast<float>(__ldg(d_x + 3 * ih2 + 0) + shx),
-                                  static_cast<float>(__ldg(d_x + 3 * ih2 + 1) + shy),
-                                  static_cast<float>(__ldg(d_x + 3 * ih2 + 2) + shz), 0.0f);
-    d_wxO[slot] = o;
-    d_wxH1[slot] = h1;
-    d_wxH2[slot] = h2;
-    if (d_wbbmin_live != nullptr) {
-      xmin = fminf(o.x, fminf(h1.x, h2.x));
-      ymin = fminf(o.y, fminf(h1.y, h2.y));
-      zmin = fminf(o.z, fminf(h1.z, h2.z));
-      xmax = fmaxf(o.x, fmaxf(h1.x, h2.x));
-      ymax = fmaxf(o.y, fmaxf(h1.y, h2.y));
-      zmax = fmaxf(o.z, fmaxf(h1.z, h2.z));
-    }
-  }
-  // Fused live all-atom cluster AABB reduction across the 8-slot sub-warp (total_slots = 8*n_wall):
-  // zero extra kernel launch and zero global re-reads of d_wxO/d_wxH1/d_wxH2!
-  if (d_wbbmin_live != nullptr) {
-    const unsigned submask = 0xFFu << (threadIdx.x & 24);
-#pragma unroll
-    for (int off = 4; off >= 1; off >>= 1) {
-      xmin = fminf(xmin, dev::shfl_xor_sync(submask, xmin, off, 8));
-      ymin = fminf(ymin, dev::shfl_xor_sync(submask, ymin, off, 8));
-      zmin = fminf(zmin, dev::shfl_xor_sync(submask, zmin, off, 8));
-      xmax = fmaxf(xmax, dev::shfl_xor_sync(submask, xmax, off, 8));
-      ymax = fmaxf(ymax, dev::shfl_xor_sync(submask, ymax, off, 8));
-      zmax = fmaxf(zmax, dev::shfl_xor_sync(submask, zmax, off, 8));
-    }
-    if ((threadIdx.x & 7) == 0) {
-      const int32_t c = slot >> 3;
-      d_wbbmin_live[c] = make_float4(xmin, ymin, zmin, 0.0f);
-      d_wbbmax_live[c] = make_float4(xmax, ymax, zmax, 0.0f);
-    }
-  }
-}
-
-// Solute coordinate packer (using owner atom index + int4 shift, zero d_x ghosts).
-inline __global__ void pack_solute_coords_kernel(
-    int32_t total_slots,
-    int32_t local_slots,
-    GmdBox cell,
-    const int32_t* __restrict__ d_sc2a,
-    const int4* __restrict__ d_sc_shift,
-    const float* __restrict__ d_sc_q,
-    const double* __restrict__ d_x,
-    float4* __restrict__ d_scx4,
-    const GmdBox* __restrict__ d_cell = nullptr,
-    float4* __restrict__ d_sbbmin_live = nullptr,
-    float4* __restrict__ d_sbbmax_live = nullptr) {
-  if (d_cell != nullptr) cell = *d_cell;
-  const int32_t slot = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (slot >= total_slots) return;
-  const int32_t a = __ldg(d_sc2a + slot);
-  float xmin = 1e30f, ymin = 1e30f, zmin = 1e30f;
-  float xmax = -1e30f, ymax = -1e30f, zmax = -1e30f;
-  if (a < 0) {
-    d_scx4[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  } else {
-    double shx = -cell.lo[0], shy = -cell.lo[1], shz = -cell.lo[2];
-    if (slot >= local_slots) {
-      const int4 s = __ldg(d_sc_shift + slot);
-      double dx_s, dy_s, dz_s;
-      cell.frac_to_cart(static_cast<double>(s.x), static_cast<double>(s.y),
-                        static_cast<double>(s.z), dx_s, dy_s, dz_s);
-      shx += dx_s;
-      shy += dy_s;
-      shz += dz_s;
-    }
-    const float px = static_cast<float>(__ldg(d_x + 3 * a + 0) + shx);
-    const float py = static_cast<float>(__ldg(d_x + 3 * a + 1) + shy);
-    const float pz = static_cast<float>(__ldg(d_x + 3 * a + 2) + shz);
-    d_scx4[slot] = make_float4(px, py, pz, __ldg(d_sc_q + slot));
-    xmin = xmax = px;
-    ymin = ymax = py;
-    zmin = zmax = pz;
-  }
-  if (d_sbbmin_live != nullptr) {
-    const unsigned submask = 0xFFu << (threadIdx.x & 24);
-#pragma unroll
-    for (int off = 4; off >= 1; off >>= 1) {
-      xmin = fminf(xmin, dev::shfl_xor_sync(submask, xmin, off, 8));
-      ymin = fminf(ymin, dev::shfl_xor_sync(submask, ymin, off, 8));
-      zmin = fminf(zmin, dev::shfl_xor_sync(submask, zmin, off, 8));
-      xmax = fmaxf(xmax, dev::shfl_xor_sync(submask, xmax, off, 8));
-      ymax = fmaxf(ymax, dev::shfl_xor_sync(submask, ymax, off, 8));
-      zmax = fmaxf(zmax, dev::shfl_xor_sync(submask, zmax, off, 8));
-    }
-    if ((threadIdx.x & 7) == 0) {
-      const int32_t c = slot >> 3;
-      d_sbbmin_live[c] = make_float4(xmin, ymin, zmin, 0.0f);
-      d_sbbmax_live[c] = make_float4(xmax, ymax, zmax, 0.0f);
-    }
-  }
-}
-
-// 4 warps (128 threads = 1 block) per local solute cluster `si`: count interacting
-// water clusters (local + ghost) across the 27 neighbor cells of the water 3D grid.
-template <bool kFill>
-inline __global__ void __launch_bounds__(128) sw_pairs_kernel(
-    int32_t n_si,
-    float w_ox, float w_oy, float w_oz,
-    float w_inv_hx, float w_inv_hy, float w_inv_hz,
-    int32_t w_ncx, int32_t w_ncy, int32_t w_ncz,
-    float r_list_sw_sq,
-    const float4* __restrict__ d_sbbmin,
-    const float4* __restrict__ d_sbbmax,
-    const int32_t* __restrict__ d_wcell_start,
-    const int32_t* __restrict__ d_wcell_clusters,
-    const float4* __restrict__ d_wbbmin,
-    const float4* __restrict__ d_wbbmax,
-    int32_t* __restrict__ d_cnt_or_row_ptr,
-    int32_t* __restrict__ d_sw_col_idx) {
-  const int32_t si = static_cast<int32_t>(blockIdx.x);
-  if (si >= n_si) return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  __shared__ int32_t s_out_pos;
-  if constexpr (kFill) {
-    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + si);
-    __syncthreads();
-  }
-
-  const float4 bi_min = __ldg(d_sbbmin + si);
-  const float4 bi_max = __ldg(d_sbbmax + si);
-  const float cx = 0.5f * (bi_min.x + bi_max.x);
-  const float cy = 0.5f * (bi_min.y + bi_max.y);
-  const float cz = 0.5f * (bi_min.z + bi_max.z);
-  const int32_t ix = min(w_ncx - 1, max(0, static_cast<int32_t>(floorf((cx - w_ox) * w_inv_hx))));
-  const int32_t iy = min(w_ncy - 1, max(0, static_cast<int32_t>(floorf((cy - w_oy) * w_inv_hy))));
-  const int32_t iz = min(w_ncz - 1, max(0, static_cast<int32_t>(floorf((cz - w_oz) * w_inv_hz))));
-
-  int32_t cnt = 0;
-  for (int c_off = wid; c_off < 27; c_off += 4) {
-    const int nx = ix + (c_off / 9) - 1;
-    const int ny = iy + ((c_off / 3) % 3) - 1;
-    const int nz = iz + (c_off % 3) - 1;
-    if (nx < 0 || nx >= w_ncx || ny < 0 || ny >= w_ncy || nz < 0 || nz >= w_ncz) continue;
-    const int ncid = (nx * w_ncy + ny) * w_ncz + nz;
-    const int beg = __ldg(d_wcell_start + ncid);
-    const int end = __ldg(d_wcell_start + ncid + 1);
-    for (int p_base = beg; p_base < end; p_base += 32) {
-      const int p = p_base + lane;
-      int wj = -1;
-      bool keep = false;
-      if (p < end) {
-        wj = __ldg(d_wcell_clusters + p);
-        keep = (aabb_dist2(bi_min, bi_max, __ldg(d_wbbmin + wj), __ldg(d_wbbmax + wj)) <=
-                r_list_sw_sq);
-      }
-      if constexpr (kFill) {
-        const unsigned mask = dev::warp32_ballot(keep);
-        const int pop = __popc(mask);
-        if (pop > 0) {
-          int32_t w_base = 0;
-          if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-          w_base = dev::shfl_sync(0xffffffffu, w_base, 0);
-          if (keep) d_sw_col_idx[w_base + __popc(mask & ((1u << lane) - 1u))] = wj;
-        }
-      } else {
-        if (keep) ++cnt;
-      }
-    }
-  }
-  if constexpr (!kFill) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) cnt += dev::shfl_down_sync(0xffffffffu, cnt, off);
-    __shared__ int32_t s_wcnt[4];
-    if (lane == 0) s_wcnt[wid] = cnt;
-    __syncthreads();
-    if (threadIdx.x == 0) d_cnt_or_row_ptr[si] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
-  }
-}
-
-// Unified single-GPU canonical 27-shift periodic pair counter/filler:
-//   kSelfHalf=true:  W3-W3 half-list (keeps sc >= 13 + balanced checkerboard local pairs)
-//   kSelfHalf=false: S-W cross-list (all 27 periodic shifts against water 3D grid)
-template <bool kFill, bool kSelfHalf>
-inline __global__ void __launch_bounds__(128) canon_pairs_kernel(
-    int32_t n_i,
-    GmdBox cell,
-    int32_t ncx, int32_t ncy, int32_t ncz,
-    float r_list_sq,
-    const int32_t* __restrict__ d_ic_cell,
-    const float4* __restrict__ d_ibbmin,
-    const float4* __restrict__ d_ibbmax,
-    const int32_t* __restrict__ d_jcell_start,
-    const int32_t* __restrict__ d_jcell_clusters,
-    const float4* __restrict__ d_jbbmin,
-    const float4* __restrict__ d_jbbmax,
-    int32_t* __restrict__ d_cnt_or_row_ptr,
-    int32_t* __restrict__ d_out_ci,
-    int32_t* __restrict__ d_out_col_idx) {
-  const int32_t ci = static_cast<int32_t>(blockIdx.x);
-  if (ci >= n_i) return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  __shared__ int32_t s_out_pos;
-  if constexpr (kFill) {
-    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + ci);
-    __syncthreads();
-  }
-
-  const float4 bi_min = __ldg(d_ibbmin + ci);
-  const float4 bi_max = __ldg(d_ibbmax + ci);
-  int32_t ix, iy, iz;
-  if constexpr (kSelfHalf) {
-    const int32_t cid = __ldg(d_ic_cell + ci);
-    iz = cid % ncz;
-    const int32_t tmp = cid / ncz;
-    iy = tmp % ncy;
-    ix = tmp / ncy;
-  } else {
-    double fx, fy, fz;
-    cell.cart_to_frac(0.5 * static_cast<double>(bi_min.x + bi_max.x),
-                      0.5 * static_cast<double>(bi_min.y + bi_max.y),
-                      0.5 * static_cast<double>(bi_min.z + bi_max.z), fx, fy, fz);
-    fx -= floor(fx); fy -= floor(fy); fz -= floor(fz);
-    ix = min(ncx - 1, max(0, static_cast<int32_t>(floor(fx * static_cast<double>(ncx)))));
-    iy = min(ncy - 1, max(0, static_cast<int32_t>(floor(fy * static_cast<double>(ncy)))));
-    iz = min(ncz - 1, max(0, static_cast<int32_t>(floor(fz * static_cast<double>(ncz)))));
-  }
-
-  int32_t cnt = 0;
-  for (int c_off = wid; c_off < 27; c_off += 4) {
-    int nx = ix + (c_off / 9) - 1;
-    int ny = iy + ((c_off / 3) % 3) - 1;
-    int nz = iz + (c_off % 3) - 1;
-    int sx = 0, sy = 0, sz = 0;
-    if (nx < 0) { nx += ncx; sx = -1; } else if (nx >= ncx) { nx -= ncx; sx = 1; }
-    if (ny < 0) { ny += ncy; sy = -1; } else if (ny >= ncy) { ny -= ncy; sy = 1; }
-    if (nz < 0) { nz += ncz; sz = -1; } else if (nz >= ncz) { nz -= ncz; sz = 1; }
-    const int sc = (sx + 1) * 9 + (sy + 1) * 3 + (sz + 1);
-    if constexpr (kSelfHalf) {
-      if (sc < 13) continue;
-    }
-
-    float shx = 0.0f, shy = 0.0f, shz = 0.0f;
-    if (sc != 13) {
-      shx = static_cast<float>(sx * cell.lx + sy * cell.xy + sz * cell.xz);
-      shy = static_cast<float>(sy * cell.ly + sz * cell.yz);
-      shz = static_cast<float>(sz * cell.lz);
-    }
-    const int ncid = (nx * ncy + ny) * ncz + nz;
-    const int beg = __ldg(d_jcell_start + ncid);
-    const int end = __ldg(d_jcell_start + ncid + 1);
-    for (int p_base = beg; p_base < end; p_base += 32) {
-      const int p = p_base + lane;
-      int wj = -1;
-      bool keep = false;
-      if (p < end) {
-        wj = __ldg(d_jcell_clusters + p);
-        bool ok_half = true;
-        if constexpr (kSelfHalf) {
-          if (sc == 13 && wj != ci) ok_half = (((ci + wj) & 1) != 0) ? (wj > ci) : (wj < ci);
-        }
-        if (ok_half) {
-          const float4 bj0 = __ldg(d_jbbmin + wj), bj1 = __ldg(d_jbbmax + wj);
-          keep = (aabb_dist2(bi_min, bi_max,
-                             make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f),
-                             make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f)) <= r_list_sq);
-        }
-      }
-      if constexpr (kFill) {
-        const unsigned mask = dev::warp32_ballot(keep);
-        const int pop = __popc(mask);
-        if (pop > 0) {
-          int32_t w_base = 0;
-          if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-          w_base = dev::shfl_sync(0xffffffffu, w_base, 0);
-          if (keep) {
-            const int rank = __popc(mask & ((1u << lane) - 1u));
-            if constexpr (kSelfHalf) {
-              d_out_ci[w_base + rank] = ci;
-            }
-            d_out_col_idx[w_base + rank] = static_cast<int32_t>(
-                (static_cast<uint32_t>(sc) << 27) | static_cast<uint32_t>(wj));
-          }
-        }
-      } else {
-        if (keep) ++cnt;
-      }
-    }
-  }
-  if constexpr (!kFill) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) cnt += dev::shfl_down_sync(0xffffffffu, cnt, off);
-    __shared__ int32_t s_wcnt[4];
-    if (lane == 0) s_wcnt[wid] = cnt;
-    __syncthreads();
-    if (threadIdx.x == 0) d_cnt_or_row_ptr[ci] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
-  }
-}
-
-// ============================================================================
-// Zero-Recapture Live All-Atom AABB Computation & In-Place Warp Compaction
-// ============================================================================
-// Unified single-pass warp-compaction live AABB pruner:
-//   kWithExcl=false: W3-W3 / S-W pair lists (with optional canonical 27-shift PBC decoding)
-//   kWithExcl=true:  S-S pair lists (compacting both column indices and 64-bit exclusion masks)
-template <bool kWithExcl>
-inline __global__ void __launch_bounds__(128) prune_pairs_live_kernel(
-    int32_t n_ci,
-    float r2_cut,
-    const int32_t* __restrict__ d_row_ptr,
-    const int32_t* __restrict__ d_col_idx,
-    const uint64_t* __restrict__ d_excl,
-    const float4* __restrict__ d_ibbmin,
-    const float4* __restrict__ d_ibbmax,
-    const float4* __restrict__ d_jbbmin,
-    const float4* __restrict__ d_jbbmax,
-    int32_t* __restrict__ d_inner_col_idx,
-    uint64_t* __restrict__ d_inner_excl,
-    int32_t* __restrict__ d_inner_end,
-    bool canon_pbc,
-    GmdBox cell,
-    const GmdBox* __restrict__ d_cell) {
-  __shared__ float s_h6[6];
-  if constexpr (!kWithExcl) {
-    if (canon_pbc && threadIdx.x == 0) {
-      const GmdBox& b = (d_cell != nullptr) ? *d_cell : cell;
-      s_h6[0] = static_cast<float>(b.lx); s_h6[1] = static_cast<float>(b.ly);
-      s_h6[2] = static_cast<float>(b.lz); s_h6[3] = static_cast<float>(b.xy);
-      s_h6[4] = static_cast<float>(b.xz); s_h6[5] = static_cast<float>(b.yz);
-    }
-    __syncthreads();
-  }
-
-  const int32_t ci = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-  if (ci >= n_ci) return;
-  const int lane = threadIdx.x & 31;
-  const unsigned lane_lt = (1u << lane) - 1u;
-
-  const int32_t beg = __ldg(d_row_ptr + ci);
-  const int32_t end = __ldg(d_row_ptr + ci + 1);
-  const float4 bi0 = __ldg(d_ibbmin + ci);
-  const float4 bi1 = __ldg(d_ibbmax + ci);
-
-  int32_t out = beg;
-  for (int32_t base = beg; base < end; base += 32) {
-    const int32_t e = base + lane;
-    int32_t raw = 0;
-    bool keep = false;
-    if (e < end) {
-      raw = __ldg(d_col_idx + e);
-      int32_t cj = raw;
-      float shx = 0.0f, shy = 0.0f, shz = 0.0f;
-      if constexpr (!kWithExcl) {
-        if (canon_pbc) {
-          const uint32_t u = static_cast<uint32_t>(raw);
-          cj = static_cast<int32_t>(u & 0x07FFFFFFu);
-          const int32_t sc = static_cast<int32_t>(u >> 27);
-          if (sc != 13) {
-            const float sx = static_cast<float>(sc / 9 - 1);
-            const float sy = static_cast<float>((sc / 3) % 3 - 1);
-            const float sz = static_cast<float>(sc % 3 - 1);
-            shx = fmaf(sx, s_h6[0], fmaf(sy, s_h6[3], sz * s_h6[4]));
-            shy = fmaf(sy, s_h6[1], sz * s_h6[5]);
-            shz = sz * s_h6[2];
-          }
-        }
-      }
-      const float4 bj0 = __ldg(d_jbbmin + cj);
-      const float4 bj1 = __ldg(d_jbbmax + cj);
-      const float4 bj0s = make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f);
-      const float4 bj1s = make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f);
-      keep = (aabb_dist2(bi0, bi1, bj0s, bj1s) <= r2_cut);
-    }
-    const unsigned m = dev::warp32_ballot(keep);
-    if (keep) {
-      const int32_t dst = out + __popc(m & lane_lt);
-      d_inner_col_idx[dst] = raw;
-      if constexpr (kWithExcl) d_inner_excl[dst] = __ldg(d_excl + e);
-    }
-    out += __popc(m);
-  }
-  if (lane == 0) d_inner_end[ci] = out;
-}
+// All water/solute NB builder kernels are compiled via generative-compiler
+// into `gmd_lowir_water_nb.cuh` (`gmd::compiled_water_nb`).
 
 // W3-W3 (3x3) and S-W (1x3) SPFP kernels are compiled from TensorIR into gmd_spatial_pairs.cuh.
 
@@ -1077,8 +440,11 @@ struct GpuWaterClusterNbState {
   void wrap_and_hold(const GmdBox& cell, double* d_x, double* d_x_hold, int32_t* d_tag,
                      dev::StreamHandle stream) const {
     if (n_water > 0) {
-      wrap_and_hold_waters_kernel<<<(n_water + 255) / 256, 256, 0, stream>>>(
-          n_water, cell, d_water_atoms, d_x, d_x_hold, d_tag);
+      dev::check_status(
+          compiled_water_nb::launch_wrap_and_hold_waters(
+              n_water, GMD_CELL_ARGS(cell), d_water_atoms, d_x, d_x_hold, d_tag,
+              static_cast<uint32_t>((n_water + 255) / 256), 256u, 0, stream),
+          "nbw.wrap_and_hold_waters");
     }
     if (n_solute > 0) {
       dev::check_status(
@@ -1106,20 +472,33 @@ struct GpuWaterClusterNbState {
                    const GmdBox* d_cell = nullptr,
                    bool write_live_bbox = false) const {
     const GmdBox cell_arg = (d_cell != nullptr) ? GmdBox{} : cell;
+    const double* d_cell_d = (d_cell != nullptr) ? &d_cell->lo[0] : nullptr;
     if (n_wall > 0) {
       const int32_t wslots = n_wall * 8;
-      pack_water_coords_kernel<<<(wslots + 255) / 256, 256, 0, stream>>>(
-          wslots, n_wi * 8, cell_arg, d_wc2w, d_wc_shift, d_water_atoms, d_x, d_wxO, d_wxH1,
-          d_wxH2, d_cell,
-          write_live_bbox ? d_wbbmin_live : nullptr,
-          write_live_bbox ? d_wbbmax_live : nullptr);
+      dev::check_status(
+          compiled_water_nb::launch_pack_water_coords(
+              wslots, n_wi * 8, cell_arg.lo[0], cell_arg.lo[1], cell_arg.lo[2],
+              cell_arg.lx, cell_arg.ly, cell_arg.lz, cell_arg.xy, cell_arg.xz, cell_arg.yz,
+              d_wc2w, reinterpret_cast<const int32_t*>(d_wc_shift), d_water_atoms, d_x,
+              reinterpret_cast<float*>(d_wxO), reinterpret_cast<float*>(d_wxH1),
+              reinterpret_cast<float*>(d_wxH2), d_cell_d,
+              write_live_bbox ? reinterpret_cast<float*>(d_wbbmin_live) : nullptr,
+              write_live_bbox ? reinterpret_cast<float*>(d_wbbmax_live) : nullptr,
+              static_cast<uint32_t>((wslots + 255) / 256), 256u, 0, stream),
+          "nbw.pack_water_coords");
     }
     if (n_sall > 0) {
       const int32_t sslots = n_sall * 8;
-      pack_solute_coords_kernel<<<(sslots + 255) / 256, 256, 0, stream>>>(
-          sslots, n_si * 8, cell_arg, d_sc2a, d_sc_shift, d_sc_q, d_x, d_scx4, d_cell,
-          write_live_bbox ? d_sbbmin_live : nullptr,
-          write_live_bbox ? d_sbbmax_live : nullptr);
+      dev::check_status(
+          compiled_water_nb::launch_pack_solute_coords(
+              sslots, n_si * 8, cell_arg.lo[0], cell_arg.lo[1], cell_arg.lo[2],
+              cell_arg.lx, cell_arg.ly, cell_arg.lz, cell_arg.xy, cell_arg.xz, cell_arg.yz,
+              d_sc2a, reinterpret_cast<const int32_t*>(d_sc_shift), d_sc_q, d_x,
+              reinterpret_cast<float*>(d_scx4), d_cell_d,
+              write_live_bbox ? reinterpret_cast<float*>(d_sbbmin_live) : nullptr,
+              write_live_bbox ? reinterpret_cast<float*>(d_sbbmax_live) : nullptr,
+              static_cast<uint32_t>((sslots + 255) / 256), 256u, 0, stream),
+          "nbw.pack_solute_coords");
     }
   }
 
@@ -1132,19 +511,28 @@ struct GpuWaterClusterNbState {
     int col_bits = 1;
     while ((1 << col_bits) < nx * ny && col_bits < 16) ++col_bits;
     const int end_bit = std::min(32, 16 + col_bits);
-    compute_col_z_keys_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
-        n_items, stride, loc_min[0], loc_min[1], loc_min[2],
-        1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
-        nx, ny, d_items, d_x, d_keys_in, d_idx_in);
+    const uint32_t blk_items = static_cast<uint32_t>((n_items + 255) / 256);
+    dev::check_status(
+        compiled_cluster_nb::launch_compute_col_z_keys(
+            n_items, stride, loc_min[0], loc_min[1], loc_min[2],
+            1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
+            nx, ny, d_items, d_x, d_keys_in, d_idx_in, nullptr,
+            blk_items, 256u, 0, stream),
+        "nbw.compute_col_z_keys");
     dev::radix_sort_pairs_async(d_tmp, tmp_bytes, d_keys_in, d_keys_out, d_idx_in, d_idx_out,
                                 n_items, 0, end_bit, stream, "nbw.sort_col_z");
-    mark_col_z_segments_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
-        n_items, stride, z_gap_cut, d_keys_out, d_idx_out, d_items, d_x, d_bkt_cnt);
+    dev::check_status(
+        compiled_water_nb::launch_mark_col_z_segments(
+            n_items, stride, z_gap_cut, d_keys_out, d_idx_out, d_items, d_x, d_bkt_cnt,
+            blk_items, 256u, 0, stream),
+        "nbw.mark_col_z_segments");
     int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
     dev::inclusive_sum_async(d_tmp, tmp_bytes, d_bkt_cnt, d_seg_id, n_items, stream,
                              "nbw.scan_seg_id");
-    write_seg_bounds_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
-        n_items, d_bkt_cnt, d_seg_id, d_bkt_a_off);
+    dev::check_status(
+        compiled_water_nb::launch_write_seg_bounds(
+            n_items, d_bkt_cnt, d_seg_id, d_bkt_a_off, blk_items, 256u, 0, stream),
+        "nbw.write_seg_bounds");
     dev::check_status(
         compiled_ops::launch_counts_to_cluster_counts_from_bounds(
             n_items, d_bkt_a_off, d_bkt_c_cnt, d_seg_id,
@@ -1175,10 +563,13 @@ struct GpuWaterClusterNbState {
     int32_t n_sghost = 0;
     if (n_img_S[0] > 0 || n_img_S[1] > 0 || n_img_S[2] > 0) {
       dev::zero_async(d_s_gcnt + n_solute, 1, stream, "nbw.zero_sg_sentinel");
-      subset_ghosts_kernel<false><<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
-          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0,
-          d_solute_atoms, d_x, d_s_gcnt, nullptr, nullptr, nullptr, nullptr);
+      dev::check_status(
+          compiled_water_nb::launch_subset_ghosts_count(
+              n_solute, 1, GMD_CELL_ARGS(cell), n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
+              0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0,
+              d_solute_atoms, d_x, d_s_gcnt, nullptr, nullptr, nullptr, nullptr,
+              static_cast<uint32_t>((n_solute + 255) / 256), 256u, 0, stream),
+          "nbw.subset_ghosts_count_sol");
       dev::exclusive_sum_async(d_tmp, tmp_bytes, d_s_gcnt, d_s_goff, n_solute + 1, stream,
                                "nbw.scan_sgoff");
       dev::copy_d2h_async(h_scalar_i32, d_bkt_c_off + n_solute, 1, stream, "nbw.d2h_nsi");
@@ -1197,14 +588,17 @@ struct GpuWaterClusterNbState {
       ensure_sghost_cap(n_sghost);
       ensure_scell_cap(sn_gcells);
       dev::zero_async(d_scell_cnt, static_cast<size_t>(sn_gcells + 1), stream, "nbw.zero_scell");
-      subset_ghosts_kernel<true><<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, 1, cell, n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
-          s_aabb_min[0], s_aabb_min[1], s_aabb_min[2],
-          static_cast<double>(sgx) / s_span[0],
-          static_cast<double>(sgy) / s_span[1],
-          static_cast<double>(sgz) / s_span[2],
-          sgx, sgy, sgz, d_solute_atoms, d_x, d_s_goff,
-          d_sg_owner, d_sg_shift, d_sg_cell, d_scell_cnt);
+      dev::check_status(
+          compiled_water_nb::launch_subset_ghosts_fill(
+              n_solute, 1, GMD_CELL_ARGS(cell), n_img_S[0], n_img_S[1], n_img_S[2], r_list_S,
+              s_aabb_min[0], s_aabb_min[1], s_aabb_min[2],
+              static_cast<double>(sgx) / s_span[0],
+              static_cast<double>(sgy) / s_span[1],
+              static_cast<double>(sgz) / s_span[2],
+              sgx, sgy, sgz, d_solute_atoms, d_x, d_s_goff,
+              d_sg_owner, reinterpret_cast<int32_t*>(d_sg_shift), d_sg_cell, d_scell_cnt,
+              static_cast<uint32_t>((n_solute + 255) / 256), 256u, 0, stream),
+          "nbw.subset_ghosts_fill_sol");
       dev::check_status(
           compiled_ops::launch_counts_to_cluster_counts_direct(
               sn_gcells, d_scell_cnt, d_bkt_c_cnt, nullptr,
@@ -1229,14 +623,21 @@ struct GpuWaterClusterNbState {
           "nbw.init_solute_slots");
     }
     int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
-    scatter_seg_clusters_kernel<true><<<(n_solute + 255) / 256, 256, 0, stream>>>(
-        n_solute, d_solute_atoms, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
-        d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
+    dev::check_status(
+        compiled_water_nb::launch_scatter_seg_clusters_solute(
+            n_solute, d_solute_atoms, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
+            d_nb_atom_type, d_q, d_sc2a, reinterpret_cast<int32_t*>(d_sc_shift), d_sctype, d_sc_q,
+            static_cast<uint32_t>((n_solute + 255) / 256), 256u, 0, stream),
+        "nbw.scatter_seg_solute");
     if (n_sghost > 0) {
       dev::zero_async(d_scell_write, static_cast<size_t>(sn_gcells), stream, "nbw.zero_scwrite");
-      scatter_ghost_clusters_kernel<true><<<(n_sghost + 255) / 256, 256, 0, stream>>>(
-          n_sghost, n_si, d_sg_owner, d_sg_shift, d_sg_cell, d_scell_write, d_scell_start,
-          d_nb_atom_type, d_q, d_sc2a, d_sc_shift, d_sctype, d_sc_q);
+      dev::check_status(
+          compiled_water_nb::launch_scatter_ghost_clusters_solute(
+              n_sghost, n_si, d_sg_owner, reinterpret_cast<const int32_t*>(d_sg_shift), d_sg_cell,
+              d_scell_write, d_scell_start, d_nb_atom_type, d_q, d_sc2a,
+              reinterpret_cast<int32_t*>(d_sc_shift), d_sctype, d_sc_q,
+              static_cast<uint32_t>((n_sghost + 255) / 256), 256u, 0, stream),
+          "nbw.scatter_ghost_solute");
     }
   }
 
@@ -1321,9 +722,12 @@ struct GpuWaterClusterNbState {
                 static_cast<uint32_t>((n_wi * 8 + 255) / 256), 256u, 0, stream),
             "nbw.init_water_slots");
         int32_t* d_seg_id = reinterpret_cast<int32_t*>(d_keys_in);
-        scatter_seg_clusters_kernel<false><<<(n_water + 255) / 256, 256, 0, stream>>>(
-            n_water, nullptr, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
-            nullptr, nullptr, d_wc2w, d_wc_shift, nullptr, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_scatter_seg_clusters_water(
+                n_water, nullptr, d_seg_id, d_idx_out, d_bkt_a_off, d_bkt_c_off,
+                nullptr, nullptr, d_wc2w, reinterpret_cast<int32_t*>(d_wc_shift), nullptr, nullptr,
+                static_cast<uint32_t>((n_water + 255) / 256), 256u, 0, stream),
+            "nbw.scatter_seg_water");
       }
     }
 
@@ -1335,16 +739,29 @@ struct GpuWaterClusterNbState {
     pack_coords(cell, d_x, stream);
     dev::zero_async(d_span3, 3, stream, "nbw.zero_span3");
     if (n_wi > 0) {
-      compute_cluster_bbox_kernel<<<(n_wi * 8 + 255) / 256, 256, 0, stream>>>(
-          n_wi, d_wc2w, d_wxO, d_wbbmin, d_wbbmax, d_span3 + 0);
+      dev::check_status(
+          compiled_cluster_nb::launch_compute_cluster_bbox(
+              n_wi, d_wc2w, reinterpret_cast<const float*>(d_wxO),
+              reinterpret_cast<float*>(d_wbbmin), reinterpret_cast<float*>(d_wbbmax),
+              d_span3 + 0, nullptr, nullptr,
+              static_cast<uint32_t>((n_wi * 8 + 255) / 256), 256u, 0, stream),
+          "nbw.bbox_wi");
     }
     if (n_sall > 0) {
-      compute_cluster_bbox_kernel<<<(n_sall * 8 + 255) / 256, 256, 0, stream>>>(
-          n_sall, d_sc2a, d_scx4, d_sbbmin, d_sbbmax, d_span3 + 1);
+      dev::check_status(
+          compiled_cluster_nb::launch_compute_cluster_bbox(
+              n_sall, d_sc2a, reinterpret_cast<const float*>(d_scx4),
+              reinterpret_cast<float*>(d_sbbmin), reinterpret_cast<float*>(d_sbbmax),
+              d_span3 + 1, nullptr, nullptr,
+              static_cast<uint32_t>((n_sall * 8 + 255) / 256), 256u, 0, stream),
+          "nbw.bbox_sall");
       if (!has_cached_excl_r2 && d_excl_row_ptr != nullptr && d_excl_col_idx != nullptr) {
-        compute_max_excl_dist2_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-            n_solute, cell, d_x, d_excl_row_ptr, d_excl_col_idx, d_span3 + 2,
-            d_solute_atoms, nlocal);
+        dev::check_status(
+            compiled_cluster_nb::launch_compute_max_excl_dist2(
+                n_solute, GMD_CELL_ARGS(cell), d_x, d_excl_row_ptr, d_excl_col_idx, d_span3 + 2,
+                d_solute_atoms, nlocal,
+                static_cast<uint32_t>((n_solute + 255) / 256), 256u, 0, stream),
+            "nbw.max_excl_r2");
       }
     }
     dev::copy_d2h_async(h_span3, d_span3, 3, stream, "nbw.d2h_span3");
@@ -1385,10 +802,13 @@ struct GpuWaterClusterNbState {
     // Fallback for tiny boxes (< ~42 A) or open boundaries: build ghost water clusters as before.
     if (!canon_water_pbc && n_water > 0 && (n_img_W[0] > 0 || n_img_W[1] > 0 || n_img_W[2] > 0)) {
       dev::zero_async(d_w_gcnt + n_water, 1, stream, "nbw.zero_wg_sentinel");
-      subset_ghosts_kernel<false><<<(n_water + 255) / 256, 256, 0, stream>>>(
-          n_water, 3, cell, n_img_W[0], n_img_W[1], n_img_W[2], r_list_W,
-          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0,
-          d_water_atoms, d_x, d_w_gcnt, nullptr, nullptr, nullptr, nullptr);
+      dev::check_status(
+          compiled_water_nb::launch_subset_ghosts_count(
+              n_water, 3, GMD_CELL_ARGS(cell), n_img_W[0], n_img_W[1], n_img_W[2], r_list_W,
+              0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0,
+              d_water_atoms, d_x, d_w_gcnt, nullptr, nullptr, nullptr, nullptr,
+              static_cast<uint32_t>((n_water + 255) / 256), 256u, 0, stream),
+          "nbw.subset_ghosts_count_wat");
       dev::exclusive_sum_async(d_tmp, tmp_bytes, d_w_gcnt, d_w_goff, n_water + 1, stream,
                                "nbw.scan_wgoff");
       dev::copy_d2h_async(h_scalar_i32, d_w_goff + n_water, 1, stream, "nbw.d2h_nwg");
@@ -1398,14 +818,17 @@ struct GpuWaterClusterNbState {
         ensure_wghost_cap(n_wghost);
         ensure_wcell_cap(wn_gcells);
         dev::zero_async(d_wcell_cnt, static_cast<size_t>(wn_gcells + 1), stream, "nbw.zero_wcell");
-        subset_ghosts_kernel<true><<<(n_water + 255) / 256, 256, 0, stream>>>(
-            n_water, 3, cell, n_img_W[0], n_img_W[1], n_img_W[2], r_list_W,
-            w_aabb_min[0], w_aabb_min[1], w_aabb_min[2],
-            static_cast<double>(wgx) / w_span[0],
-            static_cast<double>(wgy) / w_span[1],
-            static_cast<double>(wgz) / w_span[2],
-            wgx, wgy, wgz, d_water_atoms, d_x, d_w_goff,
-            d_wg_owner, d_wg_shift, d_wg_cell, d_wcell_cnt);
+        dev::check_status(
+            compiled_water_nb::launch_subset_ghosts_fill(
+                n_water, 3, GMD_CELL_ARGS(cell), n_img_W[0], n_img_W[1], n_img_W[2], r_list_W,
+                w_aabb_min[0], w_aabb_min[1], w_aabb_min[2],
+                static_cast<double>(wgx) / w_span[0],
+                static_cast<double>(wgy) / w_span[1],
+                static_cast<double>(wgz) / w_span[2],
+                wgx, wgy, wgz, d_water_atoms, d_x, d_w_goff,
+                d_wg_owner, reinterpret_cast<int32_t*>(d_wg_shift), d_wg_cell, d_wcell_cnt,
+                static_cast<uint32_t>((n_water + 255) / 256), 256u, 0, stream),
+            "nbw.subset_ghosts_fill_wat");
         dev::check_status(
             compiled_ops::launch_counts_to_cluster_counts_direct(
                 wn_gcells, d_wcell_cnt, d_bkt_c_cnt, nullptr,
@@ -1426,15 +849,31 @@ struct GpuWaterClusterNbState {
                 static_cast<uint32_t>((n_wg * 8 + 255) / 256), 256u, 0, stream),
             "nbw.init_wghost_slots");
         dev::zero_async(d_wcell_write, static_cast<size_t>(wn_gcells), stream, "nbw.zero_wcwrite");
-        scatter_ghost_clusters_kernel<false><<<(n_wghost + 255) / 256, 256, 0, stream>>>(
-            n_wghost, n_wi, d_wg_owner, d_wg_shift, d_wg_cell, d_wcell_write, d_wcell_start,
-            nullptr, nullptr, d_wc2w, d_wc_shift, nullptr, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_scatter_ghost_clusters_water(
+                n_wghost, n_wi, d_wg_owner, reinterpret_cast<const int32_t*>(d_wg_shift), d_wg_cell,
+                d_wcell_write, d_wcell_start, nullptr, nullptr, d_wc2w,
+                reinterpret_cast<int32_t*>(d_wc_shift), nullptr, nullptr,
+                static_cast<uint32_t>((n_wghost + 255) / 256), 256u, 0, stream),
+            "nbw.scatter_ghost_water");
         const int32_t wslots = n_wall * 8;
-        pack_water_coords_kernel<<<(wslots + 255) / 256, 256, 0, stream>>>(
-            wslots, n_wi * 8, cell, d_wc2w, d_wc_shift, d_water_atoms, d_x, d_wxO, d_wxH1, d_wxH2);
+        dev::check_status(
+            compiled_water_nb::launch_pack_water_coords(
+                wslots, n_wi * 8, cell.lo[0], cell.lo[1], cell.lo[2],
+                cell.lx, cell.ly, cell.lz, cell.xy, cell.xz, cell.yz,
+                d_wc2w, reinterpret_cast<const int32_t*>(d_wc_shift), d_water_atoms, d_x,
+                reinterpret_cast<float*>(d_wxO), reinterpret_cast<float*>(d_wxH1),
+                reinterpret_cast<float*>(d_wxH2), nullptr, nullptr, nullptr,
+                static_cast<uint32_t>((wslots + 255) / 256), 256u, 0, stream),
+            "nbw.pack_water_ghost");
         dev::zero_async(d_span3, 1, stream, "nbw.zero_wspan");
-        compute_cluster_bbox_kernel<<<(n_wall * 8 + 255) / 256, 256, 0, stream>>>(
-            n_wall, d_wc2w, d_wxO, d_wbbmin, d_wbbmax, d_span3 + 0);
+        dev::check_status(
+            compiled_cluster_nb::launch_compute_cluster_bbox(
+                n_wall, d_wc2w, reinterpret_cast<const float*>(d_wxO),
+                reinterpret_cast<float*>(d_wbbmin), reinterpret_cast<float*>(d_wbbmax),
+                d_span3 + 0, nullptr, nullptr,
+                static_cast<uint32_t>((n_wall * 8 + 255) / 256), 256u, 0, stream),
+            "nbw.bbox_wall");
         dev::copy_d2h_async(h_span3, d_span3, 1, stream, "nbw.d2h_wspan");
         dev::sync_stream(stream, "nbw.sync_wspan");
         std::memcpy(&max_w_span, h_span3 + 0, sizeof(float));
@@ -1506,14 +945,22 @@ struct GpuWaterClusterNbState {
     if (n_wi > 0) {
       dev::zero_async(d_wp_cnt + n_wi, 1, stream, "nbw.zero_wp_sentinel");
       if (canon_water_pbc) {
-        canon_pairs_kernel<false, true><<<n_wi, 128, 0, stream>>>(
-            n_wi, cell, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wbbmin, d_wbbmax, d_wcell_start, d_wcell_clusters,
-            d_wbbmin, d_wbbmax, d_wp_cnt, nullptr, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_canon_pairs_count_self(
+                n_wi, GMD_CELL_ARGS(cell), w_ncx, w_ncy, w_ncz, r_list_W_sq,
+                d_wc_cell, reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_wp_cnt, nullptr, nullptr, static_cast<uint32_t>(n_wi), 128u, 0, stream),
+            "nbw.canon_wp_count");
       } else {
-        cluster_pairs_kernel<false><<<n_wi, 128, 0, stream>>>(
-            n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_wp_cnt, nullptr, nullptr);
+        dev::check_status(
+            compiled_cluster_nb::launch_cluster_pairs_count(
+                n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
+                d_wc_cell, d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_wp_cnt, nullptr, nullptr, static_cast<uint32_t>(n_wi), 128u, 0, stream),
+            "nbw.cluster_wp_count");
       }
     }
 
@@ -1531,21 +978,34 @@ struct GpuWaterClusterNbState {
                           d_tmp, tmp_bytes, ss_rb_stream);
 
       dev::zero_async(d_sp_cnt + n_si, 1, ss_rb_stream, "nbw.zero_sp_sentinel");
-      cluster_pairs_kernel<false><<<n_si, 128, 0, ss_rb_stream>>>(
-          n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
-          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax, d_sp_cnt, nullptr, nullptr);
+      dev::check_status(
+          compiled_cluster_nb::launch_cluster_pairs_count(
+              n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
+              d_sc_cell, d_scell_start, d_scell_clusters,
+              reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+              d_sp_cnt, nullptr, nullptr, static_cast<uint32_t>(n_si), 128u, 0, ss_rb_stream),
+          "nbw.cluster_sp_count");
 
       dev::zero_async(d_sw_cnt + n_si, 1, sw_rb_stream, "nbw.zero_sw_sentinel");
       if (canon_water_pbc) {
-        canon_pairs_kernel<false, false><<<n_si, 128, 0, sw_rb_stream>>>(
-            n_si, cell, w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
-            d_wbbmin, d_wbbmax, d_sw_cnt, nullptr, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_canon_pairs_count_cross(
+                n_si, GMD_CELL_ARGS(cell), w_ncx, w_ncy, w_ncz, r_list_SW_sq,
+                nullptr, reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_cnt, nullptr, nullptr, static_cast<uint32_t>(n_si), 128u, 0, sw_rb_stream),
+            "nbw.canon_sw_count");
       } else {
-        sw_pairs_kernel<false><<<n_si, 128, 0, sw_rb_stream>>>(
-            n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
-            w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_sw_pairs_count(
+                n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
+                w_ncx, w_ncy, w_ncz, r_list_SW_sq,
+                reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_cnt, nullptr, static_cast<uint32_t>(n_si), 128u, 0, sw_rb_stream),
+            "nbw.sw_count");
       }
     }
 
@@ -1601,40 +1061,65 @@ struct GpuWaterClusterNbState {
 
     if (total_wp > 0) {
       if (canon_water_pbc) {
-        canon_pairs_kernel<true, true><<<n_wi, 128, 0, stream>>>(
-            n_wi, cell, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wbbmin, d_wbbmax, d_wcell_start, d_wcell_clusters,
-            d_wbbmin, d_wbbmax, d_wp_row_ptr, d_wp_ci, d_wp_col_idx);
+        dev::check_status(
+            compiled_water_nb::launch_canon_pairs_fill_self(
+                n_wi, GMD_CELL_ARGS(cell), w_ncx, w_ncy, w_ncz, r_list_W_sq,
+                d_wc_cell, reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_wp_row_ptr, d_wp_ci, d_wp_col_idx, static_cast<uint32_t>(n_wi), 128u, 0, stream),
+            "nbw.canon_wp_fill");
       } else {
-        cluster_pairs_kernel<true><<<n_wi, 128, 0, stream>>>(
-            n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
-            d_wp_row_ptr, d_wp_ci, d_wp_col_idx);
+        dev::check_status(
+            compiled_cluster_nb::launch_cluster_pairs_fill(
+                n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
+                d_wc_cell, d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_wp_row_ptr, d_wp_ci, d_wp_col_idx, static_cast<uint32_t>(n_wi), 128u, 0, stream),
+            "nbw.cluster_wp_fill");
       }
     }
     if (total_sp > 0) {
-      cluster_pairs_kernel<true><<<n_si, 128, 0, ss_fill_stream>>>(
-          n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
-          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax,
-          d_sp_row_ptr, d_sp_ci, d_sp_col_idx);
+      dev::check_status(
+          compiled_cluster_nb::launch_cluster_pairs_fill(
+              n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
+              d_sc_cell, d_scell_start, d_scell_clusters,
+              reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+              d_sp_row_ptr, d_sp_ci, d_sp_col_idx,
+              static_cast<uint32_t>(n_si), 128u, 0, ss_fill_stream),
+          "nbw.cluster_sp_fill");
       const int blk_ex = static_cast<int>((static_cast<int64_t>(total_sp) * 8 + 255) / 256);
-      build_cluster_excl_masks_kernel<true><<<blk_ex, 256, 0, ss_fill_stream>>>(
-          total_sp, cell, max_excl_r2_cut, d_sp_ci, d_sp_col_idx,
-          d_sbbmin, d_sbbmax, d_sc2a, nullptr, d_x,
-          d_excl_row_ptr, d_excl_col_idx, d_sp_excl, n_si, d_sc_shift);
+      dev::check_status(
+          compiled_cluster_nb::launch_build_cluster_excl_masks_shift(
+              total_sp, GMD_CELL_ARGS(cell), max_excl_r2_cut, d_sp_ci, d_sp_col_idx,
+              reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+              d_sc2a, nullptr, d_x, d_excl_row_ptr, d_excl_col_idx, d_sp_excl, n_si,
+              reinterpret_cast<const int32_t*>(d_sc_shift),
+              static_cast<uint32_t>(blk_ex), 256u, 0, ss_fill_stream),
+          "nbw.excl_sp");
     }
     if (total_sw > 0) {
       if (canon_water_pbc) {
-        canon_pairs_kernel<true, false><<<n_si, 128, 0, sw_fill_stream>>>(
-            n_si, cell, w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
-            d_wbbmin, d_wbbmax, d_sw_row_ptr, nullptr, d_sw_col_idx);
+        dev::check_status(
+            compiled_water_nb::launch_canon_pairs_fill_cross(
+                n_si, GMD_CELL_ARGS(cell), w_ncx, w_ncy, w_ncz, r_list_SW_sq,
+                nullptr, reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_row_ptr, nullptr, d_sw_col_idx,
+                static_cast<uint32_t>(n_si), 128u, 0, sw_fill_stream),
+            "nbw.canon_sw_fill");
       } else {
-        sw_pairs_kernel<true><<<n_si, 128, 0, sw_fill_stream>>>(
-            n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
-            w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
-            d_sw_row_ptr, d_sw_col_idx);
+        dev::check_status(
+            compiled_water_nb::launch_sw_pairs_fill(
+                n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
+                w_ncx, w_ncy, w_ncz, r_list_SW_sq,
+                reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_row_ptr, d_sw_col_idx,
+                static_cast<uint32_t>(n_si), 128u, 0, sw_fill_stream),
+            "nbw.sw_fill");
       }
     }
     if (overlap_fill) {
@@ -1739,8 +1224,13 @@ struct GpuWaterClusterNbState {
     pack_coords(cell, d_x, stream);
     dev::zero_async(d_span3, 3, stream, "nbw.sol_zero_span3");
     if (n_sall > 0) {
-      compute_cluster_bbox_kernel<<<(n_sall * 8 + 255) / 256, 256, 0, stream>>>(
-          n_sall, d_sc2a, d_scx4, d_sbbmin, d_sbbmax, d_span3 + 1);
+      dev::check_status(
+          compiled_cluster_nb::launch_compute_cluster_bbox(
+              n_sall, d_sc2a, reinterpret_cast<const float*>(d_scx4),
+              reinterpret_cast<float*>(d_sbbmin), reinterpret_cast<float*>(d_sbbmax),
+              d_span3 + 1, nullptr, nullptr,
+              static_cast<uint32_t>((n_sall * 8 + 255) / 256), 256u, 0, stream),
+          "nbw.sol_bbox_sall");
     }
     dev::copy_d2h_async(h_span3, d_span3, 3, stream, "nbw.sol_d2h_span3");
     dev::sync_stream(stream, "nbw.sol_sync_span3");
@@ -1785,16 +1275,25 @@ struct GpuWaterClusterNbState {
 
       dev::zero_async(d_sw_cnt + n_si, 1, sw_sol_stream, "nbw.sol_zero_sw");
       if (canon_water_pbc) {
-        canon_pairs_kernel<false, false><<<n_si, 128, 0, sw_sol_stream>>>(
-            n_si, cell, cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
-            d_wbbmin, d_wbbmax, d_sw_cnt, nullptr, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_canon_pairs_count_cross(
+                n_si, GMD_CELL_ARGS(cell), cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
+                nullptr, reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_cnt, nullptr, nullptr, static_cast<uint32_t>(n_si), 128u, 0, sw_sol_stream),
+            "nbw.sol_canon_sw_count");
       } else {
-        sw_pairs_kernel<false><<<n_si, 128, 0, sw_sol_stream>>>(
-            n_si, cached_w_ox, cached_w_oy, cached_w_oz,
-            cached_w_inv_hx, cached_w_inv_hy, cached_w_inv_hz,
-            cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_sw_pairs_count(
+                n_si, cached_w_ox, cached_w_oy, cached_w_oz,
+                cached_w_inv_hx, cached_w_inv_hy, cached_w_inv_hz,
+                cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
+                reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_cnt, nullptr, static_cast<uint32_t>(n_si), 128u, 0, sw_sol_stream),
+            "nbw.sol_sw_count");
       }
 
       bin_clusters_3d_gpu(n_sall, s_ncx, s_ncy, s_ncz, s_ox, s_oy, s_oz,
@@ -1803,9 +1302,13 @@ struct GpuWaterClusterNbState {
                           d_tmp, tmp_bytes, stream);
 
       dev::zero_async(d_sp_cnt + n_si, 1, stream, "nbw.sol_zero_sp");
-      cluster_pairs_kernel<false><<<n_si, 128, 0, stream>>>(
-          n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
-          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax, d_sp_cnt, nullptr, nullptr);
+      dev::check_status(
+          compiled_cluster_nb::launch_cluster_pairs_count(
+              n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
+              d_sc_cell, d_scell_start, d_scell_clusters,
+              reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+              d_sp_cnt, nullptr, nullptr, static_cast<uint32_t>(n_si), 128u, 0, stream),
+          "nbw.sol_cluster_sp_count");
       dev::exclusive_sum_async(d_tmp, tmp_bytes, d_sp_cnt, d_sp_row_ptr, n_si + 1, stream,
                                "nbw.sol_scan_sp");
 
@@ -1837,29 +1340,46 @@ struct GpuWaterClusterNbState {
       dev::stream_wait_event(sw_sfill_stream, ev_aux_start, "nbw.sol_fill_wait");
     }
     if (total_sp > 0) {
-      cluster_pairs_kernel<true><<<n_si, 128, 0, stream>>>(
-          n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
-          d_sc_cell, d_scell_start, d_scell_clusters, d_sbbmin, d_sbbmax,
-          d_sp_row_ptr, d_sp_ci, d_sp_col_idx);
+      dev::check_status(
+          compiled_cluster_nb::launch_cluster_pairs_fill(
+              n_si, s_ncx, s_ncy, s_ncz, r_list_S_sq,
+              d_sc_cell, d_scell_start, d_scell_clusters,
+              reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+              d_sp_row_ptr, d_sp_ci, d_sp_col_idx, static_cast<uint32_t>(n_si), 128u, 0, stream),
+          "nbw.sol_sp_fill");
       const int blk_ex = static_cast<int>((static_cast<int64_t>(total_sp) * 8 + 255) / 256);
-      build_cluster_excl_masks_kernel<true><<<blk_ex, 256, 0, stream>>>(
-          total_sp, cell, cached_excl_r2_cut, d_sp_ci, d_sp_col_idx,
-          d_sbbmin, d_sbbmax, d_sc2a, nullptr, d_x,
-          d_excl_row_ptr, d_excl_col_idx, d_sp_excl, n_si, d_sc_shift);
+      dev::check_status(
+          compiled_cluster_nb::launch_build_cluster_excl_masks_shift(
+              total_sp, GMD_CELL_ARGS(cell), cached_excl_r2_cut, d_sp_ci, d_sp_col_idx,
+              reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+              d_sc2a, nullptr, d_x, d_excl_row_ptr, d_excl_col_idx, d_sp_excl, n_si,
+              reinterpret_cast<const int32_t*>(d_sc_shift),
+              static_cast<uint32_t>(blk_ex), 256u, 0, stream),
+          "nbw.sol_excl_sp");
     }
     if (total_sw > 0) {
       if (canon_water_pbc) {
-        canon_pairs_kernel<true, false><<<n_si, 128, 0, sw_sfill_stream>>>(
-            n_si, cell, cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
-            d_wbbmin, d_wbbmax, d_sw_row_ptr, nullptr, d_sw_col_idx);
+        dev::check_status(
+            compiled_water_nb::launch_canon_pairs_fill_cross(
+                n_si, GMD_CELL_ARGS(cell), cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
+                nullptr, reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_row_ptr, nullptr, d_sw_col_idx,
+                static_cast<uint32_t>(n_si), 128u, 0, sw_sfill_stream),
+            "nbw.sol_canon_sw_fill");
       } else {
-        sw_pairs_kernel<true><<<n_si, 128, 0, sw_sfill_stream>>>(
-            n_si, cached_w_ox, cached_w_oy, cached_w_oz,
-            cached_w_inv_hx, cached_w_inv_hy, cached_w_inv_hz,
-            cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
-            d_sw_row_ptr, d_sw_col_idx);
+        dev::check_status(
+            compiled_water_nb::launch_sw_pairs_fill(
+                n_si, cached_w_ox, cached_w_oy, cached_w_oz,
+                cached_w_inv_hx, cached_w_inv_hy, cached_w_inv_hz,
+                cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
+                reinterpret_cast<const float*>(d_sbbmin), reinterpret_cast<const float*>(d_sbbmax),
+                d_wcell_start, d_wcell_clusters,
+                reinterpret_cast<const float*>(d_wbbmin), reinterpret_cast<const float*>(d_wbbmax),
+                d_sw_row_ptr, d_sw_col_idx,
+                static_cast<uint32_t>(n_si), 128u, 0, sw_sfill_stream),
+            "nbw.sol_sw_fill");
       }
     }
     if (overlap_sol_fill) {
@@ -1926,20 +1446,36 @@ struct GpuWaterClusterNbState {
     dev::StreamHandle sw_stream = use_aux_sw ? aux_sw_stream : ss_stream;
     const bool split_pack = (ago > 0 && ss_stream != stream && n_wall > 0 && n_sall > 0 &&
                              ev_wpack_done != nullptr && ev_spack_done != nullptr);
+    const double* d_cell_d_eval = (d_cell != nullptr) ? &d_cell->lo[0] : nullptr;
+    const double* d_cell_h6_eval = (d_cell != nullptr) ? &d_cell->lx : nullptr;
     if (split_pack) {
       dev::record_event(ev_aux_start, stream, "ev_aux_start record");
       dev::stream_wait_event(ss_stream, ev_aux_start, "ev_aux_start wait ss");
       const int32_t wslots = n_wall * 8;
-      pack_water_coords_kernel<<<(wslots + 255) / 256, 256, 0, stream>>>(
-          wslots, n_wi * 8, cell_arg_eval, d_wc2w, d_wc_shift, d_water_atoms, d_x, d_wxO, d_wxH1,
-          d_wxH2, d_cell,
-          use_live_prune ? d_wbbmin_live : nullptr,
-          use_live_prune ? d_wbbmax_live : nullptr);
+      dev::check_status(
+          compiled_water_nb::launch_pack_water_coords(
+              wslots, n_wi * 8, cell_arg_eval.lo[0], cell_arg_eval.lo[1], cell_arg_eval.lo[2],
+              cell_arg_eval.lx, cell_arg_eval.ly, cell_arg_eval.lz,
+              cell_arg_eval.xy, cell_arg_eval.xz, cell_arg_eval.yz,
+              d_wc2w, reinterpret_cast<const int32_t*>(d_wc_shift), d_water_atoms, d_x,
+              reinterpret_cast<float*>(d_wxO), reinterpret_cast<float*>(d_wxH1),
+              reinterpret_cast<float*>(d_wxH2), d_cell_d_eval,
+              use_live_prune ? reinterpret_cast<float*>(d_wbbmin_live) : nullptr,
+              use_live_prune ? reinterpret_cast<float*>(d_wbbmax_live) : nullptr,
+              static_cast<uint32_t>((wslots + 255) / 256), 256u, 0, stream),
+          "nbw.split_pack_water");
       const int32_t sslots = n_sall * 8;
-      pack_solute_coords_kernel<<<(sslots + 255) / 256, 256, 0, ss_stream>>>(
-          sslots, n_si * 8, cell_arg_eval, d_sc2a, d_sc_shift, d_sc_q, d_x, d_scx4, d_cell,
-          use_live_prune ? d_sbbmin_live : nullptr,
-          use_live_prune ? d_sbbmax_live : nullptr);
+      dev::check_status(
+          compiled_water_nb::launch_pack_solute_coords(
+              sslots, n_si * 8, cell_arg_eval.lo[0], cell_arg_eval.lo[1], cell_arg_eval.lo[2],
+              cell_arg_eval.lx, cell_arg_eval.ly, cell_arg_eval.lz,
+              cell_arg_eval.xy, cell_arg_eval.xz, cell_arg_eval.yz,
+              d_sc2a, reinterpret_cast<const int32_t*>(d_sc_shift), d_sc_q, d_x,
+              reinterpret_cast<float*>(d_scx4), d_cell_d_eval,
+              use_live_prune ? reinterpret_cast<float*>(d_sbbmin_live) : nullptr,
+              use_live_prune ? reinterpret_cast<float*>(d_sbbmax_live) : nullptr,
+              static_cast<uint32_t>((sslots + 255) / 256), 256u, 0, ss_stream),
+          "nbw.split_pack_solute");
       if (n_si > 0 && total_sw > 0) {
         dev::record_event(ev_wpack_done, stream, "ev_wpack_done record");
         if (sw_stream != ss_stream) {
@@ -1955,12 +1491,23 @@ struct GpuWaterClusterNbState {
         pack_coords(cell, d_x, stream, d_cell, use_live_prune);
       } else if (use_live_prune) {
         if (n_wall > 0) {
-          compute_cluster_bbox_kernel<<<(n_wall * 8 + 255) / 256, 256, 0, stream>>>(
-              n_wall, d_wc2w, d_wxO, d_wbbmin_live, d_wbbmax_live, nullptr, d_wxH1, d_wxH2);
+          dev::check_status(
+              compiled_cluster_nb::launch_compute_cluster_bbox(
+                  n_wall, d_wc2w, reinterpret_cast<const float*>(d_wxO),
+                  reinterpret_cast<float*>(d_wbbmin_live), reinterpret_cast<float*>(d_wbbmax_live),
+                  nullptr, reinterpret_cast<const float*>(d_wxH1),
+                  reinterpret_cast<const float*>(d_wxH2),
+                  static_cast<uint32_t>((n_wall * 8 + 255) / 256), 256u, 0, stream),
+              "nbw.live_bbox_water");
         }
         if (n_sall > 0) {
-          compute_cluster_bbox_kernel<<<(n_sall * 8 + 255) / 256, 256, 0, stream>>>(
-              n_sall, d_sc2a, d_scx4, d_sbbmin_live, d_sbbmax_live, nullptr);
+          dev::check_status(
+              compiled_cluster_nb::launch_compute_cluster_bbox(
+                  n_sall, d_sc2a, reinterpret_cast<const float*>(d_scx4),
+                  reinterpret_cast<float*>(d_sbbmin_live), reinterpret_cast<float*>(d_sbbmax_live),
+                  nullptr, nullptr, nullptr,
+                  static_cast<uint32_t>((n_sall * 8 + 255) / 256), 256u, 0, stream),
+              "nbw.live_bbox_solute");
         }
       }
       if (ss_stream != stream || sw_stream != stream) {
@@ -1983,27 +1530,45 @@ struct GpuWaterClusterNbState {
     const int32_t* sw_end_use = nullptr;
     if (use_live_prune) {
       if (n_wi > 0 && total_wp > 0) {
-        prune_pairs_live_kernel<false><<<(n_wi * 32 + 127) / 128, 128, 0, stream>>>(
-            n_wi, r2_prune, d_wp_row_ptr, d_wp_col_idx, nullptr,
-            d_wbbmin_live, d_wbbmax_live, d_wbbmin_live, d_wbbmax_live,
-            d_wp_inner_col_idx, nullptr, d_wp_inner_end, canon_water_pbc, cell_arg_eval, d_cell);
+        dev::check_status(
+            compiled_water_nb::launch_prune_pairs_live_noexcl(
+                n_wi, r2_prune, d_wp_row_ptr, d_wp_col_idx, nullptr,
+                reinterpret_cast<const float*>(d_wbbmin_live), reinterpret_cast<const float*>(d_wbbmax_live),
+                reinterpret_cast<const float*>(d_wbbmin_live), reinterpret_cast<const float*>(d_wbbmax_live),
+                d_wp_inner_col_idx, nullptr, d_wp_inner_end, canon_water_pbc ? 1 : 0,
+                cell_arg_eval.lx, cell_arg_eval.ly, cell_arg_eval.lz,
+                cell_arg_eval.xy, cell_arg_eval.xz, cell_arg_eval.yz, d_cell_h6_eval,
+                static_cast<uint32_t>((n_wi * 32 + 127) / 128), 128u, 0, stream),
+            "nbw.prune_wp");
         wp_col_use = d_wp_inner_col_idx;
         wp_end_use = d_wp_inner_end;
       }
       if (n_si > 0 && total_sp > 0) {
-        prune_pairs_live_kernel<true><<<(n_si * 32 + 127) / 128, 128, 0, ss_stream>>>(
-            n_si, r2_prune, d_sp_row_ptr, d_sp_col_idx, d_sp_excl,
-            d_sbbmin_live, d_sbbmax_live, d_sbbmin_live, d_sbbmax_live,
-            d_sp_inner_col_idx, d_sp_inner_excl, d_sp_inner_end, false, cell_arg_eval, nullptr);
+        dev::check_status(
+            compiled_water_nb::launch_prune_pairs_live_excl(
+                n_si, r2_prune, d_sp_row_ptr, d_sp_col_idx, d_sp_excl,
+                reinterpret_cast<const float*>(d_sbbmin_live), reinterpret_cast<const float*>(d_sbbmax_live),
+                reinterpret_cast<const float*>(d_sbbmin_live), reinterpret_cast<const float*>(d_sbbmax_live),
+                d_sp_inner_col_idx, d_sp_inner_excl, d_sp_inner_end, 0,
+                cell_arg_eval.lx, cell_arg_eval.ly, cell_arg_eval.lz,
+                cell_arg_eval.xy, cell_arg_eval.xz, cell_arg_eval.yz, nullptr,
+                static_cast<uint32_t>((n_si * 32 + 127) / 128), 128u, 0, ss_stream),
+            "nbw.prune_sp");
         sp_col_use = d_sp_inner_col_idx;
         sp_excl_use = d_sp_inner_excl;
         sp_end_use = d_sp_inner_end;
       }
       if (n_si > 0 && total_sw > 0) {
-        prune_pairs_live_kernel<false><<<(n_si * 32 + 127) / 128, 128, 0, sw_stream>>>(
-            n_si, r2_prune, d_sw_row_ptr, d_sw_col_idx, nullptr,
-            d_sbbmin_live, d_sbbmax_live, d_wbbmin_live, d_wbbmax_live,
-            d_sw_inner_col_idx, nullptr, d_sw_inner_end, canon_water_pbc, cell_arg_eval, d_cell);
+        dev::check_status(
+            compiled_water_nb::launch_prune_pairs_live_noexcl(
+                n_si, r2_prune, d_sw_row_ptr, d_sw_col_idx, nullptr,
+                reinterpret_cast<const float*>(d_sbbmin_live), reinterpret_cast<const float*>(d_sbbmax_live),
+                reinterpret_cast<const float*>(d_wbbmin_live), reinterpret_cast<const float*>(d_wbbmax_live),
+                d_sw_inner_col_idx, nullptr, d_sw_inner_end, canon_water_pbc ? 1 : 0,
+                cell_arg_eval.lx, cell_arg_eval.ly, cell_arg_eval.lz,
+                cell_arg_eval.xy, cell_arg_eval.xz, cell_arg_eval.yz, d_cell_h6_eval,
+                static_cast<uint32_t>((n_si * 32 + 127) / 128), 128u, 0, sw_stream),
+            "nbw.prune_sw");
         sw_col_use = d_sw_inner_col_idx;
         sw_end_use = d_sw_inner_end;
       }

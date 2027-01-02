@@ -268,27 +268,25 @@ def test_device_runtime_hal_declares_cuda_hip_and_cpu_backends() -> None:
         )
 
 
-def test_parallel_and_core_kernels_have_zero_handwritten_global_kernels() -> None:
-    """Ensure ``src/parallel/`` and ``src/engine/gmd_kernels.cuh`` have zero ``__global__`` kernels."""
-    checked = [
-        *sorted((SRC_DIR / "parallel").rglob("*")),
-        SRC_DIR / "engine" / "gmd_kernels.cuh",
-    ]
+def test_src_has_zero_handwritten_global_kernels() -> None:
+    """Enforce ZERO hand-written ``__global__`` kernels or ``<<<`` launches under ``src/``."""
     offenders: list[str] = []
-    for path in checked:
+    for path in sorted(SRC_DIR.rglob("*")):
         if not path.is_file() or path.suffix not in {
             ".h",
             ".hpp",
             ".cuh",
+            ".c",
             ".cpp",
             ".cu",
         }:
             continue
         cleaned = _strip_cpp_comments_and_strings(path.read_text(encoding="utf-8"))
         for lineno, line in enumerate(cleaned.splitlines(), start=1):
-            if re.search(r"\b__global__\b", line):
+            if re.search(r"\b__global__\b|<<<", line):
                 offenders.append(f"{path.relative_to(ROOT)}:{lineno}")
     assert not offenders, (
-        "All GPU kernels in src/parallel/ and src/engine/gmd_kernels.cuh must be compiled via generative-compiler:\n"
+        "All GPU device kernels and launches in generativemd/src/ must be compiled via "
+        "generative-compiler (0 hand-written __global__ kernels or <<< launches allowed):\n"
         + "\n".join(offenders)
     )

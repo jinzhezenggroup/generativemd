@@ -74,6 +74,8 @@ CODEGEN_TARGETS: Final[tuple[str, ...]] = (
     "lowir_ops",
     "lowir_aux",
     "lowir_spatial",
+    "lowir_cluster_nb",
+    "lowir_water_nb",
 )
 
 
@@ -304,6 +306,32 @@ def generate_target_headers(
         w = _write_if_changed(out_dir / "gmd_lowir_spatial.cuh", sp_hdr)
         return {"sincos_fused": 0, "written": int(w)}
 
+    if target == "lowir_cluster_nb":
+        from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
+
+        from generativemd._codegen.cluster_nb_specs import cluster_nb_low_ir_module
+
+        cl_hdr = emit_low_ir_dual_header(
+            cluster_nb_low_ir_module(),
+            namespace="gmd::compiled_cluster_nb",
+            device_target=device_target,
+        )
+        w = _write_if_changed(out_dir / "gmd_lowir_cluster_nb.cuh", cl_hdr)
+        return {"sincos_fused": 0, "written": int(w)}
+
+    if target == "lowir_water_nb":
+        from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
+
+        from generativemd._codegen.water_nb_specs import water_nb_low_ir_module
+
+        wt_hdr = emit_low_ir_dual_header(
+            water_nb_low_ir_module(),
+            namespace="gmd::compiled_water_nb",
+            device_target=device_target,
+        )
+        w = _write_if_changed(out_dir / "gmd_lowir_water_nb.cuh", wt_hdr)
+        return {"sincos_fused": 0, "written": int(w)}
+
     msg = f"Unknown codegen target {target!r}; expected one of {CODEGEN_TARGETS}"
     raise ValueError(msg)
 
@@ -419,6 +447,38 @@ def compile_lowir_spatial_for_target(
 
     return compile_low_ir_for_target(
         spatial_nlist_low_ir_module(), target_name, capabilities=capabilities
+    )
+
+
+def compile_lowir_cluster_nb_for_target(
+    target_name: LowIrTarget,
+    *,
+    capabilities: TargetCapabilities | None = None,
+) -> TargetCodegenArtifact:
+    """Compile cluster-tile NBNxM builder MD kernels through ``low_ir``."""
+    _ensure_python_root()
+    from generative_compiler.low_ir.target_backend import compile_low_ir_for_target
+
+    from generativemd._codegen.cluster_nb_specs import cluster_nb_low_ir_module
+
+    return compile_low_ir_for_target(
+        cluster_nb_low_ir_module(), target_name, capabilities=capabilities
+    )
+
+
+def compile_lowir_water_nb_for_target(
+    target_name: LowIrTarget,
+    *,
+    capabilities: TargetCapabilities | None = None,
+) -> TargetCodegenArtifact:
+    """Compile water/solute NB builder MD kernels through ``low_ir``."""
+    _ensure_python_root()
+    from generative_compiler.low_ir.target_backend import compile_low_ir_for_target
+
+    from generativemd._codegen.water_nb_specs import water_nb_low_ir_module
+
+    return compile_low_ir_for_target(
+        water_nb_low_ir_module(), target_name, capabilities=capabilities
     )
 
 
