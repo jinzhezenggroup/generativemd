@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 def _has_universal_export() -> bool:
     try:
         return (
-            importlib.util.find_spec("generativemd.compiler.universal_export")
+            importlib.util.find_spec("generative_compiler.mlip.universal_export")
             is not None
         )
     except ModuleNotFoundError:
@@ -143,11 +143,11 @@ def test_target_both_and_universal_routing_mocked(
     )
     assert captured["target"] == "universal"
 
-    # Mock generativemd.compiler.universal_export for both export_mlip_universal (potential)
+    # Mock generative_compiler.mlip.universal_export for both export_mlip_universal (potential)
     # and compile_mlip_universal_bundle (custom_potential).
     calls_bundle: list[dict[str, object]] = []
     calls_export: list[dict[str, object]] = []
-    fake_univ: Any = types.ModuleType("generativemd.compiler.universal_export")
+    fake_univ: Any = types.ModuleType("generative_compiler.mlip.universal_export")
 
     class _FakeArt:
         def __init__(self, so_path: Path) -> None:
@@ -175,7 +175,7 @@ def test_target_both_and_universal_routing_mocked(
     fake_univ.compile_mlip_universal_bundle = _fake_compile_univ
     fake_univ.export_mlip_universal = _fake_export_univ
     monkeypatch.setitem(
-        sys.modules, "generativemd.compiler.universal_export", fake_univ
+        sys.modules, "generative_compiler.mlip.universal_export", fake_univ
     )
     monkeypatch.setattr(compiler, "_compiler_supports_fp64_cuda", lambda: True)
 
@@ -227,7 +227,7 @@ def test_target_both_and_universal_routing_mocked(
     assert len(calls_export) == 1
 
     # 3. Missing universal_export produces actionable ImportError on potential()
-    monkeypatch.setitem(sys.modules, "generativemd.compiler.universal_export", None)
+    monkeypatch.setitem(sys.modules, "generative_compiler.mlip.universal_export", None)
     with pytest.raises(ImportError, match="universal_export"):
         gmd.potential(
             "dftd3:pbe",
@@ -241,7 +241,7 @@ def test_target_both_and_universal_routing_mocked(
     # 4. custom_potential(..., target="universal") routes through _compile_or_load_cached_bundle
     if importlib.util.find_spec("generative_compiler") is not None:
         monkeypatch.setitem(
-            sys.modules, "generativemd.compiler.universal_export", fake_univ
+            sys.modules, "generative_compiler.mlip.universal_export", fake_univ
         )
 
         def _pair_fn(r: Any, xp: Any) -> Any:
@@ -262,7 +262,9 @@ def test_target_both_and_universal_routing_mocked(
         assert calls_bundle[0]["precision_mode"] == "fp64"
         assert calls_bundle[0]["cuda_archs"] == ("80",)
 
-        monkeypatch.setitem(sys.modules, "generativemd.compiler.universal_export", None)
+        monkeypatch.setitem(
+            sys.modules, "generative_compiler.mlip.universal_export", None
+        )
         with pytest.raises(ImportError, match="universal_export"):
             gmd.custom_potential(
                 _pair_fn,

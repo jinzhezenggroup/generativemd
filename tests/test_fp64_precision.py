@@ -46,7 +46,7 @@ def test_potential_fp64_forwards_float64_edge_and_weight_dtypes(
         return SimpleNamespace(so_path=fake_so)
 
     monkeypatch.setattr(compiler_mod, "_compiler_supports_fp64_cuda", lambda: True)
-    import generativemd.compiler.cuda_export as cuda_export_mod
+    import generative_compiler.mlip.cuda_export as cuda_export_mod
 
     monkeypatch.setattr(cuda_export_mod, "export_mlip_cuda", _fake_export)
 
@@ -114,8 +114,8 @@ def test_custom_potential_validates_precision_eagerly_and_forwards_float64_weigh
         return SimpleNamespace(so_path=fake_so)
 
     monkeypatch.setattr(compiler_mod, "_compiler_supports_fp64_cuda", lambda: True)
-    import generativemd.compiler.cuda_export as cuda_export_mod
-    import generativemd.compiler.spec as spec_mod
+    import generative_compiler.mlip.cuda_export as cuda_export_mod
+    import generative_compiler.mlip.spec as spec_mod
 
     monkeypatch.setattr(spec_mod, "trace_edge_mlip", _fake_trace)
     monkeypatch.setattr(cuda_export_mod, "compile_mlip_cuda_bundle", _fake_compile)

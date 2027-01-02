@@ -21,8 +21,8 @@ import numpy as np
 from ._spline import trace_pairwise_potential
 
 if typing.TYPE_CHECKING:
-    from generativemd.compiler.array_api_trace import TracedMlipProgram
-    from generativemd.compiler.spec import MlipModelSpec
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 KB_EV = 8.617333262145179e-5
 

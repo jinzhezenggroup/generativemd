@@ -814,9 +814,9 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
     assert compiler._validate_precision("fp64", compile_target="cpu") == "fp64"
     assert compiler._validate_precision("fp32", compile_target="cpu") == "fp32"
 
-    # Mock generativemd.compiler.cpu_export to verify end-to-end routing and distinct cache key
+    # Mock generative_compiler.mlip.cpu_export to verify end-to-end routing and distinct cache key
     calls: list[dict] = []
-    fake_cpu_export: Any = types.ModuleType("generativemd.compiler.cpu_export")
+    fake_cpu_export: Any = types.ModuleType("generative_compiler.mlip.cpu_export")
 
     class _FakeArt:
         def __init__(self, so_path: Path) -> None:
@@ -835,7 +835,7 @@ def test_compiler_target_resolution_and_cpu_routing_mocked(
 
     fake_cpu_export.compile_mlip_cpu_bundle = _fake_compile_cpu
     monkeypatch.setitem(
-        sys.modules, "generativemd.compiler.cpu_export", fake_cpu_export
+        sys.modules, "generative_compiler.mlip.cpu_export", fake_cpu_export
     )
 
     def _energy_fn(r: Any, xp: Any) -> Any:
@@ -975,7 +975,7 @@ def test_cpu_engine_loads_and_runs_native_host_mlip_so(tmp_path: Path) -> None:
 
 @pytest.mark.core_lib
 @pytest.mark.skipif(
-    importlib.util.find_spec("generativemd.compiler.cpu_export") is None,
+    importlib.util.find_spec("generative_compiler.mlip.cpu_export") is None,
     reason="Requires generative-compiler with mlip.cpu_export",
 )
 def test_end_to_end_compiled_cpu_mlip_dftd3_and_lj(tmp_path: Path) -> None:

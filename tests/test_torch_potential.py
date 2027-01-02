@@ -260,7 +260,7 @@ def test_torch_potential_cache_identity_public_wrapper(tmp_path: Path) -> None:
             side_effect=fake_trace,
         ),
         patch(
-            "generativemd.compiler.cuda_export.compile_mlip_cuda_bundle",
+            "generative_compiler.mlip.cuda_export.compile_mlip_cuda_bundle",
             side_effect=fake_compile,
         ),
     ):
