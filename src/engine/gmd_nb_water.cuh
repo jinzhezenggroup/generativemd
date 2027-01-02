@@ -318,12 +318,12 @@ inline __global__ void pack_water_coords_kernel(
     const unsigned submask = 0xFFu << (threadIdx.x & 24);
 #pragma unroll
     for (int off = 4; off >= 1; off >>= 1) {
-      xmin = fminf(xmin, __shfl_xor_sync(submask, xmin, off, 8));
-      ymin = fminf(ymin, __shfl_xor_sync(submask, ymin, off, 8));
-      zmin = fminf(zmin, __shfl_xor_sync(submask, zmin, off, 8));
-      xmax = fmaxf(xmax, __shfl_xor_sync(submask, xmax, off, 8));
-      ymax = fmaxf(ymax, __shfl_xor_sync(submask, ymax, off, 8));
-      zmax = fmaxf(zmax, __shfl_xor_sync(submask, zmax, off, 8));
+      xmin = fminf(xmin, dev::shfl_xor_sync(submask, xmin, off, 8));
+      ymin = fminf(ymin, dev::shfl_xor_sync(submask, ymin, off, 8));
+      zmin = fminf(zmin, dev::shfl_xor_sync(submask, zmin, off, 8));
+      xmax = fmaxf(xmax, dev::shfl_xor_sync(submask, xmax, off, 8));
+      ymax = fmaxf(ymax, dev::shfl_xor_sync(submask, ymax, off, 8));
+      zmax = fmaxf(zmax, dev::shfl_xor_sync(submask, zmax, off, 8));
     }
     if ((threadIdx.x & 7) == 0) {
       const int32_t c = slot >> 3;
@@ -377,12 +377,12 @@ inline __global__ void pack_solute_coords_kernel(
     const unsigned submask = 0xFFu << (threadIdx.x & 24);
 #pragma unroll
     for (int off = 4; off >= 1; off >>= 1) {
-      xmin = fminf(xmin, __shfl_xor_sync(submask, xmin, off, 8));
-      ymin = fminf(ymin, __shfl_xor_sync(submask, ymin, off, 8));
-      zmin = fminf(zmin, __shfl_xor_sync(submask, zmin, off, 8));
-      xmax = fmaxf(xmax, __shfl_xor_sync(submask, xmax, off, 8));
-      ymax = fmaxf(ymax, __shfl_xor_sync(submask, ymax, off, 8));
-      zmax = fmaxf(zmax, __shfl_xor_sync(submask, zmax, off, 8));
+      xmin = fminf(xmin, dev::shfl_xor_sync(submask, xmin, off, 8));
+      ymin = fminf(ymin, dev::shfl_xor_sync(submask, ymin, off, 8));
+      zmin = fminf(zmin, dev::shfl_xor_sync(submask, zmin, off, 8));
+      xmax = fmaxf(xmax, dev::shfl_xor_sync(submask, xmax, off, 8));
+      ymax = fmaxf(ymax, dev::shfl_xor_sync(submask, ymax, off, 8));
+      zmax = fmaxf(zmax, dev::shfl_xor_sync(submask, zmax, off, 8));
     }
     if ((threadIdx.x & 7) == 0) {
       const int32_t c = slot >> 3;
@@ -448,12 +448,12 @@ inline __global__ void __launch_bounds__(128) sw_pairs_kernel(
                 r_list_sw_sq);
       }
       if constexpr (kFill) {
-        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        const unsigned mask = dev::warp32_ballot(keep);
         const int pop = __popc(mask);
         if (pop > 0) {
           int32_t w_base = 0;
           if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-          w_base = __shfl_sync(0xffffffffu, w_base, 0);
+          w_base = dev::shfl_sync(0xffffffffu, w_base, 0);
           if (keep) d_sw_col_idx[w_base + __popc(mask & ((1u << lane) - 1u))] = wj;
         }
       } else {
@@ -463,7 +463,7 @@ inline __global__ void __launch_bounds__(128) sw_pairs_kernel(
   }
   if constexpr (!kFill) {
 #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    for (int off = 16; off >= 1; off >>= 1) cnt += dev::shfl_down_sync(0xffffffffu, cnt, off);
     __shared__ int32_t s_wcnt[4];
     if (lane == 0) s_wcnt[wid] = cnt;
     __syncthreads();
@@ -562,12 +562,12 @@ inline __global__ void __launch_bounds__(128) canon_pairs_kernel(
         }
       }
       if constexpr (kFill) {
-        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        const unsigned mask = dev::warp32_ballot(keep);
         const int pop = __popc(mask);
         if (pop > 0) {
           int32_t w_base = 0;
           if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-          w_base = __shfl_sync(0xffffffffu, w_base, 0);
+          w_base = dev::shfl_sync(0xffffffffu, w_base, 0);
           if (keep) {
             const int rank = __popc(mask & ((1u << lane) - 1u));
             if constexpr (kSelfHalf) {
@@ -584,7 +584,7 @@ inline __global__ void __launch_bounds__(128) canon_pairs_kernel(
   }
   if constexpr (!kFill) {
 #pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+    for (int off = 16; off >= 1; off >>= 1) cnt += dev::shfl_down_sync(0xffffffffu, cnt, off);
     __shared__ int32_t s_wcnt[4];
     if (lane == 0) s_wcnt[wid] = cnt;
     __syncthreads();
@@ -666,7 +666,7 @@ inline __global__ void __launch_bounds__(128) prune_pairs_live_kernel(
       const float4 bj1s = make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f);
       keep = (aabb_dist2(bi0, bi1, bj0s, bj1s) <= r2_cut);
     }
-    const unsigned m = __ballot_sync(0xffffffffu, keep);
+    const unsigned m = dev::warp32_ballot(keep);
     if (keep) {
       const int32_t dst = out + __popc(m & lane_lt);
       d_inner_col_idx[dst] = raw;

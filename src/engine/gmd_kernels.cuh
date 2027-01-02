@@ -94,19 +94,6 @@ inline __global__ void wrap_and_hold_kernel(
   d_tag[i] = i + 1;
 }
 
-// Accumulate small device vector `dst[k] += scale * src[k]` (used for async ev7 and virial6).
-inline __global__ void add_scaled_vec_kernel(
-    int32_t begin_k,
-    int32_t end_k,
-    double scale,
-    const double* __restrict__ d_src,
-    double* __restrict__ d_dst) {
-  const int k = threadIdx.x;
-  if (k >= begin_k && k < end_k) {
-    d_dst[k] += scale * d_src[k];
-  }
-}
-
 // Unified 3D indexed gather with optional per-item shift `d_shift3` or constant `(sx, sy, sz)`.
 // Replaces subset coord gather, single-node DD pack, and distributed DD pack kernels.
 inline __global__ void gather_shifted_vec3_kernel(
@@ -321,7 +308,7 @@ inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) nlist_warp_kernel(
           hit = (j != i && fmaf(dx, dx, fmaf(dy, dy, dz * dz)) < r_list_sq_f);
         }
         if constexpr (kFill) {
-          const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+          const uint32_t mask = dev::warp32_ballot(hit);
           if (hit) d_col_idx[acc + __popc(mask & lane_mask_lt)] = j;
           acc += __popc(mask);
         } else {
@@ -333,7 +320,7 @@ inline __global__ void __launch_bounds__(kWarpsPerBlk * 32) nlist_warp_kernel(
   if constexpr (!kFill) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-      acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+      acc += dev::shfl_down_sync(0xFFFFFFFFu, acc, offset);
     }
     if (lane == 0) d_counts_or_row_ptr[i] = acc;
   }
@@ -805,8 +792,8 @@ inline __global__ void nemd_langevin_bath_kernel(
   }
 
   for (int off = 16; off > 0; off >>= 1) {
-    de_hot += __shfl_down_sync(0xFFFFFFFFu, de_hot, off);
-    de_cold += __shfl_down_sync(0xFFFFFFFFu, de_cold, off);
+    de_hot += dev::shfl_down_sync(0xFFFFFFFFu, de_hot, off);
+    de_cold += dev::shfl_down_sync(0xFFFFFFFFu, de_cold, off);
   }
   if ((threadIdx.x & 31) == 0) {
     if (de_hot != 0.0) atomicAdd(d_work2 + 0, de_hot);

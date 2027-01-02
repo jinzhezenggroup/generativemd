@@ -244,12 +244,12 @@ inline __global__ void compute_cluster_bbox_kernel(
 
 #pragma unroll
   for (int off = 4; off >= 1; off >>= 1) {
-    minx = fminf(minx, __shfl_xor_sync(submask, minx, off, 8));
-    miny = fminf(miny, __shfl_xor_sync(submask, miny, off, 8));
-    minz = fminf(minz, __shfl_xor_sync(submask, minz, off, 8));
-    maxx = fmaxf(maxx, __shfl_xor_sync(submask, maxx, off, 8));
-    maxy = fmaxf(maxy, __shfl_xor_sync(submask, maxy, off, 8));
-    maxz = fmaxf(maxz, __shfl_xor_sync(submask, maxz, off, 8));
+    minx = fminf(minx, dev::shfl_xor_sync(submask, minx, off, 8));
+    miny = fminf(miny, dev::shfl_xor_sync(submask, miny, off, 8));
+    minz = fminf(minz, dev::shfl_xor_sync(submask, minz, off, 8));
+    maxx = fmaxf(maxx, dev::shfl_xor_sync(submask, maxx, off, 8));
+    maxy = fmaxf(maxy, dev::shfl_xor_sync(submask, maxy, off, 8));
+    maxz = fmaxf(maxz, dev::shfl_xor_sync(submask, maxz, off, 8));
   }
 
   if (lane == 0) {
@@ -414,7 +414,7 @@ inline __global__ void compute_max_excl_dist2_kernel(
   }
 #pragma unroll
   for (int off = 16; off >= 1; off >>= 1) {
-    max_r2 = fmaxf(max_r2, __shfl_xor_sync(0xffffffffu, max_r2, off));
+    max_r2 = fmaxf(max_r2, dev::shfl_xor_sync(0xffffffffu, max_r2, off));
   }
   if ((threadIdx.x & 31) == 0 && max_r2 > 0.0f) {
     atomicMax(d_max_excl_r2_bits, __float_as_uint(max_r2));
@@ -477,12 +477,12 @@ inline __global__ void __launch_bounds__(128) cluster_pairs_kernel(
         }
       }
       if constexpr (kFill) {
-        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        const unsigned mask = dev::warp32_ballot(keep);
         const int pop = __popc(mask);
         if (pop > 0) {
           int32_t w_base = 0;
           if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-          w_base = __shfl_sync(0xffffffffu, w_base, 0);
+          w_base = dev::shfl_sync(0xffffffffu, w_base, 0);
           if (keep) {
             const int rank = __popc(mask & ((1u << lane) - 1u));
             d_cp_ci[w_base + rank] = ci;
@@ -497,7 +497,7 @@ inline __global__ void __launch_bounds__(128) cluster_pairs_kernel(
   if constexpr (!kFill) {
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) {
-      cnt += __shfl_down_sync(0xffffffffu, cnt, off);
+      cnt += dev::shfl_down_sync(0xffffffffu, cnt, off);
     }
     __shared__ int32_t s_wcnt[4];
     if (lane == 0) s_wcnt[wid] = cnt;
@@ -563,14 +563,14 @@ inline __global__ void build_cluster_excl_masks_kernel(
   int32_t aj_arr[8], oj_arr[8], sx_arr[8], sy_arr[8], sz_arr[8];
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
-    aj_arr[k] = __shfl_sync(submask, aj_lane, k, 8);
+    aj_arr[k] = dev::shfl_sync(submask, aj_lane, k, 8);
     if constexpr (kHasShift) {
       oj_arr[k] = aj_arr[k];
-      sx_arr[k] = __shfl_sync(submask, sj_lane.x, k, 8);
-      sy_arr[k] = __shfl_sync(submask, sj_lane.y, k, 8);
-      sz_arr[k] = __shfl_sync(submask, sj_lane.z, k, 8);
+      sx_arr[k] = dev::shfl_sync(submask, sj_lane.x, k, 8);
+      sy_arr[k] = dev::shfl_sync(submask, sj_lane.y, k, 8);
+      sz_arr[k] = dev::shfl_sync(submask, sj_lane.z, k, 8);
     } else {
-      oj_arr[k] = maybe_excl ? __shfl_sync(submask, owner_j_lane, k, 8) : -1;
+      oj_arr[k] = maybe_excl ? dev::shfl_sync(submask, owner_j_lane, k, 8) : -1;
       sx_arr[k] = sy_arr[k] = sz_arr[k] = 0;
     }
   }
@@ -627,8 +627,8 @@ inline __global__ void build_cluster_excl_masks_kernel(
   uint32_t hi32 = (ti >= 4) ? (my_byte << ((ti - 4) * 8)) : 0u;
 #pragma unroll
   for (int off = 4; off >= 1; off >>= 1) {
-    lo32 |= __shfl_xor_sync(submask, lo32, off, 8);
-    hi32 |= __shfl_xor_sync(submask, hi32, off, 8);
+    lo32 |= dev::shfl_xor_sync(submask, lo32, off, 8);
+    hi32 |= dev::shfl_xor_sync(submask, hi32, off, 8);
   }
   if (ti == 0) {
     d_cp_excl[pair_idx] = (static_cast<uint64_t>(hi32) << 32) | static_cast<uint64_t>(lo32);

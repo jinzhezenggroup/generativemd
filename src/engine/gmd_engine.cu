@@ -1088,8 +1088,12 @@ struct gmd_engine_t {
           }
           GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_add_forces(
               nlocal, m.scale, m.d_tmp_f, d_f, stream));
-          gmd::add_scaled_vec_kernel<<<1, 32, 0, stream>>>(
-              need_e ? 0 : 1, need_v ? 7 : 1, m.scale, d_mlip_ev7_tmp, d_ev7_accum);
+          const int32_t ev_beg = need_e ? 0 : 1;
+          const int32_t ev_cnt = (need_v ? 7 : 1) - ev_beg;
+          if (ev_cnt > 0) {
+            GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_add_vec(
+                ev_cnt, m.scale, d_mlip_ev7_tmp + ev_beg, d_ev7_accum + ev_beg, stream));
+          }
         } else {
           const int32_t rc = m.eval_dev(m.handle, &nv, m.d_tmp_f, nullptr,
                                         need_e ? &pe_m : nullptr,
@@ -3334,8 +3338,8 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
             ago, need_e, need_v, handle->d_thermo_ev13, async_host_pe, async_host_vir6,
             &fallback_deferred_f32_merge);
         if (need_v && has_cons) {
-          gmd::add_scaled_vec_kernel<<<1, 32, 0, handle->stream>>>(
-              0, 6, 1.0, handle->d_cons_vir6, handle->d_thermo_ev13 + 1);
+          GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_add_vec(
+              6, 1.0, handle->d_cons_vir6, handle->d_thermo_ev13 + 1, handle->stream));
         }
       } else {
         if (need_thermo) {
