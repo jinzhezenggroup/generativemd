@@ -18,1890 +18,633 @@ hand-written ``__global__`` kernels):
 
 from __future__ import annotations
 
-from generative_compiler.low_ir.ir import KernelFunc, LowIrModule, SharedBuffer, Stmt
+from generative_compiler.low_ir.builder import KernelBuilder, Val, const
+from generative_compiler.low_ir.ir import KernelFunc, LowIrModule
 
 from generativemd._codegen.low_ir_helpers import (
-    aabb_dist2_expr,
-    abs_,
-    add,
-    atomic_op,
-    ballot,
-    bid,
-    bit_and,
-    bit_or,
-    bitcast,
-    brk,
-    buf_ro,
-    buf_rw,
-    c_bool,
-    c_f32,
-    c_f64,
-    c_i32,
-    c_i64,
-    c_u32,
-    c_u64,
-    call,
-    cast,
-    cell_full_params,
-    decl,
-    div,
+    aabb_dist2,
+    add_cell_full_params,
+    clamp_bin,
+    emit_4warp_ballot_step,
+    emit_4warp_count_epilogue,
     emit_cart_to_frac,
     emit_frac_to_cart,
     emit_mic_delta,
-    eq,
-    for_,
-    ge,
-    gid,
-    gt,
-    if_,
-    is_not_null,
-    land,
-    lane_id,
-    le,
-    let,
-    lnot,
-    load,
-    lor,
-    lt,
-    mod,
-    mul,
-    ne,
-    ret,
-    sel,
-    set_,
-    shfl_down,
-    shfl_idx,
-    shfl_xor,
-    shl,
-    shr,
-    sload,
-    sp,
-    sstore,
-    store,
-    sub,
-    sync,
-    tid,
-    v,
-    warp_id,
-    while_,
+    emit_subwarp8_bbox_butterfly,
+    load3,
+    norm2_3,
+    store4,
 )
 
 
 def _k_compute_col_z_keys() -> KernelFunc:
-    idx = v("idx", "i32")
-    a = v("a", "i32")
-    a3 = mul(c_i32(3), a)
-    col = v("col", "i32")
-    return KernelFunc(
-        name="compute_col_z_keys",
-        params=(
-            sp("n_items", "i32"),
-            sp("stride", "i32"),
-            sp("ox", "f64"),
-            sp("oy", "f64"),
-            sp("oz", "f64"),
-            sp("inv_sx", "f64"),
-            sp("inv_sy", "f64"),
-            sp("inv_sz", "f64"),
-            sp("nx", "i32"),
-            sp("ny", "i32"),
-            buf_ro("d_items", "i32"),
-            buf_ro("d_x", "f64"),
-            buf_rw("d_keys", "u32"),
-            buf_rw("d_vals", "i32"),
-            buf_rw("d_col_cnt", "i32"),
-        ),
-        body=(
-            let("idx", gid()),
-            if_(ge(idx, v("n_items", "i32")), [ret()]),
-            decl("a", "i32", idx),
-            if_(
-                is_not_null("d_items"),
-                [
-                    set_(
-                        "a",
-                        load("d_items", mul(v("stride", "i32"), idx), "i32", ldg=True),
-                    )
-                ],
-            ),
-            let(
-                "fx",
-                cast(
-                    mul(
-                        sub(
-                            load("d_x", add(a3, c_i32(0)), "f64", ldg=True),
-                            v("ox", "f64"),
-                        ),
-                        v("inv_sx", "f64"),
-                    ),
-                    "f32",
-                ),
-            ),
-            let(
-                "fy",
-                cast(
-                    mul(
-                        sub(
-                            load("d_x", add(a3, c_i32(1)), "f64", ldg=True),
-                            v("oy", "f64"),
-                        ),
-                        v("inv_sy", "f64"),
-                    ),
-                    "f32",
-                ),
-            ),
-            let(
-                "fz",
-                cast(
-                    mul(
-                        sub(
-                            load("d_x", add(a3, c_i32(2)), "f64", ldg=True),
-                            v("oz", "f64"),
-                        ),
-                        v("inv_sz", "f64"),
-                    ),
-                    "f32",
-                ),
-            ),
-            let(
-                "ix",
-                call(
-                    "min",
-                    sub(v("nx", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(v("fx", "f32"), cast(v("nx", "i32"), "f32")),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "iy",
-                call(
-                    "min",
-                    sub(v("ny", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(v("fy", "f32"), cast(v("ny", "i32"), "f32")),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let("col", add(mul(v("ix", "i32"), v("ny", "i32")), v("iy", "i32"))),
-            let(
-                "zq",
-                cast(
-                    call(
-                        "min",
-                        call("max", mul(v("fz", "f32"), c_f32(65535.0)), c_f32(0.0)),
-                        c_f32(65535.0),
-                    ),
-                    "u32",
-                ),
-            ),
-            store(
-                "d_keys", idx, bit_or(shl(cast(col, "u32"), c_u32(16)), v("zq", "u32"))
-            ),
-            store("d_vals", idx, idx),
-            if_(
-                is_not_null("d_col_cnt"),
-                [atomic_op("add", "d_col_cnt", col, c_i32(1), dt="i32")],
-            ),
-        ),
+    b = KernelBuilder(
+        "compute_col_z_keys",
         doc="Compute 2D-column + z-quantized sort key for local atoms or indexed subset.",
     )
+    n_items = b.param("n_items", "i32")
+    stride = b.param("stride", "i32")
+    ox, oy, oz = b.param("ox", "f64"), b.param("oy", "f64"), b.param("oz", "f64")
+    inv_sx = b.param("inv_sx", "f64")
+    inv_sy = b.param("inv_sy", "f64")
+    inv_sz = b.param("inv_sz", "f64")
+    nx, ny = b.param("nx", "i32"), b.param("ny", "i32")
+    d_items = b.buf("d_items", "i32", readonly_cache=True)
+    d_x = b.buf("d_x", "f64", readonly_cache=True)
+    d_keys = b.buf("d_keys", "u32", readonly=False)
+    d_vals = b.buf("d_vals", "i32", readonly=False)
+    d_col_cnt = b.buf("d_col_cnt", "i32", readonly=False)
+
+    idx = b.let("idx", b.gid())
+    with b.if_(idx >= n_items):
+        b.return_()
+    a = b.var("a", "i32", idx)
+    with b.if_(d_items.is_null().not_()):
+        b.assign(a, d_items[stride * idx])
+    px, py, pz = load3(d_x, a)
+    fx = b.let("fx", ((px - ox) * inv_sx).cast("f32"))
+    fy = b.let("fy", ((py - oy) * inv_sy).cast("f32"))
+    fz = b.let("fz", ((pz - oz) * inv_sz).cast("f32"))
+    ix = b.let("ix", clamp_bin(fx * nx.cast("f32"), nx))
+    iy = b.let("iy", clamp_bin(fy * ny.cast("f32"), ny))
+    col = b.let("col", ix * ny + iy)
+    zq = b.let("zq", (fz * 65535.0).max(0.0).min(65535.0).cast("u32"))
+    d_keys[idx] = (col.cast("u32") << 16) | zq
+    d_vals[idx] = idx
+    with b.if_(d_col_cnt.is_null().not_()):
+        d_col_cnt.atomic_op("add", col, 1)
+    return b.build()
 
 
 def _k_scatter_local_col_clusters() -> KernelFunc:
-    k = v("k", "i32")
-    col = v("col", "i32")
-    rank = v("rank", "i32")
-    slot = v("slot", "i32")
-    a = v("a", "i32")
-    owner = v("owner", "i32")
-    return KernelFunc(
-        name="scatter_local_col_clusters",
-        params=(
-            sp("nlocal", "i32"),
-            buf_ro("d_sorted_keys", "u32"),
-            buf_ro("d_sorted_atoms", "i32"),
-            buf_ro("d_col_a_off", "i32"),
-            buf_ro("d_col_c_off", "i32"),
-            buf_ro("d_tag", "i32"),
-            buf_ro("d_nb_atom_type", "i32"),
-            buf_ro("d_q", "f64"),
-            buf_rw("d_c2a", "i32"),
-            buf_rw("d_c_owner", "i32"),
-            buf_rw("d_ctype", "i32"),
-            buf_rw("d_c_q", "f32"),
-        ),
-        body=(
-            let("k", gid()),
-            if_(ge(k, v("nlocal", "i32")), [ret()]),
-            let("col", cast(shr(load("d_sorted_keys", k, "u32"), c_u32(16)), "i32")),
-            let("rank", sub(k, load("d_col_a_off", col, "i32", ldg=True))),
-            let(
-                "c_idx",
-                add(load("d_col_c_off", col, "i32", ldg=True), shr(rank, c_i32(3))),
-            ),
-            let("slot", add(mul(v("c_idx", "i32"), c_i32(8)), bit_and(rank, c_i32(7)))),
-            let("a", load("d_sorted_atoms", k, "i32")),
-            decl("owner", "i32", a),
-            if_(
-                is_not_null("d_tag"),
-                [set_("owner", sub(load("d_tag", a, "i32", ldg=True), c_i32(1)))],
-            ),
-            store("d_c2a", slot, a),
-            store("d_c_owner", slot, owner),
-            store("d_ctype", slot, load("d_nb_atom_type", owner, "i32", ldg=True)),
-            store("d_c_q", slot, cast(load("d_q", owner, "f64", ldg=True), "f32")),
-        ),
+    b = KernelBuilder(
+        "scatter_local_col_clusters",
         doc="Scatter sorted local atoms into per-column 8-atom clusters.",
     )
+    nlocal = b.param("nlocal", "i32")
+    d_sorted_keys = b.buf("d_sorted_keys", "u32")
+    d_sorted_atoms = b.buf("d_sorted_atoms", "i32")
+    d_col_a_off = b.buf("d_col_a_off", "i32", readonly_cache=True)
+    d_col_c_off = b.buf("d_col_c_off", "i32", readonly_cache=True)
+    d_tag = b.buf("d_tag", "i32", readonly_cache=True)
+    d_nb_atom_type = b.buf("d_nb_atom_type", "i32", readonly_cache=True)
+    d_q = b.buf("d_q", "f64", readonly_cache=True)
+    d_c2a = b.buf("d_c2a", "i32", readonly=False)
+    d_c_owner = b.buf("d_c_owner", "i32", readonly=False)
+    d_ctype = b.buf("d_ctype", "i32", readonly=False)
+    d_c_q = b.buf("d_c_q", "f32", readonly=False)
+
+    k = b.let("k", b.gid())
+    with b.if_(k >= nlocal):
+        b.return_()
+    col = b.let("col", (d_sorted_keys[k] >> 16).cast("i32"))
+    rank = b.let("rank", k - d_col_a_off[col])
+    c_idx = b.let("c_idx", d_col_c_off[col] + (rank >> 3))
+    slot = b.let("slot", c_idx * 8 + (rank & 7))
+    a = b.let("a", d_sorted_atoms[k])
+    owner = b.var("owner", "i32", a)
+    with b.if_(d_tag.is_null().not_()):
+        b.assign(owner, d_tag[a] - 1)
+    d_c2a[slot] = a
+    d_c_owner[slot] = owner
+    d_ctype[slot] = d_nb_atom_type[owner]
+    d_c_q[slot] = d_q[owner].cast("f32")
+    return b.build()
 
 
 def _k_count_ghost_3d_cells() -> KernelFunc:
-    g = v("g", "i32")
-    a = v("a", "i32")
-    a3 = mul(c_i32(3), a)
-    cid = v("cid", "i32")
-    return KernelFunc(
-        name="count_ghost_3d_cells",
-        params=(
-            sp("nlocal", "i32"),
-            sp("nghost", "i32"),
-            sp("ox", "f64"),
-            sp("oy", "f64"),
-            sp("oz", "f64"),
-            sp("inv_hx", "f64"),
-            sp("inv_hy", "f64"),
-            sp("inv_hz", "f64"),
-            sp("gx", "i32"),
-            sp("gy", "i32"),
-            sp("gz", "i32"),
-            buf_ro("d_x", "f64"),
-            buf_rw("d_ghost_cell", "i32"),
-            buf_rw("d_gcell_cnt", "i32"),
-        ),
-        body=(
-            let("g", gid()),
-            if_(ge(g, v("nghost", "i32")), [ret()]),
-            let("a", add(v("nlocal", "i32"), g)),
-            let(
-                "ix",
-                call(
-                    "min",
-                    sub(v("gx", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(
-                                    sub(
-                                        load("d_x", add(a3, c_i32(0)), "f64", ldg=True),
-                                        v("ox", "f64"),
-                                    ),
-                                    v("inv_hx", "f64"),
-                                ),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "iy",
-                call(
-                    "min",
-                    sub(v("gy", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(
-                                    sub(
-                                        load("d_x", add(a3, c_i32(1)), "f64", ldg=True),
-                                        v("oy", "f64"),
-                                    ),
-                                    v("inv_hy", "f64"),
-                                ),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "iz",
-                call(
-                    "min",
-                    sub(v("gz", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(
-                                    sub(
-                                        load("d_x", add(a3, c_i32(2)), "f64", ldg=True),
-                                        v("oz", "f64"),
-                                    ),
-                                    v("inv_hz", "f64"),
-                                ),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "cid",
-                add(
-                    mul(
-                        add(mul(v("ix", "i32"), v("gy", "i32")), v("iy", "i32")),
-                        v("gz", "i32"),
-                    ),
-                    v("iz", "i32"),
-                ),
-            ),
-            store("d_ghost_cell", g, cid),
-            atomic_op("add", "d_gcell_cnt", cid, c_i32(1), dt="i32"),
-        ),
+    b = KernelBuilder(
+        "count_ghost_3d_cells",
         doc="Count ghost atoms into tight 3D spatial cells.",
     )
+    nlocal = b.param("nlocal", "i32")
+    nghost = b.param("nghost", "i32")
+    ox, oy, oz = b.param("ox", "f64"), b.param("oy", "f64"), b.param("oz", "f64")
+    inv_hx = b.param("inv_hx", "f64")
+    inv_hy = b.param("inv_hy", "f64")
+    inv_hz = b.param("inv_hz", "f64")
+    gx, gy, gz = b.param("gx", "i32"), b.param("gy", "i32"), b.param("gz", "i32")
+    d_x = b.buf("d_x", "f64", readonly_cache=True)
+    d_ghost_cell = b.buf("d_ghost_cell", "i32", readonly=False)
+    d_gcell_cnt = b.buf("d_gcell_cnt", "i32", readonly=False)
+
+    g = b.let("g", b.gid())
+    with b.if_(g >= nghost):
+        b.return_()
+    a = b.let("a", nlocal + g)
+    px, py, pz = load3(d_x, a)
+    ix = b.let("ix", clamp_bin((px - ox) * inv_hx, gx))
+    iy = b.let("iy", clamp_bin((py - oy) * inv_hy, gy))
+    iz = b.let("iz", clamp_bin((pz - oz) * inv_hz, gz))
+    cid = b.let("cid", (ix * gy + iy) * gz + iz)
+    d_ghost_cell[g] = cid
+    d_gcell_cnt.atomic_op("add", cid, 1)
+    return b.build()
 
 
 def _k_scatter_ghost_3d_clusters() -> KernelFunc:
-    g = v("g", "i32")
-    cid = v("cid", "i32")
-    rank = v("rank", "i32")
-    slot = v("slot", "i32")
-    a = v("a", "i32")
-    owner = v("owner", "i32")
-    return KernelFunc(
-        name="scatter_ghost_3d_clusters",
-        params=(
-            sp("nlocal", "i32"),
-            sp("nghost", "i32"),
-            sp("n_ci", "i32"),
-            buf_ro("d_ghost_cell", "i32"),
-            buf_rw("d_gcell_write", "i32"),
-            buf_ro("d_gcell_c_off", "i32"),
-            buf_ro("d_tag", "i32"),
-            buf_ro("d_nb_atom_type", "i32"),
-            buf_ro("d_q", "f64"),
-            buf_rw("d_c2a", "i32"),
-            buf_rw("d_c_owner", "i32"),
-            buf_rw("d_ctype", "i32"),
-            buf_rw("d_c_q", "f32"),
-        ),
-        body=(
-            let("g", gid()),
-            if_(ge(g, v("nghost", "i32")), [ret()]),
-            let("cid", load("d_ghost_cell", g, "i32")),
-            decl("rank", "i32", c_i32(0)),
-            atomic_op("add", "d_gcell_write", cid, c_i32(1), dst="rank", dt="i32"),
-            let(
-                "c_idx",
-                add(
-                    add(v("n_ci", "i32"), load("d_gcell_c_off", cid, "i32", ldg=True)),
-                    shr(rank, c_i32(3)),
-                ),
-            ),
-            let("slot", add(mul(v("c_idx", "i32"), c_i32(8)), bit_and(rank, c_i32(7)))),
-            let("a", add(v("nlocal", "i32"), g)),
-            let("owner", sub(load("d_tag", a, "i32", ldg=True), c_i32(1))),
-            store("d_c2a", slot, a),
-            store("d_c_owner", slot, owner),
-            store("d_ctype", slot, load("d_nb_atom_type", owner, "i32", ldg=True)),
-            store("d_c_q", slot, cast(load("d_q", owner, "f64", ldg=True), "f32")),
-        ),
+    b = KernelBuilder(
+        "scatter_ghost_3d_clusters",
         doc="Scatter ghost atoms into per-3D-cell 8-atom clusters starting at n_ci.",
     )
+    nlocal = b.param("nlocal", "i32")
+    nghost = b.param("nghost", "i32")
+    n_ci = b.param("n_ci", "i32")
+    d_ghost_cell = b.buf("d_ghost_cell", "i32")
+    d_gcell_write = b.buf("d_gcell_write", "i32", readonly=False)
+    d_gcell_c_off = b.buf("d_gcell_c_off", "i32", readonly_cache=True)
+    d_tag = b.buf("d_tag", "i32", readonly_cache=True)
+    d_nb_atom_type = b.buf("d_nb_atom_type", "i32", readonly_cache=True)
+    d_q = b.buf("d_q", "f64", readonly_cache=True)
+    d_c2a = b.buf("d_c2a", "i32", readonly=False)
+    d_c_owner = b.buf("d_c_owner", "i32", readonly=False)
+    d_ctype = b.buf("d_ctype", "i32", readonly=False)
+    d_c_q = b.buf("d_c_q", "f32", readonly=False)
+
+    g = b.let("g", b.gid())
+    with b.if_(g >= nghost):
+        b.return_()
+    cid = b.let("cid", d_ghost_cell[g])
+    rank = d_gcell_write.atomic_op("add", cid, 1, dst="rank")
+    c_idx = b.let("c_idx", n_ci + d_gcell_c_off[cid] + (rank >> 3))
+    slot = b.let("slot", c_idx * 8 + (rank & 7))
+    a = b.let("a", nlocal + g)
+    owner = b.let("owner", d_tag[a] - 1)
+    d_c2a[slot] = a
+    d_c_owner[slot] = owner
+    d_ctype[slot] = d_nb_atom_type[owner]
+    d_c_q[slot] = d_q[owner].cast("f32")
+    return b.build()
 
 
 def _k_pack_cluster_x4() -> KernelFunc:
-    slot = v("slot", "i32")
-    s4 = mul(c_i32(4), slot)
-    a = v("a", "i32")
-    a3 = mul(c_i32(3), a)
-    return KernelFunc(
-        name="pack_cluster_x4",
-        params=(
-            sp("total_slots", "i32"),
-            sp("lo0", "f64"),
-            sp("lo1", "f64"),
-            sp("lo2", "f64"),
-            buf_ro("d_c2a", "i32"),
-            buf_ro("d_c_q", "f32"),
-            buf_ro("d_x", "f64"),
-            buf_rw("d_cx4", "f32"),
-        ),
-        body=(
-            let("slot", gid()),
-            if_(ge(slot, v("total_slots", "i32")), [ret()]),
-            let("a", load("d_c2a", slot, "i32", ldg=True)),
-            if_(
-                ge(a, c_i32(0)),
-                [
-                    store(
-                        "d_cx4",
-                        add(s4, c_i32(0)),
-                        cast(
-                            sub(
-                                load("d_x", add(a3, c_i32(0)), "f64", ldg=True),
-                                v("lo0", "f64"),
-                            ),
-                            "f32",
-                        ),
-                    ),
-                    store(
-                        "d_cx4",
-                        add(s4, c_i32(1)),
-                        cast(
-                            sub(
-                                load("d_x", add(a3, c_i32(1)), "f64", ldg=True),
-                                v("lo1", "f64"),
-                            ),
-                            "f32",
-                        ),
-                    ),
-                    store(
-                        "d_cx4",
-                        add(s4, c_i32(2)),
-                        cast(
-                            sub(
-                                load("d_x", add(a3, c_i32(2)), "f64", ldg=True),
-                                v("lo2", "f64"),
-                            ),
-                            "f32",
-                        ),
-                    ),
-                    store(
-                        "d_cx4", add(s4, c_i32(3)), load("d_c_q", slot, "f32", ldg=True)
-                    ),
-                ],
-                [
-                    store("d_cx4", add(s4, c_i32(0)), c_f32(0.0)),
-                    store("d_cx4", add(s4, c_i32(1)), c_f32(0.0)),
-                    store("d_cx4", add(s4, c_i32(2)), c_f32(0.0)),
-                    store("d_cx4", add(s4, c_i32(3)), c_f32(0.0)),
-                ],
-            ),
-        ),
+    b = KernelBuilder(
+        "pack_cluster_x4",
         doc="Pack FP64 atom coordinates minus cell origin into coalesced FP32 (x,y,z,q) slots.",
     )
+    total_slots = b.param("total_slots", "i32")
+    lo0, lo1, lo2 = b.param("lo0", "f64"), b.param("lo1", "f64"), b.param("lo2", "f64")
+    d_c2a = b.buf("d_c2a", "i32", readonly_cache=True)
+    d_c_q = b.buf("d_c_q", "f32", readonly_cache=True)
+    d_x = b.buf("d_x", "f64", readonly_cache=True)
+    d_cx4 = b.buf("d_cx4", "f32", readonly=False)
+
+    slot = b.let("slot", b.gid())
+    with b.if_(slot >= total_slots):
+        b.return_()
+    a = b.let("a", d_c2a[slot])
+    with b.if_(a >= 0) as br:
+        px, py, pz = load3(d_x, a)
+        store4(
+            d_cx4,
+            slot,
+            (px - lo0).cast("f32"),
+            (py - lo1).cast("f32"),
+            (pz - lo2).cast("f32"),
+            d_c_q[slot],
+        )
+    with br.else_():
+        store4(d_cx4, slot, 0.0, 0.0, 0.0, 0.0)
+    return b.build()
 
 
 def _k_compute_cluster_bbox() -> KernelFunc:
-    t = v("t", "i32")
-    c = v("c", "i32")
-    lane = v("lane", "i32")
-    slot = v("slot", "i32")
-    s4 = mul(c_i32(4), slot)
-    c4 = mul(c_i32(4), c)
-    minx, miny, minz = v("minx", "f32"), v("miny", "f32"), v("minz", "f32")
-    maxx, maxy, maxz = v("maxx", "f32"), v("maxy", "f32"), v("maxz", "f32")
-
-    red: list[Stmt] = [decl("sh_v", "f32", c_f32(0.0))]
-    for off in (4, 2, 1):
-        for nm, fn in (
-            ("minx", "min"),
-            ("miny", "min"),
-            ("minz", "min"),
-            ("maxx", "max"),
-            ("maxy", "max"),
-            ("maxz", "max"),
-        ):
-            red.extend(
-                [
-                    shfl_xor("sh_v", v(nm, "f32"), c_i32(off), width=8, dt="f32"),
-                    set_(nm, call(fn, v(nm, "f32"), v("sh_v", "f32"))),
-                ]
-            )
-
-    return KernelFunc(
-        name="compute_cluster_bbox",
-        params=(
-            sp("n_clusters", "i32"),
-            buf_ro("d_c2a", "i32"),
-            buf_ro("d_cx4", "f32"),
-            buf_rw("d_bbmin", "f32"),
-            buf_rw("d_bbmax", "f32"),
-            buf_rw("d_max_span_bits", "u32"),
-            buf_ro("d_cx_ext1", "f32"),
-            buf_ro("d_cx_ext2", "f32"),
-        ),
-        body=(
-            let("t", gid()),
-            let("c", shr(t, c_i32(3))),
-            let("lane", bit_and(t, c_i32(7))),
-            if_(ge(c, v("n_clusters", "i32")), [ret()]),
-            let("slot", add(mul(c, c_i32(8)), lane)),
-            let("a", load("d_c2a", slot, "i32", ldg=True)),
-            decl("minx", "f32", c_f32(1e30)),
-            decl("miny", "f32", c_f32(1e30)),
-            decl("minz", "f32", c_f32(1e30)),
-            decl("maxx", "f32", c_f32(-1e30)),
-            decl("maxy", "f32", c_f32(-1e30)),
-            decl("maxz", "f32", c_f32(-1e30)),
-            if_(
-                ge(v("a", "i32"), c_i32(0)),
-                [
-                    let("qx", load("d_cx4", add(s4, c_i32(0)), "f32", ldg=True)),
-                    let("qy", load("d_cx4", add(s4, c_i32(1)), "f32", ldg=True)),
-                    let("qz", load("d_cx4", add(s4, c_i32(2)), "f32", ldg=True)),
-                    set_("minx", v("qx", "f32")),
-                    set_("maxx", v("qx", "f32")),
-                    set_("miny", v("qy", "f32")),
-                    set_("maxy", v("qy", "f32")),
-                    set_("minz", v("qz", "f32")),
-                    set_("maxz", v("qz", "f32")),
-                    if_(
-                        land(is_not_null("d_cx_ext1"), is_not_null("d_cx_ext2")),
-                        [
-                            let(
-                                "e1x",
-                                load("d_cx_ext1", add(s4, c_i32(0)), "f32", ldg=True),
-                            ),
-                            let(
-                                "e1y",
-                                load("d_cx_ext1", add(s4, c_i32(1)), "f32", ldg=True),
-                            ),
-                            let(
-                                "e1z",
-                                load("d_cx_ext1", add(s4, c_i32(2)), "f32", ldg=True),
-                            ),
-                            let(
-                                "e2x",
-                                load("d_cx_ext2", add(s4, c_i32(0)), "f32", ldg=True),
-                            ),
-                            let(
-                                "e2y",
-                                load("d_cx_ext2", add(s4, c_i32(1)), "f32", ldg=True),
-                            ),
-                            let(
-                                "e2z",
-                                load("d_cx_ext2", add(s4, c_i32(2)), "f32", ldg=True),
-                            ),
-                            set_(
-                                "minx",
-                                call(
-                                    "min",
-                                    minx,
-                                    call("min", v("e1x", "f32"), v("e2x", "f32")),
-                                ),
-                            ),
-                            set_(
-                                "miny",
-                                call(
-                                    "min",
-                                    miny,
-                                    call("min", v("e1y", "f32"), v("e2y", "f32")),
-                                ),
-                            ),
-                            set_(
-                                "minz",
-                                call(
-                                    "min",
-                                    minz,
-                                    call("min", v("e1z", "f32"), v("e2z", "f32")),
-                                ),
-                            ),
-                            set_(
-                                "maxx",
-                                call(
-                                    "max",
-                                    maxx,
-                                    call("max", v("e1x", "f32"), v("e2x", "f32")),
-                                ),
-                            ),
-                            set_(
-                                "maxy",
-                                call(
-                                    "max",
-                                    maxy,
-                                    call("max", v("e1y", "f32"), v("e2y", "f32")),
-                                ),
-                            ),
-                            set_(
-                                "maxz",
-                                call(
-                                    "max",
-                                    maxz,
-                                    call("max", v("e1z", "f32"), v("e2z", "f32")),
-                                ),
-                            ),
-                        ],
-                    ),
-                ],
-            ),
-            *red,
-            if_(
-                eq(lane, c_i32(0)),
-                [
-                    store("d_bbmin", add(c4, c_i32(0)), minx),
-                    store("d_bbmin", add(c4, c_i32(1)), miny),
-                    store("d_bbmin", add(c4, c_i32(2)), minz),
-                    store("d_bbmin", add(c4, c_i32(3)), c_f32(0.0)),
-                    store("d_bbmax", add(c4, c_i32(0)), maxx),
-                    store("d_bbmax", add(c4, c_i32(1)), maxy),
-                    store("d_bbmax", add(c4, c_i32(2)), maxz),
-                    store("d_bbmax", add(c4, c_i32(3)), c_f32(0.0)),
-                    if_(
-                        is_not_null("d_max_span_bits"),
-                        [
-                            let(
-                                "span",
-                                call(
-                                    "max",
-                                    sub(maxx, minx),
-                                    call("max", sub(maxy, miny), sub(maxz, minz)),
-                                ),
-                            ),
-                            if_(
-                                gt(v("span", "f32"), c_f32(0.0)),
-                                [
-                                    atomic_op(
-                                        "max",
-                                        "d_max_span_bits",
-                                        c_i32(0),
-                                        bitcast(v("span", "f32"), "u32"),
-                                        dt="u32",
-                                    )
-                                ],
-                            ),
-                        ],
-                    ),
-                ],
-            ),
-        ),
+    b = KernelBuilder(
+        "compute_cluster_bbox",
         doc="Compute 8-slot cluster AABB via 8-lane sub-warp butterfly reduction.",
     )
+    n_clusters = b.param("n_clusters", "i32")
+    d_c2a = b.buf("d_c2a", "i32", readonly_cache=True)
+    d_cx4 = b.buf("d_cx4", "f32", readonly_cache=True)
+    d_bbmin = b.buf("d_bbmin", "f32", readonly=False)
+    d_bbmax = b.buf("d_bbmax", "f32", readonly=False)
+    d_max_span_bits = b.buf("d_max_span_bits", "u32", readonly=False)
+    d_cx_ext1 = b.buf("d_cx_ext1", "f32", readonly_cache=True)
+    d_cx_ext2 = b.buf("d_cx_ext2", "f32", readonly_cache=True)
+
+    t = b.let("t", b.gid())
+    c = b.let("c", t >> 3)
+    lane = b.let("lane", t & 7)
+    with b.if_(c >= n_clusters):
+        b.return_()
+    slot = b.let("slot", c * 8 + lane)
+    a = b.let("a", d_c2a[slot])
+    minx, miny, minz = (
+        b.var("minx", "f32", 1e30),
+        b.var("miny", "f32", 1e30),
+        b.var("minz", "f32", 1e30),
+    )
+    maxx, maxy, maxz = (
+        b.var("maxx", "f32", -1e30),
+        b.var("maxy", "f32", -1e30),
+        b.var("maxz", "f32", -1e30),
+    )
+    with b.if_(a >= 0):
+        q = load3(d_cx4, slot, stride=4)
+        qx, qy, qz = b.let("qx", q[0]), b.let("qy", q[1]), b.let("qz", q[2])
+        for vmin, vmax, qv in ((minx, maxx, qx), (miny, maxy, qy), (minz, maxz, qz)):
+            b.assign(vmin, qv)
+            b.assign(vmax, qv)
+        with b.if_(d_cx_ext1.is_null().not_().and_(d_cx_ext2.is_null().not_())):
+            e1 = load3(d_cx_ext1, slot, stride=4)
+            e2 = load3(d_cx_ext2, slot, stride=4)
+            for vmin, vmax, v1, v2 in (
+                (minx, maxx, e1[0], e2[0]),
+                (miny, maxy, e1[1], e2[1]),
+                (minz, maxz, e1[2], e2[2]),
+            ):
+                b.assign(vmin, vmin.min(v1.min(v2)))
+                b.assign(vmax, vmax.max(v1.max(v2)))
+
+    emit_subwarp8_bbox_butterfly(b, (minx, miny, minz), (maxx, maxy, maxz))
+    with b.if_(lane.eq(0)):
+        store4(d_bbmin, c, minx, miny, minz, 0.0)
+        store4(d_bbmax, c, maxx, maxy, maxz, 0.0)
+        with b.if_(d_max_span_bits.is_null().not_()):
+            span = b.let("span", (maxx - minx).max((maxy - miny).max(maxz - minz)))
+            with b.if_(span > 0.0):
+                d_max_span_bits.atomic_op("max", 0, span.bitcast("u32"))
+    return b.build()
 
 
 def _k_count_cluster_cells(*, frac_periodic: bool) -> KernelFunc:
-    c = v("c", "i32")
-    c4 = mul(c_i32(4), c)
-    b0x = load("d_bbmin", add(c4, c_i32(0)), "f32", ldg=True)
-    b0y = load("d_bbmin", add(c4, c_i32(1)), "f32", ldg=True)
-    b0z = load("d_bbmin", add(c4, c_i32(2)), "f32", ldg=True)
-    b1x = load("d_bbmax", add(c4, c_i32(0)), "f32", ldg=True)
-    b1y = load("d_bbmax", add(c4, c_i32(1)), "f32", ldg=True)
-    b1z = load("d_bbmax", add(c4, c_i32(2)), "f32", ldg=True)
-
-    if frac_periodic:
-        bin_stmts: list[Stmt] = [
-            let("cx", mul(c_f64(0.5), cast(add(b0x, b1x), "f64"))),
-            let("cy", mul(c_f64(0.5), cast(add(b0y, b1y), "f64"))),
-            let("cz", mul(c_f64(0.5), cast(add(b0z, b1z), "f64"))),
-            decl("fx", "f64", c_f64(0.0)),
-            decl("fy", "f64", c_f64(0.0)),
-            decl("fz", "f64", c_f64(0.0)),
-            *emit_cart_to_frac(
-                v("cx", "f64"), v("cy", "f64"), v("cz", "f64"), "fx", "fy", "fz"
-            ),
-            set_("fx", call("floor", v("fx", "f64")), "-="),
-            set_("fy", call("floor", v("fy", "f64")), "-="),
-            set_("fz", call("floor", v("fz", "f64")), "-="),
-            let(
-                "ix",
-                call(
-                    "min",
-                    sub(v("ncx", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(v("fx", "f64"), cast(v("ncx", "i32"), "f64")),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "iy",
-                call(
-                    "min",
-                    sub(v("ncy", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(v("fy", "f64"), cast(v("ncy", "i32"), "f64")),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "iz",
-                call(
-                    "min",
-                    sub(v("ncz", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(v("fz", "f64"), cast(v("ncz", "i32"), "f64")),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-        ]
-    else:
-        bin_stmts = [
-            let("cx", mul(c_f32(0.5), add(b0x, b1x))),
-            let("cy", mul(c_f32(0.5), add(b0y, b1y))),
-            let("cz", mul(c_f32(0.5), add(b0z, b1z))),
-            let(
-                "ix",
-                call(
-                    "min",
-                    sub(v("ncx", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(
-                                    sub(v("cx", "f32"), v("ox", "f32")),
-                                    v("inv_hx", "f32"),
-                                ),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "iy",
-                call(
-                    "min",
-                    sub(v("ncy", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(
-                                    sub(v("cy", "f32"), v("oy", "f32")),
-                                    v("inv_hy", "f32"),
-                                ),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-            let(
-                "iz",
-                call(
-                    "min",
-                    sub(v("ncz", "i32"), c_i32(1)),
-                    call(
-                        "max",
-                        c_i32(0),
-                        cast(
-                            call(
-                                "floor",
-                                mul(
-                                    sub(v("cz", "f32"), v("oz", "f32")),
-                                    v("inv_hz", "f32"),
-                                ),
-                            ),
-                            "i32",
-                        ),
-                    ),
-                ),
-            ),
-        ]
-
-    return KernelFunc(
-        name="count_cluster_cells_frac"
-        if frac_periodic
-        else "count_cluster_cells_cart",
-        params=(
-            sp("n_clusters", "i32"),
-            sp("ox", "f32"),
-            sp("oy", "f32"),
-            sp("oz", "f32"),
-            sp("inv_hx", "f32"),
-            sp("inv_hy", "f32"),
-            sp("inv_hz", "f32"),
-            sp("ncx", "i32"),
-            sp("ncy", "i32"),
-            sp("ncz", "i32"),
-            buf_ro("d_bbmin", "f32"),
-            buf_ro("d_bbmax", "f32"),
-            buf_rw("d_c_cell", "i32"),
-            buf_rw("d_cell_cnt", "i32"),
-            *cell_full_params(),
-        ),
-        body=(
-            let("c", gid()),
-            if_(ge(c, v("n_clusters", "i32")), [ret()]),
-            *bin_stmts,
-            let(
-                "cid",
-                add(
-                    mul(
-                        add(mul(v("ix", "i32"), v("ncy", "i32")), v("iy", "i32")),
-                        v("ncz", "i32"),
-                    ),
-                    v("iz", "i32"),
-                ),
-            ),
-            store("d_c_cell", c, v("cid", "i32")),
-            atomic_op("add", "d_cell_cnt", v("cid", "i32"), c_i32(1), dt="i32"),
-        ),
+    b = KernelBuilder(
+        "count_cluster_cells_frac" if frac_periodic else "count_cluster_cells_cart",
         doc="Bin cluster AABB centers into 3D Cartesian or fractional periodic cell grid.",
     )
+    n_clusters = b.param("n_clusters", "i32")
+    ox, oy, oz = b.param("ox", "f32"), b.param("oy", "f32"), b.param("oz", "f32")
+    inv_hx = b.param("inv_hx", "f32")
+    inv_hy = b.param("inv_hy", "f32")
+    inv_hz = b.param("inv_hz", "f32")
+    ncx, ncy, ncz = b.param("ncx", "i32"), b.param("ncy", "i32"), b.param("ncz", "i32")
+    d_bbmin = b.buf("d_bbmin", "f32", readonly_cache=True)
+    d_bbmax = b.buf("d_bbmax", "f32", readonly_cache=True)
+    d_c_cell = b.buf("d_c_cell", "i32", readonly=False)
+    d_cell_cnt = b.buf("d_cell_cnt", "i32", readonly=False)
+    cell = add_cell_full_params(b)
+
+    c = b.let("c", b.gid())
+    with b.if_(c >= n_clusters):
+        b.return_()
+    b0 = load3(d_bbmin, c, stride=4)
+    b1 = load3(d_bbmax, c, stride=4)
+    if frac_periodic:
+        cx = b.let("cx", 0.5 * (b0[0] + b1[0]).cast("f64"))
+        cy = b.let("cy", 0.5 * (b0[1] + b1[1]).cast("f64"))
+        cz = b.let("cz", 0.5 * (b0[2] + b1[2]).cast("f64"))
+        fx, fy, fz = emit_cart_to_frac(b, cell, (cx, cy, cz), pfx="cc")
+        for fv in (fx, fy, fz):
+            b.assign(fv, fv.floor(), "-=")
+        ix = b.let("ix", clamp_bin(fx * ncx.cast("f64"), ncx))
+        iy = b.let("iy", clamp_bin(fy * ncy.cast("f64"), ncy))
+        iz = b.let("iz", clamp_bin(fz * ncz.cast("f64"), ncz))
+    else:
+        cx = b.let("cx", 0.5 * (b0[0] + b1[0]))
+        cy = b.let("cy", 0.5 * (b0[1] + b1[1]))
+        cz = b.let("cz", 0.5 * (b0[2] + b1[2]))
+        ix = b.let("ix", clamp_bin((cx - ox) * inv_hx, ncx))
+        iy = b.let("iy", clamp_bin((cy - oy) * inv_hy, ncy))
+        iz = b.let("iz", clamp_bin((cz - oz) * inv_hz, ncz))
+    cid = b.let("cid", (ix * ncy + iy) * ncz + iz)
+    d_c_cell[c] = cid
+    d_cell_cnt.atomic_op("add", cid, 1)
+    return b.build()
 
 
 def _k_compute_max_excl_dist2() -> KernelFunc:
-    t = v("t", "i32")
-    lim = v("lim", "i32")
-    i = v("i", "i32")
-    i3 = mul(c_i32(3), i)
-    j = v("j", "i32")
-    j3 = mul(c_i32(3), j)
-    dx, dy, dz = v("dx", "f64"), v("dy", "f64"), v("dz", "f64")
-
-    red: list[Stmt] = [decl("sh_r", "f32", c_f32(0.0))]
-    for off in (16, 8, 4, 2, 1):
-        red.extend(
-            [
-                shfl_xor("sh_r", v("max_r2", "f32"), c_i32(off), width=32, dt="f32"),
-                set_("max_r2", call("max", v("max_r2", "f32"), v("sh_r", "f32"))),
-            ]
-        )
-
-    return KernelFunc(
-        name="compute_max_excl_dist2",
-        params=(
-            sp("n_items", "i32"),
-            *cell_full_params(),
-            buf_ro("d_x", "f64"),
-            buf_ro("d_excl_row_ptr", "i32"),
-            buf_ro("d_excl_col_idx", "i32"),
-            buf_rw("d_max_excl_r2_bits", "u32"),
-            buf_ro("d_subset_atoms", "i32"),
-            sp("nlocal_limit", "i32"),
-        ),
-        body=(
-            let("t", gid()),
-            let(
-                "lim",
-                sel(
-                    gt(v("nlocal_limit", "i32"), c_i32(0)),
-                    v("nlocal_limit", "i32"),
-                    v("n_items", "i32"),
-                ),
-            ),
-            decl("max_r2", "f32", c_f32(0.0)),
-            if_(
-                lt(t, v("n_items", "i32")),
-                [
-                    decl("i", "i32", t),
-                    if_(
-                        is_not_null("d_subset_atoms"),
-                        [set_("i", load("d_subset_atoms", t, "i32", ldg=True))],
-                    ),
-                    let("beg", load("d_excl_row_ptr", i, "i32", ldg=True)),
-                    let(
-                        "end", load("d_excl_row_ptr", add(i, c_i32(1)), "i32", ldg=True)
-                    ),
-                    if_(
-                        gt(v("end", "i32"), v("beg", "i32")),
-                        [
-                            let("xi", load("d_x", add(i3, c_i32(0)), "f64", ldg=True)),
-                            let("yi", load("d_x", add(i3, c_i32(1)), "f64", ldg=True)),
-                            let("zi", load("d_x", add(i3, c_i32(2)), "f64", ldg=True)),
-                            for_(
-                                "p",
-                                v("beg", "i32"),
-                                v("end", "i32"),
-                                [
-                                    let(
-                                        "j",
-                                        load(
-                                            "d_excl_col_idx",
-                                            v("p", "i32"),
-                                            "i32",
-                                            ldg=True,
-                                        ),
-                                    ),
-                                    if_(
-                                        land(gt(j, i), lt(j, lim)),
-                                        [
-                                            decl("dx", "f64", c_f64(0.0)),
-                                            decl("dy", "f64", c_f64(0.0)),
-                                            decl("dz", "f64", c_f64(0.0)),
-                                            *emit_mic_delta(
-                                                v("xi", "f64"),
-                                                v("yi", "f64"),
-                                                v("zi", "f64"),
-                                                load(
-                                                    "d_x",
-                                                    add(j3, c_i32(0)),
-                                                    "f64",
-                                                    ldg=True,
-                                                ),
-                                                load(
-                                                    "d_x",
-                                                    add(j3, c_i32(1)),
-                                                    "f64",
-                                                    ldg=True,
-                                                ),
-                                                load(
-                                                    "d_x",
-                                                    add(j3, c_i32(2)),
-                                                    "f64",
-                                                    ldg=True,
-                                                ),
-                                                "dx",
-                                                "dy",
-                                                "dz",
-                                                "ex",
-                                            ),
-                                            set_(
-                                                "max_r2",
-                                                call(
-                                                    "max",
-                                                    v("max_r2", "f32"),
-                                                    cast(
-                                                        add(
-                                                            add(
-                                                                mul(dx, dx), mul(dy, dy)
-                                                            ),
-                                                            mul(dz, dz),
-                                                        ),
-                                                        "f32",
-                                                    ),
-                                                ),
-                                            ),
-                                        ],
-                                    ),
-                                ],
-                            ),
-                        ],
-                    ),
-                ],
-            ),
-            *red,
-            if_(
-                land(
-                    eq(bit_and(tid(), c_i32(31)), c_i32(0)),
-                    gt(v("max_r2", "f32"), c_f32(0.0)),
-                ),
-                [
-                    atomic_op(
-                        "max",
-                        "d_max_excl_r2_bits",
-                        c_i32(0),
-                        bitcast(v("max_r2", "f32"), "u32"),
-                        dt="u32",
-                    )
-                ],
-            ),
-        ),
+    b = KernelBuilder(
+        "compute_max_excl_dist2",
         doc="Compute global maximum squared MIC distance among topology exclusion pairs.",
     )
+    n_items = b.param("n_items", "i32")
+    cell = add_cell_full_params(b)
+    d_x = b.buf("d_x", "f64", readonly_cache=True)
+    d_excl_row_ptr = b.buf("d_excl_row_ptr", "i32", readonly_cache=True)
+    d_excl_col_idx = b.buf("d_excl_col_idx", "i32", readonly_cache=True)
+    d_max_excl_r2_bits = b.buf("d_max_excl_r2_bits", "u32", readonly=False)
+    d_subset_atoms = b.buf("d_subset_atoms", "i32", readonly_cache=True)
+    nlocal_limit = b.param("nlocal_limit", "i32")
+
+    t = b.let("t", b.gid())
+    lim = b.let("lim", (nlocal_limit > 0).select(nlocal_limit, n_items))
+    max_r2 = b.var("max_r2", "f32", 0.0)
+    with b.if_(t < n_items):
+        i = b.var("i", "i32", t)
+        with b.if_(d_subset_atoms.is_null().not_()):
+            b.assign(i, d_subset_atoms[t])
+        beg = b.let("beg", d_excl_row_ptr[i])
+        end = b.let("end", d_excl_row_ptr[i + 1])
+        with b.if_(end > beg):
+            pi = load3(d_x, i)
+            xi, yi, zi = b.let("xi", pi[0]), b.let("yi", pi[1]), b.let("zi", pi[2])
+            with b.for_("p", beg, end) as p:
+                j = b.let("j", d_excl_col_idx[p])
+                with b.if_((j > i).and_(j < lim)):
+                    dx, dy, dz = emit_mic_delta(
+                        b, cell, (xi, yi, zi), load3(d_x, j), "ex"
+                    )
+                    b.assign(max_r2, max_r2.max(norm2_3((dx, dy, dz)).cast("f32")))
+
+    sh_r = b.var("sh_r", "f32", 0.0)
+    for off in (16, 8, 4, 2, 1):
+        b.warp_shuffle("xor", max_r2, off, dst=sh_r, width=32)
+        b.assign(max_r2, max_r2.max(sh_r))
+    with b.if_((b.tid() & 31).eq(0).and_(max_r2 > 0.0)):
+        d_max_excl_r2_bits.atomic_op("max", 0, max_r2.bitcast("u32"))
+    return b.build()
 
 
 def _k_cluster_pairs(*, fill: bool) -> KernelFunc:
-    ci = v("ci", "i32")
-    ci4 = mul(c_i32(4), ci)
-    wid = v("wid", "i32")
-    lane = v("lane", "i32")
-    cid = v("cid", "i32")
-    ncx, ncy, ncz = v("ncx", "i32"), v("ncy", "i32"), v("ncz", "i32")
-    c_off = v("c_off", "i32")
-    nx, ny, nz = v("nx", "i32"), v("ny", "i32"), v("nz", "i32")
-    p_base, p = v("p_base", "i32"), v("p", "i32")
-    cj = v("cj", "i32")
-    cj4 = mul(c_i32(4), cj)
-    cnt = v("cnt", "i32")
-
-    sbufs = (
-        (SharedBuffer("s_out_pos", "i32", 1),)
-        if fill
-        else (SharedBuffer("s_wcnt", "i32", 4),)
-    )
-    init_smem: list[Stmt] = (
-        [
-            if_(
-                eq(tid(), c_i32(0)),
-                [
-                    sstore(
-                        "s_out_pos",
-                        c_i32(0),
-                        load("d_cnt_or_row_ptr", ci, "i32", ldg=True),
-                    )
-                ],
-            ),
-            sync(),
-        ]
-        if fill
-        else []
-    )
-    if fill:
-        step_ballot: list[Stmt] = [
-            decl("mask", "u32", c_u32(0)),
-            ballot("mask", v("keep", "bool"), width=32),
-            let("pop", call("popc", v("mask", "u32"), dt="i32")),
-            if_(
-                gt(v("pop", "i32"), c_i32(0)),
-                [
-                    decl("w_base", "i32", c_i32(0)),
-                    if_(
-                        eq(lane, c_i32(0)),
-                        [
-                            atomic_op(
-                                "add",
-                                "s_out_pos",
-                                c_i32(0),
-                                v("pop", "i32"),
-                                dst="w_base",
-                                dt="i32",
-                                memspace="shared",
-                            )
-                        ],
-                    ),
-                    shfl_idx(
-                        "w_base", v("w_base", "i32"), c_i32(0), width=32, dt="i32"
-                    ),
-                    if_(
-                        v("keep", "bool"),
-                        [
-                            let(
-                                "rank",
-                                call(
-                                    "popc",
-                                    bit_and(
-                                        v("mask", "u32"),
-                                        sub(shl(c_u32(1), cast(lane, "u32")), c_u32(1)),
-                                    ),
-                                    dt="i32",
-                                ),
-                            ),
-                            store(
-                                "d_cp_ci", add(v("w_base", "i32"), v("rank", "i32")), ci
-                            ),
-                            store(
-                                "d_cp_col_idx",
-                                add(v("w_base", "i32"), v("rank", "i32")),
-                                cj,
-                            ),
-                        ],
-                    ),
-                ],
-            ),
-        ]
-        epilogue: list[Stmt] = []
-    else:
-        step_ballot = [if_(v("keep", "bool"), [set_("cnt", c_i32(1), "+=")])]
-        epilogue = [decl("sh_c", "i32", c_i32(0))]
-        for off in (16, 8, 4, 2, 1):
-            epilogue.extend(
-                [
-                    shfl_down("sh_c", cnt, c_i32(off), width=32, dt="i32"),
-                    set_("cnt", v("sh_c", "i32"), "+="),
-                ]
-            )
-        epilogue.extend(
-            [
-                if_(eq(lane, c_i32(0)), [sstore("s_wcnt", wid, cnt)]),
-                sync(),
-                if_(
-                    eq(tid(), c_i32(0)),
-                    [
-                        store(
-                            "d_cnt_or_row_ptr",
-                            ci,
-                            add(
-                                add(
-                                    sload("s_wcnt", c_i32(0), "i32"),
-                                    sload("s_wcnt", c_i32(1), "i32"),
-                                ),
-                                add(
-                                    sload("s_wcnt", c_i32(2), "i32"),
-                                    sload("s_wcnt", c_i32(3), "i32"),
-                                ),
-                            ),
-                        )
-                    ],
-                ),
-            ]
-        )
-
-    return KernelFunc(
-        name="cluster_pairs_fill" if fill else "cluster_pairs_count",
-        params=(
-            sp("n_ci", "i32"),
-            sp("ncx", "i32"),
-            sp("ncy", "i32"),
-            sp("ncz", "i32"),
-            sp("r_list_sq", "f32"),
-            buf_ro("d_c_cell", "i32"),
-            buf_ro("d_cell_start", "i32"),
-            buf_ro("d_cell_clusters", "i32"),
-            buf_ro("d_bbmin", "f32"),
-            buf_ro("d_bbmax", "f32"),
-            buf_rw("d_cnt_or_row_ptr", "i32"),
-            buf_rw("d_cp_ci", "i32"),
-            buf_rw("d_cp_col_idx", "i32"),
-        ),
-        shared_buffers=sbufs,
-        body=(
-            let("ci", bid()),
-            if_(ge(ci, v("n_ci", "i32")), [ret()], uniform=True),
-            let("wid", warp_id()),
-            let("lane", lane_id()),
-            *init_smem,
-            let("bi0x", load("d_bbmin", add(ci4, c_i32(0)), "f32", ldg=True)),
-            let("bi0y", load("d_bbmin", add(ci4, c_i32(1)), "f32", ldg=True)),
-            let("bi0z", load("d_bbmin", add(ci4, c_i32(2)), "f32", ldg=True)),
-            let("bi1x", load("d_bbmax", add(ci4, c_i32(0)), "f32", ldg=True)),
-            let("bi1y", load("d_bbmax", add(ci4, c_i32(1)), "f32", ldg=True)),
-            let("bi1z", load("d_bbmax", add(ci4, c_i32(2)), "f32", ldg=True)),
-            let("cid", load("d_c_cell", ci, "i32", ldg=True)),
-            let("iz", mod(cid, ncz)),
-            let("tmp_c", div(cid, ncz)),
-            let("iy", mod(v("tmp_c", "i32"), ncy)),
-            let("ix", div(v("tmp_c", "i32"), ncy)),
-            *(() if fill else (decl("cnt", "i32", c_i32(0)),)),
-            for_(
-                "c_off",
-                wid,
-                c_i32(27),
-                [
-                    let("nx", sub(add(v("ix", "i32"), div(c_off, c_i32(9))), c_i32(1))),
-                    let(
-                        "ny",
-                        sub(
-                            add(v("iy", "i32"), mod(div(c_off, c_i32(3)), c_i32(3))),
-                            c_i32(1),
-                        ),
-                    ),
-                    let("nz", sub(add(v("iz", "i32"), mod(c_off, c_i32(3))), c_i32(1))),
-                    if_(
-                        land(
-                            land(ge(nx, c_i32(0)), lt(nx, ncx)),
-                            land(
-                                land(ge(ny, c_i32(0)), lt(ny, ncy)),
-                                land(ge(nz, c_i32(0)), lt(nz, ncz)),
-                            ),
-                        ),
-                        [
-                            let("ncid", add(mul(add(mul(nx, ncy), ny), ncz), nz)),
-                            let(
-                                "beg",
-                                load("d_cell_start", v("ncid", "i32"), "i32", ldg=True),
-                            ),
-                            let(
-                                "end",
-                                load(
-                                    "d_cell_start",
-                                    add(v("ncid", "i32"), c_i32(1)),
-                                    "i32",
-                                    ldg=True,
-                                ),
-                            ),
-                            for_(
-                                "p_base",
-                                v("beg", "i32"),
-                                v("end", "i32"),
-                                [
-                                    let("p", add(p_base, lane)),
-                                    decl("cj", "i32", c_i32(-1)),
-                                    decl("keep", "bool", c_bool(False)),
-                                    if_(
-                                        lt(p, v("end", "i32")),
-                                        [
-                                            set_(
-                                                "cj",
-                                                load(
-                                                    "d_cell_clusters",
-                                                    p,
-                                                    "i32",
-                                                    ldg=True,
-                                                ),
-                                            ),
-                                            decl("allow", "bool", c_bool(True)),
-                                            if_(
-                                                land(
-                                                    lt(cj, v("n_ci", "i32")), ne(cj, ci)
-                                                ),
-                                                [
-                                                    set_(
-                                                        "allow",
-                                                        sel(
-                                                            ne(
-                                                                bit_and(
-                                                                    add(ci, cj),
-                                                                    c_i32(1),
-                                                                ),
-                                                                c_i32(0),
-                                                            ),
-                                                            gt(cj, ci),
-                                                            lt(cj, ci),
-                                                        ),
-                                                    )
-                                                ],
-                                            ),
-                                            if_(
-                                                v("allow", "bool"),
-                                                [
-                                                    set_(
-                                                        "keep",
-                                                        le(
-                                                            aabb_dist2_expr(
-                                                                v("bi0x", "f32"),
-                                                                v("bi0y", "f32"),
-                                                                v("bi0z", "f32"),
-                                                                v("bi1x", "f32"),
-                                                                v("bi1y", "f32"),
-                                                                v("bi1z", "f32"),
-                                                                load(
-                                                                    "d_bbmin",
-                                                                    add(cj4, c_i32(0)),
-                                                                    "f32",
-                                                                    ldg=True,
-                                                                ),
-                                                                load(
-                                                                    "d_bbmin",
-                                                                    add(cj4, c_i32(1)),
-                                                                    "f32",
-                                                                    ldg=True,
-                                                                ),
-                                                                load(
-                                                                    "d_bbmin",
-                                                                    add(cj4, c_i32(2)),
-                                                                    "f32",
-                                                                    ldg=True,
-                                                                ),
-                                                                load(
-                                                                    "d_bbmax",
-                                                                    add(cj4, c_i32(0)),
-                                                                    "f32",
-                                                                    ldg=True,
-                                                                ),
-                                                                load(
-                                                                    "d_bbmax",
-                                                                    add(cj4, c_i32(1)),
-                                                                    "f32",
-                                                                    ldg=True,
-                                                                ),
-                                                                load(
-                                                                    "d_bbmax",
-                                                                    add(cj4, c_i32(2)),
-                                                                    "f32",
-                                                                    ldg=True,
-                                                                ),
-                                                            ),
-                                                            v("r_list_sq", "f32"),
-                                                        ),
-                                                    )
-                                                ],
-                                            ),
-                                        ],
-                                    ),
-                                    *step_ballot,
-                                ],
-                                step=c_i32(32),
-                            ),
-                        ],
-                    ),
-                ],
-                step=c_i32(4),
-            ),
-            *epilogue,
-        ),
+    b = KernelBuilder(
+        "cluster_pairs_fill" if fill else "cluster_pairs_count",
         launch_bounds=(128,),
         workgroup_size=(128, 1, 1),
         doc="4-warp-per-cluster 27-neighbor-cell checkerboard half-list pair builder.",
     )
+    n_ci = b.param("n_ci", "i32")
+    ncx, ncy, ncz = b.param("ncx", "i32"), b.param("ncy", "i32"), b.param("ncz", "i32")
+    r_list_sq = b.param("r_list_sq", "f32")
+    d_c_cell = b.buf("d_c_cell", "i32", readonly_cache=True)
+    d_cell_start = b.buf("d_cell_start", "i32", readonly_cache=True)
+    d_cell_clusters = b.buf("d_cell_clusters", "i32", readonly_cache=True)
+    d_bbmin = b.buf("d_bbmin", "f32", readonly_cache=True)
+    d_bbmax = b.buf("d_bbmax", "f32", readonly_cache=True)
+    d_cnt_or_row_ptr = b.buf(
+        "d_cnt_or_row_ptr", "i32", readonly=False, readonly_cache=True
+    )
+    d_cp_ci = b.buf("d_cp_ci", "i32", readonly=False)
+    d_cp_col_idx = b.buf("d_cp_col_idx", "i32", readonly=False)
+    s_buf = b.shared("s_out_pos", "i32", 1) if fill else b.shared("s_wcnt", "i32", 4)
+
+    ci = b.let("ci", b.bid())
+    with b.if_(ci >= n_ci, uniform=True):
+        b.return_()
+    wid, lane = b.let("wid", b.warp_id()), b.let("lane", b.lane_id())
+    if fill:
+        with b.if_(b.tid().eq(0)):
+            s_buf[0] = d_cnt_or_row_ptr[ci]
+        b.barrier()
+
+    bi0 = load3(d_bbmin, ci, stride=4)
+    bi1 = load3(d_bbmax, ci, stride=4)
+    bi0_v = (b.let("bi0x", bi0[0]), b.let("bi0y", bi0[1]), b.let("bi0z", bi0[2]))
+    bi1_v = (b.let("bi1x", bi1[0]), b.let("bi1y", bi1[1]), b.let("bi1z", bi1[2]))
+    cid = b.let("cid", d_c_cell[ci])
+    iz = b.let("iz", cid % ncz)
+    tmp_c = b.let("tmp_c", cid // ncz)
+    iy, ix = b.let("iy", tmp_c % ncy), b.let("ix", tmp_c // ncy)
+    cnt = b.var("cnt", "i32", 0) if not fill else None
+
+    with b.for_("c_off", wid, 27, step=4) as c_off:
+        nx = b.let("nx", ix + (c_off // 9) - 1)
+        ny = b.let("ny", iy + ((c_off // 3) % 3) - 1)
+        nz = b.let("nz", iz + (c_off % 3) - 1)
+        in_bounds = (
+            (nx >= 0)
+            .and_(nx < ncx)
+            .and_((ny >= 0).and_(ny < ncy))
+            .and_((nz >= 0).and_(nz < ncz))
+        )
+        with b.if_(in_bounds):
+            ncid = b.let("ncid", (nx * ncy + ny) * ncz + nz)
+            beg, end = (
+                b.let("beg", d_cell_start[ncid]),
+                b.let("end", d_cell_start[ncid + 1]),
+            )
+            with b.for_("p_base", beg, end, step=32) as p_base:
+                p = b.let("p", p_base + lane)
+                cj = b.var("cj", "i32", -1)
+                keep = b.var("keep", "bool", False)
+                with b.if_(p < end):
+                    b.assign(cj, d_cell_clusters[p])
+                    allow = b.var("allow", "bool", True)
+                    with b.if_((cj < n_ci).and_(cj.ne(ci))):
+                        b.assign(allow, ((ci + cj) & 1).ne(0).select(cj > ci, cj < ci))
+                    with b.if_(allow):
+                        bj0 = load3(d_bbmin, cj, stride=4)
+                        bj1 = load3(d_bbmax, cj, stride=4)
+                        b.assign(keep, aabb_dist2(bi0_v, bi1_v, bj0, bj1) <= r_list_sq)
+                if fill:
+
+                    def _write(pos: Val, _ci: Val = ci, _cj: Val = cj) -> None:
+                        d_cp_ci[pos] = _ci
+                        d_cp_col_idx[pos] = _cj
+
+                    emit_4warp_ballot_step(b, keep, lane, s_buf, _write)
+                else:
+                    assert cnt is not None
+                    with b.if_(keep):
+                        b.assign(cnt, 1, "+=")
+    if not fill:
+        assert cnt is not None
+        emit_4warp_count_epilogue(b, cnt, wid, lane, s_buf, d_cnt_or_row_ptr, ci)
+    return b.build()
 
 
 def _k_build_cluster_excl_masks(*, has_shift: bool) -> KernelFunc:
-    tid64 = v("tid64", "i64")
-    pair_idx = v("pair_idx", "i32")
-    ti = v("ti", "i32")
-    ci, cj = v("ci", "i32"), v("cj", "i32")
-    ci4, cj4 = mul(c_i32(4), ci), mul(c_i32(4), cj)
-    ai = v("ai", "i32")
-    aj_lane = v("aj_lane", "i32")
-
-    gather_j: list[Stmt] = []
-    for k in range(8):
-        gather_j.extend(
-            [
-                decl(f"aj_{k}", "i32", c_i32(-1)),
-                shfl_idx(f"aj_{k}", aj_lane, c_i32(k), width=8, dt="i32"),
-            ]
-        )
-        if has_shift:
-            gather_j.extend(
-                [
-                    decl(f"sx_{k}", "i32", c_i32(0)),
-                    decl(f"sy_{k}", "i32", c_i32(0)),
-                    decl(f"sz_{k}", "i32", c_i32(0)),
-                    shfl_idx(f"sx_{k}", v("sjx_l", "i32"), c_i32(k), width=8, dt="i32"),
-                    shfl_idx(f"sy_{k}", v("sjy_l", "i32"), c_i32(k), width=8, dt="i32"),
-                    shfl_idx(f"sz_{k}", v("sjz_l", "i32"), c_i32(k), width=8, dt="i32"),
-                ]
-            )
-        else:
-            gather_j.extend(
-                [
-                    decl(f"oj_{k}", "i32", c_i32(-1)),
-                    if_(
-                        v("maybe_excl", "bool"),
-                        [
-                            shfl_idx(
-                                f"oj_{k}",
-                                v("owner_j_lane", "i32"),
-                                c_i32(k),
-                                width=8,
-                                dt="i32",
-                            )
-                        ],
-                    ),
-                ]
-            )
-
-    k_checks: list[Stmt] = []
-    for k in range(8):
-        aj_k = v(f"aj_{k}", "i32")
-        oj_k = aj_k if has_shift else v(f"oj_{k}", "i32")
-        if has_shift:
-            same_img_e = land(
-                land(
-                    eq(v(f"sx_{k}", "i32"), c_i32(0)), eq(v(f"sy_{k}", "i32"), c_i32(0))
-                ),
-                eq(v(f"sz_{k}", "i32"), c_i32(0)),
-            )
-            shift_stmts: list[Stmt] = [
-                if_(
-                    lnot(v(f"si_{k}", "bool")),
-                    emit_frac_to_cart(
-                        cast(v(f"sx_{k}", "i32"), "f64"),
-                        cast(v(f"sy_{k}", "i32"), "f64"),
-                        cast(v(f"sz_{k}", "i32"), "f64"),
-                        f"shx_{k}",
-                        f"shy_{k}",
-                        f"shz_{k}",
-                    ),
-                )
-            ]
-        else:
-            same_img_e = c_bool(True)
-            shift_stmts = []
-
-        dx_k = v(f"dx_{k}", "f64")
-        dy_k = v(f"dy_{k}", "f64")
-        dz_k = v(f"dz_{k}", "f64")
-        mdx_k, mdy_k, mdz_k = (
-            v(f"mdx_{k}", "f64"),
-            v(f"mdy_{k}", "f64"),
-            v(f"mdz_{k}", "f64"),
-        )
-        nearest_stmts: list[Stmt] = [
-            if_(
-                eq(v("c_is_tri", "i32"), c_i32(0)),
-                [
-                    set_(
-                        f"ex_{k}",
-                        land(
-                            land(
-                                lor(
-                                    eq(v("c_pbc0", "i32"), c_i32(0)),
-                                    le(
-                                        abs_(dx_k),
-                                        add(
-                                            mul(c_f64(0.5), v("c_lx", "f64")),
-                                            c_f64(1e-6),
-                                        ),
-                                    ),
-                                ),
-                                lor(
-                                    eq(v("c_pbc1", "i32"), c_i32(0)),
-                                    le(
-                                        abs_(dy_k),
-                                        add(
-                                            mul(c_f64(0.5), v("c_ly", "f64")),
-                                            c_f64(1e-6),
-                                        ),
-                                    ),
-                                ),
-                            ),
-                            lor(
-                                eq(v("c_pbc2", "i32"), c_i32(0)),
-                                le(
-                                    abs_(dz_k),
-                                    add(mul(c_f64(0.5), v("c_lz", "f64")), c_f64(1e-6)),
-                                ),
-                            ),
-                        ),
-                    )
-                ],
-                [
-                    decl(f"mdx_{k}", "f64", c_f64(0.0)),
-                    decl(f"mdy_{k}", "f64", c_f64(0.0)),
-                    decl(f"mdz_{k}", "f64", c_f64(0.0)),
-                    *emit_mic_delta(
-                        c_f64(0.0),
-                        c_f64(0.0),
-                        c_f64(0.0),
-                        dx_k,
-                        dy_k,
-                        dz_k,
-                        f"mdx_{k}",
-                        f"mdy_{k}",
-                        f"mdz_{k}",
-                        f"ni{k}",
-                    ),
-                    set_(
-                        f"ex_{k}",
-                        land(
-                            land(
-                                lt(abs_(sub(dx_k, mdx_k)), c_f64(1e-5)),
-                                lt(abs_(sub(dy_k, mdy_k)), c_f64(1e-5)),
-                            ),
-                            lt(abs_(sub(dz_k, mdz_k)), c_f64(1e-5)),
-                        ),
-                    ),
-                ],
-            )
-        ]
-
-        k_checks.extend(
-            [
-                let(f"si_{k}", same_img_e),
-                decl(
-                    f"ex_{k}",
-                    "bool",
-                    lor(lt(aj_k, c_i32(0)), land(eq(ai, aj_k), v(f"si_{k}", "bool"))),
-                ),
-                if_(
-                    land(
-                        lnot(v(f"ex_{k}", "bool")),
-                        gt(v("ex_end", "i32"), v("ex_beg", "i32")),
-                    ),
-                    [
-                        decl(f"lo_{k}", "i32", v("ex_beg", "i32")),
-                        decl(f"hi_{k}", "i32", sub(v("ex_end", "i32"), c_i32(1))),
-                        decl(f"in_ex_{k}", "bool", c_bool(False)),
-                        while_(
-                            le(v(f"lo_{k}", "i32"), v(f"hi_{k}", "i32")),
-                            [
-                                let(
-                                    f"mid_{k}",
-                                    shr(
-                                        add(v(f"lo_{k}", "i32"), v(f"hi_{k}", "i32")),
-                                        c_i32(1),
-                                    ),
-                                ),
-                                let(
-                                    f"exj_{k}",
-                                    load(
-                                        "d_excl_col_idx",
-                                        v(f"mid_{k}", "i32"),
-                                        "i32",
-                                        ldg=True,
-                                    ),
-                                ),
-                                if_(
-                                    eq(v(f"exj_{k}", "i32"), oj_k),
-                                    [set_(f"in_ex_{k}", c_bool(True)), brk()],
-                                    [
-                                        if_(
-                                            lt(v(f"exj_{k}", "i32"), oj_k),
-                                            [
-                                                set_(
-                                                    f"lo_{k}",
-                                                    add(v(f"mid_{k}", "i32"), c_i32(1)),
-                                                )
-                                            ],
-                                            [
-                                                set_(
-                                                    f"hi_{k}",
-                                                    sub(v(f"mid_{k}", "i32"), c_i32(1)),
-                                                )
-                                            ],
-                                        )
-                                    ],
-                                ),
-                            ],
-                        ),
-                        if_(
-                            v(f"in_ex_{k}", "bool"),
-                            [
-                                if_(
-                                    lnot(v("loaded_xi", "bool")),
-                                    [
-                                        set_(
-                                            "xi",
-                                            load(
-                                                "d_x",
-                                                add(mul(c_i32(3), ai), c_i32(0)),
-                                                "f64",
-                                                ldg=True,
-                                            ),
-                                        ),
-                                        set_(
-                                            "yi",
-                                            load(
-                                                "d_x",
-                                                add(mul(c_i32(3), ai), c_i32(1)),
-                                                "f64",
-                                                ldg=True,
-                                            ),
-                                        ),
-                                        set_(
-                                            "zi",
-                                            load(
-                                                "d_x",
-                                                add(mul(c_i32(3), ai), c_i32(2)),
-                                                "f64",
-                                                ldg=True,
-                                            ),
-                                        ),
-                                        set_("loaded_xi", c_bool(True)),
-                                    ],
-                                ),
-                                decl(f"shx_{k}", "f64", c_f64(0.0)),
-                                decl(f"shy_{k}", "f64", c_f64(0.0)),
-                                decl(f"shz_{k}", "f64", c_f64(0.0)),
-                                *shift_stmts,
-                                let(
-                                    f"dx_{k}",
-                                    sub(
-                                        add(
-                                            load(
-                                                "d_x",
-                                                add(mul(c_i32(3), aj_k), c_i32(0)),
-                                                "f64",
-                                                ldg=True,
-                                            ),
-                                            v(f"shx_{k}", "f64"),
-                                        ),
-                                        v("xi", "f64"),
-                                    ),
-                                ),
-                                let(
-                                    f"dy_{k}",
-                                    sub(
-                                        add(
-                                            load(
-                                                "d_x",
-                                                add(mul(c_i32(3), aj_k), c_i32(1)),
-                                                "f64",
-                                                ldg=True,
-                                            ),
-                                            v(f"shy_{k}", "f64"),
-                                        ),
-                                        v("yi", "f64"),
-                                    ),
-                                ),
-                                let(
-                                    f"dz_{k}",
-                                    sub(
-                                        add(
-                                            load(
-                                                "d_x",
-                                                add(mul(c_i32(3), aj_k), c_i32(2)),
-                                                "f64",
-                                                ldg=True,
-                                            ),
-                                            v(f"shz_{k}", "f64"),
-                                        ),
-                                        v("zi", "f64"),
-                                    ),
-                                ),
-                                *nearest_stmts,
-                            ],
-                        ),
-                    ],
-                ),
-                if_(v(f"ex_{k}", "bool"), [set_("my_byte", c_u32(1 << k), "|=")]),
-            ]
-        )
-
-    owner_init: list[Stmt] = (
-        [
-            let("owner_i", ai),
-            let("owner_j_lane", aj_lane),
-            decl("sjx_l", "i32", c_i32(0)),
-            decl("sjy_l", "i32", c_i32(0)),
-            decl("sjz_l", "i32", c_i32(0)),
-            if_(
-                ge(cj, v("n_local_clusters", "i32")),
-                [
-                    let("s_off", mul(c_i32(4), add(mul(cj, c_i32(8)), ti))),
-                    set_(
-                        "sjx_l",
-                        load(
-                            "d_c_shift",
-                            add(v("s_off", "i32"), c_i32(0)),
-                            "i32",
-                            ldg=True,
-                        ),
-                    ),
-                    set_(
-                        "sjy_l",
-                        load(
-                            "d_c_shift",
-                            add(v("s_off", "i32"), c_i32(1)),
-                            "i32",
-                            ldg=True,
-                        ),
-                    ),
-                    set_(
-                        "sjz_l",
-                        load(
-                            "d_c_shift",
-                            add(v("s_off", "i32"), c_i32(2)),
-                            "i32",
-                            ldg=True,
-                        ),
-                    ),
-                ],
-            ),
-        ]
-        if has_shift
-        else [
-            decl("owner_i", "i32", c_i32(-1)),
-            decl("owner_j_lane", "i32", c_i32(-1)),
-            if_(
-                land(v("maybe_excl", "bool"), ge(ai, c_i32(0))),
-                [
-                    set_(
-                        "owner_i",
-                        load("d_c_owner", add(mul(ci, c_i32(8)), ti), "i32", ldg=True),
-                    )
-                ],
-            ),
-            if_(
-                land(v("maybe_excl", "bool"), ge(aj_lane, c_i32(0))),
-                [
-                    set_(
-                        "owner_j_lane",
-                        load("d_c_owner", add(mul(cj, c_i32(8)), ti), "i32", ldg=True),
-                    )
-                ],
-            ),
-        ]
-    )
-
-    pack64: list[Stmt] = [
-        decl(
-            "lo32",
-            "u32",
-            sel(
-                lt(ti, c_i32(4)),
-                shl(v("my_byte", "u32"), cast(mul(ti, c_i32(8)), "u32")),
-                c_u32(0),
-            ),
-        ),
-        decl(
-            "hi32",
-            "u32",
-            sel(
-                ge(ti, c_i32(4)),
-                shl(v("my_byte", "u32"), cast(mul(sub(ti, c_i32(4)), c_i32(8)), "u32")),
-                c_u32(0),
-            ),
-        ),
-        decl("sh_u", "u32", c_u32(0)),
-    ]
-    for off in (4, 2, 1):
-        pack64.extend(
-            [
-                shfl_xor("sh_u", v("lo32", "u32"), c_i32(off), width=8, dt="u32"),
-                set_("lo32", v("sh_u", "u32"), "|="),
-                shfl_xor("sh_u", v("hi32", "u32"), c_i32(off), width=8, dt="u32"),
-                set_("hi32", v("sh_u", "u32"), "|="),
-            ]
-        )
-    pack64.append(
-        if_(
-            eq(ti, c_i32(0)),
-            [
-                store(
-                    "d_cp_excl",
-                    pair_idx,
-                    bit_or(
-                        shl(cast(v("hi32", "u32"), "u64"), c_u64(32)),
-                        cast(v("lo32", "u32"), "u64"),
-                    ),
-                )
-            ],
-        )
-    )
-
-    return KernelFunc(
-        name="build_cluster_excl_masks_shift"
+    b = KernelBuilder(
+        "build_cluster_excl_masks_shift"
         if has_shift
         else "build_cluster_excl_masks_noshift",
-        params=(
-            sp("n_pairs", "i32"),
-            *cell_full_params(),
-            sp("max_excl_r2_cut", "f32"),
-            buf_ro("d_cp_ci", "i32"),
-            buf_ro("d_cp_col_idx", "i32"),
-            buf_ro("d_bbmin", "f32"),
-            buf_ro("d_bbmax", "f32"),
-            buf_ro("d_c2a", "i32"),
-            buf_ro("d_c_owner", "i32"),
-            buf_ro("d_x", "f64"),
-            buf_ro("d_excl_row_ptr", "i32"),
-            buf_ro("d_excl_col_idx", "i32"),
-            buf_rw("d_cp_excl", "u64"),
-            sp("n_local_clusters", "i32"),
-            buf_ro("d_c_shift", "i32"),
-        ),
-        body=(
-            let("tid64", gid("i64")),
-            let("pair_idx", cast(shr(tid64, c_i64(3)), "i32")),
-            let("ti", cast(bit_and(tid64, c_i64(7)), "i32")),
-            if_(ge(pair_idx, v("n_pairs", "i32")), [ret()]),
-            let("ci", load("d_cp_ci", pair_idx, "i32", ldg=True)),
-            let("cj", load("d_cp_col_idx", pair_idx, "i32", ldg=True)),
-            decl("maybe_excl", "bool", c_bool(False)),
-            if_(
-                land(
-                    is_not_null("d_excl_row_ptr"),
-                    ge(v("max_excl_r2_cut", "f32"), c_f32(0.0)),
-                ),
-                [
-                    set_(
-                        "maybe_excl",
-                        le(
-                            aabb_dist2_expr(
-                                load("d_bbmin", add(ci4, c_i32(0)), "f32", ldg=True),
-                                load("d_bbmin", add(ci4, c_i32(1)), "f32", ldg=True),
-                                load("d_bbmin", add(ci4, c_i32(2)), "f32", ldg=True),
-                                load("d_bbmax", add(ci4, c_i32(0)), "f32", ldg=True),
-                                load("d_bbmax", add(ci4, c_i32(1)), "f32", ldg=True),
-                                load("d_bbmax", add(ci4, c_i32(2)), "f32", ldg=True),
-                                load("d_bbmin", add(cj4, c_i32(0)), "f32", ldg=True),
-                                load("d_bbmin", add(cj4, c_i32(1)), "f32", ldg=True),
-                                load("d_bbmin", add(cj4, c_i32(2)), "f32", ldg=True),
-                                load("d_bbmax", add(cj4, c_i32(0)), "f32", ldg=True),
-                                load("d_bbmax", add(cj4, c_i32(1)), "f32", ldg=True),
-                                load("d_bbmax", add(cj4, c_i32(2)), "f32", ldg=True),
-                            ),
-                            v("max_excl_r2_cut", "f32"),
-                        ),
-                    )
-                ],
-            ),
-            if_(
-                land(
-                    land(lnot(v("maybe_excl", "bool")), ne(ci, cj)),
-                    land(
-                        ge(
-                            load(
-                                "d_c2a",
-                                add(mul(ci, c_i32(8)), c_i32(7)),
-                                "i32",
-                                ldg=True,
-                            ),
-                            c_i32(0),
-                        ),
-                        ge(
-                            load(
-                                "d_c2a",
-                                add(mul(cj, c_i32(8)), c_i32(7)),
-                                "i32",
-                                ldg=True,
-                            ),
-                            c_i32(0),
-                        ),
-                    ),
-                ),
-                [
-                    if_(eq(ti, c_i32(0)), [store("d_cp_excl", pair_idx, c_u64(0))]),
-                    ret(),
-                ],
-            ),
-            let("ai", load("d_c2a", add(mul(ci, c_i32(8)), ti), "i32", ldg=True)),
-            let("aj_lane", load("d_c2a", add(mul(cj, c_i32(8)), ti), "i32", ldg=True)),
-            *owner_init,
-            *gather_j,
-            decl("my_byte", "u32", c_u32(0)),
-            if_(
-                lt(ai, c_i32(0)),
-                [set_("my_byte", c_u32(0xFF))],
-                [
-                    decl("ex_beg", "i32", c_i32(0)),
-                    decl("ex_end", "i32", c_i32(0)),
-                    if_(
-                        v("maybe_excl", "bool"),
-                        [
-                            set_(
-                                "ex_beg",
-                                load(
-                                    "d_excl_row_ptr",
-                                    v("owner_i", "i32"),
-                                    "i32",
-                                    ldg=True,
-                                ),
-                            ),
-                            set_(
-                                "ex_end",
-                                load(
-                                    "d_excl_row_ptr",
-                                    add(v("owner_i", "i32"), c_i32(1)),
-                                    "i32",
-                                    ldg=True,
-                                ),
-                            ),
-                        ],
-                    ),
-                    decl("loaded_xi", "bool", c_bool(False)),
-                    decl("xi", "f64", c_f64(0.0)),
-                    decl("yi", "f64", c_f64(0.0)),
-                    decl("zi", "f64", c_f64(0.0)),
-                    *k_checks,
-                ],
-            ),
-            *pack64,
-        ),
         doc="Precompute 64-bit exclusion bitmask per 8x8 cluster-pair using 8-lane sub-warps.",
     )
+    n_pairs = b.param("n_pairs", "i32")
+    cell = add_cell_full_params(b)
+    max_excl_r2_cut = b.param("max_excl_r2_cut", "f32")
+    d_cp_ci = b.buf("d_cp_ci", "i32", readonly_cache=True)
+    d_cp_col_idx = b.buf("d_cp_col_idx", "i32", readonly_cache=True)
+    d_bbmin = b.buf("d_bbmin", "f32", readonly_cache=True)
+    d_bbmax = b.buf("d_bbmax", "f32", readonly_cache=True)
+    d_c2a = b.buf("d_c2a", "i32", readonly_cache=True)
+    d_c_owner = b.buf("d_c_owner", "i32", readonly_cache=True)
+    d_x = b.buf("d_x", "f64", readonly_cache=True)
+    d_excl_row_ptr = b.buf("d_excl_row_ptr", "i32", readonly_cache=True)
+    d_excl_col_idx = b.buf("d_excl_col_idx", "i32", readonly_cache=True)
+    d_cp_excl = b.buf("d_cp_excl", "u64", readonly=False)
+    n_local_clusters = b.param("n_local_clusters", "i32")
+    d_c_shift = b.buf("d_c_shift", "i32", readonly_cache=True)
+
+    tid64 = b.let("tid64", b.gid(dtype="i64"))
+    pair_idx = b.let("pair_idx", (tid64 >> 3).cast("i32"))
+    ti = b.let("ti", (tid64 & 7).cast("i32"))
+    with b.if_(pair_idx >= n_pairs):
+        b.return_()
+    ci, cj = b.let("ci", d_cp_ci[pair_idx]), b.let("cj", d_cp_col_idx[pair_idx])
+    maybe_excl = b.var("maybe_excl", "bool", False)
+    with b.if_(d_excl_row_ptr.is_null().not_().and_(max_excl_r2_cut >= 0.0)):
+        d2 = aabb_dist2(
+            load3(d_bbmin, ci, stride=4),
+            load3(d_bbmax, ci, stride=4),
+            load3(d_bbmin, cj, stride=4),
+            load3(d_bbmax, cj, stride=4),
+        )
+        b.assign(maybe_excl, d2 <= max_excl_r2_cut)
+
+    fast_empty = (
+        maybe_excl.not_()
+        .and_(ci.ne(cj))
+        .and_((d_c2a[ci * 8 + 7] >= 0).and_(d_c2a[cj * 8 + 7] >= 0))
+    )
+    with b.if_(fast_empty):
+        with b.if_(ti.eq(0)):
+            d_cp_excl[pair_idx] = 0
+        b.return_()
+
+    ai = b.let("ai", d_c2a[ci * 8 + ti])
+    aj_lane = b.let("aj_lane", d_c2a[cj * 8 + ti])
+
+    if has_shift:
+        owner_i = b.let("owner_i", ai)
+        owner_j_lane = b.let("owner_j_lane", aj_lane)
+        sjx_l = b.var("sjx_l", "i32", 0)
+        sjy_l = b.var("sjy_l", "i32", 0)
+        sjz_l = b.var("sjz_l", "i32", 0)
+        with b.if_(cj >= n_local_clusters):
+            s0, s1, s2 = load3(d_c_shift, cj * 8 + ti, stride=4)
+            b.assign(sjx_l, s0)
+            b.assign(sjy_l, s1)
+            b.assign(sjz_l, s2)
+    else:
+        owner_i = b.var("owner_i", "i32", -1)
+        owner_j_lane = b.var("owner_j_lane", "i32", -1)
+        with b.if_(maybe_excl.and_(ai >= 0)):
+            b.assign(owner_i, d_c_owner[ci * 8 + ti])
+        with b.if_(maybe_excl.and_(aj_lane >= 0)):
+            b.assign(owner_j_lane, d_c_owner[cj * 8 + ti])
+
+    aj_vals: list[Val] = []
+    oj_vals: list[Val] = []
+    shift_vals: list[tuple[Val, Val, Val]] = []
+    for k in range(8):
+        aj_k = b.var(f"aj_{k}", "i32", -1)
+        b.warp_shuffle("idx", aj_lane, k, dst=aj_k, width=8)
+        aj_vals.append(aj_k)
+        if has_shift:
+            sx_k = b.var(f"sx_{k}", "i32", 0)
+            sy_k = b.var(f"sy_{k}", "i32", 0)
+            sz_k = b.var(f"sz_{k}", "i32", 0)
+            b.warp_shuffle("idx", sjx_l, k, dst=sx_k, width=8)
+            b.warp_shuffle("idx", sjy_l, k, dst=sy_k, width=8)
+            b.warp_shuffle("idx", sjz_l, k, dst=sz_k, width=8)
+            shift_vals.append((sx_k, sy_k, sz_k))
+            oj_vals.append(aj_k)
+        else:
+            oj_k = b.var(f"oj_{k}", "i32", -1)
+            with b.if_(maybe_excl):
+                b.warp_shuffle("idx", owner_j_lane, k, dst=oj_k, width=8)
+            oj_vals.append(oj_k)
+
+    my_byte = b.var("my_byte", "u32", 0)
+    with b.if_(ai < 0) as br_ai:
+        b.assign(my_byte, 0xFF)
+    with br_ai.else_():
+        ex_beg, ex_end = b.var("ex_beg", "i32", 0), b.var("ex_end", "i32", 0)
+        with b.if_(maybe_excl):
+            b.assign(ex_beg, d_excl_row_ptr[owner_i])
+            b.assign(ex_end, d_excl_row_ptr[owner_i + 1])
+        loaded_xi = b.var("loaded_xi", "bool", False)
+        xi, yi, zi = (
+            b.var("xi", "f64", 0.0),
+            b.var("yi", "f64", 0.0),
+            b.var("zi", "f64", 0.0),
+        )
+
+        for k in range(8):
+            aj_k, oj_k = aj_vals[k], oj_vals[k]
+            same_img = (
+                b.let(
+                    f"si_{k}",
+                    shift_vals[k][0]
+                    .eq(0)
+                    .and_(shift_vals[k][1].eq(0))
+                    .and_(shift_vals[k][2].eq(0)),
+                )
+                if has_shift
+                else b.let(f"si_{k}", True)
+            )
+            ex_k = b.var(f"ex_{k}", "bool", (aj_k < 0).or_(ai.eq(aj_k).and_(same_img)))
+            with b.if_(ex_k.not_().and_(ex_end > ex_beg)):
+                lo_k = b.var(f"lo_{k}", "i32", ex_beg)
+                hi_k = b.var(f"hi_{k}", "i32", ex_end - 1)
+                in_ex = b.var(f"in_ex_{k}", "bool", False)
+                with b.while_(lo_k <= hi_k):
+                    mid_k = b.let(f"mid_{k}", (lo_k + hi_k) >> 1)
+                    exj_k = b.let(f"exj_{k}", d_excl_col_idx[mid_k])
+                    with b.if_(exj_k.eq(oj_k)) as br_bs:
+                        b.assign(in_ex, True)
+                        b.break_()
+                    with br_bs.elif_(exj_k < oj_k) as br_bs2:
+                        b.assign(lo_k, mid_k + 1)
+                    with br_bs2.else_():
+                        b.assign(hi_k, mid_k - 1)
+                with b.if_(in_ex):
+                    with b.if_(loaded_xi.not_()):
+                        pi = load3(d_x, ai)
+                        b.assign(xi, pi[0])
+                        b.assign(yi, pi[1])
+                        b.assign(zi, pi[2])
+                        b.assign(loaded_xi, True)
+                    shx_k = b.var(f"shx_{k}", "f64", 0.0)
+                    shy_k = b.var(f"shy_{k}", "f64", 0.0)
+                    shz_k = b.var(f"shz_{k}", "f64", 0.0)
+                    if has_shift:
+                        sx_k, sy_k, sz_k = shift_vals[k]
+                        with b.if_(same_img.not_()):
+                            emit_frac_to_cart(
+                                b,
+                                cell,
+                                (sx_k.cast("f64"), sy_k.cast("f64"), sz_k.cast("f64")),
+                                pfx=f"shf_{k}",
+                                dst=(shx_k, shy_k, shz_k),
+                            )
+                    pj = load3(d_x, aj_k)
+                    dx_k = b.let(f"dx_{k}", (pj[0] + shx_k) - xi)
+                    dy_k = b.let(f"dy_{k}", (pj[1] + shy_k) - yi)
+                    dz_k = b.let(f"dz_{k}", (pj[2] + shz_k) - zi)
+                    with b.if_(cell.is_tri.eq(0)) as br_tri:
+                        in_box = (
+                            cell.pbc0.eq(0)
+                            .or_(abs(dx_k) <= 0.5 * cell.lx + 1e-6)
+                            .and_(
+                                cell.pbc1.eq(0).or_(abs(dy_k) <= 0.5 * cell.ly + 1e-6)
+                            )
+                            .and_(
+                                cell.pbc2.eq(0).or_(abs(dz_k) <= 0.5 * cell.lz + 1e-6)
+                            )
+                        )
+                        b.assign(ex_k, in_box)
+                    with br_tri.else_():
+                        zero = const(0.0, "f64")
+                        mdx_k, mdy_k, mdz_k = emit_mic_delta(
+                            b, cell, (zero, zero, zero), (dx_k, dy_k, dz_k), f"ni{k}"
+                        )
+                        b.assign(
+                            ex_k,
+                            (abs(dx_k - mdx_k) < 1e-5)
+                            .and_(abs(dy_k - mdy_k) < 1e-5)
+                            .and_(abs(dz_k - mdz_k) < 1e-5),
+                        )
+            with b.if_(ex_k):
+                b.assign(my_byte, 1 << k, "|=")
+
+    lo32 = b.var(
+        "lo32", "u32", (ti < 4).select(my_byte << (ti * 8).cast("u32"), const(0, "u32"))
+    )
+    hi32 = b.var(
+        "hi32",
+        "u32",
+        (ti >= 4).select(my_byte << ((ti - 4) * 8).cast("u32"), const(0, "u32")),
+    )
+    sh_u = b.var("sh_u", "u32", 0)
+    for off in (4, 2, 1):
+        b.warp_shuffle("xor", lo32, off, dst=sh_u, width=8)
+        b.assign(lo32, sh_u, "|=")
+        b.warp_shuffle("xor", hi32, off, dst=sh_u, width=8)
+        b.assign(hi32, sh_u, "|=")
+    with b.if_(ti.eq(0)):
+        d_cp_excl[pair_idx] = (hi32.cast("u64") << 32) | lo32.cast("u64")
+    return b.build()
 
 
 def cluster_nb_low_ir_module() -> LowIrModule:

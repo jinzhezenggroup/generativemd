@@ -55,6 +55,10 @@ REQUIRED_COMPILER_CONTRACT: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
         ),
     ),
     (
+        "generative_compiler.low_ir.builder",
+        ("KernelBuilder", "Val", "BufRef"),
+    ),
+    (
         "generative_compiler.low_ir.target_backend",
         (
             "compile_low_ir_for_target",

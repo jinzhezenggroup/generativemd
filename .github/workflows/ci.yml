@@ -35,7 +35,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "scikit-build-core>=0.10" ninja
-          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@e71b458605079b7bdb58df3863bbf9053202766c"
+          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@f688436ad8c490230b4d25c7566a0ad708a4ce73"
           python -m pip install --no-build-isolation ".[dev,docs]"
           gmd --version
 
@@ -155,7 +155,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "scikit-build-core>=0.10" ninja
-          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@e71b458605079b7bdb58df3863bbf9053202766c"
+          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@f688436ad8c490230b4d25c7566a0ad708a4ce73"
           python -m pip install --no-build-isolation ".[dev,docs]"
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
           python -m pip install "jax[cpu]>=0.4.28"
@@ -200,7 +200,7 @@ jobs:
       - name: Install generative-compiler and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@e71b458605079b7bdb58df3863bbf9053202766c"
+          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@f688436ad8c490230b4d25c7566a0ad708a4ce73"
           python -m pip install numpy pytest pytest-cov
 
       - name: Ensure Apple Metal shader compiler toolchain is available

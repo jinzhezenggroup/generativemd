@@ -1,979 +1,401 @@
-"""Typed Python DSL helpers for constructing ``generative_compiler.low_ir`` MD kernels.
+"""MD-specific builder helpers built on ``generative_compiler.low_ir.builder``.
 
-All GenerativeMD structural, spatial, cluster, water, and auxiliary GPU kernels
-are built as verified, hardware-agnostic ``low_ir.KernelFunc`` ASTs using these
-helpers, then compiled through ``generative-compiler`` to CUDA, AMD ROCm HIP,
-Apple Metal, CPU C++17, and WebGPU WGSL with zero hand-written ``__global__``
-device code in ``src/``.
+Provides concise, typed domain helpers for GenerativeMD's ``low_ir`` kernel specs:
+periodic triclinic/orthorhombic cell transforms, minimum-image displacement (MIC)
+with Voronoi refinement, ghost-halo slab tests, 3D AABB squared distance,
+SplitMix64 PRNG, and common warp/sub-warp reduction patterns.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from generative_compiler.low_ir.ir import (
-    Assign,
-    AtomicAdd,
-    AtomicOp,
-    AtomicOpKind,
-    Barrier,
-    BinaryOp,
-    BitCastOp,
-    BreakStmt,
-    BufferParam,
-    CastOp,
-    Const,
-    DeclVar,
-    Expr,
-    FmaOp,
-    ForLoop,
-    IfStmt,
-    IntrinsicIdx,
-    IsNull,
-    Let,
-    Load,
-    MathCall,
-    MemSpace,
-    ReturnStmt,
-    ScalarParam,
-    ScalarType,
-    SelectOp,
-    Stmt,
-    Store,
-    UnaryOp,
-    Var,
-    WarpBallot,
-    WarpShuffle,
-    WhileLoop,
-)
+from generative_compiler.low_ir.builder import BufRef, KernelBuilder, Val, const
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-# ---------------------------------------------------------------------------
-# Constants, Variables, and Intrinsics
-# ---------------------------------------------------------------------------
-
-
-def v(name: str, dt: ScalarType) -> Var:
-    return Var(name, dt)
-
-
-def c_i32(val: int) -> Const:
-    return Const(int(val), "i32")
-
-
-def c_i64(val: int) -> Const:
-    return Const(int(val), "i64")
-
-
-def c_u8(val: int) -> Const:
-    return Const(int(val), "u8")
-
-
-def c_u32(val: int) -> Const:
-    return Const(int(val), "u32")
-
-
-def c_u64(val: int) -> Const:
-    return Const(int(val), "u64")
-
-
-def c_f32(val: float) -> Const:
-    return Const(float(val), "f32")
-
-
-def c_f64(val: float) -> Const:
-    return Const(float(val), "f64")
-
-
-def c_bool(val: bool) -> Const:
-    return Const(bool(val), "bool")
-
-
-def tid(dt: ScalarType = "i32") -> IntrinsicIdx:
-    return IntrinsicIdx("thread_id", 0, dt)
-
-
-def bid(dt: ScalarType = "i32") -> IntrinsicIdx:
-    return IntrinsicIdx("block_id", 0, dt)
-
-
-def bdim(dt: ScalarType = "i32") -> IntrinsicIdx:
-    return IntrinsicIdx("block_dim", 0, dt)
-
-
-def gid(dt: ScalarType = "i32") -> IntrinsicIdx:
-    return IntrinsicIdx("global_id", 0, dt)
-
-
-def lane_id(dt: ScalarType = "i32") -> IntrinsicIdx:
-    return IntrinsicIdx("lane_id", 0, dt)
-
-
-def warp_id(dt: ScalarType = "i32") -> IntrinsicIdx:
-    return IntrinsicIdx("warp_id", 0, dt)
-
-
-# ---------------------------------------------------------------------------
-# Parameters
-# ---------------------------------------------------------------------------
-
-
-def buf_ro(name: str, dt: ScalarType) -> BufferParam:
-    return BufferParam(name, dt, readonly=True)
-
-
-def buf_rw(name: str, dt: ScalarType) -> BufferParam:
-    return BufferParam(name, dt, readonly=False)
-
-
-def sp(name: str, dt: ScalarType) -> ScalarParam:
-    return ScalarParam(name, dt)
-
-
-# ---------------------------------------------------------------------------
-# Pure Expressions
-# ---------------------------------------------------------------------------
-
-
-def add(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("+", a, b, a.dtype if dt is None else dt)
-
-
-def sub(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("-", a, b, a.dtype if dt is None else dt)
-
-
-def mul(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("*", a, b, a.dtype if dt is None else dt)
-
-
-def div(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("/", a, b, a.dtype if dt is None else dt)
-
-
-def mod(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("%", a, b, a.dtype if dt is None else dt)
-
-
-def bit_and(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("&", a, b, a.dtype if dt is None else dt)
-
-
-def bit_or(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("|", a, b, a.dtype if dt is None else dt)
-
-
-def bit_xor(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("^", a, b, a.dtype if dt is None else dt)
-
-
-def shl(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp("<<", a, b, a.dtype if dt is None else dt)
-
-
-def shr(a: Expr, b: Expr, dt: ScalarType | None = None) -> BinaryOp:
-    return BinaryOp(">>", a, b, a.dtype if dt is None else dt)
-
-
-def eq(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp("==", a, b, "bool")
-
-
-def ne(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp("!=", a, b, "bool")
-
-
-def lt(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp("<", a, b, "bool")
-
-
-def le(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp("<=", a, b, "bool")
-
-
-def gt(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp(">", a, b, "bool")
-
-
-def ge(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp(">=", a, b, "bool")
-
-
-def land(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp("&&", a, b, "bool")
-
-
-def lor(a: Expr, b: Expr) -> BinaryOp:
-    return BinaryOp("||", a, b, "bool")
-
-
-def neg(a: Expr) -> UnaryOp:
-    return UnaryOp("neg", a, a.dtype)
-
-
-def abs_(a: Expr) -> UnaryOp:
-    return UnaryOp("abs", a, a.dtype)
-
-
-def lnot(a: Expr) -> UnaryOp:
-    return UnaryOp("not", a, "bool")
-
-
-def fma(a: Expr, b: Expr, c: Expr, dt: ScalarType | None = None) -> FmaOp:
-    return FmaOp(a, b, c, a.dtype if dt is None else dt)
-
-
-def sel(cond: Expr, t: Expr, f: Expr, dt: ScalarType | None = None) -> SelectOp:
-    return SelectOp(cond, t, f, t.dtype if dt is None else dt)
-
-
-def cast(val: Expr, dt: ScalarType) -> CastOp:
-    return CastOp(val, dt)
-
-
-def bitcast(val: Expr, dt: ScalarType) -> BitCastOp:
-    return BitCastOp(val, dt)
-
-
-def is_null(buf: str) -> IsNull:
-    return IsNull(buf)
-
-
-def is_not_null(buf: str) -> UnaryOp:
-    return UnaryOp("not", IsNull(buf), "bool")
-
-
-def call(fn: str, *args: Expr, dt: ScalarType | None = None) -> MathCall:
-    return MathCall(fn, tuple(args), args[0].dtype if dt is None else dt)
-
-
-def load(
-    buf: str,
-    idx: Expr,
-    dt: ScalarType,
-    *,
-    ldg: bool = False,
-    memspace: MemSpace = "global",
-) -> Load:
-    return Load(buf, idx, dt, readonly_cache=ldg, memspace=memspace)
-
-
-def sload(buf: str, idx: Expr, dt: ScalarType) -> Load:
-    return Load(buf, idx, dt, readonly_cache=False, memspace="shared")
-
-
-# ---------------------------------------------------------------------------
-# Statements
-# ---------------------------------------------------------------------------
-
-
-def let(name: str, val: Expr, dt: ScalarType | None = None) -> Let:
-    return Let(name, val.dtype if dt is None else dt, val)
-
-
-def decl(name: str, dt: ScalarType, init: Expr | None = None) -> DeclVar:
-    return DeclVar(name, dt, init)
-
-
-def set_(
-    name: str,
-    val: Expr,
-    op: Literal["=", "+=", "-=", "*=", "|=", "&="] = "=",
-) -> Assign:
-    return Assign(name, val, op)
-
-
-def store(buf: str, idx: Expr, val: Expr, *, memspace: MemSpace = "global") -> Store:
-    return Store(buf, idx, val, memspace=memspace)
-
-
-def sstore(buf: str, idx: Expr, val: Expr) -> Store:
-    return Store(buf, idx, val, memspace="shared")
-
-
-def atomic_add(
-    buf: str, idx: Expr, val: Expr, *, memspace: MemSpace = "global"
-) -> AtomicAdd:
-    return AtomicAdd(buf, idx, val, memspace=memspace)
-
-
-def atomic_op(
-    op: AtomicOpKind,
-    buf: str,
-    idx: Expr,
-    val: Expr,
-    *,
-    dst: str | None = None,
-    dt: ScalarType | None = None,
-    memspace: MemSpace = "global",
-) -> AtomicOp:
-    return AtomicOp(
-        op,
-        buf,
-        idx,
-        val,
-        dst=dst,
-        dtype=val.dtype if dt is None else dt,
-        memspace=memspace,
+    from collections.abc import Callable
+
+Vec3 = tuple[Val, Val, Val]
+
+
+@dataclass(frozen=True, slots=True)
+class CellParams:
+    """Scalar ``Val`` handles for a flattened ``GmdBox`` parameter block."""
+
+    lo0: Val
+    lo1: Val
+    lo2: Val
+    lx: Val
+    ly: Val
+    lz: Val
+    xy: Val
+    xz: Val
+    yz: Val
+    inv_lx: Val
+    inv_ly: Val
+    inv_lz: Val
+    hinv_xy: Val
+    hinv_xz: Val
+    hinv_yz: Val
+    hp0: Val
+    hp1: Val
+    hp2: Val
+    r_vor_sq: Val
+    pbc0: Val
+    pbc1: Val
+    pbc2: Val
+    is_tri: Val
+
+
+def add_cell_full_params(b: KernelBuilder) -> CellParams:
+    """Declare the 23-scalar ``GmdBox`` parameter sequence on ``b``."""
+    return CellParams(
+        lo0=b.param("c_lo0", "f64"),
+        lo1=b.param("c_lo1", "f64"),
+        lo2=b.param("c_lo2", "f64"),
+        lx=b.param("c_lx", "f64"),
+        ly=b.param("c_ly", "f64"),
+        lz=b.param("c_lz", "f64"),
+        xy=b.param("c_xy", "f64"),
+        xz=b.param("c_xz", "f64"),
+        yz=b.param("c_yz", "f64"),
+        inv_lx=b.param("c_inv_lx", "f64"),
+        inv_ly=b.param("c_inv_ly", "f64"),
+        inv_lz=b.param("c_inv_lz", "f64"),
+        hinv_xy=b.param("c_hinv_xy", "f64"),
+        hinv_xz=b.param("c_hinv_xz", "f64"),
+        hinv_yz=b.param("c_hinv_yz", "f64"),
+        hp0=b.param("c_hp0", "f64"),
+        hp1=b.param("c_hp1", "f64"),
+        hp2=b.param("c_hp2", "f64"),
+        r_vor_sq=b.param("c_r_vor_sq", "f64"),
+        pbc0=b.param("c_pbc0", "i32"),
+        pbc1=b.param("c_pbc1", "i32"),
+        pbc2=b.param("c_pbc2", "i32"),
+        is_tri=b.param("c_is_tri", "i32"),
     )
 
 
-def if_(
-    cond: Expr,
-    then_body: Sequence[Stmt],
-    else_body: Sequence[Stmt] = (),
-    *,
-    uniform: bool = False,
-) -> IfStmt:
-    return IfStmt(cond, tuple(then_body), tuple(else_body), uniform=uniform)
-
-
-def for_(
-    var: str,
-    start: Expr,
-    stop: Expr,
-    body: Sequence[Stmt],
-    *,
-    step: Expr | None = None,
-    dt: ScalarType = "i32",
-    unroll: int | bool | None = None,
-) -> ForLoop:
-    st = Const(1, dt) if step is None else step
-    return ForLoop(var, start, stop, tuple(body), step=st, var_dtype=dt, unroll=unroll)
-
-
-def while_(cond: Expr, body: Sequence[Stmt], *, uniform: bool = False) -> WhileLoop:
-    return WhileLoop(cond, tuple(body), uniform=uniform)
-
-
-def sync() -> Barrier:
-    return Barrier("block_sync")
-
-
-def ballot(dst: str, pred: Expr, width: int = 32) -> WarpBallot:
-    return WarpBallot(dst, pred, width=width)
-
-
-def shfl_idx(
-    dst: str,
-    src: Expr,
-    lane_expr: Expr,
-    *,
-    width: int = 32,
-    dt: ScalarType | None = None,
-) -> WarpShuffle:
-    return WarpShuffle(
-        "idx", dst, src, lane_expr, width=width, dtype=src.dtype if dt is None else dt
-    )
-
-
-def shfl_down(
-    dst: str, src: Expr, offset: Expr, *, width: int = 32, dt: ScalarType | None = None
-) -> WarpShuffle:
-    return WarpShuffle(
-        "down", dst, src, offset, width=width, dtype=src.dtype if dt is None else dt
-    )
-
-
-def shfl_xor(
-    dst: str, src: Expr, mask: Expr, *, width: int = 32, dt: ScalarType | None = None
-) -> WarpShuffle:
-    return WarpShuffle(
-        "xor", dst, src, mask, width=width, dtype=src.dtype if dt is None else dt
-    )
-
-
-def brk() -> BreakStmt:
-    return BreakStmt()
-
-
-def ret() -> ReturnStmt:
-    return ReturnStmt()
-
-
 # ---------------------------------------------------------------------------
-# Reusable MD Periodic Cell, AABB, and SplitMix64 IR Subroutines
+# Compact Vec3, Grid, AABB, and Periodic Slab Helpers
 # ---------------------------------------------------------------------------
 
 
-def cell_full_params() -> tuple[ScalarParam, ...]:
-    """Scalar parameter list encoding a ``GmdBox`` without C++ struct coupling."""
-    return (
-        sp("c_lo0", "f64"),
-        sp("c_lo1", "f64"),
-        sp("c_lo2", "f64"),
-        sp("c_lx", "f64"),
-        sp("c_ly", "f64"),
-        sp("c_lz", "f64"),
-        sp("c_xy", "f64"),
-        sp("c_xz", "f64"),
-        sp("c_yz", "f64"),
-        sp("c_inv_lx", "f64"),
-        sp("c_inv_ly", "f64"),
-        sp("c_inv_lz", "f64"),
-        sp("c_hinv_xy", "f64"),
-        sp("c_hinv_xz", "f64"),
-        sp("c_hinv_yz", "f64"),
-        sp("c_hp0", "f64"),
-        sp("c_hp1", "f64"),
-        sp("c_hp2", "f64"),
-        sp("c_r_vor_sq", "f64"),
-        sp("c_pbc0", "i32"),
-        sp("c_pbc1", "i32"),
-        sp("c_pbc2", "i32"),
-        sp("c_is_tri", "i32"),
-    )
+def load3(buf: BufRef, idx: Val, *, stride: int = 3) -> Vec3:
+    """Load 3 contiguous components starting at ``stride * idx``."""
+    base = idx if stride == 1 else stride * idx
+    return (buf[base], buf[base + 1], buf[base + 2])
+
+
+def store3(buf: BufRef, idx: Val, vec: Vec3, *, stride: int = 3) -> None:
+    """Store 3 contiguous components starting at ``stride * idx``."""
+    base = idx if stride == 1 else stride * idx
+    buf[base] = vec[0]
+    buf[base + 1] = vec[1]
+    buf[base + 2] = vec[2]
+
+
+def store4(
+    buf: BufRef,
+    idx: Val,
+    v0: Val | float,
+    v1: Val | float,
+    v2: Val | float,
+    v3: Val | float,
+) -> None:
+    """Store 4 contiguous components starting at ``4 * idx``."""
+    base = 4 * idx
+    buf[base] = v0
+    buf[base + 1] = v1
+    buf[base + 2] = v2
+    buf[base + 3] = v3
+
+
+def dot3(a: Vec3, b: Vec3) -> Val:
+    """3D dot product ``a . b``."""
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def norm2_3(a: Vec3) -> Val:
+    """Squared Euclidean norm ``|a|^2``."""
+    return a[0] * a[0] + a[1] * a[1] + a[2] * a[2]
+
+
+def clamp_bin(val: Val, n: Val) -> Val:
+    """Convert floating-point bin coordinate to clamped ``i32`` index in ``[0, n - 1]``."""
+    return val.floor().cast("i32").max(0).min(n - 1)
+
+
+def aabb_dist2(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> Val:
+    """Squared minimum distance between two FP32 axis-aligned bounding boxes."""
+    zero = const(0.0, "f32")
+    dx = zero.max((a0[0] - b1[0]).max(b0[0] - a1[0]))
+    dy = zero.max((a0[1] - b1[1]).max(b0[1] - a1[1]))
+    dz = zero.max((a0[2] - b1[2]).max(b0[2] - a1[2]))
+    return dx.fma(dx, dy.fma(dy, dz * dz))
+
+
+def image_in_slab(u: Val, length: Val, shift: Val, r_pad: Val) -> Val:
+    """Check whether periodic image ``shift`` overlaps slab ``[0, r_pad)``."""
+    pos = (u + (shift - 1).cast("f64") * length) < r_pad
+    neg = ((length - u) + (-shift - 1).cast("f64") * length) < r_pad
+    return shift.eq(0).or_((shift > 0).select(pos, neg))
+
+
+# ---------------------------------------------------------------------------
+# Periodic Cell Transforms, Wrapping, MIC, and Ghost-Slab Subroutines
+# ---------------------------------------------------------------------------
 
 
 def emit_cart_to_frac(
-    rx: Expr,
-    ry: Expr,
-    rz: Expr,
-    out_sx: str,
-    out_sy: str,
-    out_sz: str,
-) -> list[Stmt]:
-    """Assign fractional coordinates ``s = H^{-1} r`` into declared ``f64`` vars."""
-    return [
-        if_(
-            eq(v("c_is_tri", "i32"), c_i32(0)),
-            [
-                set_(out_sx, mul(rx, v("c_inv_lx", "f64"))),
-                set_(out_sy, mul(ry, v("c_inv_ly", "f64"))),
-                set_(out_sz, mul(rz, v("c_inv_lz", "f64"))),
-            ],
-            [
-                set_(out_sz, mul(rz, v("c_inv_lz", "f64"))),
-                set_(
-                    out_sy,
-                    add(mul(ry, v("c_inv_ly", "f64")), mul(v("c_hinv_yz", "f64"), rz)),
-                ),
-                set_(
-                    out_sx,
-                    add(
-                        add(
-                            mul(rx, v("c_inv_lx", "f64")),
-                            mul(v("c_hinv_xy", "f64"), ry),
-                        ),
-                        mul(v("c_hinv_xz", "f64"), rz),
-                    ),
-                ),
-            ],
-        )
-    ]
+    b: KernelBuilder, cell: CellParams, r: Vec3, pfx: str = "cf"
+) -> Vec3:
+    """Declare and compute fractional coordinates ``s = H^{-1} r``."""
+    sx = b.var(f"{pfx}_sx", "f64", 0.0)
+    sy = b.var(f"{pfx}_sy", "f64", 0.0)
+    sz = b.var(f"{pfx}_sz", "f64", 0.0)
+    rx, ry, rz = r
+    with b.if_(cell.is_tri.eq(0)) as br:
+        b.assign(sx, rx * cell.inv_lx)
+        b.assign(sy, ry * cell.inv_ly)
+        b.assign(sz, rz * cell.inv_lz)
+    with br.else_():
+        b.assign(sz, rz * cell.inv_lz)
+        b.assign(sy, ry * cell.inv_ly + cell.hinv_yz * rz)
+        b.assign(sx, rx * cell.inv_lx + cell.hinv_xy * ry + cell.hinv_xz * rz)
+    return (sx, sy, sz)
 
 
 def emit_frac_to_cart(
-    sx: Expr,
-    sy: Expr,
-    sz: Expr,
-    out_rx: str,
-    out_ry: str,
-    out_rz: str,
+    b: KernelBuilder,
+    cell: CellParams,
+    s: Vec3,
+    pfx: str = "fc",
     *,
-    lx: Expr | None = None,
-    ly: Expr | None = None,
-    lz: Expr | None = None,
-    xy: Expr | None = None,
-    xz: Expr | None = None,
-    yz: Expr | None = None,
-    is_tri: Expr | None = None,
-) -> list[Stmt]:
-    """Assign Cartesian vector ``r = H s`` into declared ``f64`` vars."""
-    v_lx = v("c_lx", "f64") if lx is None else lx
-    v_ly = v("c_ly", "f64") if ly is None else ly
-    v_lz = v("c_lz", "f64") if lz is None else lz
-    v_xy = v("c_xy", "f64") if xy is None else xy
-    v_xz = v("c_xz", "f64") if xz is None else xz
-    v_yz = v("c_yz", "f64") if yz is None else yz
-    v_tri = v("c_is_tri", "i32") if is_tri is None else is_tri
-    return [
-        if_(
-            eq(v_tri, c_i32(0)),
-            [
-                set_(out_rx, mul(v_lx, sx)),
-                set_(out_ry, mul(v_ly, sy)),
-                set_(out_rz, mul(v_lz, sz)),
-            ],
-            [
-                set_(out_rx, add(add(mul(v_lx, sx), mul(v_xy, sy)), mul(v_xz, sz))),
-                set_(out_ry, add(mul(v_ly, sy), mul(v_yz, sz))),
-                set_(out_rz, mul(v_lz, sz)),
-            ],
+    dst: Vec3 | None = None,
+) -> Vec3:
+    """Compute Cartesian vector ``r = H s`` into ``dst`` (or fresh ``f64`` vars)."""
+    if dst is None:
+        rx = b.var(f"{pfx}_rx", "f64", 0.0)
+        ry = b.var(f"{pfx}_ry", "f64", 0.0)
+        rz = b.var(f"{pfx}_rz", "f64", 0.0)
+    else:
+        rx, ry, rz = dst
+    sx, sy, sz = s
+    with b.if_(cell.is_tri.eq(0)) as br:
+        b.assign(rx, cell.lx * sx)
+        b.assign(ry, cell.ly * sy)
+        b.assign(rz, cell.lz * sz)
+    with br.else_():
+        b.assign(rx, cell.lx * sx + cell.xy * sy + cell.xz * sz)
+        b.assign(ry, cell.ly * sy + cell.yz * sz)
+        b.assign(rz, cell.lz * sz)
+    return (rx, ry, rz)
+
+
+def emit_wrap_point(
+    b: KernelBuilder, cell: CellParams, x: Val, y: Val, z: Val, pfx: str = "wp"
+) -> None:
+    """Wrap mutable ``f64`` point ``(x, y, z)`` into the primary periodic cell."""
+    with b.if_(cell.is_tri.eq(0)) as br:
+        for coord, lo, length, inv_l, pbc in (
+            (x, cell.lo0, cell.lx, cell.inv_lx, cell.pbc0),
+            (y, cell.lo1, cell.ly, cell.inv_ly, cell.pbc1),
+            (z, cell.lo2, cell.lz, cell.inv_lz, cell.pbc2),
+        ):
+            with b.if_(pbc.ne(0).and_(length > 0.0)):
+                b.assign(coord, length * ((coord - lo) * inv_l).floor(), "-=")
+                with b.if_(coord >= lo + length):
+                    b.assign(coord, length, "-=")
+    with br.else_():
+        sx, sy, sz = emit_cart_to_frac(
+            b, cell, (x - cell.lo0, y - cell.lo1, z - cell.lo2), pfx=pfx
         )
-    ]
-
-
-def emit_wrap_point(x_var: str, y_var: str, z_var: str, pfx: str = "wp") -> list[Stmt]:
-    """Wrap mutable ``f64`` point ``(x_var, y_var, z_var)`` into primary cell."""
-    vx, vy, vz = v(x_var, "f64"), v(y_var, "f64"), v(z_var, "f64")
-    sx, sy, sz = f"{pfx}_sx", f"{pfx}_sy", f"{pfx}_sz"
-    rx, ry, rz = f"{pfx}_rx", f"{pfx}_ry", f"{pfx}_rz"
-    ortho_body: list[Stmt] = [
-        if_(
-            land(ne(v("c_pbc0", "i32"), c_i32(0)), gt(v("c_lx", "f64"), c_f64(0.0))),
-            [
-                set_(
-                    x_var,
-                    mul(
-                        v("c_lx", "f64"),
-                        call(
-                            "floor",
-                            mul(sub(vx, v("c_lo0", "f64")), v("c_inv_lx", "f64")),
-                        ),
-                    ),
-                    "-=",
-                ),
-                if_(
-                    ge(vx, add(v("c_lo0", "f64"), v("c_lx", "f64"))),
-                    [set_(x_var, v("c_lx", "f64"), "-=")],
-                ),
-            ],
-        ),
-        if_(
-            land(ne(v("c_pbc1", "i32"), c_i32(0)), gt(v("c_ly", "f64"), c_f64(0.0))),
-            [
-                set_(
-                    y_var,
-                    mul(
-                        v("c_ly", "f64"),
-                        call(
-                            "floor",
-                            mul(sub(vy, v("c_lo1", "f64")), v("c_inv_ly", "f64")),
-                        ),
-                    ),
-                    "-=",
-                ),
-                if_(
-                    ge(vy, add(v("c_lo1", "f64"), v("c_ly", "f64"))),
-                    [set_(y_var, v("c_ly", "f64"), "-=")],
-                ),
-            ],
-        ),
-        if_(
-            land(ne(v("c_pbc2", "i32"), c_i32(0)), gt(v("c_lz", "f64"), c_f64(0.0))),
-            [
-                set_(
-                    z_var,
-                    mul(
-                        v("c_lz", "f64"),
-                        call(
-                            "floor",
-                            mul(sub(vz, v("c_lo2", "f64")), v("c_inv_lz", "f64")),
-                        ),
-                    ),
-                    "-=",
-                ),
-                if_(
-                    ge(vz, add(v("c_lo2", "f64"), v("c_lz", "f64"))),
-                    [set_(z_var, v("c_lz", "f64"), "-=")],
-                ),
-            ],
-        ),
-    ]
-    tri_body: list[Stmt] = [
-        decl(sx, "f64", c_f64(0.0)),
-        decl(sy, "f64", c_f64(0.0)),
-        decl(sz, "f64", c_f64(0.0)),
-        *emit_cart_to_frac(
-            sub(vx, v("c_lo0", "f64")),
-            sub(vy, v("c_lo1", "f64")),
-            sub(vz, v("c_lo2", "f64")),
-            sx,
-            sy,
-            sz,
-        ),
-        if_(
-            ne(v("c_pbc0", "i32"), c_i32(0)),
-            [
-                set_(sx, call("floor", v(sx, "f64")), "-="),
-                if_(ge(v(sx, "f64"), c_f64(1.0)), [set_(sx, c_f64(1.0), "-=")]),
-            ],
-        ),
-        if_(
-            ne(v("c_pbc1", "i32"), c_i32(0)),
-            [
-                set_(sy, call("floor", v(sy, "f64")), "-="),
-                if_(ge(v(sy, "f64"), c_f64(1.0)), [set_(sy, c_f64(1.0), "-=")]),
-            ],
-        ),
-        if_(
-            ne(v("c_pbc2", "i32"), c_i32(0)),
-            [
-                set_(sz, call("floor", v(sz, "f64")), "-="),
-                if_(ge(v(sz, "f64"), c_f64(1.0)), [set_(sz, c_f64(1.0), "-=")]),
-            ],
-        ),
-        decl(rx, "f64", c_f64(0.0)),
-        decl(ry, "f64", c_f64(0.0)),
-        decl(rz, "f64", c_f64(0.0)),
-        *emit_frac_to_cart(v(sx, "f64"), v(sy, "f64"), v(sz, "f64"), rx, ry, rz),
-        set_(x_var, add(v("c_lo0", "f64"), v(rx, "f64"))),
-        set_(y_var, add(v("c_lo1", "f64"), v(ry, "f64"))),
-        set_(z_var, add(v("c_lo2", "f64"), v(rz, "f64"))),
-    ]
-    return [if_(eq(v("c_is_tri", "i32"), c_i32(0)), ortho_body, tri_body)]
+        for sv, pbc in ((sx, cell.pbc0), (sy, cell.pbc1), (sz, cell.pbc2)):
+            with b.if_(pbc.ne(0)):
+                b.assign(sv, sv.floor(), "-=")
+                with b.if_(sv >= 1.0):
+                    b.assign(sv, 1.0, "-=")
+        rx, ry, rz = emit_frac_to_cart(b, cell, (sx, sy, sz), pfx=f"{pfx}_r")
+        b.assign(x, cell.lo0 + rx)
+        b.assign(y, cell.lo1 + ry)
+        b.assign(z, cell.lo2 + rz)
 
 
 def emit_mic_delta(
-    ax: Expr,
-    ay: Expr,
-    az: Expr,
-    bx: Expr,
-    by: Expr,
-    bz: Expr,
-    out_dx: str,
-    out_dy: str,
-    out_dz: str,
+    b: KernelBuilder,
+    cell: CellParams,
+    pt_a: Vec3,
+    pt_b: Vec3,
     pfx: str = "mic",
-) -> list[Stmt]:
-    """Compute exact minimum-image displacement ``dr = b - a`` into declared ``f64`` vars."""
-    vdx, vdy, vdz = v(out_dx, "f64"), v(out_dy, "f64"), v(out_dz, "f64")
-    sx, sy, sz = f"{pfx}_sx", f"{pfx}_sy", f"{pfx}_sz"
-    best_r2 = f"{pfx}_br2"
-    ix_lim, iy_lim, iz_lim = f"{pfx}_ixl", f"{pfx}_iyl", f"{pfx}_izl"
-    imp = f"{pfx}_imp"
-    cx, cy, cz = f"{pfx}_cx", f"{pfx}_cy", f"{pfx}_cz"
-    iz_v, iy_v, ix_v = f"{pfx}_iz", f"{pfx}_iy", f"{pfx}_ix"
-    tz, ty = f"{pfx}_tz", f"{pfx}_ty"
-    cand_x, cand_y, cand_z = f"{pfx}_kx", f"{pfx}_ky", f"{pfx}_kz"
-    yz2, r2 = f"{pfx}_yz2", f"{pfx}_r2"
-
-    ortho_body: list[Stmt] = [
-        if_(
-            land(ne(v("c_pbc0", "i32"), c_i32(0)), gt(v("c_lx", "f64"), c_f64(0.0))),
-            [
-                set_(
-                    out_dx,
-                    mul(
-                        v("c_lx", "f64"), call("round", mul(vdx, v("c_inv_lx", "f64")))
-                    ),
-                    "-=",
-                )
-            ],
-        ),
-        if_(
-            land(ne(v("c_pbc1", "i32"), c_i32(0)), gt(v("c_ly", "f64"), c_f64(0.0))),
-            [
-                set_(
-                    out_dy,
-                    mul(
-                        v("c_ly", "f64"), call("round", mul(vdy, v("c_inv_ly", "f64")))
-                    ),
-                    "-=",
-                )
-            ],
-        ),
-        if_(
-            land(ne(v("c_pbc2", "i32"), c_i32(0)), gt(v("c_lz", "f64"), c_f64(0.0))),
-            [
-                set_(
-                    out_dz,
-                    mul(
-                        v("c_lz", "f64"), call("round", mul(vdz, v("c_inv_lz", "f64")))
-                    ),
-                    "-=",
-                )
-            ],
-        ),
-    ]
-
-    tri_body: list[Stmt] = [
-        decl(sx, "f64", c_f64(0.0)),
-        decl(sy, "f64", c_f64(0.0)),
-        decl(sz, "f64", c_f64(0.0)),
-        *emit_cart_to_frac(vdx, vdy, vdz, sx, sy, sz),
-        if_(
-            ne(v("c_pbc0", "i32"), c_i32(0)),
-            [set_(sx, call("round", v(sx, "f64")), "-=")],
-        ),
-        if_(
-            ne(v("c_pbc1", "i32"), c_i32(0)),
-            [set_(sy, call("round", v(sy, "f64")), "-=")],
-        ),
-        if_(
-            ne(v("c_pbc2", "i32"), c_i32(0)),
-            [set_(sz, call("round", v(sz, "f64")), "-=")],
-        ),
-        *emit_frac_to_cart(
-            v(sx, "f64"), v(sy, "f64"), v(sz, "f64"), out_dx, out_dy, out_dz
-        ),
-        decl(best_r2, "f64", add(add(mul(vdx, vdx), mul(vdy, vdy)), mul(vdz, vdz))),
-        if_(
-            ge(v(best_r2, "f64"), v("c_r_vor_sq", "f64")),
-            [
-                let(ix_lim, sel(ne(v("c_pbc0", "i32"), c_i32(0)), c_i32(1), c_i32(0))),
-                let(iy_lim, sel(ne(v("c_pbc1", "i32"), c_i32(0)), c_i32(1), c_i32(0))),
-                let(iz_lim, sel(ne(v("c_pbc2", "i32"), c_i32(0)), c_i32(1), c_i32(0))),
-                for_(
-                    f"{pfx}_pass",
-                    c_i32(0),
-                    c_i32(2),
-                    [
-                        decl(imp, "bool", c_bool(False)),
-                        let(cx, vdx),
-                        let(cy, vdy),
-                        let(cz, vdz),
-                        for_(
-                            iz_v,
-                            neg(v(iz_lim, "i32")),
-                            add(v(iz_lim, "i32"), c_i32(1)),
-                            [
-                                let(tz, cast(v(iz_v, "i32"), "f64")),
-                                for_(
-                                    iy_v,
-                                    neg(v(iy_lim, "i32")),
-                                    add(v(iy_lim, "i32"), c_i32(1)),
-                                    [
-                                        let(ty, cast(v(iy_v, "i32"), "f64")),
-                                        let(
-                                            cand_y,
-                                            add(
-                                                add(
-                                                    v(cy, "f64"),
-                                                    mul(v(ty, "f64"), v("c_ly", "f64")),
-                                                ),
-                                                mul(v(tz, "f64"), v("c_yz", "f64")),
-                                            ),
-                                        ),
-                                        let(
-                                            cand_z,
-                                            add(
-                                                v(cz, "f64"),
-                                                mul(v(tz, "f64"), v("c_lz", "f64")),
-                                            ),
-                                        ),
-                                        let(
-                                            yz2,
-                                            add(
-                                                mul(v(cand_y, "f64"), v(cand_y, "f64")),
-                                                mul(v(cand_z, "f64"), v(cand_z, "f64")),
-                                            ),
-                                        ),
-                                        if_(
-                                            lt(v(yz2, "f64"), v(best_r2, "f64")),
-                                            [
-                                                for_(
-                                                    ix_v,
-                                                    neg(v(ix_lim, "i32")),
-                                                    add(v(ix_lim, "i32"), c_i32(1)),
-                                                    [
-                                                        if_(
-                                                            lor(
-                                                                lor(
-                                                                    ne(
-                                                                        v(ix_v, "i32"),
-                                                                        c_i32(0),
-                                                                    ),
-                                                                    ne(
-                                                                        v(iy_v, "i32"),
-                                                                        c_i32(0),
-                                                                    ),
-                                                                ),
-                                                                ne(
-                                                                    v(iz_v, "i32"),
-                                                                    c_i32(0),
-                                                                ),
-                                                            ),
-                                                            [
-                                                                let(
-                                                                    cand_x,
-                                                                    add(
-                                                                        add(
-                                                                            add(
-                                                                                v(
-                                                                                    cx,
-                                                                                    "f64",
-                                                                                ),
-                                                                                mul(
-                                                                                    cast(
-                                                                                        v(
-                                                                                            ix_v,
-                                                                                            "i32",
-                                                                                        ),
-                                                                                        "f64",
-                                                                                    ),
-                                                                                    v(
-                                                                                        "c_lx",
-                                                                                        "f64",
-                                                                                    ),
-                                                                                ),
-                                                                            ),
-                                                                            mul(
-                                                                                v(
-                                                                                    ty,
-                                                                                    "f64",
-                                                                                ),
-                                                                                v(
-                                                                                    "c_xy",
-                                                                                    "f64",
-                                                                                ),
-                                                                            ),
-                                                                        ),
-                                                                        mul(
-                                                                            v(
-                                                                                tz,
-                                                                                "f64",
-                                                                            ),
-                                                                            v(
-                                                                                "c_xz",
-                                                                                "f64",
-                                                                            ),
-                                                                        ),
-                                                                    ),
-                                                                ),
-                                                                let(
-                                                                    r2,
-                                                                    add(
-                                                                        mul(
-                                                                            v(
-                                                                                cand_x,
-                                                                                "f64",
-                                                                            ),
-                                                                            v(
-                                                                                cand_x,
-                                                                                "f64",
-                                                                            ),
-                                                                        ),
-                                                                        v(yz2, "f64"),
-                                                                    ),
-                                                                ),
-                                                                if_(
-                                                                    lt(
-                                                                        v(r2, "f64"),
-                                                                        sub(
-                                                                            v(
-                                                                                best_r2,
-                                                                                "f64",
-                                                                            ),
-                                                                            c_f64(
-                                                                                1e-14
-                                                                            ),
-                                                                        ),
-                                                                    ),
-                                                                    [
-                                                                        set_(
-                                                                            best_r2,
-                                                                            v(
-                                                                                r2,
-                                                                                "f64",
-                                                                            ),
-                                                                        ),
-                                                                        set_(
-                                                                            out_dx,
-                                                                            v(
-                                                                                cand_x,
-                                                                                "f64",
-                                                                            ),
-                                                                        ),
-                                                                        set_(
-                                                                            out_dy,
-                                                                            v(
-                                                                                cand_y,
-                                                                                "f64",
-                                                                            ),
-                                                                        ),
-                                                                        set_(
-                                                                            out_dz,
-                                                                            v(
-                                                                                cand_z,
-                                                                                "f64",
-                                                                            ),
-                                                                        ),
-                                                                        set_(
-                                                                            imp,
-                                                                            c_bool(
-                                                                                True
-                                                                            ),
-                                                                        ),
-                                                                    ],
-                                                                ),
-                                                            ],
-                                                        )
-                                                    ],
-                                                )
-                                            ],
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ),
-                        if_(lnot(v(imp, "bool")), [brk()]),
-                    ],
-                ),
-            ],
-        ),
-    ]
-
-    return [
-        set_(out_dx, sub(bx, ax)),
-        set_(out_dy, sub(by, ay)),
-        set_(out_dz, sub(bz, az)),
-        if_(eq(v("c_is_tri", "i32"), c_i32(0)), ortho_body, tri_body),
-    ]
+) -> Vec3:
+    """Compute exact minimum-image displacement ``dr = pt_b - pt_a`` into fresh ``f64`` vars."""
+    dx = b.var(f"{pfx}_dx", "f64", pt_b[0] - pt_a[0])
+    dy = b.var(f"{pfx}_dy", "f64", pt_b[1] - pt_a[1])
+    dz = b.var(f"{pfx}_dz", "f64", pt_b[2] - pt_a[2])
+    with b.if_(cell.is_tri.eq(0)) as br:
+        for d, length, inv_l, pbc in (
+            (dx, cell.lx, cell.inv_lx, cell.pbc0),
+            (dy, cell.ly, cell.inv_ly, cell.pbc1),
+            (dz, cell.lz, cell.inv_lz, cell.pbc2),
+        ):
+            with b.if_(pbc.ne(0).and_(length > 0.0)):
+                b.assign(d, length * (d * inv_l).round(), "-=")
+    with br.else_():
+        sx, sy, sz = emit_cart_to_frac(b, cell, (dx, dy, dz), pfx=pfx)
+        for sv, pbc in ((sx, cell.pbc0), (sy, cell.pbc1), (sz, cell.pbc2)):
+            with b.if_(pbc.ne(0)):
+                b.assign(sv, sv.round(), "-=")
+        emit_frac_to_cart(b, cell, (sx, sy, sz), pfx=f"{pfx}_fc", dst=(dx, dy, dz))
+        best_r2 = b.var(f"{pfx}_br2", "f64", norm2_3((dx, dy, dz)))
+        with b.if_(best_r2 >= cell.r_vor_sq):
+            ix_lim = b.let(f"{pfx}_ixl", cell.pbc0.ne(0).select(1, 0))
+            iy_lim = b.let(f"{pfx}_iyl", cell.pbc1.ne(0).select(1, 0))
+            iz_lim = b.let(f"{pfx}_izl", cell.pbc2.ne(0).select(1, 0))
+            with b.for_(f"{pfx}_pass", 0, 2):
+                imp = b.var(f"{pfx}_imp", "bool", False)
+                cx = b.let(f"{pfx}_cx", dx)
+                cy = b.let(f"{pfx}_cy", dy)
+                cz = b.let(f"{pfx}_cz", dz)
+                with b.for_(f"{pfx}_iz", -iz_lim, iz_lim + 1) as iz:
+                    tz = b.let(f"{pfx}_tz", iz.cast("f64"))
+                    with b.for_(f"{pfx}_iy", -iy_lim, iy_lim + 1) as iy:
+                        ty = b.let(f"{pfx}_ty", iy.cast("f64"))
+                        cand_y = b.let(f"{pfx}_ky", cy + ty * cell.ly + tz * cell.yz)
+                        cand_z = b.let(f"{pfx}_kz", cz + tz * cell.lz)
+                        yz2 = b.let(f"{pfx}_yz2", cand_y * cand_y + cand_z * cand_z)
+                        with (
+                            b.if_(yz2 < best_r2),
+                            b.for_(f"{pfx}_ix", -ix_lim, ix_lim + 1) as ix,
+                            b.if_(ix.ne(0).or_(iy.ne(0)).or_(iz.ne(0))),
+                        ):
+                            cand_x = b.let(
+                                f"{pfx}_kx",
+                                cx
+                                + ix.cast("f64") * cell.lx
+                                + ty * cell.xy
+                                + tz * cell.xz,
+                            )
+                            r2 = b.let(f"{pfx}_r2", cand_x * cand_x + yz2)
+                            with b.if_(r2 < best_r2 - 1e-14):
+                                b.assign(best_r2, r2)
+                                b.assign(dx, cand_x)
+                                b.assign(dy, cand_y)
+                                b.assign(dz, cand_z)
+                                b.assign(imp, True)
+                with b.if_(imp.not_()):
+                    b.break_()
+    return (dx, dy, dz)
 
 
-def aabb_dist2_expr(
-    a0x: Expr,
-    a0y: Expr,
-    a0z: Expr,
-    a1x: Expr,
-    a1y: Expr,
-    a1z: Expr,
-    b0x: Expr,
-    b0y: Expr,
-    b0z: Expr,
-    b1x: Expr,
-    b1y: Expr,
-    b1z: Expr,
-) -> Expr:
-    """Squared minimum distance between two FP32 axis-aligned bounding boxes."""
-    dx = call("max", c_f32(0.0), call("max", sub(a0x, b1x), sub(b0x, a1x)))
-    dy = call("max", c_f32(0.0), call("max", sub(a0y, b1y), sub(b0y, a1y)))
-    dz = call("max", c_f32(0.0), call("max", sub(a0z, b1z), sub(b0z, a1z)))
-    return fma(dx, dx, fma(dy, dy, mul(dz, dz)))
-
-
-def image_in_slab_expr(u: Expr, length: Expr, shift: Expr, r_pad: Expr) -> Expr:
-    """Check whether periodic image ``shift`` overlaps slab ``[0, r_pad)``."""
-    pos_cond = lt(add(u, mul(cast(sub(shift, c_i32(1)), "f64"), length)), r_pad)
-    neg_cond = lt(
-        add(sub(length, u), mul(cast(sub(neg(shift), c_i32(1)), "f64"), length)),
-        r_pad,
+def emit_ghost_slab_coords(
+    b: KernelBuilder, cell: CellParams, pos: Vec3
+) -> tuple[Vec3, Vec3]:
+    """Compute perpendicular slab coordinates ``(u, h)`` for ortho or triclinic cells."""
+    ux, uy, uz = (
+        b.var("ux", "f64", 0.0),
+        b.var("uy", "f64", 0.0),
+        b.var("uz", "f64", 0.0),
     )
-    return lor(
-        eq(shift, c_i32(0)),
-        sel(gt(shift, c_i32(0)), pos_cond, neg_cond, "bool"),
+    hx, hy, hz = (
+        b.var("hx", "f64", 0.0),
+        b.var("hy", "f64", 0.0),
+        b.var("hz", "f64", 0.0),
     )
+    with b.if_(cell.is_tri.eq(0)) as br:
+        b.assign(ux, pos[0] - cell.lo0)
+        b.assign(uy, pos[1] - cell.lo1)
+        b.assign(uz, pos[2] - cell.lo2)
+        b.assign(hx, cell.lx)
+        b.assign(hy, cell.ly)
+        b.assign(hz, cell.lz)
+    with br.else_():
+        sxf, syf, szf = emit_cart_to_frac(
+            b, cell, (pos[0] - cell.lo0, pos[1] - cell.lo1, pos[2] - cell.lo2), pfx="gs"
+        )
+        b.assign(hx, cell.hp0)
+        b.assign(hy, cell.hp1)
+        b.assign(hz, cell.hp2)
+        b.assign(ux, sxf * hx)
+        b.assign(uy, syf * hy)
+        b.assign(uz, szf * hz)
+    return (ux, uy, uz), (hx, hy, hz)
 
 
-def emit_splitmix64_u01(x_init: Expr, out_u01: str, pfx: str) -> list[Stmt]:
-    """Emit SplitMix64 hash + uniform ``(0, 1)`` FP64 sample into ``Let(out_u01)``."""
-    z0, z1, z2, z3 = f"{pfx}_z0", f"{pfx}_z1", f"{pfx}_z2", f"{pfx}_z3"
-    return [
-        let(z0, add(x_init, c_u64(0x9E3779B97F4A7C15))),
-        let(
-            z1,
-            mul(
-                bit_xor(v(z0, "u64"), shr(v(z0, "u64"), c_u64(30))),
-                c_u64(0xBF58476D1CE4E5B9),
-            ),
-        ),
-        let(
-            z2,
-            mul(
-                bit_xor(v(z1, "u64"), shr(v(z1, "u64"), c_u64(27))),
-                c_u64(0x94D049BB133111EB),
-            ),
-        ),
-        let(z3, bit_xor(v(z2, "u64"), shr(v(z2, "u64"), c_u64(31)))),
-        let(
-            out_u01,
-            mul(
-                add(cast(shr(v(z3, "u64"), c_u64(11)), "f64"), c_f64(0.5)),
-                c_f64(1.0 / 9007199254740992.0),
-            ),
-        ),
-    ]
+# ---------------------------------------------------------------------------
+# SplitMix64 PRNG and Warp / Sub-Warp Reduction Patterns
+# ---------------------------------------------------------------------------
+
+
+def emit_splitmix64_u01(b: KernelBuilder, x_init: Val, out_name: str, pfx: str) -> Val:
+    """Emit SplitMix64 hash + uniform ``(0, 1)`` FP64 sample bound to ``out_name``."""
+    z0 = b.let(f"{pfx}_z0", x_init + 0x9E3779B97F4A7C15)
+    z1 = b.let(f"{pfx}_z1", (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9)
+    z2 = b.let(f"{pfx}_z2", (z1 ^ (z1 >> 27)) * 0x94D049BB133111EB)
+    z3 = b.let(f"{pfx}_z3", z2 ^ (z2 >> 31))
+    return b.let(out_name, ((z3 >> 11).cast("f64") + 0.5) * (1.0 / 9007199254740992.0))
+
+
+def emit_warp_sum_down(
+    b: KernelBuilder, acc: Val, *, width: int = 32, tmp_name: str = "sh_acc"
+) -> None:
+    """In-place 32-lane butterfly-down sum reduction into lane 0."""
+    sh = b.var(tmp_name, acc.dtype, 0)
+    for off in (16, 8, 4, 2, 1):
+        b.warp_shuffle("down", acc, off, dst=sh, width=width)
+        b.assign(acc, sh, "+=")
+
+
+def emit_subwarp8_bbox_butterfly(
+    b: KernelBuilder, mins: Vec3, maxs: Vec3, *, tmp_name: str = "sh_v"
+) -> None:
+    """In-place 8-lane sub-warp min/max AABB butterfly reduction."""
+    sh = b.var(tmp_name, "f32", 0.0)
+    for off in (4, 2, 1):
+        for v_min in mins:
+            b.warp_shuffle("xor", v_min, off, dst=sh, width=8)
+            b.assign(v_min, v_min.min(sh))
+        for v_max in maxs:
+            b.warp_shuffle("xor", v_max, off, dst=sh, width=8)
+            b.assign(v_max, v_max.max(sh))
+
+
+def emit_4warp_ballot_step(
+    b: KernelBuilder,
+    keep: Val,
+    lane: Val,
+    s_out_pos: BufRef,
+    emit_write: Callable[[Val], None],
+) -> None:
+    """Compact active lanes via warp ballot + shared atomic reservation."""
+    mask = b.warp_ballot(keep, dst="mask", width=32)
+    pop = b.let("pop", mask.popc())
+    with b.if_(pop > 0):
+        w_base = b.var("w_base", "i32", 0)
+        with b.if_(lane.eq(0)):
+            s_out_pos.atomic_op("add", 0, pop, dst=w_base)
+        b.warp_shuffle("idx", w_base, 0, dst=w_base, width=32)
+        with b.if_(keep):
+            rank = b.let(
+                "rank", (mask & ((const(1, "u32") << lane.cast("u32")) - 1)).popc()
+            )
+            emit_write(w_base + rank)
+
+
+def emit_4warp_count_epilogue(
+    b: KernelBuilder,
+    cnt: Val,
+    wid: Val,
+    lane: Val,
+    s_wcnt: BufRef,
+    d_cnt: BufRef,
+    row_idx: Val,
+) -> None:
+    """Reduce 4 warps' counts through ``s_wcnt[4]`` and store to ``d_cnt[row_idx]``."""
+    emit_warp_sum_down(b, cnt, tmp_name="sh_c")
+    with b.if_(lane.eq(0)):
+        s_wcnt[wid] = cnt
+    b.barrier()
+    with b.if_(b.tid().eq(0)):
+        d_cnt[row_idx] = (s_wcnt[0] + s_wcnt[1]) + (s_wcnt[2] + s_wcnt[3])
