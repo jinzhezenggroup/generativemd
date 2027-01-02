@@ -30,9 +30,7 @@ if TYPE_CHECKING:
 
 EV_ANG3_TO_GPA = 160.2176634
 MVV2E = 1.0364269656262174e-4
-HPLANCK_EV_PS = (
-    4.135667696e-3  # Planck constant h in eV * ps (since 1 THz = 1 ps^-1 -> h*nu in eV)
-)
+HPLANCK_EV_PS = 4.135667696e-3  # Planck constant h in eV * ps (1 THz = 1 ps^-1)
 BOLTZ_EV = 8.617333262145179e-5
 EV_K_TO_J_MOL_K = 96485.33212331002
 THZ_TO_CM_INV = 33.356409519815204
@@ -44,7 +42,7 @@ class ElasticResult:
 
     c_normal_gpa: (
         np.ndarray
-    )  # (3, 3) symmetric matrix [[C11, C12, C13], [C12, C22, C23], [C13, C23, C33]]
+    )  # (3, 3) symmetric [[C11, C12, C13], [C12, C22, C23], [C13, C23, C33]]
     c11_gpa: float
     c12_gpa: float
     c44_tetragonal_gpa: float  # C' = (C11 - C12) / 2
@@ -79,6 +77,29 @@ class VibrationalThermoResult:
     heat_capacity_cv_j_mol_k: float
 
 
+def _eval_scaled(
+    base: System,
+    bundle: PotentialBundle,
+    x_ref: np.ndarray,
+    b_ref: np.ndarray,
+    scale: np.ndarray | float,
+    relax_steps: int = 0,
+    fmax: float = 1e-3,
+    virial: bool = False,
+) -> tuple[float, np.ndarray, float]:
+    """Scale cell & positions affinely, optionally relax internal coordinates, and evaluate."""
+    s_sys = base.copy()
+    s_sys.box = b_ref * scale
+    s_sys.positions = x_ref * (
+        scale[None, :] if isinstance(scale, np.ndarray) else scale
+    )
+    with Simulation(s_sys, bundle) as sim:
+        if relax_steps > 0:
+            sim.minimize(fmax=fmax, steps=relax_steps)
+        pe, _, vir6 = sim.eval(compute_virial=virial)
+        return float(pe), vir6, float(np.prod(sim.box))
+
+
 def compute_elastic_constants(
     system: System,
     potential: PotentialBundle | str | Path | None = None,
@@ -90,47 +111,29 @@ def compute_elastic_constants(
     max_relax_steps: int = 300,
 ) -> ElasticResult:
     """Compute normal elastic stiffness constants ``C11..C33, C12, C13, C23`` [GPa] on GPU."""
-    bundle = make_potential(potential)
-    base = system.copy()
-
+    bundle, base = make_potential(potential), system.copy()
     with Simulation(base, bundle) as sim0:
         if relax_initial:
             sim0.minimize(fmax=fmax, steps=max_relax_steps)
-        x_ref = sim0.positions.copy()
-        b_ref = sim0.box.copy()
+        x_ref, b_ref = sim0.positions.copy(), sim0.box.copy()
 
     c_raw = np.zeros((3, 3), dtype=np.float64)
-    # Stress tensor sigma_aa = -W_aa / V (positive under tension, C_ab = d(sigma_aa) / d(eps_bb)).
+    r_steps = max_relax_steps if relax_internal else 0
     for b_ax in range(3):
-        sig_plus = np.zeros(3, dtype=np.float64)
-        sig_minus = np.zeros(3, dtype=np.float64)
-        for sign, dst_sig in ((+1.0, sig_plus), (-1.0, sig_minus)):
-            s_sys = base.copy()
+        sigs: list[np.ndarray] = []
+        for sign in (+1.0, -1.0):
             scale = np.ones(3, dtype=np.float64)
             scale[b_ax] = 1.0 + sign * strain
-            s_sys.box = b_ref * scale
-            s_sys.positions = x_ref * scale[None, :]
-            with Simulation(s_sys, bundle) as sim:
-                if relax_internal:
-                    sim.minimize(fmax=fmax, steps=max_relax_steps)
-                _, _, vir6 = sim.eval(compute_virial=True)
-                vol = float(np.prod(sim.box))
-                # vir6[0..2] = W_xx, W_yy, W_zz = -dE/d(eps); Cauchy stress sigma = -W / V * GPa
-                dst_sig[:] = -(vir6[:3] / vol) * EV_ANG3_TO_GPA
-        c_raw[:, b_ax] = (sig_plus - sig_minus) / (2.0 * strain)
+            _, vir6, vol = _eval_scaled(
+                base, bundle, x_ref, b_ref, scale, r_steps, fmax, True
+            )
+            sigs.append(-(vir6[:3] / vol) * EV_ANG3_TO_GPA)
+        c_raw[:, b_ax] = (sigs[0] - sigs[1]) / (2.0 * strain)
 
     c_sym = 0.5 * (c_raw + c_raw.T)
     c11 = float(np.mean(np.diag(c_sym)))
     c12 = float((c_sym[0, 1] + c_sym[0, 2] + c_sym[1, 2]) / 3.0)
-    b_voigt = float(np.sum(c_sym) / 9.0)
-    c_prime = 0.5 * (c11 - c12)
-    return ElasticResult(
-        c_normal_gpa=c_sym,
-        c11_gpa=c11,
-        c12_gpa=c12,
-        c44_tetragonal_gpa=c_prime,
-        bulk_modulus_voigt_gpa=b_voigt,
-    )
+    return ElasticResult(c_sym, c11, c12, 0.5 * (c11 - c12), float(np.sum(c_sym) / 9.0))
 
 
 def compute_eos_birch_murnaghan(
@@ -155,60 +158,44 @@ def compute_eos_birch_murnaghan(
     if len(scales) < 4:
         raise ValueError("Birch-Murnaghan EOS fit requires at least 4 volume points")
 
-    v_base = system.volume
-    x_base = system.positions.copy()
-    b_base = system.box.copy()
-    vols = np.empty(len(scales), dtype=np.float64)
-    enes = np.empty(len(scales), dtype=np.float64)
+    x0, b0 = system.positions.copy(), system.box.copy()
+    r_steps = 200 if relax_internal else 0
+    vols = system.volume * scales
+    enes = np.array(
+        [
+            _eval_scaled(
+                system, bundle, x0, b0, float(s) ** (1.0 / 3.0), r_steps, fmax
+            )[0]
+            for s in scales
+        ]
+    )
 
-    for idx, vs in enumerate(scales):
-        lin = float(vs) ** (1.0 / 3.0)
-        s_sys = system.copy()
-        s_sys.box = b_base * lin
-        s_sys.positions = x_base * lin
-        with Simulation(s_sys, bundle) as sim:
-            if relax_internal:
-                sim.minimize(fmax=fmax, steps=200)
-            pe, _, _ = sim.eval(compute_virial=False)
-        vols[idx] = v_base * float(vs)
-        enes[idx] = pe
-
-    # Initial V0 estimate from polynomial fit in V^(-2/3): E(g) = a0 + a1*g + a2*g^2 + a3*g^3.
     g = vols ** (-2.0 / 3.0)
-    poly = np.polyfit(g, enes, deg=3)
-    # Refine V0 via dense grid minimum of cubic in g within scanned range, then exact BM fit in Eulerian strain f.
-    g_dense = np.linspace(float(np.min(g)) * 0.98, float(np.max(g)) * 1.02, 4000)
-    g0 = float(g_dense[int(np.argmin(np.polyval(poly, g_dense)))])
-    v0 = g0 ** (-1.5)
-
+    gd = np.linspace(float(np.min(g)) * 0.98, float(np.max(g)) * 1.02, 4000)
+    v0 = float(gd[int(np.argmin(np.polyval(np.polyfit(g, enes, deg=3), gd)))]) ** (-1.5)
     for _ in range(8):
         f = 0.5 * ((v0 / vols) ** (2.0 / 3.0) - 1.0)
-        # E(f) = E0 + c1*f + c2*f^2 + c3*f^3; drive c1 -> 0 by Newton update on V0
-        X = np.column_stack([np.ones_like(f), f, f**2, f**3])
-        coeffs, *_ = np.linalg.lstsq(X, enes, rcond=None)
-        e0, c1, c2, c3 = (float(c) for c in coeffs)
-        if abs(c2) > 1e-12:
-            f_min = -c1 / (2.0 * c2)
-            v0 = v0 / ((1.0 + 2.0 * f_min) ** 1.5)
+        _, c1, c2, _ = np.linalg.lstsq(
+            np.column_stack([np.ones_like(f), f, f**2, f**3]), enes, rcond=None
+        )[0]
+        if abs(float(c2)) > 1e-12:
+            v0 /= (1.0 - float(c1) / float(c2)) ** 1.5
 
     f = 0.5 * ((v0 / vols) ** (2.0 / 3.0) - 1.0)
-    X2 = np.column_stack([np.ones_like(f), f**2, f**3])
-    c_bm, *_ = np.linalg.lstsq(X2, enes, rcond=None)
-    e0 = float(c_bm[0])
-    c2 = float(c_bm[1])
-    c3 = float(c_bm[2])
-    # In 3rd-order Birch-Murnaghan: E(f) = E0 + (9/2)*V0*B0 * f^2 + (9/2)*V0*B0*(B0' - 4) * f^3
-    b0_ev_ang3 = (2.0 * c2) / (9.0 * v0)
-    b0_gpa = b0_ev_ang3 * EV_ANG3_TO_GPA
-    b0_prime = 4.0 + (c3 / c2) if abs(c2) > 1e-12 else 4.0
-
+    e0, c2, c3 = (
+        float(c)
+        for c in np.linalg.lstsq(
+            np.column_stack([np.ones_like(f), f**2, f**3]), enes, rcond=None
+        )[0]
+    )
+    # E(f) = E0 + (9/2)*V0*B0*f^2 + (9/2)*V0*B0*(B0' - 4)*f^3
     return EOSResult(
-        v0_ang3=float(v0),
-        e0_ev=e0,
-        b0_gpa=float(b0_gpa),
-        b0_prime=float(b0_prime),
-        volumes_ang3=vols,
-        energies_ev=enes,
+        float(v0),
+        e0,
+        float((2.0 * c2 / (9.0 * v0)) * EV_ANG3_TO_GPA),
+        float(4.0 + c3 / c2 if abs(c2) > 1e-12 else 4.0),
+        vols,
+        enes,
     )
 
 
@@ -221,76 +208,55 @@ def compute_vibrational_thermodynamics(
     acoustic_cutoff_thz: float = 0.15,
 ) -> VibrationalThermoResult:
     """Compute GPU finite-displacement phonon frequencies and quantum harmonic thermodynamics."""
-    bundle = make_potential(potential)
-    n = system.n_atoms
-    dof = 3 * n
-    masses = np.asarray(system.masses, dtype=np.float64)
-    inv_sqrt_m = 1.0 / np.sqrt(np.repeat(masses, 3))
-
+    bundle, dof = make_potential(potential), 3 * system.n_atoms
+    inv_sqrt_m = 1.0 / np.sqrt(
+        np.repeat(np.asarray(system.masses, dtype=np.float64), 3)
+    )
     hess = np.zeros((dof, dof), dtype=np.float64)
     x0 = system.positions.copy()
 
     with Simulation(system, bundle) as sim:
         for idx in range(dof):
             at, ax = divmod(idx, 3)
-            xp = x0.copy()
-            xm = x0.copy()
+            xp, xm = x0.copy(), x0.copy()
             xp[at, ax] += delta_ang
             xm[at, ax] -= delta_ang
             sim.positions = xp
             _, fp, _ = sim.eval(compute_virial=False)
             sim.positions = xm
             _, fm, _ = sim.eval(compute_virial=False)
-            # d^2 E / (dx_idx dx_j) = -(F_j(+delta) - F_j(-delta)) / (2 * delta)
             hess[idx, :] = -(fp.reshape(-1) - fm.reshape(-1)) / (2.0 * delta_ang)
 
-    hess = 0.5 * (hess + hess.T)
-    dyn_mat = hess * np.outer(inv_sqrt_m, inv_sqrt_m)
-    eigvals = np.linalg.eigvalsh(dyn_mat)
-
-    # Convert eigenvalues [eV / (amu * A^2)] -> angular frequency omega [rad/ps]:
-    # omega^2 = eigval / kMvv2e; frequency nu [THz = ps^-1] = omega / (2*pi)
+    eigvals = np.linalg.eigvalsh(
+        0.5 * (hess + hess.T) * np.outer(inv_sqrt_m, inv_sqrt_m)
+    )
     signed_thz = np.sign(eigvals) * np.sqrt(np.abs(eigvals) / MVV2E) / (2.0 * math.pi)
     n_imag = int(np.sum(signed_thz < -acoustic_cutoff_thz))
     active_thz = signed_thz[signed_thz > acoustic_cutoff_thz]
-
     h_nu = HPLANCK_EV_PS * active_thz
     zpe_ev = float(0.5 * np.sum(h_nu))
 
     if temp_k <= 1e-6 or len(h_nu) == 0:
-        return VibrationalThermoResult(
-            temp_k=float(temp_k),
-            frequencies_thz=active_thz,
-            frequencies_cm_inv=active_thz * THZ_TO_CM_INV,
-            n_imaginary_modes=n_imag,
-            zpe_ev=zpe_ev,
-            internal_energy_vib_ev=zpe_ev,
-            helmholtz_free_energy_vib_ev=zpe_ev,
-            entropy_vib_ev_k=0.0,
-            entropy_vib_j_mol_k=0.0,
-            heat_capacity_cv_j_mol_k=0.0,
-        )
-
-    kbt = BOLTZ_EV * float(temp_k)
-    x = np.clip(h_nu / kbt, 1e-9, 500.0)
-    ex = np.exp(-x)
-    one_minus_ex = np.maximum(1.0 - ex, 1e-30)
-    n_bose = ex / one_minus_ex
-
-    u_vib = float(np.sum(0.5 * h_nu + h_nu * n_bose))
-    f_vib = float(np.sum(0.5 * h_nu + kbt * np.log(one_minus_ex)))
-    s_vib_ev_k = (u_vib - f_vib) / float(temp_k)
-    cv_ev_k = float(BOLTZ_EV * np.sum((x * x) * ex / (one_minus_ex * one_minus_ex)))
+        u_vib, f_vib, s_vib, cv = zpe_ev, zpe_ev, 0.0, 0.0
+    else:
+        kbt = BOLTZ_EV * float(temp_k)
+        x = np.clip(h_nu / kbt, 1e-9, 500.0)
+        ex = np.exp(-x)
+        omex = np.maximum(1.0 - ex, 1e-30)
+        u_vib = float(np.sum(0.5 * h_nu + h_nu * (ex / omex)))
+        f_vib = float(np.sum(0.5 * h_nu + kbt * np.log(omex)))
+        s_vib = (u_vib - f_vib) / float(temp_k)
+        cv = float(BOLTZ_EV * np.sum((x * x) * ex / (omex * omex)))
 
     return VibrationalThermoResult(
-        temp_k=float(temp_k),
-        frequencies_thz=active_thz,
-        frequencies_cm_inv=active_thz * THZ_TO_CM_INV,
-        n_imaginary_modes=n_imag,
-        zpe_ev=zpe_ev,
-        internal_energy_vib_ev=u_vib,
-        helmholtz_free_energy_vib_ev=f_vib,
-        entropy_vib_ev_k=s_vib_ev_k,
-        entropy_vib_j_mol_k=s_vib_ev_k * EV_K_TO_J_MOL_K,
-        heat_capacity_cv_j_mol_k=cv_ev_k * EV_K_TO_J_MOL_K,
+        float(temp_k),
+        active_thz,
+        active_thz * THZ_TO_CM_INV,
+        n_imag,
+        zpe_ev,
+        u_vib,
+        f_vib,
+        s_vib,
+        s_vib * EV_K_TO_J_MOL_K,
+        cv * EV_K_TO_J_MOL_K,
     )

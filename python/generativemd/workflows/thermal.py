@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ..core.simulation import CSVR, ProgressEvent, Simulation
+from .analysis import _axis_index, _fft_acf_raw, _green_kubo_integrate
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -70,8 +71,7 @@ def _ols_slope(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
     """Return `(slope, intercept)` of ordinary least-squares fit `y ~ slope * x + intercept`."""
     if len(x) < 2:
         return 0.0, float(y[0]) if len(y) == 1 else 0.0
-    xm = float(np.mean(x))
-    ym = float(np.mean(y))
+    xm, ym = float(np.mean(x)), float(np.mean(y))
     dx = x - xm
     den = float(np.dot(dx, dx))
     if den <= 1e-30:
@@ -128,12 +128,12 @@ def compute_thermal_conductivity_nemd(
         Callback invoked with a :class:`~generativemd.ProgressEvent` on each progress interval so
         callers can log or persist structured status files during long runs.
     """
-    ax_map = {"x": 0, "y": 1, "z": 2, "0": 0, "1": 1, "2": 2}
-    ax_idx = ax_map[str(axis).lower()] if not isinstance(axis, int) else int(axis)
+    ax_idx = _axis_index(axis)
     geom_id = 1 if geometry.lower() in ("fixed_ends", "fixed") else 0
-
-    t_hot = float(temp) + 0.5 * float(delta_temp)
-    t_cold = float(temp) - 0.5 * float(delta_temp)
+    t_hot, t_cold = (
+        float(temp) + 0.5 * float(delta_temp),
+        float(temp) - 0.5 * float(delta_temp),
+    )
     if t_cold <= 0.0:
         raise ValueError(
             f"Cold bath temperature must be positive (got T_cold={t_cold} K)"
@@ -154,7 +154,6 @@ def compute_thermal_conductivity_nemd(
                 progress_every_steps=progress_every_steps,
                 progress_callback=progress_callback,
             )
-
         nr, b_z, b_t, b_c, f_t, e_h, e_c = sim.run_nemd_raw(
             axis=ax_idx,
             geometry=geom_id,
@@ -175,68 +174,61 @@ def compute_thermal_conductivity_nemd(
             progress_callback=progress_callback,
         )
 
-    # Block-jackknife uncertainty estimate on heat rate dQ/dt across time blocks.
     kappa_err = 0.0
     n_blk = max(2, int(n_jackknife_blocks))
     if len(f_t) >= 2 * n_blk and nr.grad_temp_k_ang > 1e-12:
-        ax1, ax2 = (ax_idx + 1) % 3, (ax_idx + 2) % 3
-        area = float(system.box[ax1] * system.box[ax2])
-        path_fac = 2.0 if geom_id == 0 else 1.0
-        chunks = np.array_split(np.arange(len(f_t)), n_blk)
-        blk_kappas: list[float] = []
-        for ch in chunks:
-            if len(ch) >= 2:
-                rh, _ = _ols_slope(f_t[ch], e_h[ch])
-                rc_s, _ = _ols_slope(f_t[ch], e_c[ch])
-                q_b = 0.5 * (rh - rc_s)
-                jq_b = q_b / (path_fac * area)
-                blk_kappas.append((jq_b / nr.grad_temp_k_ang) * EV_PS_ANG_K_TO_W_MK)
-        if len(blk_kappas) >= 2:
-            kappa_err = float(np.std(blk_kappas, ddof=1) / np.sqrt(len(blk_kappas)))
+        area = float(system.box[(ax_idx + 1) % 3] * system.box[(ax_idx + 2) % 3])
+        scale = EV_PS_ANG_K_TO_W_MK / (
+            (2.0 if geom_id == 0 else 1.0) * area * nr.grad_temp_k_ang
+        )
+        blk_k = [
+            0.5
+            * (_ols_slope(f_t[ch], e_h[ch])[0] - _ols_slope(f_t[ch], e_c[ch])[0])
+            * scale
+            for ch in np.array_split(np.arange(len(f_t)), n_blk)
+            if len(ch) >= 2
+        ]
+        if len(blk_k) >= 2:
+            kappa_err = float(np.std(blk_k, ddof=1) / np.sqrt(len(blk_k)))
 
-    # Optional Kapitza interfacial thermal conductance G_K = J_q / |Delta T_interface|.
     gk_mw: float | None = None
     dt_int: float | None = None
     if interface_pos_ang is not None:
-        L = float(system.box[ax_idx])
-        lo_ax = float(system.lo[ax_idx])
-        u_bins = (b_z - lo_ax) / L
-        if geom_id == 1:
-            u_lo = fix_width_frac + bath_width_frac + 0.02
-            u_hi = 1.0 - fix_width_frac - bath_width_frac - 0.02
-        else:
-            u_lo = 0.25 + 0.5 * bath_width_frac + 0.02
-            u_hi = 0.75 - 0.5 * bath_width_frac - 0.02
-        valid = (u_bins >= u_lo) & (u_bins <= u_hi) & (b_c > 0)
-        left = valid & (b_z < interface_pos_ang)
-        right = valid & (b_z > interface_pos_ang)
+        u_bins = (b_z - float(system.lo[ax_idx])) / float(system.box[ax_idx])
+        margin = (
+            fix_width_frac + bath_width_frac + 0.02
+            if geom_id == 1
+            else 0.25 + 0.5 * bath_width_frac + 0.02
+        )
+        valid = (u_bins >= margin) & (u_bins <= 1.0 - margin) & (b_c > 0)
+        left, right = (
+            valid & (b_z < interface_pos_ang),
+            valid & (b_z > interface_pos_ang),
+        )
         if np.sum(left) >= 2 and np.sum(right) >= 2:
             sl_l, ic_l = _ols_slope(b_z[left], b_t[left])
             sl_r, ic_r = _ols_slope(b_z[right], b_t[right])
-            t_left = sl_l * interface_pos_ang + ic_l
-            t_right = sl_r * interface_pos_ang + ic_r
-            dt_int = abs(t_left - t_right)
+            dt_int = abs((sl_l - sl_r) * interface_pos_ang + (ic_l - ic_r))
             if dt_int > 1e-6:
-                # J_q in W/m^2 -> MW/(m^2*K) = (W/m^2 / K) * 1e-6
                 gk_mw = (nr.heat_flux_w_m2 / dt_int) * 1e-6
 
     return NEMDThermalResult(
-        kappa_w_mk=float(nr.kappa_w_mk),
-        kappa_stderr_w_mk=kappa_err,
-        heat_flux_w_m2=float(nr.heat_flux_w_m2),
-        heat_rate_ev_ps=float(nr.heat_rate_ev_ps),
-        energy_imbalance_ratio=float(nr.energy_imbalance_ratio),
-        grad_temp_k_ang=float(nr.grad_temp_k_ang),
-        bin_centers_ang=b_z,
-        bin_temp_k=b_t,
-        bin_counts=b_c,
-        flux_times_ps=f_t,
-        e_hot_ev=e_h,
-        e_cold_ev=e_c,
-        kapitza_conductance_mw_m2k=gk_mw,
-        kapitza_delta_temp_k=dt_int,
-        ns_per_day=float(nr.ns_per_day),
-        wall_seconds=float(nr.wall_seconds),
+        float(nr.kappa_w_mk),
+        kappa_err,
+        float(nr.heat_flux_w_m2),
+        float(nr.heat_rate_ev_ps),
+        float(nr.energy_imbalance_ratio),
+        float(nr.grad_temp_k_ang),
+        b_z,
+        b_t,
+        b_c,
+        f_t,
+        e_h,
+        e_c,
+        gk_mw,
+        dt_int,
+        float(nr.ns_per_day),
+        float(nr.wall_seconds),
     )
 
 
@@ -254,36 +246,17 @@ def compute_thermal_conductivity_green_kubo(
     if j_ts.ndim != 2 or j_ts.shape[1] != 3:
         raise ValueError(f"Expected heat_current shape (T, 3), got {j_ts.shape}")
     n_t = j_ts.shape[0]
-    m_lag = (
+    m_lag = max(
+        2,
         int(min(n_t // 2, round(max_corr_ps / dt_ps)))
         if max_corr_ps is not None
-        else (n_t // 2)
+        else (n_t // 2),
     )
-    m_lag = max(2, m_lag)
-
-    # Zero-padded Wiener-Khinchin FFT autocorrelation per Cartesian axis.
-    n_fft = 1 << (2 * n_t - 1).bit_length()
-    f_j = np.fft.rfft(j_ts, n=n_fft, axis=0)
-    acf_full = np.fft.irfft(f_j * np.conj(f_j), n=n_fft, axis=0)[:m_lag]
-    norm = np.arange(n_t, n_t - m_lag, -1, dtype=np.float64)[:, None]
-    hcacf = acf_full / norm
-
-    # Cumulative trapezoidal integral: kappa(t) = (1 / (kB * T^2 * V)) * int_0^t <J(0)J(s)> ds
-    lags = np.arange(m_lag, dtype=np.float64) * float(dt_ps)
-    cum_int = np.zeros_like(hcacf)
-    cum_int[1:] = np.cumsum(0.5 * (hcacf[:-1] + hcacf[1:]) * float(dt_ps), axis=0)
-    prefactor = EV_PS_ANG_K_TO_W_MK / (
-        BOLTZ_EV * (float(temp_k) ** 2) * float(volume_ang3)
+    hcacf = _fft_acf_raw(j_ts, max_lag=m_lag)
+    pref = EV_PS_ANG_K_TO_W_MK / (BOLTZ_EV * (float(temp_k) ** 2) * float(volume_ang3))
+    lags, running_kappa, kappa_xyz = _green_kubo_integrate(
+        hcacf, float(dt_ps), pref, plateau_window_frac
     )
-    running_kappa = cum_int * prefactor
-
-    i0 = max(1, int(m_lag * plateau_window_frac[0]))
-    i1 = max(i0 + 1, int(m_lag * plateau_window_frac[1]))
-    kappa_xyz = np.mean(running_kappa[i0:i1], axis=0)
     return GreenKuboThermalResult(
-        lag_times_ps=lags,
-        hcacf_ev2_ang2_ps2=hcacf,
-        running_kappa_w_mk=running_kappa,
-        kappa_xyz_w_mk=kappa_xyz,
-        kappa_isotropic_w_mk=float(np.mean(kappa_xyz)),
+        lags, hcacf, running_kappa, kappa_xyz, float(np.mean(kappa_xyz))
     )

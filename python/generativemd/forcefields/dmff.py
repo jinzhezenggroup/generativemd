@@ -39,10 +39,20 @@ from ..core.system import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 COULOMB_EV_ANG = 14.39964547842567
 TWO_OVER_SQRT_PI = 2.0 / math.sqrt(math.pi)
+_VSITE_KINDS: dict[str, tuple[int, tuple[str, ...]]] = {
+    "colinear": (VSITE_COLINEAR, ("distance",)),
+    "1": (VSITE_COLINEAR, ("distance",)),
+    "bisector": (VSITE_BISECTOR, ("distance",)),
+    "2": (VSITE_BISECTOR, ("distance",)),
+    "linear3": (VSITE_LINEAR3, ("w1", "w2")),
+    "average3": (VSITE_LINEAR3, ("w1", "w2")),
+    "tip4p": (VSITE_LINEAR3, ("w1", "w2")),
+    "3": (VSITE_LINEAR3, ("w1", "w2")),
+}
 
 
 def _mic_vectors(
@@ -59,6 +69,14 @@ def _mic_vectors(
             if pbc[a] and bx[a] > 0.0:
                 d[:, :, a] -= bx[a] * np.round(d[:, :, a] / bx[a])
     return d
+
+
+def _to_arr(rows: Sequence[Any], cols: int, dtype: Any) -> np.ndarray:
+    return (
+        np.array(rows, dtype=dtype)
+        if rows
+        else np.zeros((0, cols) if cols > 0 else 0, dtype=dtype)
+    )
 
 
 # ============================================================================
@@ -82,10 +100,11 @@ def load_dmff_xml(
 ) -> System:
     """Load an OpenMM / DMFF `<ForceField>` XML file or XML string into a `gmd.System`."""
     src_str = str(xml_source)
-    if "<ForceField" in src_str:
-        root = ET.fromstring(src_str)
-    else:
-        root = ET.parse(Path(xml_source)).getroot()
+    root = (
+        ET.fromstring(src_str)
+        if "<ForceField" in src_str
+        else ET.parse(Path(xml_source)).getroot()
+    )
 
     # 1. Parse <AtomTypes>
     type_to_class: dict[str, str] = {}
@@ -115,121 +134,96 @@ def load_dmff_xml(
         dtype=np.float64,
     )
 
-    def _matches(spec_type: str, spec_class: str, idx: int) -> bool:
-        if spec_type:
-            return atypes[idx] == spec_type
-        if spec_class:
-            return aclasses[idx] == spec_class
-        return True
+    def _match(st: str, sc: str, idx: int) -> bool:
+        return atypes[idx] == st if st else (aclasses[idx] == sc if sc else True)
 
-    # 2. Bonds, Angles, Periodic Torsions
+    def _match_seq(
+        attrib: dict[str, str], idxs: Sequence[int], *, sym: bool = False
+    ) -> bool:
+        def _ok(seq: Sequence[int]) -> bool:
+            return all(
+                _match(attrib.get(f"type{m}", ""), attrib.get(f"class{m}", ""), idx)
+                for m, idx in enumerate(seq, 1)
+            )
+
+        return _ok(idxs) or (sym and _ok(idxs[::-1]))
+
+    # 2. Bonds, Angles, Periodic Torsions, CMAP
     bond_list = [(int(i), int(j)) for i, j in (bonds or ())]
-    bond_atoms_out: list[tuple[int, int]] = []
-    bond_params_out: list[tuple[float, float]] = []
-    hb_node = root.find("./HarmonicBondForce")
-    if hb_node is not None and bond_list:
-        bdefs = hb_node.findall("./Bond")
-        for i, j in bond_list:
-            for bd in bdefs:
-                t1, t2 = bd.attrib.get("type1", ""), bd.attrib.get("type2", "")
-                c1, c2 = bd.attrib.get("class1", ""), bd.attrib.get("class2", "")
-                if (_matches(t1, c1, i) and _matches(t2, c2, j)) or (
-                    _matches(t1, c1, j) and _matches(t2, c2, i)
-                ):
-                    r0_ang = float(bd.attrib["length"]) * 10.0  # nm -> Angstrom
-                    k_ev_ang2 = (
-                        float(bd.attrib["k"]) * KJ_MOL_TO_EV / 100.0
-                    )  # kJ/(mol*nm^2) -> eV/A^2
-                    bond_atoms_out.append((i, j))
-                    bond_params_out.append((k_ev_ang2, r0_ang))
-                    break
-
-    # Build adjacency graph for angles, torsions, and exclusions
     adj: list[list[int]] = [[] for _ in range(n_atoms)]
     for i, j in bond_list:
         adj[i].append(j)
         adj[j].append(i)
 
-    angle_atoms_out: list[tuple[int, int, int]] = []
-    angle_params_out: list[tuple[float, float]] = []
-    ha_node = root.find("./HarmonicAngleForce")
-    if ha_node is not None and bond_list:
-        adefs = ha_node.findall("./Angle")
-        for j in range(n_atoms):
-            nbrs = sorted(adj[j])
-            for a_idx in range(len(nbrs)):
-                for b_idx in range(a_idx + 1, len(nbrs)):
-                    i, k = nbrs[a_idx], nbrs[b_idx]
-                    for ad in adefs:
-                        t1, t2, t3 = (
-                            ad.attrib.get("type1", ""),
-                            ad.attrib.get("type2", ""),
-                            ad.attrib.get("type3", ""),
-                        )
-                        c1, c2, c3 = (
-                            ad.attrib.get("class1", ""),
-                            ad.attrib.get("class2", ""),
-                            ad.attrib.get("class3", ""),
-                        )
-                        if _matches(t2, c2, j) and (
-                            (_matches(t1, c1, i) and _matches(t3, c3, k))
-                            or (_matches(t1, c1, k) and _matches(t3, c3, i))
-                        ):
-                            th0 = float(ad.attrib["angle"])
-                            k_th = float(ad.attrib["k"]) * KJ_MOL_TO_EV
-                            angle_atoms_out.append((i, j, k))
-                            angle_params_out.append((k_th, th0))
-                            break
-
-    dih_atoms_out: list[tuple[int, int, int, int]] = []
-    dih_params_out: list[tuple[float, float, float]] = []
-    pt_node = root.find("./PeriodicTorsionForce")
-    if pt_node is not None and bond_list:
-        pdefs = pt_node.findall("./Proper")
+    def _iter_torsions() -> Iterator[tuple[int, int, int, int]]:
         for j, k in bond_list:
             for i in adj[j]:
-                if i == k:
-                    continue
-                for l_at in adj[k]:
-                    if l_at in (j, i):
-                        continue
-                    for pd in pdefs:
-                        t1, t2, t3, t4 = (
-                            pd.attrib.get(f"type{m}", "") for m in range(1, 5)
+                if i != k:
+                    for l_at in adj[k]:
+                        if l_at not in (j, i):
+                            yield i, j, k, l_at
+
+    bond_a: list[tuple[int, int]] = []
+    bond_p: list[tuple[float, float]] = []
+    if (hb := root.find("./HarmonicBondForce")) is not None and bond_list:
+        bdefs = hb.findall("./Bond")
+        for i, j in bond_list:
+            for bd in bdefs:
+                if _match_seq(bd.attrib, (i, j), sym=True):
+                    bond_a.append((i, j))
+                    bond_p.append(
+                        (
+                            float(bd.attrib["k"]) * KJ_MOL_TO_EV / 100.0,
+                            float(bd.attrib["length"]) * 10.0,
                         )
-                        c1, c2, c3, c4 = (
-                            pd.attrib.get(f"class{m}", "") for m in range(1, 5)
-                        )
-                        fwd = (
-                            _matches(t1, c1, i)
-                            and _matches(t2, c2, j)
-                            and _matches(t3, c3, k)
-                            and _matches(t4, c4, l_at)
-                        )
-                        rev = (
-                            _matches(t1, c1, l_at)
-                            and _matches(t2, c2, k)
-                            and _matches(t3, c3, j)
-                            and _matches(t4, c4, i)
-                        )
-                        if fwd or rev:
-                            for term in range(1, 7):
-                                if f"k{term}" not in pd.attrib:
-                                    break
-                                kv = float(pd.attrib[f"k{term}"]) * KJ_MOL_TO_EV
-                                per = float(pd.attrib[f"periodicity{term}"])
-                                ph = float(pd.attrib[f"phase{term}"])
-                                if abs(kv) > 0.0:
-                                    dih_atoms_out.append((i, j, k, l_at))
-                                    dih_params_out.append((kv, per, ph))
+                    )
+                    break
+
+    ang_a: list[tuple[int, int, int]] = []
+    ang_p: list[tuple[float, float]] = []
+    if (ha := root.find("./HarmonicAngleForce")) is not None and bond_list:
+        adefs = ha.findall("./Angle")
+        for j in range(n_atoms):
+            nbrs = sorted(adj[j])
+            for a_i, i in enumerate(nbrs):
+                for k in nbrs[a_i + 1 :]:
+                    for ad in adefs:
+                        if _match_seq(ad.attrib, (i, j, k), sym=True):
+                            ang_a.append((i, j, k))
+                            ang_p.append(
+                                (
+                                    float(ad.attrib["k"]) * KJ_MOL_TO_EV,
+                                    float(ad.attrib["angle"]),
+                                )
+                            )
                             break
 
-    # Optional OpenMM / CHARMM <CMAPTorsionForce> (<Map> + <Torsion>)
-    cmap_tables_list: list[np.ndarray] = []
-    cmap_atoms_list: list[tuple[int, int, int, int, int, int, int, int, int]] = []
-    cmap_node = root.find("./CMAPTorsionForce")
-    if cmap_node is not None and bond_list:
-        for mp in cmap_node.findall("./Map"):
+    dih_a: list[tuple[int, int, int, int]] = []
+    dih_p: list[tuple[float, float, float]] = []
+    if (pt := root.find("./PeriodicTorsionForce")) is not None and bond_list:
+        pdefs = pt.findall("./Proper")
+        for i, j, k, l_at in _iter_torsions():
+            for pd in pdefs:
+                if _match_seq(pd.attrib, (i, j, k, l_at), sym=True):
+                    for term in range(1, 7):
+                        if f"k{term}" not in pd.attrib:
+                            break
+                        kv = float(pd.attrib[f"k{term}"]) * KJ_MOL_TO_EV
+                        if abs(kv) > 0.0:
+                            dih_a.append((i, j, k, l_at))
+                            dih_p.append(
+                                (
+                                    kv,
+                                    float(pd.attrib[f"periodicity{term}"]),
+                                    float(pd.attrib[f"phase{term}"]),
+                                )
+                            )
+                    break
+
+    cmap_tabs: list[np.ndarray] = []
+    cmap_a: list[tuple[int, int, int, int, int, int, int, int, int]] = []
+    if (cm := root.find("./CMAPTorsionForce")) is not None and bond_list:
+        for mp in cm.findall("./Map"):
             vals = [float(v) * KJ_MOL_TO_EV for v in (mp.text or "").split()]
             if vals:
                 dim = round(math.sqrt(len(vals)))
@@ -237,101 +231,70 @@ def load_dmff_xml(
                     raise ValueError(
                         f"<CMAPTorsionForce><Map> length {len(vals)} is not square"
                     )
-                # OpenMM stores phi fastest or psi fastest; reshape (dim, dim)
-                cmap_tables_list.append(
-                    np.array(vals, dtype=np.float64).reshape(dim, dim)
-                )
-        tdefs = cmap_node.findall("./Torsion")
-        if cmap_tables_list and tdefs:
-            # Match 5-atom backbone chains (i-j-k-l-m) -> phi=(i,j,k,l), psi=(j,k,l,m)
-            for j, k in bond_list:
-                for i in adj[j]:
-                    if i == k:
+                cmap_tabs.append(np.array(vals, dtype=np.float64).reshape(dim, dim))
+        tdefs = cm.findall("./Torsion")
+        if cmap_tabs and tdefs:
+            for i, j, k, l_at in _iter_torsions():
+                for m_at in adj[l_at]:
+                    if m_at in (k, j, i):
                         continue
-                    for l_at in adj[k]:
-                        if l_at in (j, i):
-                            continue
-                        for m_at in adj[l_at]:
-                            if m_at in (k, j, i):
-                                continue
-                            chain = (i, j, k, l_at, m_at)
-                            for td in tdefs:
-                                ts = [
-                                    td.attrib.get(f"type{idx}", "")
-                                    for idx in range(1, 6)
-                                ]
-                                cs = [
-                                    td.attrib.get(f"class{idx}", "")
-                                    for idx in range(1, 6)
-                                ]
-                                if all(
-                                    _matches(ts[p], cs[p], chain[p]) for p in range(5)
-                                ):
-                                    mid = int(td.attrib["map"])
-                                    cmap_atoms_list.append(
-                                        (i, j, k, l_at, j, k, l_at, m_at, mid)
-                                    )
-                                    break
+                    for td in tdefs:
+                        if _match_seq(td.attrib, (i, j, k, l_at, m_at)):
+                            cmap_a.append(
+                                (i, j, k, l_at, j, k, l_at, m_at, int(td.attrib["map"]))
+                            )
+                            break
 
     # 3. NonbondedForce + LennardJonesForce (<NBFixPair>)
-    charges = np.zeros(n_atoms, dtype=np.float64)
-    sigma = np.zeros(n_atoms, dtype=np.float64)
-    epsilon = np.zeros(n_atoms, dtype=np.float64)
-    coul14 = 0.8333333333333334
-    lj14 = 0.5
-    enable_nb = False
+    charges, sigma, epsilon = (np.zeros(n_atoms, dtype=np.float64) for _ in range(3))
+    coul14, lj14, enable_nb = 0.8333333333333334, 0.5, False
 
-    nb_node = root.find("./NonbondedForce")
-    if nb_node is not None:
-        enable_nb = True
-        coul14 = float(nb_node.attrib.get("coulomb14scale", str(coul14)))
-        lj14 = float(nb_node.attrib.get("lj14scale", str(lj14)))
-        for nd in nb_node.findall("./Atom"):
+    def _apply_atoms(node: ET.Element, *, with_charge: bool) -> None:
+        for nd in node.findall("./Atom"):
             st, sc = nd.attrib.get("type", ""), nd.attrib.get("class", "")
             for idx in range(n_atoms):
-                if _matches(st, sc, idx):
-                    if "charge" in nd.attrib:
+                if _match(st, sc, idx):
+                    if with_charge and "charge" in nd.attrib:
                         charges[idx] = float(nd.attrib["charge"])
                     if "sigma" in nd.attrib:
-                        sigma[idx] = float(nd.attrib["sigma"]) * 10.0  # nm -> A
+                        sigma[idx] = float(nd.attrib["sigma"]) * 10.0
                     if "epsilon" in nd.attrib:
                         epsilon[idx] = float(nd.attrib["epsilon"]) * KJ_MOL_TO_EV
 
-    lj_node = root.find("./LennardJonesForce")
+    if (nb := root.find("./NonbondedForce")) is not None:
+        enable_nb = True
+        coul14 = float(nb.attrib.get("coulomb14scale", str(coul14)))
+        lj14 = float(nb.attrib.get("lj14scale", str(lj14)))
+        _apply_atoms(nb, with_charge=True)
+
     unique_types = sorted(set(atypes))
     t_to_id = {t: idx for idx, t in enumerate(unique_types)}
     atom_lj_types = np.zeros(0, dtype=np.int32)
     lj_sig_tab = np.zeros((0, 0), dtype=np.float64)
     lj_eps_tab = np.zeros((0, 0), dtype=np.float64)
 
-    if lj_node is not None:
+    if (lj := root.find("./LennardJonesForce")) is not None:
         enable_nb = True
-        lj14 = float(lj_node.attrib.get("lj14scale", str(lj14)))
-        for nd in lj_node.findall("./Atom"):
-            st, sc = nd.attrib.get("type", ""), nd.attrib.get("class", "")
-            for idx in range(n_atoms):
-                if _matches(st, sc, idx):
-                    sigma[idx] = float(nd.attrib["sigma"]) * 10.0
-                    epsilon[idx] = float(nd.attrib["epsilon"]) * KJ_MOL_TO_EV
-
-        nbfix_nodes = lj_node.findall("./NBFixPair")
-        if nbfix_nodes:
+        lj14 = float(lj.attrib.get("lj14scale", str(lj14)))
+        _apply_atoms(lj, with_charge=False)
+        if nbfix := lj.findall("./NBFixPair"):
             nt = len(unique_types)
             atom_lj_types = np.array([t_to_id[t] for t in atypes], dtype=np.int32)
-            type_sig = np.zeros(nt, dtype=np.float64)
-            type_eps = np.zeros(nt, dtype=np.float64)
+            t_sig, t_eps = (
+                np.zeros(nt, dtype=np.float64),
+                np.zeros(nt, dtype=np.float64),
+            )
             for idx, t in enumerate(atypes):
-                tid = t_to_id[t]
-                type_sig[tid] = sigma[idx]
-                type_eps[tid] = epsilon[idx]
-            lj_sig_tab = 0.5 * (type_sig[:, None] + type_sig[None, :])
-            lj_eps_tab = np.sqrt(type_eps[:, None] * type_eps[None, :])
-
-            for nbf in nbfix_nodes:
+                t_sig[t_to_id[t]], t_eps[t_to_id[t]] = sigma[idx], epsilon[idx]
+            lj_sig_tab = 0.5 * (t_sig[:, None] + t_sig[None, :])
+            lj_eps_tab = np.sqrt(t_eps[:, None] * t_eps[None, :])
+            for nbf in nbfix:
                 t1 = nbf.attrib.get("type1") or nbf.attrib.get("class1", "")
                 t2 = nbf.attrib.get("type2") or nbf.attrib.get("class2", "")
-                sig_ov = float(nbf.attrib["sigma"]) * 10.0
-                eps_ov = float(nbf.attrib["epsilon"]) * KJ_MOL_TO_EV
+                s_ov, e_ov = (
+                    float(nbf.attrib["sigma"]) * 10.0,
+                    float(nbf.attrib["epsilon"]) * KJ_MOL_TO_EV,
+                )
                 ids1 = [
                     t_to_id[t]
                     for t in unique_types
@@ -344,12 +307,10 @@ def load_dmff_xml(
                 ]
                 for i1 in ids1:
                     for i2 in ids2:
-                        lj_sig_tab[i1, i2] = sig_ov
-                        lj_sig_tab[i2, i1] = sig_ov
-                        lj_eps_tab[i1, i2] = eps_ov
-                        lj_eps_tab[i2, i1] = eps_ov
+                        lj_sig_tab[i1, i2] = lj_sig_tab[i2, i1] = s_ov
+                        lj_eps_tab[i1, i2] = lj_eps_tab[i2, i1] = e_ov
 
-    # 4. Exclusions & 1-4 scaled pairs + Virtual Sites
+    # 4. Exclusions, 1-4 scaled pairs, and Virtual Sites
     excl_set: set[tuple[int, int]] = set()
     p14_map: dict[tuple[int, int], tuple[float, float]] = {}
     if bond_list:
@@ -357,70 +318,37 @@ def load_dmff_xml(
             0, n_atoms, 3, True, lj14, coul14, bond_list, excl_set, p14_map
         )
 
-    vsite_types_list: list[int] = []
-    vsite_atoms_list: list[tuple[int, int, int, int]] = []
-    vsite_params_list: list[tuple[float, float]] = []
+    vs_t: list[int] = []
+    vs_a: list[tuple[int, int, int, int]] = []
+    vs_p: list[tuple[float, float]] = []
     for vs in vsites or ():
-        kind = str(vs["type"]).lower()
-        iv = int(vs["site"])
-        parents = [int(x) for x in vs["parents"]]
-        masses[iv] = 0.0
-        if kind in ("colinear", "1"):
-            vsite_types_list.append(VSITE_COLINEAR)
-            vsite_atoms_list.append((iv, parents[0], parents[1], 0))
-            vsite_params_list.append((float(vs["distance"]), 0.0))
-        elif kind in ("bisector", "2"):
-            vsite_types_list.append(VSITE_BISECTOR)
-            vsite_atoms_list.append((iv, parents[0], parents[1], parents[2]))
-            vsite_params_list.append((float(vs["distance"]), 0.0))
-        elif kind in ("linear3", "average3", "tip4p", "3"):
-            vsite_types_list.append(VSITE_LINEAR3)
-            vsite_atoms_list.append((iv, parents[0], parents[1], parents[2]))
-            vsite_params_list.append((float(vs["w1"]), float(vs["w2"])))
-        else:
+        kind, iv, parents = (
+            str(vs["type"]).lower(),
+            int(vs["site"]),
+            [int(x) for x in vs["parents"]],
+        )
+        if kind not in _VSITE_KINDS:
             raise ValueError(f"Unsupported virtual-site type: {kind!r}")
-        # Exclude virtual site from interacting with its parent frame atoms
+        masses[iv] = 0.0
+        code, pkeys = _VSITE_KINDS[kind]
+        vs_t.append(code)
+        vs_a.append((iv, parents[0], parents[1], parents[2] if len(parents) > 2 else 0))
+        vs_p.append(
+            (float(vs[pkeys[0]]), float(vs[pkeys[1]]) if len(pkeys) > 1 else 0.0)
+        )
         for p_idx in parents:
             pair = (min(iv, p_idx), max(iv, p_idx))
             excl_set.add(pair)
             p14_map.pop(pair, None)
 
-    excl_arr = (
-        np.array(sorted(excl_set), dtype=np.int32)
-        if excl_set
-        else np.zeros((0, 2), dtype=np.int32)
-    )
-    p14_keys = sorted(p14_map.keys())
-    p14_atoms_arr = (
-        np.array(p14_keys, dtype=np.int32)
-        if p14_keys
-        else np.zeros((0, 2), dtype=np.int32)
-    )
-    p14_scales_arr = (
-        np.array([p14_map[k] for k in p14_keys], dtype=np.float64)
-        if p14_keys
-        else np.zeros((0, 2), dtype=np.float64)
-    )
-
+    p14_keys = sorted(p14_map)
     topo = Topology(
-        bond_atoms=np.array(bond_atoms_out, dtype=np.int32)
-        if bond_atoms_out
-        else np.zeros((0, 2), dtype=np.int32),
-        bond_params=np.array(bond_params_out, dtype=np.float64)
-        if bond_params_out
-        else np.zeros((0, 2), dtype=np.float64),
-        angle_atoms=np.array(angle_atoms_out, dtype=np.int32)
-        if angle_atoms_out
-        else np.zeros((0, 3), dtype=np.int32),
-        angle_params=np.array(angle_params_out, dtype=np.float64)
-        if angle_params_out
-        else np.zeros((0, 2), dtype=np.float64),
-        dihedral_atoms=np.array(dih_atoms_out, dtype=np.int32)
-        if dih_atoms_out
-        else np.zeros((0, 4), dtype=np.int32),
-        dihedral_params=np.array(dih_params_out, dtype=np.float64)
-        if dih_params_out
-        else np.zeros((0, 3), dtype=np.float64),
+        bond_atoms=_to_arr(bond_a, 2, np.int32),
+        bond_params=_to_arr(bond_p, 2, np.float64),
+        angle_atoms=_to_arr(ang_a, 3, np.int32),
+        angle_params=_to_arr(ang_p, 2, np.float64),
+        dihedral_atoms=_to_arr(dih_a, 4, np.int32),
+        dihedral_params=_to_arr(dih_p, 3, np.float64),
         enable_nonbonded=enable_nb,
         nb_rcut_ang=float(nb_rcut_ang),
         coul_method=coul_method,
@@ -430,32 +358,24 @@ def load_dmff_xml(
         charges=charges,
         sigma=sigma,
         epsilon=epsilon,
-        excl_pairs=excl_arr,
-        pairs14_atoms=p14_atoms_arr,
-        pairs14_scales=p14_scales_arr,
+        excl_pairs=_to_arr(sorted(excl_set), 2, np.int32),
+        pairs14_atoms=_to_arr(p14_keys, 2, np.int32),
+        pairs14_scales=_to_arr([p14_map[k] for k in p14_keys], 2, np.float64),
         atom_lj_types=atom_lj_types,
         lj_sigma_table=lj_sig_tab,
         lj_epsilon_table=lj_eps_tab,
-        vsite_types=np.array(vsite_types_list, dtype=np.int32)
-        if vsite_types_list
-        else np.zeros(0, dtype=np.int32),
-        vsite_atoms=np.array(vsite_atoms_list, dtype=np.int32)
-        if vsite_atoms_list
-        else np.zeros((0, 4), dtype=np.int32),
-        vsite_params=np.array(vsite_params_list, dtype=np.float64)
-        if vsite_params_list
-        else np.zeros((0, 2), dtype=np.float64),
-        cmap_atoms=np.array(cmap_atoms_list, dtype=np.int32)
-        if cmap_atoms_list
-        else np.zeros((0, 9), dtype=np.int32),
-        cmap_tables=np.stack(cmap_tables_list, axis=0)
-        if cmap_tables_list
+        vsite_types=_to_arr(vs_t, 0, np.int32),
+        vsite_atoms=_to_arr(vs_a, 4, np.int32),
+        vsite_params=_to_arr(vs_p, 2, np.float64),
+        cmap_atoms=_to_arr(cmap_a, 9, np.int32),
+        cmap_tables=np.stack(cmap_tabs, axis=0)
+        if cmap_tabs
         else np.zeros((0, 0, 0), dtype=np.float64),
     )
     sys = System(
-        symbols=syms,
-        positions=np.asarray(positions, dtype=np.float64),
-        box=np.asarray(box, dtype=np.float64),
+        syms,
+        np.asarray(positions, dtype=np.float64),
+        np.asarray(box, dtype=np.float64),
         pbc=pbc,
         masses=masses,
         topology=topo,
@@ -497,14 +417,14 @@ def solve_qeq(
     n = pos.shape[0]
     chi = np.asarray(chi_ev, dtype=np.float64).reshape(n)
     eta = np.asarray(eta_ev, dtype=np.float64).reshape(n)
-    if gaussian_radii_ang is None:
-        rad = np.full(n, 0.80, dtype=np.float64)
-    else:
-        rad = np.asarray(gaussian_radii_ang, dtype=np.float64).reshape(n)
+    rad = (
+        np.full(n, 0.80)
+        if gaussian_radii_ang is None
+        else np.asarray(gaussian_radii_ang, dtype=np.float64).reshape(n)
+    )
 
-    # Gaussian shielding parameter gamma_ij = 1 / sqrt(2 * (R_i^2 + R_j^2))
     gamma = 1.0 / np.sqrt(2.0 * (rad[:, None] ** 2 + rad[None, :] ** 2))
-    d_mat = _mic_vectors(pos, box, pbc)  # d[i, j] = r_j - r_i
+    d_mat = _mic_vectors(pos, box, pbc)
     r_mat = np.linalg.norm(d_mat, axis=-1)
 
     erf_fn: Callable[[np.ndarray], np.ndarray]
@@ -513,13 +433,12 @@ def solve_qeq(
     except ImportError:
         erf_fn = np.vectorize(math.erf, otypes=[np.float64])
 
-    off_diag = ~np.eye(n, dtype=bool)
-    r_safe = np.where(off_diag & (r_mat > 1e-10), r_mat, 1.0)
+    off = ~np.eye(n, dtype=bool)
+    r_safe = np.where(off & (r_mat > 1e-10), r_mat, 1.0)
     gr = gamma * r_safe
     erf_gr = erf_fn(gr)
-
     j_mat = np.where(
-        off_diag,
+        off,
         np.where(
             r_mat > 1e-10,
             COULOMB_EV_ANG * erf_gr / r_safe,
@@ -528,67 +447,46 @@ def solve_qeq(
         eta[:, None],
     )
 
-    phi_ext = np.zeros(n, dtype=np.float64)
-    if electrode_potential_v is not None:
-        phi_ext = np.broadcast_to(
+    phi_ext = (
+        np.broadcast_to(
             np.asarray(electrode_potential_v, dtype=np.float64), (n,)
         ).copy()
-
+        if electrode_potential_v is not None
+        else np.zeros(n, dtype=np.float64)
+    )
     rhs_eff = -(chi - phi_ext)
+    emask = (
+        np.asarray(electrode_mask, dtype=bool).reshape(n)
+        if electrode_mask is not None
+        else None
+    )
 
-    if electrode_mask is not None:
-        emask = np.asarray(electrode_mask, dtype=bool).reshape(n)
-        if np.all(emask):
-            # Pure open-circuit / constant-potential electrode: H * q = -(chi - V_ext)
-            q_opt = np.linalg.solve(j_mat, rhs_eff)
-            mu = 0.0
-        else:
-            # Hybrid electrode + conserved-charge electrolyte: electrode atoms fluctuate freely at V_ext,
-            # while non-electrode atoms satisfy sum_{i not in electrode} q_i = total_charge!
-            c_vec = (~emask).astype(np.float64)
-            kkt = np.zeros((n + 1, n + 1), dtype=np.float64)
-            kkt[:n, :n] = j_mat
-            kkt[:n, n] = c_vec
-            kkt[n, :n] = c_vec
-            rhs = np.empty(n + 1, dtype=np.float64)
-            rhs[:n] = rhs_eff
-            rhs[n] = float(total_charge)
-            sol = np.linalg.solve(kkt, rhs)
-            q_opt = sol[:n]
-            mu = float(sol[n])
+    if emask is not None and np.all(emask):
+        q_opt, mu = np.linalg.solve(j_mat, rhs_eff), 0.0
     else:
-        # Standard Constant-Q QEq KKT linear system
+        c_vec = (
+            (~emask).astype(np.float64)
+            if emask is not None
+            else np.ones(n, dtype=np.float64)
+        )
         kkt = np.zeros((n + 1, n + 1), dtype=np.float64)
         kkt[:n, :n] = j_mat
-        kkt[:n, n] = 1.0
-        kkt[n, :n] = 1.0
-        rhs = np.empty(n + 1, dtype=np.float64)
-        rhs[:n] = rhs_eff
-        rhs[n] = float(total_charge)
-        sol = np.linalg.solve(kkt, rhs)
-        q_opt = sol[:n]
-        mu = float(sol[n])
+        kkt[:n, n] = kkt[n, :n] = c_vec
+        sol = np.linalg.solve(kkt, np.append(rhs_eff, float(total_charge)))
+        q_opt, mu = sol[:n], float(sol[n])
 
     energy = float(np.dot(chi - phi_ext, q_opt) + 0.5 * q_opt @ (j_mat @ q_opt))
-
-    # Exact Hellmann-Feynman conservative forces:
-    # F_i = sum_{j != i} q_i * q_j * (1 / r_ij) * (dJ_ij / dr_ij) * (r_j - r_i)
-    dj_dr_over_r = np.where(
-        off_diag & (r_mat > 1e-10),
+    dj_r = np.where(
+        off & (r_mat > 1e-10),
         COULOMB_EV_ANG
         * (TWO_OVER_SQRT_PI * gamma * r_safe * np.exp(-(gr * gr)) - erf_gr)
         / (r_safe**3),
         0.0,
     )
-    qq_weight = (q_opt[:, None] * q_opt[None, :]) * dj_dr_over_r
-    forces = np.sum(qq_weight[:, :, None] * d_mat, axis=1)
-
-    return QEqResult(
-        charges=q_opt,
-        chemical_potential_ev=mu,
-        energy_ev=energy,
-        forces_ev_ang=forces,
+    forces = np.sum(
+        ((q_opt[:, None] * q_opt[None, :]) * dj_r)[:, :, None] * d_mat, axis=1
     )
+    return QEqResult(q_opt, mu, energy, forces)
 
 
 # ============================================================================
@@ -620,136 +518,84 @@ def eval_thole_polarizable(
     n = pos.shape[0]
     q = np.asarray(charges, dtype=np.float64).reshape(n)
     alpha = np.asarray(polarizabilities_ang3, dtype=np.float64).reshape(n)
+    excl = (
+        {
+            (min(int(i), int(j)), max(int(i), int(j)))
+            for i, j in np.asarray(excl_pairs, dtype=np.int32).reshape(-1, 2)
+            if i != j
+        }
+        if excl_pairs is not None
+        else set()
+    )
+    d_mat = _mic_vectors(pos, box, pbc)
 
-    excl_set: set[tuple[int, int]] = set()
-    if excl_pairs is not None:
-        for i, j in np.asarray(excl_pairs, dtype=np.int32).reshape(-1, 2):
-            if i != j:
-                excl_set.add((min(int(i), int(j)), max(int(i), int(j))))
-
-    d_mat = _mic_vectors(pos, box, pbc)  # d[i, j] = r_j - r_i
-
-    # Active polarizable sites (`alpha_i > 1e-12`)
     pol_idx = [i for i in range(n) if alpha[i] > 1e-12]
-    n_pol = len(pol_idx)
+    g2p = {ia: loc for loc, ia in enumerate(pol_idx)}
     e0 = np.zeros((n, 3), dtype=np.float64)
-    t_mat = np.zeros((3 * n_pol, 3 * n_pol), dtype=np.float64)
-    for loc_a, ia in enumerate(pol_idx):
-        inv_a = COULOMB_EV_ANG / alpha[ia]
-        t_mat[3 * loc_a + 0, 3 * loc_a + 0] = inv_a
-        t_mat[3 * loc_a + 1, 3 * loc_a + 1] = inv_a
-        t_mat[3 * loc_a + 2, 3 * loc_a + 2] = inv_a
-    global_to_pol = {ia: loc for loc, ia in enumerate(pol_idx)}
+    t_mat = np.zeros((3 * len(pol_idx), 3 * len(pol_idx)), dtype=np.float64)
+    for loc, ia in enumerate(pol_idx):
+        t_mat[3 * loc : 3 * loc + 3, 3 * loc : 3 * loc + 3] = (
+            COULOMB_EV_ANG / alpha[ia]
+        ) * np.eye(3)
 
     u_perm = 0.0
+    pairs: list[
+        tuple[int, int, np.ndarray, float, float, float, float, float, float]
+    ] = []
     for i in range(n):
         for j in range(i + 1, n):
-            if (i, j) in excl_set:
+            if (i, j) in excl:
                 continue
-            d_vec = d_mat[i, j]  # r_j - r_i
-            r2 = float(np.dot(d_vec, d_vec))
-            r = math.sqrt(max(r2, 1e-24))
+            d_vec = d_mat[i, j]
+            r = math.sqrt(max(float(np.dot(d_vec, d_vec)), 1e-24))
             u_perm += COULOMB_EV_ANG * q[i] * q[j] / r
-
             aa = alpha[i] * alpha[j]
             if aa > 1e-24:
-                a_len = aa ** (1.0 / 6.0)
-                u = r / a_len
-                s = thole_a * (u**3)
+                s = thole_a * ((r / (aa ** (1.0 / 6.0))) ** 3)
                 es = math.exp(-min(s, 700.0))
-                fe = 1.0 - es
-                ft = 1.0 - (1.0 + s) * es
+                fe, ft = 1.0 - es, 1.0 - (1.0 + s) * es
             else:
-                s = 0.0
-                es = 0.0
-                fe = 1.0
-                ft = 1.0
-
-            b1 = fe / (r**3)
-            b2 = 3.0 * ft / (r**5)
-
-            # Permanent field E0 at i from j (`r_i - r_j = -d_vec`) and at j from i (`+d_vec`)
-            e0[i] += COULOMB_EV_ANG * q[j] * b1 * (-d_vec)
+                s = es = 0.0
+                fe = ft = 1.0
+            b1, b2 = fe / (r**3), 3.0 * ft / (r**5)
+            pairs.append((i, j, d_vec, r, s, es, ft, b1, b2))
+            e0[i] -= COULOMB_EV_ANG * q[j] * b1 * d_vec
             e0[j] += COULOMB_EV_ANG * q[i] * b1 * d_vec
-
-            if i in global_to_pol and j in global_to_pol:
-                li = global_to_pol[i]
-                lj = global_to_pol[j]
+            if i in g2p and j in g2p:
+                li, lj = g2p[i], g2p[j]
                 t_ij = COULOMB_EV_ANG * (b1 * np.eye(3) - b2 * np.outer(d_vec, d_vec))
                 t_mat[3 * li : 3 * li + 3, 3 * lj : 3 * lj + 3] = t_ij
                 t_mat[3 * lj : 3 * lj + 3, 3 * li : 3 * li + 3] = t_ij
 
     mu = np.zeros((n, 3), dtype=np.float64)
-    if n_pol > 0:
-        rhs = np.concatenate([e0[ia] for ia in pol_idx])
-        mu_pol = np.linalg.solve(t_mat, rhs).reshape(n_pol, 3)
-        for loc, ia in enumerate(pol_idx):
-            mu[ia] = mu_pol[loc]
-
+    if pol_idx:
+        mu_pol = np.linalg.solve(
+            t_mat, np.concatenate([e0[ia] for ia in pol_idx])
+        ).reshape(len(pol_idx), 3)
+        mu[pol_idx] = mu_pol
     u_pol = -0.5 * float(np.sum(mu * e0))
 
-    # Exact variational analytical forces F = -d(U_perm + U_var)/dr at fixed mu*
     forces = np.zeros((n, 3), dtype=np.float64)
-    for i in range(n):
-        for j in range(i + 1, n):
-            if (i, j) in excl_set:
-                continue
-            d_vec = d_mat[i, j]  # r_j - r_i
-            r2 = float(np.dot(d_vec, d_vec))
-            r = math.sqrt(max(r2, 1e-24))
+    for i, j, d_vec, r, s, es, ft, b1, b2 in pairs:
+        b1p_r, b2p_r = -b2, (9.0 * s * s * es - 15.0 * ft) / (r**7)
+        p_vec = COULOMB_EV_ANG * (q[j] * mu[i] - q[i] * mu[j])
+        g_d = (
+            -COULOMB_EV_ANG * q[i] * q[j] * d_vec / (r**3)
+            + b1 * p_vec
+            + float(np.dot(p_vec, d_vec)) * b1p_r * d_vec
+        )
+        if i in g2p and j in g2p:
+            mui, muj = mu[i], mu[j]
+            mi_d, mj_d = float(np.dot(mui, d_vec)), float(np.dot(muj, d_vec))
+            g_d = g_d + COULOMB_EV_ANG * (
+                float(np.dot(mui, muj)) * b1p_r * d_vec
+                - b2 * (mj_d * mui + mi_d * muj)
+                - (mi_d * mj_d) * b2p_r * d_vec
+            )
+        forces[j] -= g_d
+        forces[i] += g_d
 
-            # 1. Permanent charge-charge gradient du_qq / dd
-            g_d = -COULOMB_EV_ANG * q[i] * q[j] * d_vec / (r**3)
-
-            aa = alpha[i] * alpha[j]
-            if aa > 1e-24:
-                a_len = aa ** (1.0 / 6.0)
-                u = r / a_len
-                s = thole_a * (u**3)
-                es = math.exp(-min(s, 700.0))
-                fe = 1.0 - es
-                ft = 1.0 - (1.0 + s) * es
-            else:
-                s = 0.0
-                es = 0.0
-                fe = 1.0
-                ft = 1.0
-
-            b1 = fe / (r**3)
-            b2 = 3.0 * ft / (r**5)
-            # B1'(r) / r = -B2(r); B2'(r) / r = (9 * s^2 * exp(-s) - 15 * ft) / r^7
-            b1p_over_r = -b2
-            b2p_over_r = (9.0 * (s * s) * es - 15.0 * ft) / (r**7)
-
-            # 2. Charge-induced-dipole gradient du_qmu / dd
-            p_vec = COULOMB_EV_ANG * (q[j] * mu[i] - q[i] * mu[j])
-            g_d = g_d + b1 * p_vec + float(np.dot(p_vec, d_vec)) * b1p_over_r * d_vec
-
-            # 3. Induced-dipole - induced-dipole gradient du_mumu / dd
-            if i in global_to_pol and j in global_to_pol:
-                mui = mu[i]
-                muj = mu[j]
-                mui_d = float(np.dot(mui, d_vec))
-                muj_d = float(np.dot(muj, d_vec))
-                mui_muj = float(np.dot(mui, muj))
-                g_mumu = COULOMB_EV_ANG * (
-                    mui_muj * b1p_over_r * d_vec
-                    - b2 * (muj_d * mui + mui_d * muj)
-                    - (mui_d * muj_d) * b2p_over_r * d_vec
-                )
-                g_d = g_d + g_mumu
-
-            # Since d_vec = r_j - r_i: F_j -= du/dd, F_i += du/dd
-            forces[j] -= g_d
-            forces[i] += g_d
-
-    return TholePolarizableResult(
-        induced_dipoles_e_ang=mu,
-        perm_energy_ev=u_perm,
-        pol_energy_ev=u_pol,
-        total_energy_ev=u_perm + u_pol,
-        forces_ev_ang=forces,
-    )
+    return TholePolarizableResult(mu, u_perm, u_pol, u_perm + u_pol, forces)
 
 
 # ============================================================================
@@ -782,17 +628,18 @@ class ForceFieldOptimizer:
         fd_eps: float = 1e-6,
     ) -> None:
         self.evaluator_fn = evaluator_fn
-        self.weight_energy = float(weight_energy)
-        self.weight_forces = float(weight_forces)
+        self.weight_energy, self.weight_forces, self.fd_eps = (
+            float(weight_energy),
+            float(weight_forces),
+            float(fd_eps),
+        )
         self.bounds = list(bounds) if bounds is not None else None
-        self.fd_eps = float(fd_eps)
 
     def _clip(self, theta: np.ndarray) -> np.ndarray:
-        out = theta.copy()
-        if self.bounds is not None:
-            for k, (lo, hi) in enumerate(self.bounds):
-                out[k] = min(max(out[k], lo), hi)
-        return out
+        if self.bounds is None:
+            return theta.copy()
+        b = np.asarray(self.bounds, dtype=np.float64)
+        return np.clip(theta, b[:, 0], b[:, 1])
 
     def residual_vector(
         self,
@@ -801,28 +648,27 @@ class ForceFieldOptimizer:
         ref_energies_ev: Sequence[float],
         ref_forces_list: Sequence[np.ndarray],
     ) -> tuple[np.ndarray, float, float]:
-        n_frames = len(positions_list)
-        we = math.sqrt(self.weight_energy / max(1, n_frames))
-        res_chunks: list[np.ndarray] = []
-        e_sq = 0.0
-        f_sq = 0.0
+        n_f = len(positions_list)
+        we = math.sqrt(self.weight_energy / max(1, n_f))
+        chunks: list[np.ndarray] = []
+        e_sq = f_sq = 0.0
         f_cnt = 0
         for pos, e_ref, f_ref in zip(
             positions_list, ref_energies_ev, ref_forces_list, strict=True
         ):
-            e_pred, f_pred = self.evaluator_fn(theta, pos)
-            de = e_pred - float(e_ref)
-            df = (f_pred - np.asarray(f_ref, dtype=np.float64)).reshape(-1)
-            wf = math.sqrt(self.weight_forces / max(1, df.size * n_frames))
-            res_chunks.append(np.array([we * de], dtype=np.float64))
-            res_chunks.append(wf * df)
+            e_p, f_p = self.evaluator_fn(theta, pos)
+            de, df = (
+                e_p - float(e_ref),
+                (f_p - np.asarray(f_ref, dtype=np.float64)).reshape(-1),
+            )
+            wf = math.sqrt(self.weight_forces / max(1, df.size * n_f))
+            chunks.extend((np.array([we * de]), wf * df))
             e_sq += de * de
             f_sq += float(np.dot(df, df))
             f_cnt += df.size
-        r_vec = np.concatenate(res_chunks)
         return (
-            r_vec,
-            math.sqrt(e_sq / max(1, n_frames)),
+            np.concatenate(chunks),
+            math.sqrt(e_sq / max(1, n_f)),
             math.sqrt(f_sq / max(1, f_cnt)),
         )
 
@@ -839,24 +685,18 @@ class ForceFieldOptimizer:
         """Fit force-field parameters via damped Levenberg-Marquardt Gauss-Newton."""
         theta0 = self._clip(np.asarray(initial_params, dtype=np.float64).reshape(-1))
         theta = theta0.copy()
-        p_dim = theta.size
-
         r_vec, e_rmse, f_rmse = self.residual_vector(
             theta, positions_list, ref_energies_ev, ref_forces_list
         )
-        init_loss = 0.5 * float(np.dot(r_vec, r_vec))
-        cur_loss = init_loss
-        lam = 1e-3
-        converged = False
-        it_done = 0
+        init_loss = cur_loss = 0.5 * float(np.dot(r_vec, r_vec))
+        lam, converged, it_done = 1e-3, False, 0
 
         for it in range(1, max_iter + 1):
             it_done = it
-            jac = np.empty((r_vec.size, p_dim), dtype=np.float64)
-            for k in range(p_dim):
+            jac = np.empty((r_vec.size, theta.size), dtype=np.float64)
+            for k in range(theta.size):
                 h = self.fd_eps * max(1.0, abs(theta[k]))
-                tp = theta.copy()
-                tm = theta.copy()
+                tp, tm = theta.copy(), theta.copy()
                 tp[k] += h
                 tm[k] -= h
                 rp, _, _ = self.residual_vector(
@@ -878,34 +718,20 @@ class ForceFieldOptimizer:
             for _ in range(10):
                 step = -np.linalg.solve(jtj + lam * np.diag(diag), grad)
                 cand = self._clip(theta + step)
-                r_cand, e_cand, f_cand = self.residual_vector(
+                rc, ec, fc = self.residual_vector(
                     cand, positions_list, ref_energies_ev, ref_forces_list
                 )
-                loss_cand = 0.5 * float(np.dot(r_cand, r_cand))
-                if loss_cand < cur_loss:
-                    rel_imp = abs(cur_loss - loss_cand) / max(1.0, cur_loss)
-                    theta = cand
-                    r_vec = r_cand
-                    e_rmse = e_cand
-                    f_rmse = f_cand
-                    cur_loss = loss_cand
-                    lam = max(lam * 0.3, 1e-9)
-                    accepted = True
-                    if rel_imp <= tol or float(np.linalg.norm(step)) <= tol:
-                        converged = True
+                lc = 0.5 * float(np.dot(rc, rc))
+                if lc < cur_loss:
+                    rel = abs(cur_loss - lc) / max(1.0, cur_loss)
+                    theta, r_vec, e_rmse, f_rmse, cur_loss = cand, rc, ec, fc, lc
+                    lam, accepted = max(lam * 0.3, 1e-9), True
+                    converged = rel <= tol or float(np.linalg.norm(step)) <= tol
                     break
                 lam *= 5.0
-
             if converged or not accepted:
                 break
 
         return ForceFieldFitResult(
-            initial_params=theta0,
-            optimized_params=theta,
-            initial_loss=init_loss,
-            final_loss=cur_loss,
-            energy_rmse_ev=e_rmse,
-            force_rmse_ev_ang=f_rmse,
-            iterations=it_done,
-            converged=converged,
+            theta0, theta, init_loss, cur_loss, e_rmse, f_rmse, it_done, converged
         )
