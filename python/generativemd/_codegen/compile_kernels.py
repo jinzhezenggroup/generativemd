@@ -72,6 +72,8 @@ CODEGEN_TARGETS: Final[tuple[str, ...]] = (
     "frames",
     "dense_fourier",
     "lowir_ops",
+    "lowir_aux",
+    "lowir_spatial",
 )
 
 
@@ -274,6 +276,34 @@ def generate_target_headers(
         w = _write_if_changed(out_dir / "gmd_lowir_ops.cuh", ops_hdr)
         return {"sincos_fused": 0, "written": int(w)}
 
+    if target == "lowir_aux":
+        from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
+
+        from generativemd._codegen.aux_md_specs import aux_md_low_ir_module
+
+        aux_hdr = emit_low_ir_dual_header(
+            aux_md_low_ir_module(),
+            namespace="gmd::compiled_aux",
+            device_target=device_target,
+        )
+        w = _write_if_changed(out_dir / "gmd_lowir_aux.cuh", aux_hdr)
+        return {"sincos_fused": 0, "written": int(w)}
+
+    if target == "lowir_spatial":
+        from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
+
+        from generativemd._codegen.spatial_nlist_specs import (
+            spatial_nlist_low_ir_module,
+        )
+
+        sp_hdr = emit_low_ir_dual_header(
+            spatial_nlist_low_ir_module(),
+            namespace="gmd::compiled_spatial",
+            device_target=device_target,
+        )
+        w = _write_if_changed(out_dir / "gmd_lowir_spatial.cuh", sp_hdr)
+        return {"sincos_fused": 0, "written": int(w)}
+
     msg = f"Unknown codegen target {target!r}; expected one of {CODEGEN_TARGETS}"
     raise ValueError(msg)
 
@@ -358,6 +388,38 @@ def compile_lowir_ops_for_target(
 
     mod = tier1_ops_low_ir_module(atomic_free_only=atomic_free_only)
     return compile_low_ir_for_target(mod, target_name, capabilities=capabilities)
+
+
+def compile_lowir_aux_for_target(
+    target_name: LowIrTarget,
+    *,
+    capabilities: TargetCapabilities | None = None,
+    atomic_free_only: bool = False,
+) -> TargetCodegenArtifact:
+    """Compile auxiliary MD kernels (CSVR, NEMD, CV, DPRc, QM/MM) through ``low_ir``."""
+    _ensure_python_root()
+    from generative_compiler.low_ir.target_backend import compile_low_ir_for_target
+
+    from generativemd._codegen.aux_md_specs import aux_md_low_ir_module
+
+    mod = aux_md_low_ir_module(atomic_free_only=atomic_free_only)
+    return compile_low_ir_for_target(mod, target_name, capabilities=capabilities)
+
+
+def compile_lowir_spatial_for_target(
+    target_name: LowIrTarget,
+    *,
+    capabilities: TargetCapabilities | None = None,
+) -> TargetCodegenArtifact:
+    """Compile core spatial wrap/ghost/cell/nlist MD kernels through ``low_ir``."""
+    _ensure_python_root()
+    from generative_compiler.low_ir.target_backend import compile_low_ir_for_target
+
+    from generativemd._codegen.spatial_nlist_specs import spatial_nlist_low_ir_module
+
+    return compile_low_ir_for_target(
+        spatial_nlist_low_ir_module(), target_name, capabilities=capabilities
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

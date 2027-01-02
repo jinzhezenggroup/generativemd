@@ -296,8 +296,11 @@ inline void bin_clusters_3d_gpu(int32_t n_clusters,
   dev::copy_d2d_async(d_cell_write, d_cell_start, static_cast<size_t>(ncells), stream,
                       "nb.bin_copy_write");
   if (n_clusters > 0) {
-    scatter_cells_kernel<<<(n_clusters + 255) / 256, 256, 0, stream>>>(
-        n_clusters, nullptr, d_c_cell, d_cell_write, nullptr, d_cell_clusters);
+    dev::check_status(
+        compiled_spatial::launch_scatter_cells(
+            n_clusters, nullptr, d_c_cell, d_cell_write, nullptr, d_cell_clusters,
+            static_cast<uint32_t>((n_clusters + 255) / 256), 256u, 0, stream),
+        "nb.bin_scatter_cells");
   }
 }
 

@@ -156,7 +156,7 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
     ):
         assert sym in ops_hdr
 
-    # Verify ALL 10 generated headers carry portable dual CUDA + AMD ROCm HIP guards
+    # Verify ALL 12 generated headers carry portable dual CUDA + AMD ROCm HIP guards
     # and can also emit pure-HIP headers without any cuda_runtime.h dependency.
     expected_headers = (
         "gmd_indexed_kernels.cuh",
@@ -169,6 +169,8 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
         "gmd_periodic_spline2d.cuh",
         "gmd_dense_fourier.cuh",
         "gmd_lowir_ops.cuh",
+        "gmd_lowir_aux.cuh",
+        "gmd_lowir_spatial.cuh",
     )
     for hdr_name in expected_headers:
         text = (tmp_path / hdr_name).read_text(encoding="utf-8")
@@ -180,7 +182,7 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
 
     hip_dir = tmp_path / "hip_only"
     hip_stats = generate_all_headers(hip_dir, device_target="hip")
-    assert hip_stats["written"] == 10
+    assert hip_stats["written"] == 12
     for hdr_name in expected_headers:
         text = (hip_dir / hdr_name).read_text(encoding="utf-8")
         assert "#ifdef __HIPCC__" in text or "#if defined(__HIPCC__)" in text, (
@@ -189,7 +191,12 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
         assert "#include <hip/hip_runtime.h>" in text, (
             f"{hdr_name} hip missing hip_runtime.h"
         )
-        if hdr_name in ("gmd_fused_loops.cuh", "gmd_lowir_ops.cuh"):
+        if hdr_name in (
+            "gmd_fused_loops.cuh",
+            "gmd_lowir_ops.cuh",
+            "gmd_lowir_aux.cuh",
+            "gmd_lowir_spatial.cuh",
+        ):
             assert "hipLaunchKernelGGL" in text
             assert "<<<" not in text
         else:
@@ -216,7 +223,7 @@ def test_codegen_compiler_contract_and_idempotent_incremental_write(
     assert main(["--check-compiler"]) == 0
 
     first = generate_all_headers(tmp_path)
-    assert first["written"] == 10
+    assert first["written"] == 12
     mtimes_before = {p.name: p.stat().st_mtime_ns for p in tmp_path.glob("*.cuh")}
 
     second = generate_all_headers(tmp_path)
@@ -322,14 +329,24 @@ def test_integrator_loops_multitarget_low_ir_backends(tmp_path: Path) -> None:
     assert main(["--out-dir", str(tmp_path), "--low-ir-target", "hip"]) == 0
     assert (tmp_path / "gmd_fused_loops_hip.hip").is_file()
 
-    # Verify Tier-1 low_ir structural MD kernels compile cleanly across all 5 targets
+    # Verify Tier-1, Aux MD, and Spatial NList low_ir kernels compile cleanly across all 5 targets
     # with zero RawStmt escape hatches.
-    from generativemd._codegen.compile_kernels import compile_lowir_ops_for_target
+    from generativemd._codegen.compile_kernels import (
+        compile_lowir_aux_for_target,
+        compile_lowir_ops_for_target,
+        compile_lowir_spatial_for_target,
+    )
 
     for tgt in ("cuda", "hip", "metal", "cpp", "wgsl"):
         art = compile_lowir_ops_for_target(tgt)
         assert len(art.kernel_stats) == 11
         assert sum(s.num_raw_stmts for s in art.kernel_stats.values()) == 0
+        art_aux = compile_lowir_aux_for_target(tgt)
+        assert len(art_aux.kernel_stats) == 11
+        assert sum(s.num_raw_stmts for s in art_aux.kernel_stats.values()) == 0
+        art_sp = compile_lowir_spatial_for_target(tgt)
+        assert len(art_sp.kernel_stats) == 10
+        assert sum(s.num_raw_stmts for s in art_sp.kernel_stats.values()) == 0
     art_ops_df64 = compile_lowir_ops_for_target(
         "metal", capabilities=APPLE_M3_DF64_CAPABILITIES, atomic_free_only=True
     )
@@ -426,8 +443,12 @@ def test_macos_metal_aot_shader_compilation(tmp_path: Path) -> None:
     assert cli_msl.is_file()
     _compile_msl("cli", cli_msl.read_text(encoding="utf-8"))
 
-    # AOT-compile Tier-1 low_ir structural MD shaders (FP32 and Dekker df64) via xcrun metal.
-    from generativemd._codegen.compile_kernels import compile_lowir_ops_for_target
+    # AOT-compile Tier-1, Aux MD, and Spatial NList low_ir Metal shaders via xcrun metal.
+    from generativemd._codegen.compile_kernels import (
+        compile_lowir_aux_for_target,
+        compile_lowir_ops_for_target,
+        compile_lowir_spatial_for_target,
+    )
 
     ops_fp32 = compile_lowir_ops_for_target("metal", capabilities=APPLE_M3_CAPABILITIES)
     assert len(ops_fp32.kernel_stats) == 11
@@ -438,6 +459,16 @@ def test_macos_metal_aot_shader_compilation(tmp_path: Path) -> None:
     )
     assert len(ops_df64.kernel_stats) == 10
     _compile_msl("tier1_ops_df64", ops_df64.source)
+
+    aux_fp32 = compile_lowir_aux_for_target("metal", capabilities=APPLE_M3_CAPABILITIES)
+    assert len(aux_fp32.kernel_stats) == 11
+    _compile_msl("aux_md_fp32", aux_fp32.source)
+
+    sp_fp32 = compile_lowir_spatial_for_target(
+        "metal", capabilities=APPLE_M3_CAPABILITIES
+    )
+    assert len(sp_fp32.kernel_stats) == 10
+    _compile_msl("spatial_nlist_fp32", sp_fp32.source)
 
 
 def test_modular_c_api_headers_compile_standalone(tmp_path: Path) -> None:

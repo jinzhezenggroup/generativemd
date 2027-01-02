@@ -175,6 +175,20 @@ gmd_add_codegen_group(lowir_ops
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/tier1_specs.py"
 )
+gmd_add_codegen_group(lowir_aux
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_aux.cuh"
+  SPEC_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/aux_md_specs.py"
+)
+gmd_add_codegen_group(lowir_spatial
+  OUTPUTS
+    "${GMD_GEN_DIR}/gmd_lowir_spatial.cuh"
+  SPEC_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/low_ir_helpers.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/generativemd/_codegen/spatial_nlist_specs.py"
+)
 add_custom_target(gmd_codegen DEPENDS ${GMD_GEN_HEADERS})
 
 set(GMD_INTERNAL_INCLUDE_DIRS
