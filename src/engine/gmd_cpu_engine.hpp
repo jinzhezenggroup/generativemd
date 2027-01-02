@@ -646,24 +646,6 @@ struct CpuEngine {
     }
   }
 
-  static inline void combine_lj_host(int32_t rule, double si, double sj, double ei, double ej,
-                                     double& sig, double& eps) {
-    if (rule == 2) {
-      if (si > 0.0 && sj > 0.0) {
-        const double si3 = si * si * si, sj3 = sj * sj * sj;
-        const double s6_sum = si3 * si3 + sj3 * sj3;
-        sig = std::pow(0.5 * s6_sum, 1.0 / 6.0);
-        eps = 2.0 * std::sqrt(ei * ej) * (si3 * sj3) / s6_sum;
-      } else {
-        sig = 0.0;
-        eps = 0.0;
-      }
-    } else {
-      sig = (rule == 1) ? std::sqrt(si * sj) : 0.5 * (si + sj);
-      eps = std::sqrt(ei * ej);
-    }
-  }
-
   inline void lookup_lj(int32_t i, int32_t j, double& sig, double& eps) const {
     if (n_lj_types > 0) {
       const int32_t ti = atom_lj_type[i];
@@ -672,83 +654,33 @@ struct CpuEngine {
       sig = lj_sig_tab[idx];
       eps = lj_eps_tab[idx];
     } else {
-      combine_lj_host(comb_rule, sigma[i], sigma[j], epsilon[i], epsilon[j], sig, eps);
+      gmd::combine_lj_pair(comb_rule, sigma[i], sigma[j], epsilon[i], epsilon[j], sig, eps);
     }
   }
 
   void precompute_lrc_sums() {
-    lrc_c6_sum = 0.0;
-    lrc_c12_sum = 0.0;
-    if (!disp_lrc || !enable_nonbonded) return;
-    auto accum_pair = [&](double w, double sig, double eps) {
-      if (sig <= 0.0 || eps <= 0.0 || w <= 0.0) return;
-      const double s3 = sig * sig * sig;
-      const double s6 = s3 * s3;
-      if (lj_form == 1) {
-        lrc_c6_sum += w * 3.0 * eps * s6;
-        lrc_c12_sum += w * 2.0 * eps * s6 * s3;  // stores C9 sum when lj_form == 1
-      } else {
-        lrc_c6_sum += w * 4.0 * eps * s6;
-        lrc_c12_sum += w * 4.0 * eps * s6 * s6;
-      }
-    };
-    if (n_lj_types > 0) {
-      std::vector<double> counts(n_lj_types, 0.0);
-      for (int32_t i = 0; i < n_atoms; ++i) counts[atom_lj_type[i]] += 1.0;
-      for (int32_t a = 0; a < n_lj_types; ++a) {
-        for (int32_t b = 0; b < n_lj_types; ++b) {
-          accum_pair(counts[a] * counts[b],
-                     lj_sig_tab[a * n_lj_types + b],
-                     lj_eps_tab[a * n_lj_types + b]);
-        }
-      }
+    if (!disp_lrc || !enable_nonbonded) {
+      lrc_c6_sum = 0.0;
+      lrc_c12_sum = 0.0;
       return;
     }
-    struct SigEpsClass {
-      double sig, eps, cnt;
-    };
-    std::vector<SigEpsClass> classes;
-    for (int32_t i = 0; i < n_atoms; ++i) {
-      if (epsilon[i] <= 0.0 || sigma[i] <= 0.0) continue;
-      bool found = false;
-      for (auto& c : classes) {
-        if (std::fabs(c.sig - sigma[i]) <= 1e-12 && std::fabs(c.eps - epsilon[i]) <= 1e-12) {
-          c.cnt += 1.0;
-          found = true;
-          break;
-        }
-      }
-      if (!found) classes.push_back({sigma[i], epsilon[i], 1.0});
-    }
-    for (const auto& ca : classes) {
-      for (const auto& cb : classes) {
-        double sig = 0.0, eps = 0.0;
-        combine_lj_host(comb_rule, ca.sig, cb.sig, ca.eps, cb.eps, sig, eps);
-        accum_pair(ca.cnt * cb.cnt, sig, eps);
-      }
-    }
+    gmd::precompute_lj_lrc_sums(
+        n_atoms, lj_form, comb_rule, n_lj_types,
+        atom_lj_type.empty() ? nullptr : atom_lj_type.data(),
+        lj_sig_tab.empty() ? nullptr : lj_sig_tab.data(),
+        lj_eps_tab.empty() ? nullptr : lj_eps_tab.data(),
+        sigma.empty() ? nullptr : sigma.data(),
+        epsilon.empty() ? nullptr : epsilon.data(),
+        lrc_c6_sum, lrc_c12_sum);
   }
 
   double compute_dispersion_lrc(double& vir_diag_add) const {
-    vir_diag_add = 0.0;
-    if (!disp_lrc || !enable_nonbonded || nb_rcut <= 0.0) return 0.0;
-    const double vol = box[0] * box[1] * box[2];
-    const double rc3 = nb_rcut * nb_rcut * nb_rcut;
-    if (lj_form == 1) {
-      const double rc6 = rc3 * rc3;
-      const double e_lrc =
-          (2.0 * kCpuPi / vol) * (lrc_c12_sum / (6.0 * rc6) - lrc_c6_sum / (3.0 * rc3));
-      const double w_tot =
-          (4.0 * kCpuPi / vol) * (0.75 * lrc_c12_sum / rc6 - lrc_c6_sum / rc3);
-      vir_diag_add = w_tot / 3.0;
-      return e_lrc;
+    if (!disp_lrc || !enable_nonbonded || nb_rcut <= 0.0) {
+      vir_diag_add = 0.0;
+      return 0.0;
     }
-    const double rc9 = rc3 * rc3 * rc3;
-    const double e_lrc = (2.0 * kCpuPi / vol) * (lrc_c12_sum / (9.0 * rc9) - lrc_c6_sum / (3.0 * rc3));
-    const double w_tot =
-        (4.0 * kCpuPi / vol) * (2.0 * lrc_c12_sum / (9.0 * rc9) - lrc_c6_sum / (3.0 * rc3));
-    vir_diag_add = w_tot / 3.0;
-    return e_lrc;
+    return gmd::compute_dispersion_lrc_from_sums(
+        lj_form, nb_rcut, box[0] * box[1] * box[2], lrc_c6_sum, lrc_c12_sum, vir_diag_add);
   }
 
   // Exact OpenMP reciprocal Ewald sum for CPU PME/Ewald mode (`coul_method == 1`),
@@ -1037,13 +969,8 @@ struct CpuEngine {
         const double irc9 = irc6 * irc2 * irc;
         const double irc12 = irc6 * irc6;
         const double sf_flag = disp_lrc ? 0.0 : 1.0;
-        const double erfc_arc = (coul_method == 1) ? 0.0 : std::erfc(beta_eff * nb_rcut);
-        const double A_rc = (coul_method == 1) ? 0.0 : (erfc_arc * irc);
-        const double B_rc =
-            (coul_method == 1)
-                ? 0.0
-                : (erfc_arc * irc2 +
-                   kCpuTwoOverSqrtPi * beta_eff * std::exp(-beta_eff * beta_eff * rc2) * irc);
+        double A_rc = 0.0, B_rc = 0.0;
+        gmd::compute_dsf_shift_coeffs(coul_method, beta_eff, nb_rcut, A_rc, B_rc);
 
         #pragma omp for schedule(dynamic, 16) nowait
         for (int32_t i = 0; i < n_atoms; ++i) {
@@ -1550,36 +1477,12 @@ struct CpuEngine {
   }
 
   void init_maxwell_boltzmann(double temp_k, uint64_t seed) {
-    std::fill(v.begin(), v.end(), 0.0);
+    gmd::init_maxwell_boltzmann_host(n_atoms, mass.data(), temp_k, seed, v.data(),
+                                     /*rescale_to_temp=*/false);
     if (temp_k <= 0.0) return;
-    std::mt19937_64 rng(seed);
-    std::normal_distribution<double> norm(0.0, 1.0);
-    double px = 0.0, py = 0.0, pz = 0.0, m_tot = 0.0;
-    int32_t n_real = 0;
-    for (int32_t i = 0; i < n_atoms; ++i) {
-      if (mass[i] <= 0.0) continue;
-      ++n_real;
-      const double sd = std::sqrt(kCpuBoltzEv * temp_k / (kCpuMvv2e * mass[i]));
-      v[3 * i + 0] = sd * norm(rng);
-      v[3 * i + 1] = sd * norm(rng);
-      v[3 * i + 2] = sd * norm(rng);
-      px += mass[i] * v[3 * i + 0];
-      py += mass[i] * v[3 * i + 1];
-      pz += mass[i] * v[3 * i + 2];
-      m_tot += mass[i];
-    }
-    const int64_t ndof = constrained_ndof();
-    if (n_real > 1 && m_tot > 0.0) {
-      for (int32_t i = 0; i < n_atoms; ++i) {
-        if (mass[i] <= 0.0) continue;
-        v[3 * i + 0] -= px / m_tot;
-        v[3 * i + 1] -= py / m_tot;
-        v[3 * i + 2] -= pz / m_tot;
-      }
-    }
     apply_velocity_constraints();
     const double ke = compute_ke();
-    const double target_ke = 0.5 * static_cast<double>(ndof) * kCpuBoltzEv * temp_k;
+    const double target_ke = 0.5 * static_cast<double>(constrained_ndof()) * kCpuBoltzEv * temp_k;
     if (ke > 0.0) {
       const double sc = std::sqrt(target_ke / ke);
       for (double& vi : v) vi *= sc;

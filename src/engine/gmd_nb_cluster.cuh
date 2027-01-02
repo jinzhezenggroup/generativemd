@@ -37,29 +37,32 @@
 
 namespace gmd {
 
-// Compute 2D-column + z-quantized sort key `(col_id << 16) | z_q16` for local atoms [0..nlocal),
-// and count atoms per 2D column.
+// Compute 2D-column + z-quantized sort key `(col_id << 16) | z_q16` for local atoms [0..n_items)
+// or an indexed subset `d_items[stride * idx]`, optionally counting per-column occupancy.
 inline __global__ void compute_col_z_keys_kernel(
-    int32_t nlocal,
+    int32_t n_items,
+    int32_t stride,
     double ox, double oy, double oz,
     double inv_sx, double inv_sy, double inv_sz,
     int32_t nx, int32_t ny,
+    const int32_t* __restrict__ d_items,
     const double* __restrict__ d_x,
     uint32_t* __restrict__ d_keys,
     int32_t* __restrict__ d_vals,
-    int32_t* __restrict__ d_col_cnt) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nlocal) return;
-  const float fx = static_cast<float>((__ldg(d_x + 3 * i + 0) - ox) * inv_sx);
-  const float fy = static_cast<float>((__ldg(d_x + 3 * i + 1) - oy) * inv_sy);
-  const float fz = static_cast<float>((__ldg(d_x + 3 * i + 2) - oz) * inv_sz);
+    int32_t* __restrict__ d_col_cnt = nullptr) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_items) return;
+  const int32_t a = (d_items != nullptr) ? __ldg(d_items + stride * idx) : idx;
+  const float fx = static_cast<float>((__ldg(d_x + 3 * a + 0) - ox) * inv_sx);
+  const float fy = static_cast<float>((__ldg(d_x + 3 * a + 1) - oy) * inv_sy);
+  const float fz = static_cast<float>((__ldg(d_x + 3 * a + 2) - oz) * inv_sz);
   const int32_t ix = min(nx - 1, max(0, static_cast<int32_t>(floorf(fx * static_cast<float>(nx)))));
   const int32_t iy = min(ny - 1, max(0, static_cast<int32_t>(floorf(fy * static_cast<float>(ny)))));
   const int32_t col = ix * ny + iy;
   const uint32_t zq = static_cast<uint32_t>(fminf(fmaxf(fz * 65535.0f, 0.0f), 65535.0f));
-  d_keys[i] = (static_cast<uint32_t>(col) << 16) | zq;
-  d_vals[i] = i;
-  atomicAdd(d_col_cnt + col, 1);
+  d_keys[idx] = (static_cast<uint32_t>(col) << 16) | zq;
+  d_vals[idx] = idx;
+  if (d_col_cnt != nullptr) atomicAdd(d_col_cnt + col, 1);
 }
 
 inline __global__ void counts_to_cluster_counts_kernel(
@@ -271,18 +274,6 @@ inline __global__ void count_cluster_cells_kernel(
   const int32_t cid = (ix * ncy + iy) * ncz + iz;
   d_c_cell[c] = cid;
   atomicAdd(d_cell_cnt + cid, 1);
-}
-
-inline __global__ void scatter_cluster_cells_kernel(
-    int32_t n_clusters,
-    const int32_t* __restrict__ d_c_cell,
-    int32_t* __restrict__ d_cell_write,
-    int32_t* __restrict__ d_cell_clusters) {
-  const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (c >= n_clusters) return;
-  const int32_t cid = d_c_cell[c];
-  const int32_t dst = atomicAdd(d_cell_write + cid, 1);
-  d_cell_clusters[dst] = c;
 }
 
 __device__ __forceinline__ float aabb_dist2(const float4& a_min, const float4& a_max,
@@ -922,9 +913,9 @@ struct GpuClusterNbState {
     if (nlocal > 0) {
       cudaMemsetAsync(d_bkt_cnt, 0, static_cast<size_t>(n_cols + 1) * sizeof(int32_t), stream);
       compute_col_z_keys_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-          nlocal, loc_min[0], loc_min[1], loc_min[2],
+          nlocal, 1, loc_min[0], loc_min[1], loc_min[2],
           1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
-          nx, ny, d_x, d_keys_in, d_idx_in, d_bkt_cnt);
+          nx, ny, nullptr, d_x, d_keys_in, d_idx_in, d_bkt_cnt);
       size_t tmp_b = sort_tmp_bytes;
       cub::DeviceRadixSort::SortPairs(
           d_sort_tmp, tmp_b, d_keys_in, d_keys_out, d_idx_in, d_idx_out, nlocal, 0, 32, stream);
@@ -1034,8 +1025,8 @@ struct GpuClusterNbState {
     cudaMemcpyAsync(d_cell_write, d_cell_start,
                     static_cast<size_t>(ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
     if (n_call > 0) {
-      scatter_cluster_cells_kernel<<<(n_call + 255) / 256, 256, 0, stream>>>(
-          n_call, d_c_cell, d_cell_write, d_cell_clusters);
+      scatter_cells_kernel<<<(n_call + 255) / 256, 256, 0, stream>>>(
+          n_call, nullptr, d_c_cell, d_cell_write, nullptr, d_cell_clusters);
     }
 
     // 5. Count & fill interacting cluster pairs + precompute 64-bit exclusion bitmasks.
@@ -1118,15 +1109,10 @@ struct GpuClusterNbState {
     }
     const float rcut = static_cast<float>(rcut_d);
     const float alpha = static_cast<float>(alpha_d);
-    float A_rc = 0.0f, B_rc = 0.0f;
-    if (coul_method != 1) {
-      const double ar = alpha_d * rcut_d;
-      const double erfc_arc = std::erfc(ar);
-      const double g_arc = kTwoOverSqrtPi * std::exp(-ar * ar);
-      const double inv_rc = 1.0 / rcut_d;
-      A_rc = static_cast<float>(erfc_arc * inv_rc);
-      B_rc = static_cast<float>(erfc_arc * inv_rc * inv_rc + g_arc * alpha_d * inv_rc);
-    }
+    double A_rc_d = 0.0, B_rc_d = 0.0;
+    compute_dsf_shift_coeffs(coul_method, alpha_d, rcut_d, A_rc_d, B_rc_d);
+    const float A_rc = static_cast<float>(A_rc_d);
+    const float B_rc = static_cast<float>(B_rc_d);
 
     const int ev_mode = (d_pe_ptr != nullptr) ? 2 : ((d_vir_ptr != nullptr) ? 1 : 0);
     const int split_k = (n_ci <= 600) ? 8 : ((n_ci <= 1600) ? 4 : ((n_ci <= 4000) ? 2 : 1));
