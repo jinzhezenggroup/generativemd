@@ -156,7 +156,7 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
     ):
         assert sym in ops_hdr
 
-    # Verify ALL 12 generated headers carry portable dual CUDA + AMD ROCm HIP guards
+    # Verify ALL 14 generated headers carry portable dual CUDA + AMD ROCm HIP guards
     # and can also emit pure-HIP headers without any cuda_runtime.h dependency.
     expected_headers = (
         "gmd_indexed_kernels.cuh",
@@ -171,6 +171,8 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
         "gmd_lowir_ops.cuh",
         "gmd_lowir_aux.cuh",
         "gmd_lowir_spatial.cuh",
+        "gmd_lowir_cluster_nb.cuh",
+        "gmd_lowir_water_nb.cuh",
     )
     for hdr_name in expected_headers:
         text = (tmp_path / hdr_name).read_text(encoding="utf-8")
@@ -182,7 +184,7 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
 
     hip_dir = tmp_path / "hip_only"
     hip_stats = generate_all_headers(hip_dir, device_target="hip")
-    assert hip_stats["written"] == 12
+    assert hip_stats["written"] == 14
     for hdr_name in expected_headers:
         text = (hip_dir / hdr_name).read_text(encoding="utf-8")
         assert "#ifdef __HIPCC__" in text or "#if defined(__HIPCC__)" in text, (
@@ -196,6 +198,8 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
             "gmd_lowir_ops.cuh",
             "gmd_lowir_aux.cuh",
             "gmd_lowir_spatial.cuh",
+            "gmd_lowir_cluster_nb.cuh",
+            "gmd_lowir_water_nb.cuh",
         ):
             assert "hipLaunchKernelGGL" in text
             assert "<<<" not in text
@@ -223,7 +227,7 @@ def test_codegen_compiler_contract_and_idempotent_incremental_write(
     assert main(["--check-compiler"]) == 0
 
     first = generate_all_headers(tmp_path)
-    assert first["written"] == 12
+    assert first["written"] == 14
     mtimes_before = {p.name: p.stat().st_mtime_ns for p in tmp_path.glob("*.cuh")}
 
     second = generate_all_headers(tmp_path)
@@ -329,12 +333,14 @@ def test_integrator_loops_multitarget_low_ir_backends(tmp_path: Path) -> None:
     assert main(["--out-dir", str(tmp_path), "--low-ir-target", "hip"]) == 0
     assert (tmp_path / "gmd_fused_loops_hip.hip").is_file()
 
-    # Verify Tier-1, Aux MD, and Spatial NList low_ir kernels compile cleanly across all 5 targets
-    # with zero RawStmt escape hatches.
+    # Verify ALL 5 low_ir MD kernel groups (64 kernels total) compile cleanly across
+    # all 5 targets with zero RawStmt escape hatches.
     from generativemd._codegen.compile_kernels import (
         compile_lowir_aux_for_target,
+        compile_lowir_cluster_nb_for_target,
         compile_lowir_ops_for_target,
         compile_lowir_spatial_for_target,
+        compile_lowir_water_nb_for_target,
     )
 
     for tgt in ("cuda", "hip", "metal", "cpp", "wgsl"):
@@ -347,6 +353,12 @@ def test_integrator_loops_multitarget_low_ir_backends(tmp_path: Path) -> None:
         art_sp = compile_lowir_spatial_for_target(tgt)
         assert len(art_sp.kernel_stats) == 10
         assert sum(s.num_raw_stmts for s in art_sp.kernel_stats.values()) == 0
+        art_cl = compile_lowir_cluster_nb_for_target(tgt)
+        assert len(art_cl.kernel_stats) == 13
+        assert sum(s.num_raw_stmts for s in art_cl.kernel_stats.values()) == 0
+        art_wt = compile_lowir_water_nb_for_target(tgt)
+        assert len(art_wt.kernel_stats) == 19
+        assert sum(s.num_raw_stmts for s in art_wt.kernel_stats.values()) == 0
     art_ops_df64 = compile_lowir_ops_for_target(
         "metal", capabilities=APPLE_M3_DF64_CAPABILITIES, atomic_free_only=True
     )
@@ -443,11 +455,13 @@ def test_macos_metal_aot_shader_compilation(tmp_path: Path) -> None:
     assert cli_msl.is_file()
     _compile_msl("cli", cli_msl.read_text(encoding="utf-8"))
 
-    # AOT-compile Tier-1, Aux MD, and Spatial NList low_ir Metal shaders via xcrun metal.
+    # AOT-compile ALL 64 low_ir MD Metal shaders via xcrun metal on macOS.
     from generativemd._codegen.compile_kernels import (
         compile_lowir_aux_for_target,
+        compile_lowir_cluster_nb_for_target,
         compile_lowir_ops_for_target,
         compile_lowir_spatial_for_target,
+        compile_lowir_water_nb_for_target,
     )
 
     ops_fp32 = compile_lowir_ops_for_target("metal", capabilities=APPLE_M3_CAPABILITIES)
@@ -469,6 +483,18 @@ def test_macos_metal_aot_shader_compilation(tmp_path: Path) -> None:
     )
     assert len(sp_fp32.kernel_stats) == 10
     _compile_msl("spatial_nlist_fp32", sp_fp32.source)
+
+    cl_fp32 = compile_lowir_cluster_nb_for_target(
+        "metal", capabilities=APPLE_M3_CAPABILITIES
+    )
+    assert len(cl_fp32.kernel_stats) == 13
+    _compile_msl("cluster_nb_fp32", cl_fp32.source)
+
+    wt_fp32 = compile_lowir_water_nb_for_target(
+        "metal", capabilities=APPLE_M3_CAPABILITIES
+    )
+    assert len(wt_fp32.kernel_stats) == 19
+    _compile_msl("water_nb_fp32", wt_fp32.source)
 
 
 def test_modular_c_api_headers_compile_standalone(tmp_path: Path) -> None:

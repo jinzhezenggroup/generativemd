@@ -33,242 +33,12 @@
 #include "gmd_fused_loops.cuh"
 #include "gmd_kernels.cuh"
 #include "gmd_spatial_pairs.cuh"
+#include "gmd_lowir_cluster_nb.cuh"
 
 namespace gmd {
 
-// Compute 2D-column + z-quantized sort key `(col_id << 16) | z_q16` for local atoms [0..n_items)
-// or an indexed subset `d_items[stride * idx]`, optionally counting per-column occupancy.
-inline __global__ void compute_col_z_keys_kernel(
-    int32_t n_items,
-    int32_t stride,
-    double ox, double oy, double oz,
-    double inv_sx, double inv_sy, double inv_sz,
-    int32_t nx, int32_t ny,
-    const int32_t* __restrict__ d_items,
-    const double* __restrict__ d_x,
-    uint32_t* __restrict__ d_keys,
-    int32_t* __restrict__ d_vals,
-    int32_t* __restrict__ d_col_cnt = nullptr) {
-  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_items) return;
-  const int32_t a = (d_items != nullptr) ? __ldg(d_items + stride * idx) : idx;
-  const float fx = static_cast<float>((__ldg(d_x + 3 * a + 0) - ox) * inv_sx);
-  const float fy = static_cast<float>((__ldg(d_x + 3 * a + 1) - oy) * inv_sy);
-  const float fz = static_cast<float>((__ldg(d_x + 3 * a + 2) - oz) * inv_sz);
-  const int32_t ix = min(nx - 1, max(0, static_cast<int32_t>(floorf(fx * static_cast<float>(nx)))));
-  const int32_t iy = min(ny - 1, max(0, static_cast<int32_t>(floorf(fy * static_cast<float>(ny)))));
-  const int32_t col = ix * ny + iy;
-  const uint32_t zq = static_cast<uint32_t>(fminf(fmaxf(fz * 65535.0f, 0.0f), 65535.0f));
-  d_keys[idx] = (static_cast<uint32_t>(col) << 16) | zq;
-  d_vals[idx] = idx;
-  if (d_col_cnt != nullptr) atomicAdd(d_col_cnt + col, 1);
-}
-
-// `counts_to_cluster_counts_*` and `init_cluster_slots_empty` are compiled via
-// generative-compiler into `gmd_lowir_ops.cuh` (`gmd::compiled_ops`).
-
-// Scatter sorted local atoms directly into per-column 8-atom clusters (never crossing columns).
-inline __global__ void scatter_local_col_clusters_kernel(
-    int32_t nlocal,
-    const uint32_t* __restrict__ d_sorted_keys,
-    const int32_t* __restrict__ d_sorted_atoms,
-    const int32_t* __restrict__ d_col_a_off,
-    const int32_t* __restrict__ d_col_c_off,
-    const int32_t* __restrict__ d_tag,
-    const int32_t* __restrict__ d_nb_atom_type,
-    const double* __restrict__ d_q,
-    int32_t* __restrict__ d_c2a,
-    int32_t* __restrict__ d_c_owner,
-    int32_t* __restrict__ d_ctype,
-    float* __restrict__ d_c_q) {
-  const int32_t k = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (k >= nlocal) return;
-  const int32_t col = static_cast<int32_t>(d_sorted_keys[k] >> 16);
-  const int32_t rank = k - __ldg(d_col_a_off + col);
-  const int32_t c_idx = __ldg(d_col_c_off + col) + (rank >> 3);
-  const int32_t slot = c_idx * 8 + (rank & 7);
-  const int32_t a = d_sorted_atoms[k];
-  const int32_t owner = d_tag ? (__ldg(d_tag + a) - 1) : a;
-  d_c2a[slot] = a;
-  d_c_owner[slot] = owner;
-  d_ctype[slot] = __ldg(d_nb_atom_type + owner);
-  d_c_q[slot] = static_cast<float>(__ldg(d_q + owner));
-}
-
-// Count ghost atoms [nlocal..nall) into tight ~4.3 A 3D cells (zero radix sort!).
-inline __global__ void count_ghost_3d_cells_kernel(
-    int32_t nlocal,
-    int32_t nghost,
-    double ox, double oy, double oz,
-    double inv_hx, double inv_hy, double inv_hz,
-    int32_t gx, int32_t gy, int32_t gz,
-    const double* __restrict__ d_x,
-    int32_t* __restrict__ d_ghost_cell,
-    int32_t* __restrict__ d_gcell_cnt) {
-  const int32_t g = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (g >= nghost) return;
-  const int32_t a = nlocal + g;
-  const int32_t ix = min(gx - 1, max(0, static_cast<int32_t>(floor((__ldg(d_x + 3 * a + 0) - ox) * inv_hx))));
-  const int32_t iy = min(gy - 1, max(0, static_cast<int32_t>(floor((__ldg(d_x + 3 * a + 1) - oy) * inv_hy))));
-  const int32_t iz = min(gz - 1, max(0, static_cast<int32_t>(floor((__ldg(d_x + 3 * a + 2) - oz) * inv_hz))));
-  const int32_t cid = (ix * gy + iy) * gz + iz;
-  d_ghost_cell[g] = cid;
-  atomicAdd(d_gcell_cnt + cid, 1);
-}
-
-// Scatter ghost atoms directly into per-3D-cell 8-atom clusters starting at `n_ci`.
-inline __global__ void scatter_ghost_3d_clusters_kernel(
-    int32_t nlocal,
-    int32_t nghost,
-    int32_t n_ci,
-    const int32_t* __restrict__ d_ghost_cell,
-    int32_t* __restrict__ d_gcell_write,
-    const int32_t* __restrict__ d_gcell_c_off,
-    const int32_t* __restrict__ d_tag,
-    const int32_t* __restrict__ d_nb_atom_type,
-    const double* __restrict__ d_q,
-    int32_t* __restrict__ d_c2a,
-    int32_t* __restrict__ d_c_owner,
-    int32_t* __restrict__ d_ctype,
-    float* __restrict__ d_c_q) {
-  const int32_t g = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (g >= nghost) return;
-  const int32_t cid = d_ghost_cell[g];
-  const int32_t rank = atomicAdd(d_gcell_write + cid, 1);
-  const int32_t c_idx = n_ci + __ldg(d_gcell_c_off + cid) + (rank >> 3);
-  const int32_t slot = c_idx * 8 + (rank & 7);
-  const int32_t a = nlocal + g;
-  const int32_t owner = __ldg(d_tag + a) - 1;
-  d_c2a[slot] = a;
-  d_c_owner[slot] = owner;
-  d_ctype[slot] = __ldg(d_nb_atom_type + owner);
-  d_c_q[slot] = static_cast<float>(__ldg(d_q + owner));
-}
-
-// Per-step coalesced coordinate pack: FP64 d_x[a] - lo -> FP32 float4(x, y, z, q).
-inline __global__ void pack_cluster_x4_kernel(
-    int32_t total_slots,
-    double lo0, double lo1, double lo2,
-    const int32_t* __restrict__ d_c2a,
-    const float* __restrict__ d_c_q,
-    const double* __restrict__ d_x,
-    float4* __restrict__ d_cx4) {
-  const int32_t slot = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (slot >= total_slots) return;
-  const int32_t a = __ldg(d_c2a + slot);
-  if (a >= 0) {
-    const float x = static_cast<float>(__ldg(d_x + 3 * a + 0) - lo0);
-    const float y = static_cast<float>(__ldg(d_x + 3 * a + 1) - lo1);
-    const float z = static_cast<float>(__ldg(d_x + 3 * a + 2) - lo2);
-    d_cx4[slot] = make_float4(x, y, z, __ldg(d_c_q + slot));
-  } else {
-    d_cx4[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  }
-}
-
-// Compute tight AABB (bbmin, bbmax) for each 8-slot cluster (optionally including 2 extra
-// companion site arrays d_cx_ext1/d_cx_ext2 for 3-site all-atom water AABBs) and optionally
-// record the global max cluster extent into d_max_span_bits.
-inline __global__ void compute_cluster_bbox_kernel(
-    int32_t n_clusters,
-    const int32_t* __restrict__ d_c2a,
-    const float4* __restrict__ d_cx4,
-    float4* __restrict__ d_bbmin,
-    float4* __restrict__ d_bbmax,
-    uint32_t* __restrict__ d_max_span_bits = nullptr,
-    const float4* __restrict__ d_cx_ext1 = nullptr,
-    const float4* __restrict__ d_cx_ext2 = nullptr) {
-  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int32_t c = tid >> 3;
-  const int lane = tid & 7;
-  if (c >= n_clusters) return;
-
-  const unsigned submask = 0xFFu << (threadIdx.x & 24);
-  const int32_t slot = c * 8 + lane;
-  const int32_t a = __ldg(d_c2a + slot);
-
-  float minx = 1e30f, miny = 1e30f, minz = 1e30f;
-  float maxx = -1e30f, maxy = -1e30f, maxz = -1e30f;
-  if (a >= 0) {
-    const float4 xq = __ldg(d_cx4 + slot);
-    minx = maxx = xq.x;
-    miny = maxy = xq.y;
-    minz = maxz = xq.z;
-    if (d_cx_ext1 != nullptr && d_cx_ext2 != nullptr) {
-      const float4 e1 = __ldg(d_cx_ext1 + slot);
-      const float4 e2 = __ldg(d_cx_ext2 + slot);
-      minx = fminf(minx, fminf(e1.x, e2.x));
-      miny = fminf(miny, fminf(e1.y, e2.y));
-      minz = fminf(minz, fminf(e1.z, e2.z));
-      maxx = fmaxf(maxx, fmaxf(e1.x, e2.x));
-      maxy = fmaxf(maxy, fmaxf(e1.y, e2.y));
-      maxz = fmaxf(maxz, fmaxf(e1.z, e2.z));
-    }
-  }
-
-#pragma unroll
-  for (int off = 4; off >= 1; off >>= 1) {
-    minx = fminf(minx, dev::shfl_xor_sync(submask, minx, off, 8));
-    miny = fminf(miny, dev::shfl_xor_sync(submask, miny, off, 8));
-    minz = fminf(minz, dev::shfl_xor_sync(submask, minz, off, 8));
-    maxx = fmaxf(maxx, dev::shfl_xor_sync(submask, maxx, off, 8));
-    maxy = fmaxf(maxy, dev::shfl_xor_sync(submask, maxy, off, 8));
-    maxz = fmaxf(maxz, dev::shfl_xor_sync(submask, maxz, off, 8));
-  }
-
-  if (lane == 0) {
-    d_bbmin[c] = make_float4(minx, miny, minz, 0.0f);
-    d_bbmax[c] = make_float4(maxx, maxy, maxz, 0.0f);
-    if (d_max_span_bits != nullptr) {
-      const float span = fmaxf(maxx - minx, fmaxf(maxy - miny, maxz - minz));
-      if (span > 0.0f) atomicMax(d_max_span_bits, __float_as_uint(span));
-    }
-  }
-}
-
-// Bin cluster centers into a 3D cell grid of dimensions (ncx, ncy, ncz),
-// either in Cartesian AABB coordinates (kFracPeriodic=false) or fractional
-// periodic [0, 1)^3 coordinates (kFracPeriodic=true, exact for triclinic cells).
-template <bool kFracPeriodic = false>
-inline __global__ void count_cluster_cells_kernel(
-    int32_t n_clusters,
-    float ox, float oy, float oz,
-    float inv_hx, float inv_hy, float inv_hz,
-    int32_t ncx, int32_t ncy, int32_t ncz,
-    const float4* __restrict__ d_bbmin,
-    const float4* __restrict__ d_bbmax,
-    int32_t* __restrict__ d_c_cell,
-    int32_t* __restrict__ d_cell_cnt,
-    GmdBox cell = GmdBox{}) {
-  const int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (c >= n_clusters) return;
-  const float4 bmin = __ldg(d_bbmin + c);
-  const float4 bmax = __ldg(d_bbmax + c);
-  int32_t ix, iy, iz;
-  if constexpr (kFracPeriodic) {
-    const double cx = 0.5 * static_cast<double>(bmin.x + bmax.x);
-    const double cy = 0.5 * static_cast<double>(bmin.y + bmax.y);
-    const double cz = 0.5 * static_cast<double>(bmin.z + bmax.z);
-    double fx, fy, fz;
-    cell.cart_to_frac(cx, cy, cz, fx, fy, fz);
-    fx -= floor(fx);
-    fy -= floor(fy);
-    fz -= floor(fz);
-    ix = min(ncx - 1, max(0, static_cast<int32_t>(floor(fx * static_cast<double>(ncx)))));
-    iy = min(ncy - 1, max(0, static_cast<int32_t>(floor(fy * static_cast<double>(ncy)))));
-    iz = min(ncz - 1, max(0, static_cast<int32_t>(floor(fz * static_cast<double>(ncz)))));
-  } else {
-    const float cx = 0.5f * (bmin.x + bmax.x);
-    const float cy = 0.5f * (bmin.y + bmax.y);
-    const float cz = 0.5f * (bmin.z + bmax.z);
-    ix = min(ncx - 1, max(0, static_cast<int32_t>(floorf((cx - ox) * inv_hx))));
-    iy = min(ncy - 1, max(0, static_cast<int32_t>(floorf((cy - oy) * inv_hy))));
-    iz = min(ncz - 1, max(0, static_cast<int32_t>(floorf((cz - oz) * inv_hz))));
-  }
-  const int32_t cid = (ix * ncy + iy) * ncz + iz;
-  d_c_cell[c] = cid;
-  atomicAdd(d_cell_cnt + cid, 1);
-}
+// All cluster-tile NB builder kernels are compiled via generative-compiler
+// into `gmd_lowir_cluster_nb.cuh` (`gmd::compiled_cluster_nb`).
 
 // Shared GPU 3D cell-grid binning pipeline (count -> ExclusiveSum -> scatter)
 // reused by both generic atom-cluster NB and water/solute cluster NB engines.
@@ -287,9 +57,22 @@ inline void bin_clusters_3d_gpu(int32_t n_clusters,
   const int32_t ncells = ncx * ncy * ncz;
   dev::zero_async(d_cell_cnt, static_cast<size_t>(ncells + 1), stream, "nb.bin_zero_cnt");
   if (n_clusters > 0) {
-    count_cluster_cells_kernel<kFracPeriodic><<<(n_clusters + 255) / 256, 256, 0, stream>>>(
-        n_clusters, ox, oy, oz, inv_hx, inv_hy, inv_hz, ncx, ncy, ncz,
-        d_bbmin, d_bbmax, d_c_cell, d_cell_cnt, cell);
+    const uint32_t blk_c = static_cast<uint32_t>((n_clusters + 255) / 256);
+    if constexpr (kFracPeriodic) {
+      dev::check_status(
+          compiled_cluster_nb::launch_count_cluster_cells_frac(
+              n_clusters, ox, oy, oz, inv_hx, inv_hy, inv_hz, ncx, ncy, ncz,
+              reinterpret_cast<const float*>(d_bbmin), reinterpret_cast<const float*>(d_bbmax),
+              d_c_cell, d_cell_cnt, GMD_CELL_ARGS(cell), blk_c, 256u, 0, stream),
+          "nb.count_cluster_cells_frac");
+    } else {
+      dev::check_status(
+          compiled_cluster_nb::launch_count_cluster_cells_cart(
+              n_clusters, ox, oy, oz, inv_hx, inv_hy, inv_hz, ncx, ncy, ncz,
+              reinterpret_cast<const float*>(d_bbmin), reinterpret_cast<const float*>(d_bbmax),
+              d_c_cell, d_cell_cnt, GMD_CELL_ARGS(cell), blk_c, 256u, 0, stream),
+          "nb.count_cluster_cells_cart");
+    }
   }
   dev::exclusive_sum_async(d_tmp, tmp_bytes, d_cell_cnt, d_cell_start, ncells + 1, stream,
                            "nb.bin_scan");
@@ -336,270 +119,6 @@ inline dev::StatusCode launch_nb_1x1_dispatch(
       rcut, kcoul, rcut_coul, alpha, A_rc, B_rc,
       d_row_ptr, d_col_idx, d_excl, d_c2a, d_cx4, d_ctype,
       d_f_f32, d_f, d_pe_ptr, d_vir_ptr, d_inner_end, ev_mode, split_k, stream);
-}
-
-__device__ __forceinline__ float aabb_dist2(const float4& a_min, const float4& a_max,
-                                            const float4& b_min, const float4& b_max) {
-  const float dx = fmaxf(0.0f, fmaxf(a_min.x - b_max.x, b_min.x - a_max.x));
-  const float dy = fmaxf(0.0f, fmaxf(a_min.y - b_max.y, b_min.y - a_max.y));
-  const float dz = fmaxf(0.0f, fmaxf(a_min.z - b_max.z, b_min.z - a_max.z));
-  return fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-}
-
-// Compute exact global maximum squared distance among topology exclusion pairs (i, j)
-// under minimum-image convention (full local range or optional `d_subset_atoms` subset).
-inline __global__ void compute_max_excl_dist2_kernel(
-    int32_t n_items,
-    GmdBox cell,
-    const double* __restrict__ d_x,
-    const int32_t* __restrict__ d_excl_row_ptr,
-    const int32_t* __restrict__ d_excl_col_idx,
-    uint32_t* __restrict__ d_max_excl_r2_bits,
-    const int32_t* __restrict__ d_subset_atoms = nullptr,
-    int32_t nlocal_limit = -1) {
-  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int32_t lim = (nlocal_limit > 0) ? nlocal_limit : n_items;
-  float max_r2 = 0.0f;
-  if (tid < n_items) {
-    const int32_t i = (d_subset_atoms != nullptr) ? __ldg(d_subset_atoms + tid) : tid;
-    const int32_t beg = __ldg(d_excl_row_ptr + i);
-    const int32_t end = __ldg(d_excl_row_ptr + i + 1);
-    if (end > beg) {
-      const double xi = __ldg(d_x + 3 * i + 0);
-      const double yi = __ldg(d_x + 3 * i + 1);
-      const double zi = __ldg(d_x + 3 * i + 2);
-      for (int32_t p = beg; p < end; ++p) {
-        const int32_t j = __ldg(d_excl_col_idx + p);
-        if (j <= i || j >= lim) continue;
-        double dx, dy, dz;
-        mic_delta(xi, yi, zi,
-                  __ldg(d_x + 3 * j + 0), __ldg(d_x + 3 * j + 1), __ldg(d_x + 3 * j + 2),
-                  cell, dx, dy, dz);
-        max_r2 = fmaxf(max_r2, static_cast<float>(dx * dx + dy * dy + dz * dz));
-      }
-    }
-  }
-#pragma unroll
-  for (int off = 16; off >= 1; off >>= 1) {
-    max_r2 = fmaxf(max_r2, dev::shfl_xor_sync(0xffffffffu, max_r2, off));
-  }
-  if ((threadIdx.x & 31) == 0 && max_r2 > 0.0f) {
-    atomicMax(d_max_excl_r2_bits, __float_as_uint(max_r2));
-  }
-}
-
-// 4 warps (128 threads = 1 block) per local i-cluster: count or fill interacting j-clusters
-// across the 27 neighbor cells with checkerboard half-list balancing.
-template <bool kFill>
-inline __global__ void __launch_bounds__(128) cluster_pairs_kernel(
-    int32_t n_ci,
-    int32_t ncx, int32_t ncy, int32_t ncz,
-    float r_list_sq,
-    const int32_t* __restrict__ d_c_cell,
-    const int32_t* __restrict__ d_cell_start,
-    const int32_t* __restrict__ d_cell_clusters,
-    const float4* __restrict__ d_bbmin,
-    const float4* __restrict__ d_bbmax,
-    int32_t* __restrict__ d_cnt_or_row_ptr,
-    int32_t* __restrict__ d_cp_ci,
-    int32_t* __restrict__ d_cp_col_idx) {
-  const int32_t ci = static_cast<int32_t>(blockIdx.x);
-  if (ci >= n_ci) return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  __shared__ int32_t s_out_pos;
-  if constexpr (kFill) {
-    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + ci);
-    __syncthreads();
-  }
-
-  const float4 bi_min = __ldg(d_bbmin + ci);
-  const float4 bi_max = __ldg(d_bbmax + ci);
-  const int32_t cid = __ldg(d_c_cell + ci);
-  const int32_t iz = cid % ncz, tmp = cid / ncz, iy = tmp % ncy, ix = tmp / ncy;
-
-  int32_t cnt = 0;
-  for (int c_off = wid; c_off < 27; c_off += 4) {
-    const int nx = ix + (c_off / 9) - 1;
-    const int ny = iy + ((c_off / 3) % 3) - 1;
-    const int nz = iz + (c_off % 3) - 1;
-    if (nx < 0 || nx >= ncx || ny < 0 || ny >= ncy || nz < 0 || nz >= ncz) continue;
-    const int ncid = (nx * ncy + ny) * ncz + nz;
-    const int beg = __ldg(d_cell_start + ncid);
-    const int end = __ldg(d_cell_start + ncid + 1);
-    for (int p_base = beg; p_base < end; p_base += 32) {
-      const int p = p_base + lane;
-      int cj = -1;
-      bool keep = false;
-      if (p < end) {
-        cj = __ldg(d_cell_clusters + p);
-        bool allow = true;
-        if (cj < n_ci && cj != ci) {
-          allow = (((ci + cj) & 1) != 0) ? (cj > ci) : (cj < ci);
-        }
-        if (allow) {
-          keep = (aabb_dist2(bi_min, bi_max, __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <=
-                  r_list_sq);
-        }
-      }
-      if constexpr (kFill) {
-        const unsigned mask = dev::warp32_ballot(keep);
-        const int pop = __popc(mask);
-        if (pop > 0) {
-          int32_t w_base = 0;
-          if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-          w_base = dev::shfl_sync(0xffffffffu, w_base, 0);
-          if (keep) {
-            const int rank = __popc(mask & ((1u << lane) - 1u));
-            d_cp_ci[w_base + rank] = ci;
-            d_cp_col_idx[w_base + rank] = cj;
-          }
-        }
-      } else {
-        if (keep) ++cnt;
-      }
-    }
-  }
-  if constexpr (!kFill) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {
-      cnt += dev::shfl_down_sync(0xffffffffu, cnt, off);
-    }
-    __shared__ int32_t s_wcnt[4];
-    if (lane == 0) s_wcnt[wid] = cnt;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      d_cnt_or_row_ptr[ci] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
-    }
-  }
-}
-
-// Precompute 64-bit exclusion bitmask per cluster-pair (8 threads per cluster-pair),
-// skipping exclusion binary search for distant cluster pairs beyond max_excl_r2_cut.
-//   kHasShift=false: ghost-coordinate clusters (using d_c_owner)
-//   kHasShift=true:  shift-based solute clusters (using d_c_shift for cj >= n_local_clusters)
-template <bool kHasShift = false>
-inline __global__ void build_cluster_excl_masks_kernel(
-    int32_t n_pairs,
-    GmdBox cell,
-    float max_excl_r2_cut,
-    const int32_t* __restrict__ d_cp_ci,
-    const int32_t* __restrict__ d_cp_col_idx,
-    const float4* __restrict__ d_bbmin,
-    const float4* __restrict__ d_bbmax,
-    const int32_t* __restrict__ d_c2a,
-    const int32_t* __restrict__ d_c_owner,
-    const double* __restrict__ d_x,
-    const int32_t* __restrict__ d_excl_row_ptr,
-    const int32_t* __restrict__ d_excl_col_idx,
-    uint64_t* __restrict__ d_cp_excl,
-    int32_t n_local_clusters = 0,
-    const int4* __restrict__ d_c_shift = nullptr) {
-  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int32_t pair_idx = static_cast<int32_t>(tid >> 3);
-  const int ti = static_cast<int>(tid & 7);
-  if (pair_idx >= n_pairs) return;
-
-  const unsigned submask = 0xFFu << (threadIdx.x & 24);
-  const int32_t ci = __ldg(d_cp_ci + pair_idx);
-  const int32_t cj = __ldg(d_cp_col_idx + pair_idx);
-
-  const bool maybe_excl =
-      (d_excl_row_ptr != nullptr) && (max_excl_r2_cut >= 0.0f) &&
-      (aabb_dist2(__ldg(d_bbmin + ci), __ldg(d_bbmax + ci),
-                  __ldg(d_bbmin + cj), __ldg(d_bbmax + cj)) <= max_excl_r2_cut);
-
-  if (!maybe_excl && ci != cj &&
-      __ldg(d_c2a + ci * 8 + 7) >= 0 && __ldg(d_c2a + cj * 8 + 7) >= 0) {
-    if (ti == 0) d_cp_excl[pair_idx] = 0ULL;
-    return;
-  }
-
-  const int32_t ai = __ldg(d_c2a + ci * 8 + ti);
-  const int32_t aj_lane = __ldg(d_c2a + cj * 8 + ti);
-  const int32_t owner_i =
-      kHasShift ? ai : ((maybe_excl && ai >= 0) ? __ldg(d_c_owner + ci * 8 + ti) : -1);
-  const int32_t owner_j_lane =
-      kHasShift ? aj_lane
-                : ((maybe_excl && aj_lane >= 0) ? __ldg(d_c_owner + cj * 8 + ti) : -1);
-  const int4 sj_lane = (kHasShift && cj >= n_local_clusters)
-                           ? __ldg(d_c_shift + cj * 8 + ti)
-                           : make_int4(0, 0, 0, 0);
-
-  int32_t aj_arr[8], oj_arr[8], sx_arr[8], sy_arr[8], sz_arr[8];
-#pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    aj_arr[k] = dev::shfl_sync(submask, aj_lane, k, 8);
-    if constexpr (kHasShift) {
-      oj_arr[k] = aj_arr[k];
-      sx_arr[k] = dev::shfl_sync(submask, sj_lane.x, k, 8);
-      sy_arr[k] = dev::shfl_sync(submask, sj_lane.y, k, 8);
-      sz_arr[k] = dev::shfl_sync(submask, sj_lane.z, k, 8);
-    } else {
-      oj_arr[k] = maybe_excl ? dev::shfl_sync(submask, owner_j_lane, k, 8) : -1;
-      sx_arr[k] = sy_arr[k] = sz_arr[k] = 0;
-    }
-  }
-
-  uint32_t my_byte = 0u;
-  if (ai < 0) {
-    my_byte = 0xFFu;
-  } else {
-    const int32_t ex_beg = maybe_excl ? __ldg(d_excl_row_ptr + owner_i) : 0;
-    const int32_t ex_end = maybe_excl ? __ldg(d_excl_row_ptr + owner_i + 1) : 0;
-    bool loaded_xi = false;
-    double xi = 0.0, yi = 0.0, zi = 0.0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const int32_t aj = aj_arr[k];
-      const bool same_img = !kHasShift || (sx_arr[k] == 0 && sy_arr[k] == 0 && sz_arr[k] == 0);
-      bool excl = (aj < 0) || (ai == aj && same_img);
-      if (!excl && ex_end > ex_beg) {
-        const int32_t oj = oj_arr[k];
-        int32_t lo_k = ex_beg, hi_k = ex_end - 1;
-        bool in_excl = false;
-        while (lo_k <= hi_k) {
-          const int32_t mid = (lo_k + hi_k) >> 1;
-          const int32_t ex_j = __ldg(d_excl_col_idx + mid);
-          if (ex_j == oj) { in_excl = true; break; }
-          if (ex_j < oj) lo_k = mid + 1;
-          else hi_k = mid - 1;
-        }
-        if (in_excl) {
-          if (!loaded_xi) {
-            xi = __ldg(d_x + 3 * ai + 0);
-            yi = __ldg(d_x + 3 * ai + 1);
-            zi = __ldg(d_x + 3 * ai + 2);
-            loaded_xi = true;
-          }
-          double shx = 0.0, shy = 0.0, shz = 0.0;
-          if constexpr (kHasShift) {
-            if (!same_img) {
-              cell.frac_to_cart(static_cast<double>(sx_arr[k]), static_cast<double>(sy_arr[k]),
-                                static_cast<double>(sz_arr[k]), shx, shy, shz);
-            }
-          }
-          const double dx = (__ldg(d_x + 3 * aj + 0) + shx) - xi;
-          const double dy = (__ldg(d_x + 3 * aj + 1) + shy) - yi;
-          const double dz = (__ldg(d_x + 3 * aj + 2) + shz) - zi;
-          excl = cell.is_nearest_image(dx, dy, dz);
-        }
-      }
-      if (excl) my_byte |= (1u << k);
-    }
-  }
-
-  uint32_t lo32 = (ti < 4) ? (my_byte << (ti * 8)) : 0u;
-  uint32_t hi32 = (ti >= 4) ? (my_byte << ((ti - 4) * 8)) : 0u;
-#pragma unroll
-  for (int off = 4; off >= 1; off >>= 1) {
-    lo32 |= dev::shfl_xor_sync(submask, lo32, off, 8);
-    hi32 |= dev::shfl_xor_sync(submask, hi32, off, 8);
-  }
-  if (ti == 0) {
-    d_cp_excl[pair_idx] = (static_cast<uint64_t>(hi32) << 32) | static_cast<uint64_t>(lo32);
-  }
 }
 
 // Build compact type-indexed 4-double LJ table (c6, c12_or_c9, u_rc, f_rc) on host for
@@ -913,8 +432,12 @@ struct GpuClusterNbState {
   void pack_coords(const GmdBox& cell, const double* d_x, dev::StreamHandle stream) {
     const int32_t total_slots = n_call * 8;
     if (total_slots <= 0) return;
-    pack_cluster_x4_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
-        total_slots, cell.lo[0], cell.lo[1], cell.lo[2], d_c2a, d_c_q, d_x, d_cx4);
+    dev::check_status(
+        compiled_cluster_nb::launch_pack_cluster_x4(
+            total_slots, cell.lo[0], cell.lo[1], cell.lo[2], d_c2a, d_c_q, d_x,
+            reinterpret_cast<float*>(d_cx4),
+            static_cast<uint32_t>((total_slots + 255) / 256), 256u, 0, stream),
+        "nb.pack_cluster_x4");
   }
 
   void rebuild(int32_t nlocal,
@@ -961,10 +484,13 @@ struct GpuClusterNbState {
     n_ci = 0;
     if (nlocal > 0) {
       dev::zero_async(d_bkt_cnt, static_cast<size_t>(n_cols + 1), stream, "nb.zero_col_cnt");
-      compute_col_z_keys_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-          nlocal, 1, loc_min[0], loc_min[1], loc_min[2],
-          1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
-          nx, ny, nullptr, d_x, d_keys_in, d_idx_in, d_bkt_cnt);
+      dev::check_status(
+          compiled_cluster_nb::launch_compute_col_z_keys(
+              nlocal, 1, loc_min[0], loc_min[1], loc_min[2],
+              1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
+              nx, ny, nullptr, d_x, d_keys_in, d_idx_in, d_bkt_cnt,
+              static_cast<uint32_t>((nlocal + 255) / 256), 256u, 0, stream),
+          "nb.compute_col_z_keys");
       dev::radix_sort_pairs_async(d_sort_tmp, sort_tmp_bytes, d_keys_in, d_keys_out,
                                   d_idx_in, d_idx_out, nlocal, 0, 32, stream, "nb.sort_local");
       dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_bkt_cnt, d_bkt_a_off, n_cols + 1,
@@ -987,12 +513,15 @@ struct GpuClusterNbState {
     if (nghost > 0) {
       ensure_cell_cap(n_gcells);
       dev::zero_async(d_cell_cnt, static_cast<size_t>(n_gcells + 1), stream, "nb.zero_gcell");
-      count_ghost_3d_cells_kernel<<<(nghost + 255) / 256, 256, 0, stream>>>(
-          nlocal, nghost, aabb_min[0], aabb_min[1], aabb_min[2],
-          static_cast<double>(gx) / span[0],
-          static_cast<double>(gy) / span[1],
-          static_cast<double>(gz) / span[2],
-          gx, gy, gz, d_x, d_ghost_cell, d_cell_cnt);
+      dev::check_status(
+          compiled_cluster_nb::launch_count_ghost_3d_cells(
+              nlocal, nghost, aabb_min[0], aabb_min[1], aabb_min[2],
+              static_cast<double>(gx) / span[0],
+              static_cast<double>(gy) / span[1],
+              static_cast<double>(gz) / span[2],
+              gx, gy, gz, d_x, d_ghost_cell, d_cell_cnt,
+              static_cast<uint32_t>((nghost + 255) / 256), 256u, 0, stream),
+          "nb.count_ghost_3d_cells");
       dev::check_status(
           compiled_ops::launch_counts_to_cluster_counts_direct(
               n_gcells, d_cell_cnt, d_bkt_c_cnt, nullptr,
@@ -1016,15 +545,21 @@ struct GpuClusterNbState {
           "nb.init_slots");
     }
     if (nlocal > 0) {
-      scatter_local_col_clusters_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-          nlocal, d_keys_out, d_idx_out, d_bkt_a_off, d_bkt_c_off,
-          d_tag, d_nb_atom_type, d_q, d_c2a, d_c_owner, d_ctype, d_c_q);
+      dev::check_status(
+          compiled_cluster_nb::launch_scatter_local_col_clusters(
+              nlocal, d_keys_out, d_idx_out, d_bkt_a_off, d_bkt_c_off,
+              d_tag, d_nb_atom_type, d_q, d_c2a, d_c_owner, d_ctype, d_c_q,
+              static_cast<uint32_t>((nlocal + 255) / 256), 256u, 0, stream),
+          "nb.scatter_local_col_clusters");
     }
     if (nghost > 0) {
       dev::zero_async(d_cell_write, static_cast<size_t>(n_gcells), stream, "nb.zero_gwrite");
-      scatter_ghost_3d_clusters_kernel<<<(nghost + 255) / 256, 256, 0, stream>>>(
-          nlocal, nghost, n_ci, d_ghost_cell, d_cell_write, d_cell_start,
-          d_tag, d_nb_atom_type, d_q, d_c2a, d_c_owner, d_ctype, d_c_q);
+      dev::check_status(
+          compiled_cluster_nb::launch_scatter_ghost_3d_clusters(
+              nlocal, nghost, n_ci, d_ghost_cell, d_cell_write, d_cell_start,
+              d_tag, d_nb_atom_type, d_q, d_c2a, d_c_owner, d_ctype, d_c_q,
+              static_cast<uint32_t>((nghost + 255) / 256), 256u, 0, stream),
+          "nb.scatter_ghost_3d_clusters");
     }
 
     // 3. Pack FP32 cluster coordinates, compute exact tight cluster AABBs + max cluster span,
@@ -1032,12 +567,21 @@ struct GpuClusterNbState {
     pack_coords(cell, d_x, stream);
     dev::zero_async(d_max_span_bits, 2, stream, "nb.zero_span_bits");
     if (n_call > 0) {
-      compute_cluster_bbox_kernel<<<(n_call * 8 + 255) / 256, 256, 0, stream>>>(
-          n_call, d_c2a, d_cx4, d_bbmin, d_bbmax, d_max_span_bits);
+      dev::check_status(
+          compiled_cluster_nb::launch_compute_cluster_bbox(
+              n_call, d_c2a, reinterpret_cast<const float*>(d_cx4),
+              reinterpret_cast<float*>(d_bbmin), reinterpret_cast<float*>(d_bbmax),
+              d_max_span_bits, nullptr, nullptr,
+              static_cast<uint32_t>((n_call * 8 + 255) / 256), 256u, 0, stream),
+          "nb.compute_cluster_bbox");
     }
     if (nlocal > 0 && d_excl_row_ptr != nullptr && d_excl_col_idx != nullptr) {
-      compute_max_excl_dist2_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-          nlocal, cell, d_x, d_excl_row_ptr, d_excl_col_idx, d_max_span_bits + 1);
+      dev::check_status(
+          compiled_cluster_nb::launch_compute_max_excl_dist2(
+              nlocal, GMD_CELL_ARGS(cell), d_x, d_excl_row_ptr, d_excl_col_idx,
+              d_max_span_bits + 1, nullptr, -1,
+              static_cast<uint32_t>((nlocal + 255) / 256), 256u, 0, stream),
+          "nb.compute_max_excl_dist2");
     }
     dev::copy_d2h_async(h_max_span_bits, d_max_span_bits, 2, stream, "nb.d2h_span_bits");
     dev::sync_stream(stream, "nb.sync_span_bits");
@@ -1074,9 +618,13 @@ struct GpuClusterNbState {
     dev::zero_async(d_cp_cnt + n_ci, 1, stream, "nb.zero_cp_sentinel");
     const int blk_ci = n_ci;
     if (n_ci > 0) {
-      cluster_pairs_kernel<false><<<blk_ci, 128, 0, stream>>>(
-          n_ci, ncx, ncy, ncz, r_list_sq,
-          d_c_cell, d_cell_start, d_cell_clusters, d_bbmin, d_bbmax, d_cp_cnt, nullptr, nullptr);
+      dev::check_status(
+          compiled_cluster_nb::launch_cluster_pairs_count(
+              n_ci, ncx, ncy, ncz, r_list_sq,
+              d_c_cell, d_cell_start, d_cell_clusters,
+              reinterpret_cast<const float*>(d_bbmin), reinterpret_cast<const float*>(d_bbmax),
+              d_cp_cnt, nullptr, nullptr, static_cast<uint32_t>(blk_ci), 128u, 0, stream),
+          "nb.cluster_pairs_count");
     }
     dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_cp_cnt, d_cp_row_ptr, n_ci + 1, stream,
                              "nb.scan_cp");
@@ -1086,14 +634,21 @@ struct GpuClusterNbState {
 
     ensure_pair_cap(total_pairs);
     if (total_pairs > 0) {
-      cluster_pairs_kernel<true><<<blk_ci, 128, 0, stream>>>(
-          n_ci, ncx, ncy, ncz, r_list_sq,
-          d_c_cell, d_cell_start, d_cell_clusters, d_bbmin, d_bbmax,
-          d_cp_row_ptr, d_cp_ci, d_cp_col_idx);
+      dev::check_status(
+          compiled_cluster_nb::launch_cluster_pairs_fill(
+              n_ci, ncx, ncy, ncz, r_list_sq,
+              d_c_cell, d_cell_start, d_cell_clusters,
+              reinterpret_cast<const float*>(d_bbmin), reinterpret_cast<const float*>(d_bbmax),
+              d_cp_row_ptr, d_cp_ci, d_cp_col_idx, static_cast<uint32_t>(blk_ci), 128u, 0, stream),
+          "nb.cluster_pairs_fill");
       const int blk_ex = static_cast<int>((static_cast<int64_t>(total_pairs) * 8 + 255) / 256);
-      build_cluster_excl_masks_kernel<<<blk_ex, 256, 0, stream>>>(
-          total_pairs, cell, max_excl_r2_cut, d_cp_ci, d_cp_col_idx, d_bbmin, d_bbmax,
-          d_c2a, d_c_owner, d_x, d_excl_row_ptr, d_excl_col_idx, d_cp_excl);
+      dev::check_status(
+          compiled_cluster_nb::launch_build_cluster_excl_masks_noshift(
+              total_pairs, GMD_CELL_ARGS(cell), max_excl_r2_cut, d_cp_ci, d_cp_col_idx,
+              reinterpret_cast<const float*>(d_bbmin), reinterpret_cast<const float*>(d_bbmax),
+              d_c2a, d_c_owner, d_x, d_excl_row_ptr, d_excl_col_idx, d_cp_excl, 0, nullptr,
+              static_cast<uint32_t>(blk_ex), 256u, 0, stream),
+          "nb.build_cluster_excl_masks");
     }
   }
 

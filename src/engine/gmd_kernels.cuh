@@ -37,6 +37,8 @@
 
 namespace gmd {
 
+static_assert(offsetof(GmdBox, lo) == 0 && offsetof(GmdBox, yz) == 8 * sizeof(double),
+              "GmdBox::lo..yz must be 9 contiguous doubles for device cell override");
 static_assert(offsetof(GmdBox, yz) - offsetof(GmdBox, lx) == 5 * sizeof(double),
               "GmdBox::lx..yz must be 6 contiguous doubles for device cell override");
 
@@ -64,24 +66,6 @@ template <typename T>
 inline void upload_dev(T*& p, const T* src, size_t count, const char* what = "upload_dev") {
   dev::upload_sync(p, src, count, what);
 }
-
-#if defined(__CUDACC__) || defined(__HIPCC__)
-// Minimum-image displacement helper still referenced by cluster/water NB headers until
-// their remaining kernels migrate to `low_ir`.
-__device__ __forceinline__ void mic_delta(
-    double ax, double ay, double az,
-    double bx, double by, double bz,
-    const GmdBox& cell,
-    double& dx, double& dy, double& dz) {
-  cell.mic_delta(ax, ay, az, bx, by, bz, dx, dy, dz);
-}
-
-__device__ __forceinline__ bool image_in_slab(double u, double L, int s, double r_list) {
-  if (s == 0) return true;
-  if (s > 0) return (u + static_cast<double>(s - 1) * L) < r_list;
-  return ((L - u) + static_cast<double>(-s - 1) * L) < r_list;
-}
-#endif
 
 // Shared O(N) GPU 3D cell-list + warp-per-atom CSR neighbor list builder reused across
 // single-GPU, multi-GPU DD, and distributed MPI DD engines.
