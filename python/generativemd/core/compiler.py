@@ -1508,13 +1508,15 @@ def potential(
 
     if compile_target == "both":
         try:
-            univ_mod = importlib.import_module("generativemd.compiler.universal_export")
+            univ_mod = importlib.import_module(
+                "generative_compiler.mlip.universal_export"
+            )
             export_mlip_universal = univ_mod.export_mlip_universal
         except ImportError as exc:
             raise ImportError(
                 "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
                 "requires a newer `generative-compiler` with "
-                "`generativemd.compiler.universal_export`.\n"
+                "`generative_compiler.mlip.universal_export`.\n"
                 "  • Upgrade via: python -m pip install -U generative-compiler"
             ) from exc
 
@@ -1548,12 +1550,12 @@ def potential(
 
     if compile_target == "cpu":
         try:
-            cpu_mod = importlib.import_module("generativemd.compiler.cpu_export")
+            cpu_mod = importlib.import_module("generative_compiler.mlip.cpu_export")
             export_mlip_cpu = cpu_mod.export_mlip_cpu
         except ImportError as exc:
             raise ImportError(
                 "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
-                "`generative-compiler` with `generativemd.compiler.cpu_export`.\n"
+                "`generative-compiler` with `generative_compiler.mlip.cpu_export`.\n"
                 "  • Upgrade via: python -m pip install -U generative-compiler"
             ) from exc
 
@@ -1579,7 +1581,7 @@ def potential(
         )
 
     try:
-        from generativemd.compiler.cuda_export import export_mlip_cuda
+        from generative_compiler.mlip.cuda_export import export_mlip_cuda
     except ImportError as exc:
         raise ImportError(
             "AOT-compiling a potential requires the standalone Generative Compiler "
@@ -1675,13 +1677,15 @@ def _compile_or_load_cached_bundle(
 
     if compile_target == "both":
         try:
-            univ_mod = importlib.import_module("generativemd.compiler.universal_export")
+            univ_mod = importlib.import_module(
+                "generative_compiler.mlip.universal_export"
+            )
             compile_mlip_universal_bundle = univ_mod.compile_mlip_universal_bundle
         except ImportError as exc:
             raise ImportError(
                 "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
                 "requires a newer `generative-compiler` with "
-                "`generativemd.compiler.universal_export`. "
+                "`generative_compiler.mlip.universal_export`. "
                 "Upgrade via `python -m pip install -U generative-compiler`."
             ) from exc
 
@@ -1704,12 +1708,12 @@ def _compile_or_load_cached_bundle(
         )
     elif compile_target == "cpu":
         try:
-            cpu_mod = importlib.import_module("generativemd.compiler.cpu_export")
+            cpu_mod = importlib.import_module("generative_compiler.mlip.cpu_export")
             compile_mlip_cpu_bundle = cpu_mod.compile_mlip_cpu_bundle
         except ImportError as exc:
             raise ImportError(
                 "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
-                "`generative-compiler` with `generativemd.compiler.cpu_export`. "
+                "`generative-compiler` with `generative_compiler.mlip.cpu_export`. "
                 "Upgrade via `python -m pip install -U generative-compiler`."
             ) from exc
 
@@ -1726,7 +1730,7 @@ def _compile_or_load_cached_bundle(
         )
     else:
         try:
-            from generativemd.compiler.cuda_export import compile_mlip_cuda_bundle
+            from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
         except ImportError as exc:
             raise ImportError(missing_compiler_msg) from exc
 
@@ -1876,7 +1880,7 @@ def custom_potential(
         edge_dt = "float64" if prec == "fp64" else "float32"
 
         def _trace_custom() -> tuple[Any, Any]:
-            from generativemd.compiler.spec import EdgeGraphInputs, trace_edge_mlip
+            from generative_compiler.mlip.spec import EdgeGraphInputs, trace_edge_mlip
 
             def _wrapped_energy(g: EdgeGraphInputs) -> tuple[Any, Any]:
                 xp = g.tracer

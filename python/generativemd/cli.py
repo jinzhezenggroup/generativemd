@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             update=args.update,
         )
-        from generativemd.compiler.spec import list_mlip_frontends
+        from generative_compiler.mlip.spec import list_mlip_frontends
 
         fes = list_mlip_frontends()
         print(f"Linked GenerativeQC TensorIR compiler via: {pth}")

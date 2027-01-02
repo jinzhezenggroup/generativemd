@@ -15,15 +15,14 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
-
-from generativemd.compiler.spec import (
+from generative_compiler.mlip.spec import (
     EdgeGraphInputs,
     MlipModelSpec,
     trace_edge_mlip,
 )
 
 if typing.TYPE_CHECKING:
-    from generativemd.compiler.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
 
 
 def _natural_cubic_spline_coeffs(y: np.ndarray, dx: float) -> np.ndarray:

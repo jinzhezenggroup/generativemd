@@ -14,6 +14,14 @@ import importlib
 import typing
 
 import numpy as np
+from generative_compiler.mlip.export_common import (
+    finalize_edge_mlip_program,
+    infer_edge_mlip_arity,
+    init_edge_mlip_tracer,
+    pick_distinct_prime,
+    sample_edge_mlip_inputs,
+    validate_edge_mlip_config,
+)
 from generative_compiler.torch_fx.backend import (
     CoreAtenFxLowerer,
     _ensure_sym,
@@ -22,18 +30,9 @@ from generative_compiler.torch_fx.backend import (
     _tensor_ir_decompositions,
 )
 
-from .export_common import (
-    finalize_edge_mlip_program,
-    infer_edge_mlip_arity,
-    init_edge_mlip_tracer,
-    pick_distinct_prime,
-    sample_edge_mlip_inputs,
-    validate_edge_mlip_config,
-)
-
 if typing.TYPE_CHECKING:
-    from .array_api_trace import TracedMlipProgram
-    from .spec import MlipModelSpec
+    from generative_compiler.mlip.array_api_trace import TracedMlipProgram
+    from generative_compiler.mlip.spec import MlipModelSpec
 
 _pick_distinct_prime = pick_distinct_prime
 _infer_arity = infer_edge_mlip_arity

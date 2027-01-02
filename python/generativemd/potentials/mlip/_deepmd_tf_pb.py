@@ -3,7 +3,7 @@
 Parses frozen TensorFlow ``GraphDef`` (``.pb``) files directly via
 :mod:`generative_compiler.tf_graphdef` — requiring neither ``tensorflow`` nor
 ``google.protobuf`` — and lowers them into dynamic ``(N, M)`` TensorIR via
-:func:`generativemd.compiler.spec.trace_dense_nlist_mlip`.
+:func:`generative_compiler.mlip.spec.trace_dense_nlist_mlip`.
 
 Supported DeePMD-kit TF model versions and architectures:
 
@@ -33,8 +33,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 import numpy as np
-
-from generativemd.compiler.spec import (
+from generative_compiler.mlip.spec import (
     DenseNlistInputs,
     MlipModelSpec,
     trace_dense_nlist_mlip,
@@ -43,7 +42,7 @@ from generativemd.compiler.spec import (
 if typing.TYPE_CHECKING:
     from pathlib import Path
 
-    from generativemd.compiler.array_api_trace import (
+    from generative_compiler.mlip.array_api_trace import (
         ArrayApiTracer,
         TracedMlipProgram,
     )
