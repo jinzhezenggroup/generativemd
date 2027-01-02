@@ -22,12 +22,11 @@
 #ifdef GMD_HAS_GPU
 #include <generativeqc/c_api/mlip_cuda.h>
 #include "gmd_device_runtime.hpp"
+#include "gmd_dynamic_library.hpp"
 #include "gmd_kernels.hpp"
 #include "gmd_nb_cluster.hpp"
 #include "gmd_progress.hpp"
 #include "gmd_spatial_pairs.cuh"
-
-#include <dlfcn.h>
 #endif
 
 namespace gmd {
@@ -111,9 +110,9 @@ inline void dd_cuda_check(dev::StatusCode err, const char* ctx, const char* file
 }
 
 // Compiled GQC MLIP CUDA shared-library handle and device type-remap table
-// bound to a specific subdomain GPU context.
+// bound to a specific subdomain GPU context. Move-only via `dev::DynamicLibrary`.
 struct DdModelBundle {
-  void* dl = nullptr;
+  dev::DynamicLibrary dl;
   const gqc_mlip_cuda_info_t* info = nullptr;
   gqc_mlip_cuda_handle_t handle = nullptr;
   gqc_mlip_cuda_destroy_fn destroy_fn = nullptr;
@@ -122,6 +121,12 @@ struct DdModelBundle {
   std::vector<int32_t> sys_to_model;
   int32_t* d_sys_to_model = nullptr;
   int32_t* d_model_type = nullptr;
+
+  DdModelBundle() = default;
+  DdModelBundle(DdModelBundle&&) noexcept = default;
+  DdModelBundle& operator=(DdModelBundle&&) noexcept = default;
+  DdModelBundle(const DdModelBundle&) = delete;
+  DdModelBundle& operator=(const DdModelBundle&) = delete;
 
   // Open a compiled GQC MLIP `.so` on `dev_id`, map system species, and upload the remap table.
   void open_and_map(const char* so_path,
@@ -153,8 +158,7 @@ struct DdModelBundle {
       if (handle && destroy_fn) destroy_fn(handle);
       handle = nullptr;
     }
-    if (dl) dlclose(dl);
-    dl = nullptr;
+    dl.close();
   }
 };
 

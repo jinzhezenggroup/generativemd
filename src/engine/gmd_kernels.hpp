@@ -9,7 +9,6 @@
 #ifndef GENERATIVEMD_GMD_KERNELS_CUH
 #define GENERATIVEMD_GMD_KERNELS_CUH
 
-#include <dlfcn.h>
 #include <generativeqc/c_api/mlip_cuda.h>
 #include <cctype>
 #include <cmath>
@@ -23,6 +22,7 @@
 
 #include "gmd_cell.hpp"
 #include "gmd_device_runtime.hpp"
+#include "gmd_dynamic_library.hpp"
 #include "gmd_lowir_aux.cuh"
 #include "gmd_lowir_ops.cuh"
 #include "gmd_lowir_spatial.cuh"
@@ -199,11 +199,11 @@ inline gqc_mlip_cuda_nlist_view_t make_csr_nlist_view(
   return nv;
 }
 
-// Shared GQC MLIP CUDA `.so` loader (dlopen + dlsym + ABI verification + create).
-// Cleans up `dl` and resets outputs before throwing on any failure.
+// Shared GQC MLIP CUDA `.so` loader (DynamicLibrary + symbol binding + ABI check + create).
+// Cleans up `handle` BEFORE `dl.close()` and resets outputs before throwing on any failure.
 inline void open_mlip_cuda_so(const char* so_path,
                               const char* weights_path,
-                              void*& dl,
+                              dev::DynamicLibrary& dl,
                               gqc_mlip_cuda_handle_t& handle,
                               const gqc_mlip_cuda_info_t*& info,
                               gqc_mlip_cuda_destroy_fn& destroy_fn,
@@ -214,28 +214,24 @@ inline void open_mlip_cuda_so(const char* so_path,
   auto cleanup = [&]() {
     if (handle && destroy_fn) destroy_fn(handle);
     handle = nullptr;
-    if (dl) dlclose(dl);
-    dl = nullptr;
+    dl.close();
     info = nullptr;
     destroy_fn = nullptr;
     eval_dev = nullptr;
     last_err = nullptr;
     if (eval_dev_async) *eval_dev_async = nullptr;
   };
-  dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-  if (!dl) {
-    throw std::runtime_error(std::string("Failed to dlopen ") + so_path + ": " +
-                             (dlerror() ? dlerror() : "unknown"));
-  }
-  auto get_info = reinterpret_cast<gqc_mlip_cuda_get_info_fn>(dlsym(dl, "gqc_mlip_cuda_get_info"));
-  auto create_fn = reinterpret_cast<gqc_mlip_cuda_create_fn>(dlsym(dl, "gqc_mlip_cuda_create"));
-  destroy_fn = reinterpret_cast<gqc_mlip_cuda_destroy_fn>(dlsym(dl, "gqc_mlip_cuda_destroy"));
-  eval_dev = reinterpret_cast<gqc_mlip_cuda_eval_device_fn>(dlsym(dl, "gqc_mlip_cuda_eval_device"));
+  dl = dev::DynamicLibrary::open_or_throw(so_path, dev::DlOpenMode::NowLocal,
+                                          "Failed to load GQC MLIP shared library");
+  auto get_info = dl.symbol<gqc_mlip_cuda_get_info_fn>("gqc_mlip_cuda_get_info");
+  auto create_fn = dl.symbol<gqc_mlip_cuda_create_fn>("gqc_mlip_cuda_create");
+  destroy_fn = dl.symbol<gqc_mlip_cuda_destroy_fn>("gqc_mlip_cuda_destroy");
+  eval_dev = dl.symbol<gqc_mlip_cuda_eval_device_fn>("gqc_mlip_cuda_eval_device");
   if (eval_dev_async) {
-    *eval_dev_async = reinterpret_cast<gqc_mlip_cuda_eval_device_async_fn>(
-        dlsym(dl, "gqc_mlip_cuda_eval_device_async"));
+    *eval_dev_async = dl.symbol<gqc_mlip_cuda_eval_device_async_fn>(
+        "gqc_mlip_cuda_eval_device_async");
   }
-  last_err = reinterpret_cast<gqc_mlip_cuda_last_error_fn>(dlsym(dl, "gqc_mlip_cuda_last_error"));
+  last_err = dl.symbol<gqc_mlip_cuda_last_error_fn>("gqc_mlip_cuda_last_error");
   if (!get_info || !create_fn || !destroy_fn || !eval_dev) {
     cleanup();
     throw std::runtime_error(std::string("Shared library ") + so_path +

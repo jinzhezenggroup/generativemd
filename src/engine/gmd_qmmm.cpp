@@ -4,8 +4,7 @@
 
 #include "gmd_dense_fourier.cuh"
 #include "gmd_qmmm.hpp"
-
-#include <dlfcn.h>
+#include "gmd_dynamic_library.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -688,25 +687,21 @@ class XtbloomDriver {
     candidates.emplace_back("libxtbloom.so.0");
 
     std::string last_dl_err;
-    for (const auto& p : candidates) {
-      dl_ = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-      if (dl_) break;
-      if (const char* e = dlerror()) last_dl_err = e;
-    }
+    dl_ = gmd::dev::DynamicLibrary::open_first(candidates, gmd::dev::DlOpenMode::NowLocal,
+                                               &last_dl_err);
     if (!dl_) {
-      throw std::runtime_error("QM/MM xtbloom: failed to dlopen libxtbloom.so (" + last_dl_err +
+      throw std::runtime_error("QM/MM xtbloom: failed to load libxtbloom.so (" + last_dl_err +
                                "). Pass qmmm.lib_path or set GMD_XTBLOOM_LIB.");
     }
 
-    ctx_create_ = reinterpret_cast<xtb_abi::ContextCreateFn>(dlsym(dl_, "xtbloom_context_create"));
-    ctx_destroy_ =
-        reinterpret_cast<xtb_abi::ContextDestroyFn>(dlsym(dl_, "xtbloom_context_destroy"));
-    compute_ = reinterpret_cast<xtb_abi::ComputeFn>(dlsym(dl_, "xtbloom_compute"));
-    plan_create_ = reinterpret_cast<xtb_abi::PlanCreateFn>(dlsym(dl_, "xtbloom_plan_create"));
-    plan_destroy_ = reinterpret_cast<xtb_abi::PlanDestroyFn>(dlsym(dl_, "xtbloom_plan_destroy"));
-    plan_compute_ = reinterpret_cast<xtb_abi::PlanComputeFn>(dlsym(dl_, "xtbloom_plan_compute"));
-    status_str_ = reinterpret_cast<xtb_abi::StatusStringFn>(dlsym(dl_, "xtbloom_status_string"));
-    last_err_ = reinterpret_cast<xtb_abi::LastErrorFn>(dlsym(dl_, "xtbloom_get_last_error"));
+    ctx_create_ = dl_.symbol<xtb_abi::ContextCreateFn>("xtbloom_context_create");
+    ctx_destroy_ = dl_.symbol<xtb_abi::ContextDestroyFn>("xtbloom_context_destroy");
+    compute_ = dl_.symbol<xtb_abi::ComputeFn>("xtbloom_compute");
+    plan_create_ = dl_.symbol<xtb_abi::PlanCreateFn>("xtbloom_plan_create");
+    plan_destroy_ = dl_.symbol<xtb_abi::PlanDestroyFn>("xtbloom_plan_destroy");
+    plan_compute_ = dl_.symbol<xtb_abi::PlanComputeFn>("xtbloom_plan_compute");
+    status_str_ = dl_.symbol<xtb_abi::StatusStringFn>("xtbloom_status_string");
+    last_err_ = dl_.symbol<xtb_abi::LastErrorFn>("xtbloom_get_last_error");
     if (!ctx_create_ || !ctx_destroy_ || !compute_) {
       close();
       throw std::runtime_error("QM/MM xtbloom: missing required xtbloom_* symbols");
@@ -922,12 +917,11 @@ class XtbloomDriver {
     plan_ = nullptr;
     if (ctx_ && ctx_destroy_) ctx_destroy_(ctx_);
     ctx_ = nullptr;
-    if (dl_) dlclose(dl_);
-    dl_ = nullptr;
+    dl_.close();
   }
 
  private:
-  void* dl_ = nullptr;
+  gmd::dev::DynamicLibrary dl_;
   xtb_abi::Context* ctx_ = nullptr;
   mutable xtb_abi::Plan* plan_ = nullptr;
   xtb_abi::ContextCreateFn ctx_create_ = nullptr;
@@ -1289,53 +1283,50 @@ class GenerativeQcDriver {
     candidates.emplace_back("libgenerativeqc.so.0");
 
     std::string last_dl_err;
-    for (const auto& p : candidates) {
-      dl_ = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-      if (dl_) break;
-      if (const char* e = dlerror()) last_dl_err = e;
-    }
+    dl_ = gmd::dev::DynamicLibrary::open_first(candidates, gmd::dev::DlOpenMode::NowLocal,
+                                               &last_dl_err);
     if (!dl_) {
-      throw std::runtime_error("QM/MM GenerativeQC: failed to dlopen libgenerativeqc.so (" +
+      throw std::runtime_error("QM/MM GenerativeQC: failed to load libgenerativeqc.so (" +
                                last_dl_err + "). Pass qmmm.lib_path or set GMD_GENERATIVEQC_LIB.");
     }
 
-    auto load_sym = [&](const char* name) -> void* {
-      void* s = dlsym(dl_, name);
-      if (!s) {
-        close();
-        throw std::runtime_error(std::string("QM/MM GenerativeQC: missing symbol ") + name);
-      }
-      return s;
-    };
-    ctx_create_ = reinterpret_cast<gqc_abi::CtxCreateFn>(load_sym("generativeqc_context_create"));
-    ctx_destroy_ =
-        reinterpret_cast<gqc_abi::CtxDestroyFn>(load_sym("generativeqc_context_destroy"));
-    ctx_detail_ = reinterpret_cast<gqc_abi::CtxLastDetailFn>(
-        load_sym("generativeqc_context_get_last_detail"));
-    sys_create_ = reinterpret_cast<gqc_abi::SysCreateFn>(load_sym("generativeqc_system_create"));
-    sys_builtin_ = reinterpret_cast<gqc_abi::SysCreateBuiltinFn>(
-        load_sym("generativeqc_system_create_builtin_basis_v1"));
-    sys_builtin_aux_ = reinterpret_cast<gqc_abi::SysCreateBuiltinAuxFn>(
-        load_sym("generativeqc_system_create_builtin_auxiliary_v1"));
-    sys_tpl_ = reinterpret_cast<gqc_abi::SysCreateTplFn>(
-        load_sym("generativeqc_system_create_basis_template_v1"));
-    sys_tpl_aux_ = reinterpret_cast<gqc_abi::SysCreateTplAuxFn>(
-        load_sym("generativeqc_system_create_basis_template_auxiliary_v1"));
-    sys_named_ks_ = reinterpret_cast<gqc_abi::SysCreateNamedKsFn>(
-        load_sym("generativeqc_system_create_named_ks_v1"));
-    sys_set_ext_ = reinterpret_cast<gqc_abi::SysSetExtElecFn>(
-        load_sym("generativeqc_system_set_external_electrostatics_v1"));
-    sys_destroy_ = reinterpret_cast<gqc_abi::SysDestroyFn>(load_sym("generativeqc_system_destroy"));
-    calc_prep_ =
-        reinterpret_cast<gqc_abi::CalcPrepareFn>(load_sym("generativeqc_calculation_prepare"));
-    calc_prep_named_ = reinterpret_cast<gqc_abi::CalcPrepareNamedKsFn>(
-        load_sym("generativeqc_calculation_prepare_named_ks_v1"));
-    calc_exec_ =
-        reinterpret_cast<gqc_abi::CalcExecuteFn>(load_sym("generativeqc_calculation_execute"));
-    calc_qmmm_ = reinterpret_cast<gqc_abi::CalcGetQmmmFn>(
-        load_sym("generativeqc_calculation_get_qmmm_result_v1"));
-    calc_destroy_ =
-        reinterpret_cast<gqc_abi::CalcDestroyFn>(load_sym("generativeqc_calculation_destroy"));
+    try {
+      ctx_create_ =
+          dl_.require_symbol<gqc_abi::CtxCreateFn>("generativeqc_context_create", "QM/MM GenerativeQC");
+      ctx_destroy_ = dl_.require_symbol<gqc_abi::CtxDestroyFn>("generativeqc_context_destroy",
+                                                               "QM/MM GenerativeQC");
+      ctx_detail_ = dl_.require_symbol<gqc_abi::CtxLastDetailFn>(
+          "generativeqc_context_get_last_detail", "QM/MM GenerativeQC");
+      sys_create_ =
+          dl_.require_symbol<gqc_abi::SysCreateFn>("generativeqc_system_create", "QM/MM GenerativeQC");
+      sys_builtin_ = dl_.require_symbol<gqc_abi::SysCreateBuiltinFn>(
+          "generativeqc_system_create_builtin_basis_v1", "QM/MM GenerativeQC");
+      sys_builtin_aux_ = dl_.require_symbol<gqc_abi::SysCreateBuiltinAuxFn>(
+          "generativeqc_system_create_builtin_auxiliary_v1", "QM/MM GenerativeQC");
+      sys_tpl_ = dl_.require_symbol<gqc_abi::SysCreateTplFn>(
+          "generativeqc_system_create_basis_template_v1", "QM/MM GenerativeQC");
+      sys_tpl_aux_ = dl_.require_symbol<gqc_abi::SysCreateTplAuxFn>(
+          "generativeqc_system_create_basis_template_auxiliary_v1", "QM/MM GenerativeQC");
+      sys_named_ks_ = dl_.require_symbol<gqc_abi::SysCreateNamedKsFn>(
+          "generativeqc_system_create_named_ks_v1", "QM/MM GenerativeQC");
+      sys_set_ext_ = dl_.require_symbol<gqc_abi::SysSetExtElecFn>(
+          "generativeqc_system_set_external_electrostatics_v1", "QM/MM GenerativeQC");
+      sys_destroy_ = dl_.require_symbol<gqc_abi::SysDestroyFn>("generativeqc_system_destroy",
+                                                               "QM/MM GenerativeQC");
+      calc_prep_ = dl_.require_symbol<gqc_abi::CalcPrepareFn>("generativeqc_calculation_prepare",
+                                                              "QM/MM GenerativeQC");
+      calc_prep_named_ = dl_.require_symbol<gqc_abi::CalcPrepareNamedKsFn>(
+          "generativeqc_calculation_prepare_named_ks_v1", "QM/MM GenerativeQC");
+      calc_exec_ = dl_.require_symbol<gqc_abi::CalcExecuteFn>("generativeqc_calculation_execute",
+                                                              "QM/MM GenerativeQC");
+      calc_qmmm_ = dl_.require_symbol<gqc_abi::CalcGetQmmmFn>(
+          "generativeqc_calculation_get_qmmm_result_v1", "QM/MM GenerativeQC");
+      calc_destroy_ = dl_.require_symbol<gqc_abi::CalcDestroyFn>("generativeqc_calculation_destroy",
+                                                                 "QM/MM GenerativeQC");
+    } catch (...) {
+      close();
+      throw;
+    }
 
     gqc_abi::ContextDesc cd{};
     cd.struct_size = sizeof(cd);
@@ -1621,8 +1612,7 @@ class GenerativeQcDriver {
   void close() {
     if (ctx_ && ctx_destroy_) ctx_destroy_(ctx_);
     ctx_ = nullptr;
-    if (dl_) dlclose(dl_);
-    dl_ = nullptr;
+    dl_.close();
   }
 
  private:
@@ -1679,7 +1669,7 @@ class GenerativeQcDriver {
     carrier_ = named_open ? gqc_abi::kMethodPbeUks : gqc_abi::kMethodPbeRks;
   }
 
-  void* dl_ = nullptr;
+  gmd::dev::DynamicLibrary dl_;
   gqc_abi::Context* ctx_ = nullptr;
   gqc_abi::CtxCreateFn ctx_create_ = nullptr;
   gqc_abi::CtxDestroyFn ctx_destroy_ = nullptr;
@@ -1729,22 +1719,16 @@ struct GenerativeQcBatchSessionImpl {
     if (n_items_ == 0) {
       throw std::runtime_error("GenerativeQcBatchSession requires at least one window");
     }
-    auto load_sym = [&](const char* name) -> void* {
-      void* s = dlsym(drv_.dl_, name);
-      if (!s) {
-        throw std::runtime_error(
-            std::string("QM/MM batched execution requires GenerativeQC symbol ") + name);
-      }
-      return s;
-    };
-    batch_prep_ = reinterpret_cast<gqc_abi::BatchPrepareFn>(load_sym("generativeqc_batch_prepare"));
-    batch_set_ext_ = reinterpret_cast<gqc_abi::BatchSetExtElecFn>(
-        load_sym("generativeqc_batch_set_external_electrostatics_v1"));
-    batch_exec_ = reinterpret_cast<gqc_abi::BatchExecuteFn>(load_sym("generativeqc_batch_execute"));
-    batch_qmmm_ = reinterpret_cast<gqc_abi::BatchGetQmmmFn>(
-        load_sym("generativeqc_batch_get_qmmm_result_v1"));
-    batch_destroy_ =
-        reinterpret_cast<gqc_abi::BatchDestroyFn>(load_sym("generativeqc_batch_destroy"));
+    batch_prep_ = drv_.dl_.require_symbol<gqc_abi::BatchPrepareFn>(
+        "generativeqc_batch_prepare", "QM/MM batched execution");
+    batch_set_ext_ = drv_.dl_.require_symbol<gqc_abi::BatchSetExtElecFn>(
+        "generativeqc_batch_set_external_electrostatics_v1", "QM/MM batched execution");
+    batch_exec_ = drv_.dl_.require_symbol<gqc_abi::BatchExecuteFn>(
+        "generativeqc_batch_execute", "QM/MM batched execution");
+    batch_qmmm_ = drv_.dl_.require_symbol<gqc_abi::BatchGetQmmmFn>(
+        "generativeqc_batch_get_qmmm_result_v1", "QM/MM batched execution");
+    batch_destroy_ = drv_.dl_.require_symbol<gqc_abi::BatchDestroyFn>(
+        "generativeqc_batch_destroy", "QM/MM batched execution");
 
     std::vector<gqc_abi::System*> sys_handles(n_items_, nullptr);
     struct SysGuard {

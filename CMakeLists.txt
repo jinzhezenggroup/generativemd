@@ -247,7 +247,11 @@ set(GMD_INTERNAL_INCLUDE_DIRS
 # 100% pure C++17 host engine, parallel DD, I/O, TOML, PIMD, enhanced sampling, and QM/MM
 # translation units — NEVER compiled by nvcc/hipcc.
 set(GMD_CORE_CXX_SOURCES
-  src/engine/gmd_engine.cpp
+  src/engine/gmd_engine_core.cpp
+  src/engine/gmd_md_loop.cpp
+  src/engine/gmd_nemd_cv.cpp
+  src/engine/gmd_qmmm_batch.cpp
+  src/engine/gmd_engine_c_api.cpp
   src/engine/gmd_qmmm.cpp
   src/engine/gmd_toml_runner.cpp
   src/parallel/gmd_comm.cpp

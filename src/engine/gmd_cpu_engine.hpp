@@ -14,8 +14,9 @@
 #ifndef GENERATIVEMD_GMD_CPU_ENGINE_HPP
 #define GENERATIVEMD_GMD_CPU_ENGINE_HPP
 
-#include <dlfcn.h>
 #include <omp.h>
+
+#include "gmd_dynamic_library.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -221,9 +222,10 @@ struct CpuEngine {
   // Thread-local scratch [num_threads][3 * n_atoms]
   std::vector<std::vector<double>> tls_f;
 
-  // Optional compiled CPU/host MLIP bundles loaded via dlopen (`mlip_cuda.h` host C ABI)
+  // Optional compiled CPU/host MLIP bundles loaded dynamically (`mlip_cuda.h` host C ABI).
+  // `dl` is declared before `handle` so the library stays mapped until `handle` is destroyed.
   struct CpuMlipModel {
-    void* dl = nullptr;
+    dev::DynamicLibrary dl;
     gqc_mlip_cuda_handle_t handle = nullptr;
     gqc_mlip_cuda_get_info_fn get_info = nullptr;
     gqc_mlip_cuda_create_fn create = nullptr;
@@ -245,7 +247,8 @@ struct CpuEngine {
   ~CpuEngine() {
     for (auto& m : cpu_mlip_models) {
       if (m.handle && m.destroy) m.destroy(m.handle);
-      if (m.dl) dlclose(m.dl);
+      m.handle = nullptr;
+      m.dl.close();
     }
     cpu_mlip_models.clear();
   }
@@ -1157,22 +1160,19 @@ struct CpuEngine {
           }
         }
       }
-      cm.dl = dlopen(mb.so_path, RTLD_NOW | RTLD_LOCAL);
-      if (!cm.dl) {
-        const char* dlerr = dlerror();
-        throw std::runtime_error(std::string("Failed to dlopen MLIP bundle '") + mb.so_path +
-                                 "': " + (dlerr ? dlerr : "unknown error"));
-      }
+      cm.dl = dev::DynamicLibrary::open_or_throw(mb.so_path, dev::DlOpenMode::NowLocal,
+                                                 "Failed to load CPU MLIP bundle");
       auto fail_load = [&](const std::string& msg) {
         if (cm.handle && cm.destroy) cm.destroy(cm.handle);
-        if (cm.dl) dlclose(cm.dl);
+        cm.handle = nullptr;
+        cm.dl.close();
         throw std::runtime_error(msg);
       };
-      cm.get_info = reinterpret_cast<gqc_mlip_cuda_get_info_fn>(dlsym(cm.dl, "gqc_mlip_cuda_get_info"));
-      cm.create = reinterpret_cast<gqc_mlip_cuda_create_fn>(dlsym(cm.dl, "gqc_mlip_cuda_create"));
-      cm.destroy = reinterpret_cast<gqc_mlip_cuda_destroy_fn>(dlsym(cm.dl, "gqc_mlip_cuda_destroy"));
-      cm.eval_host = reinterpret_cast<gqc_mlip_cuda_eval_host_fn>(dlsym(cm.dl, "gqc_mlip_cuda_eval_host"));
-      cm.last_error = reinterpret_cast<gqc_mlip_cuda_last_error_fn>(dlsym(cm.dl, "gqc_mlip_cuda_last_error"));
+      cm.get_info = cm.dl.symbol<gqc_mlip_cuda_get_info_fn>("gqc_mlip_cuda_get_info");
+      cm.create = cm.dl.symbol<gqc_mlip_cuda_create_fn>("gqc_mlip_cuda_create");
+      cm.destroy = cm.dl.symbol<gqc_mlip_cuda_destroy_fn>("gqc_mlip_cuda_destroy");
+      cm.eval_host = cm.dl.symbol<gqc_mlip_cuda_eval_host_fn>("gqc_mlip_cuda_eval_host");
+      cm.last_error = cm.dl.symbol<gqc_mlip_cuda_last_error_fn>("gqc_mlip_cuda_last_error");
       if (!cm.get_info || !cm.create || !cm.destroy || !cm.eval_host) {
         fail_load(std::string("Shared library '") + mb.so_path +
                   "' does not export required gqc_mlip_cuda_* host C ABI symbols");
