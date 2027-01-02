@@ -76,6 +76,7 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
         "launch_fire_kick_unit_mass",
         "launch_fire_mix_kick_step",
         "launch_scale_add_forces",
+        "launch_scale_add_vec",
         "launch_add_halo_forces",
         "launch_merge_one_f32",
         "launch_merge_two_f32",
@@ -136,6 +137,46 @@ def test_build_time_codegen_emits_stencils_and_fused_loops(tmp_path: Path) -> No
     ):
         assert sym in dfp_hdr
 
+    # Verify ALL 9 generated headers carry portable dual CUDA + AMD ROCm HIP guards
+    # and can also emit pure-HIP headers without any cuda_runtime.h dependency.
+    expected_headers = (
+        "gmd_indexed_kernels.cuh",
+        "gmd_pme_excl.cuh",
+        "gmd_particle_mesh.cuh",
+        "gmd_constraints.cuh",
+        "gmd_fused_loops.cuh",
+        "gmd_spatial_pairs.cuh",
+        "gmd_frame_pullback.cuh",
+        "gmd_periodic_spline2d.cuh",
+        "gmd_dense_fourier.cuh",
+    )
+    for hdr_name in expected_headers:
+        text = (tmp_path / hdr_name).read_text(encoding="utf-8")
+        assert "#if defined(__HIPCC__)" in text, f"{hdr_name} missing __HIPCC__ include"
+        assert "#include <hip/hip_runtime.h>" in text, (
+            f"{hdr_name} missing hip_runtime.h"
+        )
+        assert "#include <cuda_runtime.h>" in text, f"{hdr_name} missing cuda_runtime.h"
+
+    hip_dir = tmp_path / "hip_only"
+    hip_stats = generate_all_headers(hip_dir, device_target="hip")
+    assert hip_stats["written"] == 9
+    for hdr_name in expected_headers:
+        text = (hip_dir / hdr_name).read_text(encoding="utf-8")
+        assert "#ifdef __HIPCC__" in text or "#if defined(__HIPCC__)" in text, (
+            f"{hdr_name} hip missing __HIPCC__ guard"
+        )
+        assert "#include <hip/hip_runtime.h>" in text, (
+            f"{hdr_name} hip missing hip_runtime.h"
+        )
+        if hdr_name == "gmd_fused_loops.cuh":
+            assert "hipLaunchKernelGGL" in text
+            assert "<<<" not in text
+        else:
+            assert "#include <cuda_runtime.h>" not in text, (
+                f"{hdr_name} hip leaked cuda_runtime.h"
+            )
+
 
 @pytest.mark.skipif(
     not _has_tensor_codegen_backends(),
@@ -183,8 +224,9 @@ def test_integrator_loops_multitarget_low_ir_backends(tmp_path: Path) -> None:
 
     # CUDA
     res_cuda = compile_integrator_loops_for_target("cuda")
-    assert len(res_cuda["compiled_specs"]) >= 12
+    assert len(res_cuda["compiled_specs"]) >= 13
     assert "verlet_half2" in res_cuda["compiled_specs"]
+    assert "scale_add_vec" in res_cuda["compiled_specs"]
     assert "kinetic_energy" in res_cuda["compiled_specs"]
     assert "affine_scale_cell" in res_cuda["compiled_specs"]
     assert "__global__" in res_cuda["artifact"].source
@@ -218,8 +260,9 @@ def test_integrator_loops_multitarget_low_ir_backends(tmp_path: Path) -> None:
         capabilities=APPLE_M3_DF64_CAPABILITIES,
         atomic_free_only=True,
     )
-    assert len(res_metal_df64["compiled_specs"]) >= 8
+    assert len(res_metal_df64["compiled_specs"]) >= 9
     assert "verlet_half2" in res_metal_df64["compiled_specs"]
+    assert "scale_add_vec" in res_metal_df64["compiled_specs"]
     assert "affine_scale_cell" in res_metal_df64["compiled_specs"]
     assert (
         sum(

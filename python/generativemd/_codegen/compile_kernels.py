@@ -126,6 +126,7 @@ def generate_target_headers(
             host_precisions=("fp64",),
             symbol_prefix="gmd_stencil",
             block_threads=128,
+            device_target=device_target,
         )
         w1 = _write_if_changed(out_dir / "gmd_indexed_kernels.cuh", stencil_hdr)
 
@@ -136,6 +137,7 @@ def generate_target_headers(
             host_precisions=("fp64",),
             symbol_prefix="gmd_pme_excl",
             block_threads=128,
+            device_target=device_target,
         )
         w2 = _write_if_changed(out_dir / "gmd_pme_excl.cuh", pme_excl_hdr)
         return {"sincos_fused": n_sincos, "written": int(w1) + int(w2)}
@@ -150,6 +152,7 @@ def generate_target_headers(
             ParticleMeshSpec(precisions=("fp64", "fp32"), block_threads=128),
             namespace="gmd::compiled_pm",
             symbol_prefix="gmd_pm",
+            device_target=device_target,
         )
         w = _write_if_changed(out_dir / "gmd_particle_mesh.cuh", pm_hdr)
         return {"sincos_fused": 0, "written": int(w)}
@@ -166,6 +169,7 @@ def generate_target_headers(
             ),
             namespace="gmd::compiled_constraints",
             symbol_prefix="gmd_cons",
+            device_target=device_target,
         )
         w = _write_if_changed(out_dir / "gmd_constraints.cuh", cons_hdr)
         return {"sincos_fused": 0, "written": int(w)}
@@ -196,6 +200,7 @@ def generate_target_headers(
             all_spatial_pair_specs(),
             namespace="gmd::compiled_pairs",
             symbol_prefix="gmd_pair",
+            device_target=device_target,
         )
         w = _write_if_changed(out_dir / "gmd_spatial_pairs.cuh", pair_hdr)
         return {"sincos_fused": 0, "written": int(w)}
@@ -215,6 +220,7 @@ def generate_target_headers(
             all_frame_pullback_specs(),
             namespace="gmd::compiled_frames",
             symbol_prefix="gmd_frame",
+            device_target=device_target,
         )
         w1 = _write_if_changed(out_dir / "gmd_frame_pullback.cuh", frame_hdr)
 
@@ -222,6 +228,7 @@ def generate_target_headers(
             all_periodic_spline_2d_specs(),
             namespace="gmd::compiled_spline2d",
             symbol_prefix="gmd_sp2d",
+            device_target=device_target,
         )
         w2 = _write_if_changed(out_dir / "gmd_periodic_spline2d.cuh", spline_hdr)
         return {"sincos_fused": 0, "written": int(w1) + int(w2)}
@@ -241,6 +248,7 @@ def generate_target_headers(
             cross_pair_specs=all_dense_cross_pair_specs(),
             namespace="gmd::compiled_dense_fourier",
             symbol_prefix="gmd_dfp",
+            device_target=device_target,
         )
         w = _write_if_changed(out_dir / "gmd_dense_fourier.cuh", dfp_hdr)
         return {"sincos_fused": 0, "written": int(w)}

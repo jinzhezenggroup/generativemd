@@ -454,6 +454,20 @@ def _spec_scale_add_forces() -> FusedLoopSpec:
     return fuse_loop_stages("scale_add_forces", (stage,))
 
 
+def _spec_scale_add_vec() -> FusedLoopSpec:
+    """Accumulate 1D scaled vector: ``dst[i] += scale * src[i]`` (e.g. ev7 / virial6)."""
+    stage = LoopStageSpec(
+        name="scale_add_vec",
+        program=Program({"dst": add(_in("dst"), multiply(_in("scale"), _in("src")))}),
+        buffers=(
+            BufferBinding("src", dtype="float64", components=1, access="readonly"),
+            BufferBinding("dst", dtype="float64", components=1, access="readwrite"),
+        ),
+        scalars=(ScalarBinding("scale", dtype="float64"),),
+    )
+    return fuse_loop_stages("scale_add_vec", (stage,))
+
+
 def all_integrator_loop_specs() -> Sequence[FusedLoopSpec]:
     """Return all fused MD integrator/thermostat/barostat/kinetic/FIRE loop specs."""
     return (
@@ -494,6 +508,7 @@ def all_integrator_loop_specs() -> Sequence[FusedLoopSpec]:
         _spec_fire_kick_unit_mass(),
         _spec_fire_mix_kick_step(),
         _spec_scale_add_forces(),
+        _spec_scale_add_vec(),
         _spec_add_halo_forces(),
         fuse_loop_stages("merge_one_f32", (_stage_merge_one_f32(),)),
         fuse_loop_stages("merge_two_f32", (_stage_merge_two_f32(),)),

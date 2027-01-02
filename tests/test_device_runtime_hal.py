@@ -193,6 +193,8 @@ def test_vendor_runtime_apis_isolated_to_src_runtime() -> None:
         \#\s*include\s*<\s*(?:cuda_runtime\.h|cub/|cufft\.h|hip/|hipcub/|hipfft/)
         | \b(?:cub|hipcub)::
         | \b(?:cufft|hipfft)[A-Za-z0-9_]*\b
+        | \b__(?:shfl_sync|shfl_down_sync|shfl_up_sync|shfl_xor_sync
+                |ballot_sync|any_sync|all_sync)\b
         | \b(?:cuda|hip)(?:Malloc|Free|FreeHost|HostAlloc|HostMalloc|HostFree
                   |Memcpy|MemcpyAsync|MemcpyPeerAsync
                   |Memset|MemsetAsync|MemGetInfo|SetDevice|GetDeviceCount

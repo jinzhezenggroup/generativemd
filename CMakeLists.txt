@@ -108,6 +108,9 @@ message(STATUS "${GMD_COMPILER_CHECK_OUT}")
 
 set(GMD_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(GMD_GEN_HEADERS)
+if(NOT DEFINED GMD_CODEGEN_DEVICE_TARGET OR GMD_CODEGEN_DEVICE_TARGET STREQUAL "")
+  set(GMD_CODEGEN_DEVICE_TARGET "dual_gpu")
+endif()
 
 # Fine-grained per-spec codegen rules so editing one specification only regenerates
 # its own headers and allows parallel build-time code generation.
@@ -117,8 +120,9 @@ function(gmd_add_codegen_group TARGET_NAME)
     OUTPUT ${CG_OUTPUTS}
     COMMAND "${Python3_EXECUTABLE}" "${GMD_CODEGEN_SCRIPT}"
             --out-dir "${GMD_GEN_DIR}" --target "${TARGET_NAME}"
+            --device-target "${GMD_CODEGEN_DEVICE_TARGET}"
     DEPENDS "${GMD_CODEGEN_SCRIPT}" ${CG_SPEC_DEPENDS}
-    COMMENT "Generating TensorIR CUDA/C++17 header group '${TARGET_NAME}' via generative-compiler"
+    COMMENT "Generating TensorIR CUDA/HIP/C++17 header group '${TARGET_NAME}' (${GMD_CODEGEN_DEVICE_TARGET}) via generative-compiler"
     VERBATIM
   )
   set(GMD_GEN_HEADERS ${GMD_GEN_HEADERS} ${CG_OUTPUTS} PARENT_SCOPE)

@@ -1015,6 +1015,56 @@ inline void radix_sort_pairs_async(void* d_tmp,
 
 #endif  // (!defined(GMD_HAS_CUDA) && !defined(GMD_HAS_HIP)) || defined(__CUDACC__) || defined(__HIPCC__)
 
+// ----------------------------------------------------------------------------
+// Portable device-side subgroup / virtual-warp primitives (CUDA 32-lane warp
+// & AMD ROCm HIP 32/64-lane wavefront with explicit sub-group width).
+// ----------------------------------------------------------------------------
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+
+template <typename T>
+__device__ __forceinline__ T shfl_sync(unsigned mask, T val, int src_lane, int width = 32) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  (void)mask;
+  return __shfl(val, src_lane, width);
+#else
+  return __shfl_sync(mask, val, src_lane, width);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_down_sync(unsigned mask, T val, int delta, int width = 32) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  (void)mask;
+  return __shfl_down(val, delta, width);
+#else
+  return __shfl_down_sync(mask, val, delta, width);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_xor_sync(unsigned mask, T val, int lane_mask, int width = 32) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  (void)mask;
+  return __shfl_xor(val, lane_mask, width);
+#else
+  return __shfl_xor_sync(mask, val, lane_mask, width);
+#endif
+}
+
+// 32-lane virtual-warp ballot: identical bit mask across 32-lane CUDA/RDNA3 and 64-lane CDNA.
+__device__ __forceinline__ uint32_t warp32_ballot(bool pred) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  const uint64_t full = __ballot(pred);
+  const int base = (static_cast<int>(threadIdx.x) & (warpSize - 1)) & ~31;
+  return static_cast<uint32_t>((full >> base) & 0xFFFFFFFFull);
+#else
+  return __ballot_sync(0xFFFFFFFFu, pred);
+#endif
+}
+
+#endif  // defined(__CUDACC__) || defined(__HIPCC__)
+
 }  // namespace gmd::dev
 
 #endif  // GENERATIVEMD_GMD_DEVICE_RUNTIME_HPP
