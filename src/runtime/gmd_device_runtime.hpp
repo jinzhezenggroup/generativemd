@@ -6,8 +6,9 @@
 // scan/radix-sort primitives behind a zero-overhead, statically dispatched C++17 API.
 //
 // Under `GMD_HAS_CUDA`, maps directly to CUDA Runtime + CUB (zero indirection overhead).
-// Under CPU-only builds (`!GMD_HAS_CUDA`), provides functional C++17 host fallbacks so
-// engine code and standalone HAL tests compile and run cleanly without any CUDA toolkit.
+// Under `GMD_HAS_HIP`, maps directly to AMD ROCm HIP Runtime + hipCUB.
+// Under CPU-only builds (`!GMD_HAS_CUDA && !GMD_HAS_HIP`), provides functional C++17 host
+// fallbacks so engine code and standalone HAL tests compile and run cleanly without any GPU SDK.
 
 #ifndef GENERATIVEMD_GMD_DEVICE_RUNTIME_HPP
 #define GENERATIVEMD_GMD_DEVICE_RUNTIME_HPP
@@ -24,11 +25,21 @@
 #include <utility>
 #include <vector>
 
+#if defined(GMD_HAS_CUDA) && defined(GMD_HAS_HIP)
+#error "GenerativeMD: GMD_HAS_CUDA and GMD_HAS_HIP cannot both be enabled in the same build."
+#endif
+
 #ifdef GMD_HAS_CUDA
 #include <cuda_runtime.h>
 #ifdef __CUDACC__
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
+#endif
+#elif defined(GMD_HAS_HIP)
+#include <hip/hip_runtime.h>
+#ifdef __HIPCC__
+#include <hipcub/device/device_radix_sort.hpp>
+#include <hipcub/device/device_scan.hpp>
 #endif
 #endif
 
@@ -37,16 +48,26 @@ namespace gmd::dev {
 enum class BackendKind : int32_t {
   Cpu = 0,
   Cuda = 1,
+  Hip = 2,
 };
 
 #ifdef GMD_HAS_CUDA
 inline constexpr BackendKind kActiveBackend = BackendKind::Cuda;
+inline constexpr bool kHasGpuBackend = true;
 using StreamHandle = cudaStream_t;
 using EventHandle = cudaEvent_t;
 using StatusCode = cudaError_t;
 inline constexpr StatusCode kStatusOk = cudaSuccess;
+#elif defined(GMD_HAS_HIP)
+inline constexpr BackendKind kActiveBackend = BackendKind::Hip;
+inline constexpr bool kHasGpuBackend = true;
+using StreamHandle = hipStream_t;
+using EventHandle = hipEvent_t;
+using StatusCode = hipError_t;
+inline constexpr StatusCode kStatusOk = hipSuccess;
 #else
 inline constexpr BackendKind kActiveBackend = BackendKind::Cpu;
+inline constexpr bool kHasGpuBackend = false;
 using StreamHandle = void*;
 using EventHandle = void*;
 using StatusCode = int32_t;
@@ -54,7 +75,13 @@ inline constexpr StatusCode kStatusOk = 0;
 #endif
 
 inline constexpr const char* backend_name() noexcept {
-  return (kActiveBackend == BackendKind::Cuda) ? "cuda" : "cpu";
+  if constexpr (kActiveBackend == BackendKind::Cuda) {
+    return "cuda";
+  } else if constexpr (kActiveBackend == BackendKind::Hip) {
+    return "hip";
+  } else {
+    return "cpu";
+  }
 }
 
 struct MemoryInfo {
@@ -72,6 +99,11 @@ inline void check_status(StatusCode st, const char* what) {
     throw std::runtime_error(std::string("Device runtime error in ") +
                              (what ? what : "operation") + ": " + cudaGetErrorString(st));
   }
+#elif defined(GMD_HAS_HIP)
+  if (st != hipSuccess) {
+    throw std::runtime_error(std::string("Device runtime error in ") +
+                             (what ? what : "operation") + ": " + hipGetErrorString(st));
+  }
 #else
   if (st != 0) {
     throw std::runtime_error(std::string("Device runtime error in ") +
@@ -87,6 +119,12 @@ inline void check_status_at(StatusCode st, const char* ctx, const char* file, in
                              " at " + file + ":" + std::to_string(line) + ": " +
                              cudaGetErrorString(st));
   }
+#elif defined(GMD_HAS_HIP)
+  if (st != hipSuccess) {
+    throw std::runtime_error(std::string("Device runtime error in ") + (ctx ? ctx : "operation") +
+                             " at " + file + ":" + std::to_string(line) + ": " +
+                             hipGetErrorString(st));
+  }
 #else
   if (st != 0) {
     throw std::runtime_error(std::string("Device runtime error in ") + (ctx ? ctx : "operation") +
@@ -98,12 +136,16 @@ inline void check_status_at(StatusCode st, const char* ctx, const char* file, in
 inline void clear_last_error() noexcept {
 #ifdef GMD_HAS_CUDA
   (void)cudaGetLastError();
+#elif defined(GMD_HAS_HIP)
+  (void)hipGetLastError();
 #endif
 }
 
 inline void check_last_error(const char* what) {
 #ifdef GMD_HAS_CUDA
   check_status(cudaGetLastError(), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipGetLastError(), what);
 #else
   (void)what;
 #endif
@@ -116,6 +158,11 @@ inline std::string last_error_string() {
   if (err != cudaSuccess) {
     return std::string(cudaGetErrorName(err)) + " (" + cudaGetErrorString(err) + ")";
   }
+#elif defined(GMD_HAS_HIP)
+  const hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    return std::string(hipGetErrorName(err)) + " (" + hipGetErrorString(err) + ")";
+  }
 #endif
   return {};
 }
@@ -127,6 +174,14 @@ inline bool query_memory_info(MemoryInfo& out) noexcept {
   size_t free_b = 0;
   size_t total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+    out.free_bytes = free_b;
+    out.total_bytes = total_b;
+    return true;
+  }
+#elif defined(GMD_HAS_HIP)
+  size_t free_b = 0;
+  size_t total_b = 0;
+  if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
     out.free_bytes = free_b;
     out.total_bytes = total_b;
     return true;
@@ -144,6 +199,13 @@ inline int32_t device_count() noexcept {
     return 0;
   }
   return static_cast<int32_t>(count);
+#elif defined(GMD_HAS_HIP)
+  int count = 0;
+  if (hipGetDeviceCount(&count) != hipSuccess || count < 0) {
+    clear_last_error();
+    return 0;
+  }
+  return static_cast<int32_t>(count);
 #else
   return 0;
 #endif
@@ -152,6 +214,8 @@ inline int32_t device_count() noexcept {
 inline void set_device(int32_t device_id, const char* what = "set_device") {
 #ifdef GMD_HAS_CUDA
   check_status(cudaSetDevice(device_id), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipSetDevice(device_id), what);
 #else
   (void)device_id;
   (void)what;
@@ -162,6 +226,8 @@ inline void set_device(int32_t device_id, const char* what = "set_device") {
 inline void set_device_nothrow(int32_t device_id) noexcept {
 #ifdef GMD_HAS_CUDA
   (void)cudaSetDevice(device_id);
+#elif defined(GMD_HAS_HIP)
+  (void)hipSetDevice(device_id);
 #else
   (void)device_id;
 #endif
@@ -177,6 +243,19 @@ inline bool enable_peer_access(int32_t dev_i, int32_t dev_j) noexcept {
     const cudaError_t err = cudaDeviceEnablePeerAccess(dev_j, 0);
     if (err == cudaSuccess) return true;
     if (err == cudaErrorPeerAccessAlreadyEnabled) {
+      clear_last_error();
+      return true;
+    }
+    clear_last_error();
+  }
+#elif defined(GMD_HAS_HIP)
+  if (dev_i == dev_j) return false;
+  int can_access = 0;
+  if (hipDeviceCanAccessPeer(&can_access, dev_i, dev_j) == hipSuccess && can_access) {
+    (void)hipSetDevice(dev_i);
+    const hipError_t err = hipDeviceEnablePeerAccess(dev_j, 0);
+    if (err == hipSuccess) return true;
+    if (err == hipErrorPeerAccessAlreadyEnabled) {
       clear_last_error();
       return true;
     }
@@ -198,6 +277,8 @@ inline void alloc_bytes(void*& p, size_t bytes, const char* what = "alloc_bytes"
   if (bytes == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMalloc(&p, bytes), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMalloc(&p, bytes), what);
 #else
   p = std::malloc(bytes);
   if (!p) {
@@ -213,6 +294,8 @@ inline void alloc_dev(T*& p, size_t count, const char* what = "alloc_dev") {
   if (count == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMalloc(&p, count * sizeof(T)), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMalloc(&p, count * sizeof(T)), what);
 #else
   p = static_cast<T*>(std::malloc(count * sizeof(T)));
   if (!p) {
@@ -228,6 +311,9 @@ inline void alloc_pinned(T*& p, size_t count, const char* what = "alloc_pinned")
   if (count == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaHostAlloc(&p, count * sizeof(T), cudaHostAllocDefault), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipHostMalloc(reinterpret_cast<void**>(&p), count * sizeof(T), hipHostMallocDefault),
+               what);
 #else
   p = static_cast<T*>(std::malloc(count * sizeof(T)));
   if (!p) {
@@ -242,6 +328,8 @@ inline void free_dev(T*& p) noexcept {
   if (p) {
 #ifdef GMD_HAS_CUDA
     (void)cudaFree(p);
+#elif defined(GMD_HAS_HIP)
+    (void)hipFree(p);
 #else
     std::free(p);
 #endif
@@ -259,6 +347,8 @@ inline void free_pinned(T*& p) noexcept {
   if (p) {
 #ifdef GMD_HAS_CUDA
     (void)cudaFreeHost(p);
+#elif defined(GMD_HAS_HIP)
+    (void)hipHostFree(p);
 #else
     std::free(p);
 #endif
@@ -286,6 +376,8 @@ inline void copy_h2d_sync(T* dst, const T* src, size_t count, const char* what =
   if (count == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMemcpy(dst, src, count * sizeof(T), cudaMemcpyHostToDevice), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMemcpy(dst, src, count * sizeof(T), hipMemcpyHostToDevice), what);
 #else
   (void)what;
   std::memcpy(dst, src, count * sizeof(T));
@@ -297,6 +389,8 @@ inline void copy_d2h_sync(T* dst, const T* src, size_t count, const char* what =
   if (count == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMemcpy(dst, src, count * sizeof(T), cudaMemcpyDeviceToHost), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMemcpy(dst, src, count * sizeof(T), hipMemcpyDeviceToHost), what);
 #else
   (void)what;
   std::memcpy(dst, src, count * sizeof(T));
@@ -308,6 +402,8 @@ inline void copy_h2d_nothrow(T* dst, const T* src, size_t count) noexcept {
   if (count == 0 || dst == nullptr || src == nullptr) return;
 #ifdef GMD_HAS_CUDA
   (void)cudaMemcpy(dst, src, count * sizeof(T), cudaMemcpyHostToDevice);
+#elif defined(GMD_HAS_HIP)
+  (void)hipMemcpy(dst, src, count * sizeof(T), hipMemcpyHostToDevice);
 #else
   std::memcpy(dst, src, count * sizeof(T));
 #endif
@@ -318,6 +414,8 @@ inline void zero_sync(T* dst, size_t count, const char* what = "zero_sync") {
   if (count == 0 || dst == nullptr) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMemset(dst, 0, count * sizeof(T)), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMemset(dst, 0, count * sizeof(T)), what);
 #else
   (void)what;
   std::memset(dst, 0, count * sizeof(T));
@@ -339,6 +437,8 @@ inline void copy_h2d_async(T* dst,
   if (count == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMemcpyAsync(dst, src, count * sizeof(T), cudaMemcpyHostToDevice, stream), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMemcpyAsync(dst, src, count * sizeof(T), hipMemcpyHostToDevice, stream), what);
 #else
   (void)stream;
   (void)what;
@@ -355,6 +455,8 @@ inline void copy_d2h_async(T* dst,
   if (count == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMemcpyAsync(dst, src, count * sizeof(T), cudaMemcpyDeviceToHost, stream), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMemcpyAsync(dst, src, count * sizeof(T), hipMemcpyDeviceToHost, stream), what);
 #else
   (void)stream;
   (void)what;
@@ -371,6 +473,8 @@ inline void copy_d2d_async(T* dst,
   if (count == 0) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMemcpyAsync(dst, src, count * sizeof(T), cudaMemcpyDeviceToDevice, stream), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMemcpyAsync(dst, src, count * sizeof(T), hipMemcpyDeviceToDevice, stream), what);
 #else
   (void)stream;
   (void)what;
@@ -393,6 +497,12 @@ inline void copy_peer_async(T* dst,
   } else {
     check_status(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, count * sizeof(T), stream), what);
   }
+#elif defined(GMD_HAS_HIP)
+  if (dst_dev == src_dev) {
+    copy_d2d_async(dst, src, count, stream, what);
+  } else {
+    check_status(hipMemcpyPeerAsync(dst, dst_dev, src, src_dev, count * sizeof(T), stream), what);
+  }
 #else
   (void)dst_dev;
   (void)src_dev;
@@ -409,6 +519,8 @@ inline void zero_bytes_async(void* dst,
   if (bytes == 0 || dst == nullptr) return;
 #ifdef GMD_HAS_CUDA
   check_status(cudaMemsetAsync(dst, 0, bytes, stream), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipMemsetAsync(dst, 0, bytes, stream), what);
 #else
   (void)stream;
   (void)what;
@@ -443,6 +555,18 @@ inline void create_stream(StreamHandle& s,
     }
   }
   check_status(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), what);
+#elif defined(GMD_HAS_HIP)
+  if (high_priority) {
+    int lo_prio = 0;
+    int hi_prio = 0;
+    if (hipDeviceGetStreamPriorityRange(&lo_prio, &hi_prio) == hipSuccess && hi_prio < lo_prio) {
+      if (hipStreamCreateWithPriority(&s, hipStreamNonBlocking, hi_prio) == hipSuccess) {
+        return;
+      }
+      clear_last_error();
+    }
+  }
+  check_status(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), what);
 #else
   (void)high_priority;
   (void)what;
@@ -454,6 +578,11 @@ inline void destroy_stream(StreamHandle& s) noexcept {
 #ifdef GMD_HAS_CUDA
   if (s) {
     (void)cudaStreamDestroy(s);
+    s = nullptr;
+  }
+#elif defined(GMD_HAS_HIP)
+  if (s) {
+    (void)hipStreamDestroy(s);
     s = nullptr;
   }
 #else
@@ -469,6 +598,8 @@ inline void destroy_streams_all(Ts&... strms) noexcept {
 inline void sync_stream(StreamHandle s, const char* what = "sync_stream") {
 #ifdef GMD_HAS_CUDA
   check_status(cudaStreamSynchronize(s), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipStreamSynchronize(s), what);
 #else
   (void)s;
   (void)what;
@@ -478,6 +609,8 @@ inline void sync_stream(StreamHandle s, const char* what = "sync_stream") {
 inline void create_event(EventHandle& ev, const char* what = "create_event") {
 #ifdef GMD_HAS_CUDA
   check_status(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipEventCreateWithFlags(&ev, hipEventDisableTiming), what);
 #else
   (void)what;
   ev = nullptr;
@@ -488,6 +621,11 @@ inline void destroy_event(EventHandle& ev) noexcept {
 #ifdef GMD_HAS_CUDA
   if (ev) {
     (void)cudaEventDestroy(ev);
+    ev = nullptr;
+  }
+#elif defined(GMD_HAS_HIP)
+  if (ev) {
+    (void)hipEventDestroy(ev);
     ev = nullptr;
   }
 #else
@@ -503,6 +641,8 @@ inline void destroy_events_all(Ts&... evs) noexcept {
 inline void record_event(EventHandle ev, StreamHandle s, const char* what = "record_event") {
 #ifdef GMD_HAS_CUDA
   check_status(cudaEventRecord(ev, s), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipEventRecord(ev, s), what);
 #else
   (void)ev;
   (void)s;
@@ -515,6 +655,8 @@ inline void stream_wait_event(StreamHandle s,
                               const char* what = "stream_wait_event") {
 #ifdef GMD_HAS_CUDA
   check_status(cudaStreamWaitEvent(s, ev, 0), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipStreamWaitEvent(s, ev, 0), what);
 #else
   (void)s;
   (void)ev;
@@ -530,6 +672,12 @@ inline bool event_query_ready(EventHandle ev, const char* what = "event_query_re
   if (q == cudaErrorNotReady) return false;
   check_status(q, what);
   return false;
+#elif defined(GMD_HAS_HIP)
+  const hipError_t q = hipEventQuery(ev);
+  if (q == hipSuccess) return true;
+  if (q == hipErrorNotReady) return false;
+  check_status(q, what);
+  return false;
 #else
   (void)ev;
   (void)what;
@@ -540,18 +688,21 @@ inline bool event_query_ready(EventHandle ev, const char* what = "event_query_re
 inline void sync_event(EventHandle ev, const char* what = "sync_event") {
 #ifdef GMD_HAS_CUDA
   check_status(cudaEventSynchronize(ev), what);
+#elif defined(GMD_HAS_HIP)
+  check_status(hipEventSynchronize(ev), what);
 #else
   (void)ev;
   (void)what;
 #endif
 }
 
-// Reusable captured device execution graph (CUDA Graph on CUDA; graceful no-op fallback on CPU).
-// Supports topology-preserving in-place executable graph updates (`cudaGraphExecUpdate`) and
-// exception-safe capture unwind.
+// Reusable captured device execution graph (CUDA Graph / HIP Graph; graceful no-op fallback on CPU).
+// Supports topology-preserving in-place executable graph updates and exception-safe capture unwind.
 struct CapturedGraph {
 #ifdef GMD_HAS_CUDA
   cudaGraphExec_t exec = nullptr;
+#elif defined(GMD_HAS_HIP)
+  hipGraphExec_t exec = nullptr;
 #else
   void* exec = nullptr;
 #endif
@@ -564,6 +715,11 @@ struct CapturedGraph {
       (void)cudaGraphExecDestroy(exec);
       exec = nullptr;
     }
+#elif defined(GMD_HAS_HIP)
+    if (exec) {
+      (void)hipGraphExecDestroy(exec);
+      exec = nullptr;
+    }
 #else
     exec = nullptr;
 #endif
@@ -572,6 +728,8 @@ struct CapturedGraph {
   void launch(StreamHandle stream, const char* what = "graph_launch") const {
 #ifdef GMD_HAS_CUDA
     check_status(cudaGraphLaunch(exec, stream), what);
+#elif defined(GMD_HAS_HIP)
+    check_status(hipGraphLaunch(exec, stream), what);
 #else
     (void)stream;
     (void)what;
@@ -625,6 +783,49 @@ struct CapturedGraph {
     clear_last_error();
     reset();
     return false;
+#elif defined(GMD_HAS_HIP)
+    const hipError_t beg_err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+    if (beg_err != hipSuccess) {
+      clear_last_error();
+      return false;
+    }
+    try {
+      fn();
+    } catch (...) {
+      hipGraph_t bad_g = nullptr;
+      (void)hipStreamEndCapture(stream, &bad_g);
+      if (bad_g) (void)hipGraphDestroy(bad_g);
+      clear_last_error();
+      return false;
+    }
+    hipGraph_t g = nullptr;
+    const hipError_t end_err = hipStreamEndCapture(stream, &g);
+    if (end_err == hipSuccess && g != nullptr) {
+      bool ready = false;
+      if (exec != nullptr) {
+        hipGraphNode_t err_node = nullptr;
+        hipGraphExecUpdateResult upd_res{};
+        if (hipGraphExecUpdate(exec, g, &err_node, &upd_res) == hipSuccess &&
+            upd_res == hipGraphExecUpdateSuccess) {
+          ready = true;
+        } else {
+          clear_last_error();
+          reset();
+        }
+      }
+      if (!ready) {
+        if (hipGraphInstantiate(&exec, g, nullptr, nullptr, 0) == hipSuccess && exec != nullptr) {
+          ready = true;
+        }
+      }
+      (void)hipGraphDestroy(g);
+      if (ready) return true;
+    } else if (g != nullptr) {
+      (void)hipGraphDestroy(g);
+    }
+    clear_last_error();
+    reset();
+    return false;
 #else
     (void)stream;
     (void)fn;
@@ -634,10 +835,10 @@ struct CapturedGraph {
 };
 
 // ----------------------------------------------------------------------------
-// Parallel device scan & radix-sort primitives (CUB on CUDA, C++17 on CPU)
+// Parallel device scan & radix-sort primitives (CUB on CUDA, hipCUB on HIP, C++17 on CPU)
 // ----------------------------------------------------------------------------
 
-#if !defined(GMD_HAS_CUDA) || defined(__CUDACC__)
+#if (!defined(GMD_HAS_CUDA) && !defined(GMD_HAS_HIP)) || defined(__CUDACC__) || defined(__HIPCC__)
 
 template <typename T>
 inline size_t exclusive_sum_temp_bytes(int32_t n, const char* what = "exclusive_sum_temp_bytes") {
@@ -646,6 +847,12 @@ inline size_t exclusive_sum_temp_bytes(int32_t n, const char* what = "exclusive_
   size_t need = 0;
   check_status(cub::DeviceScan::ExclusiveSum(nullptr, need, static_cast<const T*>(nullptr),
                                              static_cast<T*>(nullptr), n),
+               what);
+  return need;
+#elif defined(GMD_HAS_HIP)
+  size_t need = 0;
+  check_status(hipcub::DeviceScan::ExclusiveSum(nullptr, need, static_cast<const T*>(nullptr),
+                                                static_cast<T*>(nullptr), n),
                what);
   return need;
 #else
@@ -666,6 +873,9 @@ inline void exclusive_sum_async(void* d_tmp,
 #ifdef GMD_HAS_CUDA
   size_t tb = tmp_bytes;
   check_status(cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
+#elif defined(GMD_HAS_HIP)
+  size_t tb = tmp_bytes;
+  check_status(hipcub::DeviceScan::ExclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
 #else
   (void)d_tmp;
   (void)tmp_bytes;
@@ -689,6 +899,12 @@ inline size_t inclusive_sum_temp_bytes(int32_t n) {
                                              static_cast<T*>(nullptr), n),
                "inclusive_sum_temp_bytes");
   return need;
+#elif defined(GMD_HAS_HIP)
+  size_t need = 0;
+  check_status(hipcub::DeviceScan::InclusiveSum(nullptr, need, static_cast<const T*>(nullptr),
+                                                static_cast<T*>(nullptr), n),
+               "inclusive_sum_temp_bytes");
+  return need;
 #else
   return 0;
 #endif
@@ -706,6 +922,9 @@ inline void inclusive_sum_async(void* d_tmp,
 #ifdef GMD_HAS_CUDA
   size_t tb = tmp_bytes;
   check_status(cub::DeviceScan::InclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
+#elif defined(GMD_HAS_HIP)
+  size_t tb = tmp_bytes;
+  check_status(hipcub::DeviceScan::InclusiveSum(d_tmp, tb, d_in, d_out, n, stream), what);
 #else
   (void)d_tmp;
   (void)tmp_bytes;
@@ -728,6 +947,14 @@ inline size_t radix_sort_pairs_temp_bytes(int32_t n, int begin_bit = 0, int end_
                                                static_cast<K*>(nullptr),
                                                static_cast<const V*>(nullptr),
                                                static_cast<V*>(nullptr), n, begin_bit, end_bit),
+               "radix_sort_pairs_temp_bytes");
+  return need;
+#elif defined(GMD_HAS_HIP)
+  size_t need = 0;
+  check_status(hipcub::DeviceRadixSort::SortPairs(nullptr, need, static_cast<const K*>(nullptr),
+                                                  static_cast<K*>(nullptr),
+                                                  static_cast<const V*>(nullptr),
+                                                  static_cast<V*>(nullptr), n, begin_bit, end_bit),
                "radix_sort_pairs_temp_bytes");
   return need;
 #else
@@ -755,6 +982,11 @@ inline void radix_sort_pairs_async(void* d_tmp,
   check_status(cub::DeviceRadixSort::SortPairs(d_tmp, tb, d_keys_in, d_keys_out, d_vals_in,
                                                d_vals_out, n, begin_bit, end_bit, stream),
                what);
+#elif defined(GMD_HAS_HIP)
+  size_t tb = tmp_bytes;
+  check_status(hipcub::DeviceRadixSort::SortPairs(d_tmp, tb, d_keys_in, d_keys_out, d_vals_in,
+                                                  d_vals_out, n, begin_bit, end_bit, stream),
+               what);
 #else
   (void)d_tmp;
   (void)tmp_bytes;
@@ -781,7 +1013,7 @@ inline void radix_sort_pairs_async(void* d_tmp,
 #endif
 }
 
-#endif  // !defined(GMD_HAS_CUDA) || defined(__CUDACC__)
+#endif  // (!defined(GMD_HAS_CUDA) && !defined(GMD_HAS_HIP)) || defined(__CUDACC__) || defined(__HIPCC__)
 
 }  // namespace gmd::dev
 

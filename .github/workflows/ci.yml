@@ -35,7 +35,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "scikit-build-core>=0.10" ninja
-          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@e5cc8008c3236c1e46a9c2359e30ca7f06a647fd"
+          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@a3f7173b79c6c6b328fa9c91105b381e588ff35e"
           python -m pip install --no-build-isolation ".[dev,docs]"
           gmd --version
 
@@ -155,7 +155,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "scikit-build-core>=0.10" ninja
-          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@e5cc8008c3236c1e46a9c2359e30ca7f06a647fd"
+          python -m pip install "git+https://github.com/jinzhezenggroup/generative-compiler.git@a3f7173b79c6c6b328fa9c91105b381e588ff35e"
           python -m pip install --no-build-isolation ".[dev,docs]"
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
           python -m pip install "jax[cpu]>=0.4.28"

@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(GMD_ENABLE_CUDA "Build CUDA GPU backend when CUDA toolkit is available" ON)
+option(GMD_ENABLE_HIP "Build AMD ROCm HIP GPU backend when HIP toolkit is available" OFF)
 option(GMD_ENABLE_MPI "Enable native MPI multi-node distributed backend when MPI is available" ON)
 
 find_program(GMD_COMPILER_CACHE_PROGRAM NAMES sccache ccache)
@@ -15,7 +16,28 @@ if(GMD_COMPILER_CACHE_PROGRAM)
 endif()
 
 set(GMD_HAS_CUDA OFF)
-if(GMD_ENABLE_CUDA)
+set(GMD_HAS_HIP OFF)
+if(GMD_ENABLE_HIP)
+  include(CheckLanguage)
+  check_language(HIP)
+  if(CMAKE_HIP_COMPILER)
+    find_package(hip QUIET)
+    if(hip_FOUND)
+      set(CMAKE_HIP_STANDARD 17)
+      set(CMAKE_HIP_STANDARD_REQUIRED ON)
+      if(GMD_COMPILER_CACHE_PROGRAM AND NOT DEFINED CMAKE_HIP_COMPILER_LAUNCHER)
+        set(CMAKE_HIP_COMPILER_LAUNCHER "${GMD_COMPILER_CACHE_PROGRAM}")
+      endif()
+      enable_language(HIP)
+      set(GMD_HAS_HIP ON)
+      message(STATUS "GenerativeMD: AMD ROCm HIP backend ENABLED (compiler=${CMAKE_HIP_COMPILER})")
+    else()
+      message(FATAL_ERROR "GenerativeMD: GMD_ENABLE_HIP=ON but hip CMake package not found.")
+    endif()
+  else()
+    message(FATAL_ERROR "GenerativeMD: GMD_ENABLE_HIP=ON but HIP compiler (hipcc) not found.")
+  endif()
+elseif(GMD_ENABLE_CUDA)
   include(CheckLanguage)
   check_language(CUDA)
   if(CMAKE_CUDA_COMPILER)
@@ -177,8 +199,10 @@ set(GMD_CORE_SOURCES
   ${GMD_CORE_CXX_SOURCES}
 )
 
-if(NOT GMD_HAS_CUDA)
-  # Compile all .cu translation units as standard C++17 when CUDA is disabled or unavailable.
+if(GMD_HAS_HIP)
+  set_source_files_properties(${GMD_CORE_CUDA_SOURCES} PROPERTIES LANGUAGE HIP)
+elseif(NOT GMD_HAS_CUDA)
+  # Compile all .cu translation units as standard C++17 when no GPU backend is enabled.
   set_source_files_properties(
     ${GMD_CORE_CUDA_SOURCES}
     src/cli/main.cu
@@ -214,6 +238,14 @@ if(GMD_HAS_CUDA)
   )
   target_link_libraries(gmd_core PUBLIC
     ${GMD_CUDART_LIBS}
+  )
+elseif(GMD_HAS_HIP)
+  target_compile_definitions(gmd_core PUBLIC GMD_HAS_HIP=1)
+  target_compile_options(gmd_core PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -fopenmp>
+  )
+  target_link_libraries(gmd_core PUBLIC
+    hip::host
   )
 endif()
 if(GMD_ENABLE_MPI AND MPI_CXX_FOUND)
