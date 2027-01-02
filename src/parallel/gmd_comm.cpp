@@ -1305,4 +1305,3 @@ const char* gmd_comm_last_error(gmd_comm_handle_t comm) {
 }
 
 }  // extern "C"
-
