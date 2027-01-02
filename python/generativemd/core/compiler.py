@@ -20,10 +20,11 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
-from typing import Any, overload
+from typing import Any, TypeVar, overload
 
 from ..potentials import POTENTIAL_MODULES
 
+_T = TypeVar("_T")
 _KNOWN_FRONTENDS = frozenset(POTENTIAL_MODULES)
 # Bump whenever compiled bundle cache-key semantics or artifact ABI expectations change
 # so pre-existing cached `.so` bundles from older schemas are never silently reused.
@@ -56,6 +57,39 @@ _TORCH_MODULE_IGNORED_ATTRS = frozenset(
     }
 )
 
+_DEFAULT_PRESETS: dict[str, str] = {
+    "lj": "ar",
+    "mie": "lj96_ar",
+    "buckingham": "nacl",
+    "morse": "cu",
+    "yukawa": "colloid",
+    "zbl": "si",
+    "born_mayer_tt": "ar_sapt",
+    "sw": "si",
+    "eam": "cu",
+    "eam_fs": "fe",
+    "meam": "si",
+    "vashishta": "sio2",
+    "tersoff": "si",
+    "rebo": "airebo",
+    "reaxff": "cho",
+    "dftd3": "pbe",
+    "dftd4": "r2scan",
+}
+_SUFFIX_FRONTENDS: dict[str, str] = {
+    ".pt": "deepmd",
+    ".pth": "deepmd",
+    ".pt2": "deepmd",
+    ".pte": "deepmd",
+    ".dp": "deepmd",
+    ".pb": "deepmd",
+    ".jax": "deepmd",
+    ".sw": "sw",
+    ".tersoff": "tersoff",
+    ".vashishta": "vashishta",
+    ".reax": "reaxff",
+}
+
 
 class _UnfingerprintableTargetError(TypeError):
     """Raised when a model or callable contains opaque state that cannot be reliably cached."""
@@ -78,18 +112,12 @@ def _compiler_compat_version() -> str:
 
 def _is_torch_module(obj: Any) -> bool:
     torch_mod = sys.modules.get("torch")
-    if torch_mod is None:
-        return False
-    nn_mod = getattr(torch_mod, "nn", None)
-    mod_cls = getattr(nn_mod, "Module", None)
+    mod_cls = getattr(getattr(torch_mod, "nn", None), "Module", None)
     return mod_cls is not None and isinstance(obj, mod_cls)
 
 
 def _is_torch_tensor(obj: Any) -> bool:
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is None:
-        return False
-    tensor_cls = getattr(torch_mod, "Tensor", None)
+    tensor_cls = getattr(sys.modules.get("torch"), "Tensor", None)
     return tensor_cls is not None and isinstance(obj, tensor_cls)
 
 
@@ -112,10 +140,13 @@ def _update_code_fingerprint(
 ) -> None:
     h.update(b"CODE:")
     h.update(code.co_code)
-    _update_fingerprint(h, code.co_consts, seen)
-    _update_fingerprint(h, code.co_names, seen)
-    _update_fingerprint(h, code.co_varnames, seen)
-    _update_fingerprint(h, code.co_freevars, seen)
+    for attr in (
+        code.co_consts,
+        code.co_names,
+        code.co_varnames,
+        code.co_freevars,
+    ):
+        _update_fingerprint(h, attr, seen)
     h.update(
         struct.pack(
             "!iiii",
@@ -125,6 +156,14 @@ def _update_code_fingerprint(
             code.co_flags,
         )
     )
+
+
+def _hash_ndarray(h: hashlib._Hash, tag: str, arr: Any) -> None:
+    import numpy as np
+
+    c_arr = np.ascontiguousarray(arr)
+    h.update(f"{tag}:{c_arr.shape}:{c_arr.dtype.str}:".encode())
+    h.update(c_arr.tobytes())
 
 
 def _update_fingerprint(
@@ -155,27 +194,19 @@ def _update_fingerprint(
         h.update(f"INT:{obj};".encode())
         return
     if isinstance(obj, float):
-        h.update(b"FLT:")
-        h.update(struct.pack("!d", obj))
+        h.update(b"FLT:" + struct.pack("!d", obj))
         return
     if isinstance(obj, complex):
-        h.update(b"CPLX:")
-        h.update(struct.pack("!dd", obj.real, obj.imag))
+        h.update(b"CPLX:" + struct.pack("!dd", obj.real, obj.imag))
         return
-    if isinstance(obj, str):
-        b = obj.encode("utf-8")
-        h.update(f"STR:{len(b)}:".encode())
-        h.update(b)
+    if isinstance(obj, (str, Path)):
+        tag = "PATH" if isinstance(obj, Path) else "STR"
+        b = str(obj).encode("utf-8")
+        h.update(f"{tag}:{len(b)}:".encode() + b)
         return
     if isinstance(obj, (bytes, bytearray, memoryview)):
         b = bytes(obj)
-        h.update(f"BYTES:{len(b)}:".encode())
-        h.update(b)
-        return
-    if isinstance(obj, Path):
-        b = str(obj).encode("utf-8")
-        h.update(f"PATH:{len(b)}:".encode())
-        h.update(b)
+        h.update(f"BYTES:{len(b)}:".encode() + b)
         return
     if isinstance(obj, slice):
         h.update(b"SLICE:")
@@ -204,8 +235,7 @@ def _update_fingerprint(
         return
     if isinstance(obj, np.generic):
         arr = np.asarray(obj)
-        h.update(f"NPSC:{arr.dtype.str}:".encode())
-        h.update(arr.tobytes())
+        h.update(f"NPSC:{arr.dtype.str}:".encode() + arr.tobytes())
         return
 
     obj_id = id(obj)
@@ -217,9 +247,7 @@ def _update_fingerprint(
     seen[obj_id] = len(seen)
     try:
         if _is_torch_tensor(obj):
-            arr = np.ascontiguousarray(obj.detach().cpu().numpy())
-            h.update(f"TTENSOR:{arr.shape}:{arr.dtype.str}:".encode())
-            h.update(arr.tobytes())
+            _hash_ndarray(h, "TTENSOR", obj.detach().cpu().numpy())
             return
         if isinstance(obj, np.ndarray):
             if obj.dtype == object:
@@ -227,17 +255,13 @@ def _update_fingerprint(
                 for item in obj.flat:
                     _update_fingerprint(h, item, seen)
                 return
-            arr = np.ascontiguousarray(obj)
-            h.update(f"NPARR:{arr.shape}:{arr.dtype.str}:".encode())
-            h.update(arr.tobytes())
+            _hash_ndarray(h, "NPARR", obj)
             return
         if (
             hasattr(obj, "__jax_array__")
             or type(obj).__module__.startswith(("jax.", "jaxlib."))
         ) and (hasattr(obj, "__array__") or hasattr(obj, "__jax_array__")):
-            arr = np.ascontiguousarray(np.asarray(obj))
-            h.update(f"JAXARR:{arr.shape}:{arr.dtype.str}:".encode())
-            h.update(arr.tobytes())
+            _hash_ndarray(h, "JAXARR", np.asarray(obj))
             return
         if (
             type(obj).__module__ == "torch.fx.graph"
@@ -276,20 +300,19 @@ def _update_fingerprint(
             for k, v in obj.items():
                 kh = hashlib.sha256()
                 _update_fingerprint(kh, k, dict(seen))
-                entries.append((kh.digest(), k, v))
+                entries.append((kh.digest(), v))
             entries.sort(key=lambda item: item[0])
             h.update(
                 f"MAP:{type(obj).__module__}.{type(obj).__qualname__}:{len(entries)}:".encode()
             )
-            for kd, _k, v in entries:
+            for kd, v in entries:
                 h.update(kd)
                 _update_fingerprint(h, v, seen)
             return
         if isinstance(obj, functools.partial):
             h.update(b"PARTIAL:")
-            _update_fingerprint(h, obj.func, seen)
-            _update_fingerprint(h, obj.args, seen)
-            _update_fingerprint(h, obj.keywords or {}, seen)
+            for part in (obj.func, obj.args, obj.keywords or {}):
+                _update_fingerprint(h, part, seen)
             return
         if isinstance(obj, types.MethodType):
             h.update(b"METHOD:")
@@ -318,6 +341,20 @@ def _update_fingerprint(
                     h.update(b"EMPTYCELL;")
             # Hash referenced global constants/functions visible to this function body.
             globs = obj.__globals__
+            _global_val_types = (
+                bool,
+                int,
+                float,
+                complex,
+                str,
+                bytes,
+                tuple,
+                frozenset,
+                np.ndarray,
+                np.generic,
+                types.FunctionType,
+                types.BuiltinFunctionType,
+            )
             for name in sorted(set(obj.__code__.co_names)):
                 if name in globs:
                     gval = globs[name]
@@ -326,23 +363,7 @@ def _update_fingerprint(
                     elif isinstance(gval, (types.ModuleType, type)):
                         h.update(f"GNAME:{name}:".encode())
                         _update_fingerprint(h, gval, seen)
-                    elif isinstance(
-                        gval,
-                        (
-                            bool,
-                            int,
-                            float,
-                            complex,
-                            str,
-                            bytes,
-                            tuple,
-                            frozenset,
-                            np.ndarray,
-                            np.generic,
-                            types.FunctionType,
-                            types.BuiltinFunctionType,
-                        ),
-                    ) or _is_torch_tensor(gval):
+                    elif isinstance(gval, _global_val_types) or _is_torch_tensor(gval):
                         h.update(f"GVAL:{name}:".encode())
                         _update_fingerprint(h, gval, seen)
             return
@@ -350,29 +371,21 @@ def _update_fingerprint(
             cls = type(obj)
             h.update(f"TMOD:{cls.__module__}.{cls.__qualname__}:".encode())
             # Include the effective forward computation (both class method and any instance override).
-            fwd = getattr(cls, "forward", None)
-            if fwd is not None:
+            if (fwd := getattr(cls, "forward", None)) is not None:
                 _update_fingerprint(h, fwd, seen)
             if hasattr(obj, "graph"):
                 h.update(f"FXGRAPH:{obj.graph};".encode())
             # Hash parameters, buffers, and child modules deterministically by key.
-            params_dict = getattr(obj, "_parameters", {})
-            h.update(f"TPARAMS:{len(params_dict)}:".encode())
-            for k in sorted(params_dict):
-                h.update(f"P:{k}:".encode())
-                _update_fingerprint(h, params_dict[k], seen)
-            buffers_dict = getattr(obj, "_buffers", {})
-            h.update(f"TBUFS:{len(buffers_dict)}:".encode())
-            for k in sorted(buffers_dict):
-                h.update(f"B:{k}:".encode())
-                _update_fingerprint(h, buffers_dict[k], seen)
-            mods_dict = getattr(obj, "_modules", {})
-            h.update(f"TMODS:{len(mods_dict)}:".encode())
-            for k in sorted(mods_dict):
-                h.update(f"M:{k}:".encode())
-                _update_fingerprint(h, mods_dict[k], seen)
-            # Hash all remaining Python attributes (e.g. `self.scale`, cutoffs, activation functions,
-            # static hyperparameters, or instance-overridden `forward`).
+            for attr_name, sec_tag, item_tag in (
+                ("_parameters", "TPARAMS", "P"),
+                ("_buffers", "TBUFS", "B"),
+                ("_modules", "TMODS", "M"),
+            ):
+                mapping = getattr(obj, attr_name, {})
+                h.update(f"{sec_tag}:{len(mapping)}:".encode())
+                for k in sorted(mapping):
+                    h.update(f"{item_tag}:{k}:".encode())
+                    _update_fingerprint(h, mapping[k], seen)
             extra_keys = sorted(
                 k for k in obj.__dict__ if k not in _TORCH_MODULE_IGNORED_ATTRS
             )
@@ -406,8 +419,7 @@ def _update_fingerprint(
 
 def detect_cuda_arch() -> str:
     """Auto-detect local GPU SM compute capability (e.g. ``'120'`` for RTX 5090)."""
-    env_arch = os.environ.get("GMD_CUDA_ARCH")
-    if env_arch:
+    if env_arch := os.environ.get("GMD_CUDA_ARCH"):
         return env_arch.removeprefix("sm_")
     try:
         out = subprocess.check_output(
@@ -495,47 +507,45 @@ class PotentialBundle:
     def so_path(self) -> Path | None:
         return self.so_paths[0] if self.so_paths else None
 
-    def resolved_scales(self) -> tuple[float, ...]:
+    def _pad(self, vals: tuple[_T, ...], default: _T) -> tuple[_T, ...]:
         return (
-            self.scales
-            if len(self.scales) == len(self.so_paths)
-            else (1.0,) * len(self.so_paths)
+            vals if len(vals) == len(self.so_paths) else (default,) * len(self.so_paths)
         )
+
+    def resolved_scales(self) -> tuple[float, ...]:
+        return self._pad(self.scales, 1.0)
 
     def resolved_active_species(self) -> tuple[tuple[str, ...] | None, ...]:
-        return (
-            self.active_species
-            if len(self.active_species) == len(self.so_paths)
-            else (None,) * len(self.so_paths)
-        )
+        return self._pad(self.active_species, None)
 
     def resolved_active_atoms(self) -> tuple[tuple[int, ...] | None, ...]:
-        return (
-            self.active_atoms
-            if len(self.active_atoms) == len(self.so_paths)
-            else (None,) * len(self.so_paths)
-        )
+        return self._pad(self.active_atoms, None)
 
     def resolved_dprc_modes(self) -> tuple[bool, ...]:
-        return (
-            self.dprc_modes
-            if len(self.dprc_modes) == len(self.so_paths)
-            else (False,) * len(self.so_paths)
-        )
+        return self._pad(self.dprc_modes, False)
 
     def resolved_dprc_env_cutoffs(self) -> tuple[float, ...]:
-        return (
-            self.dprc_env_cutoffs
-            if len(self.dprc_env_cutoffs) == len(self.so_paths)
-            else (0.0,) * len(self.so_paths)
-        )
+        return self._pad(self.dprc_env_cutoffs, 0.0)
 
     def resolved_dprc_atom_types(self) -> tuple[tuple[int, ...] | None, ...]:
-        return (
-            self.dprc_atom_types
-            if len(self.dprc_atom_types) == len(self.so_paths)
-            else (None,) * len(self.so_paths)
-        )
+        return self._pad(self.dprc_atom_types, None)
+
+    def _with_resolved(self, **overrides: Any) -> PotentialBundle:
+        base: dict[str, Any] = {
+            "so_paths": self.so_paths,
+            "weights_paths": self.weights_paths,
+            "scales": self.resolved_scales(),
+            "active_species": self.resolved_active_species(),
+            "active_atoms": self.resolved_active_atoms(),
+            "dprc_modes": self.resolved_dprc_modes(),
+            "dprc_env_cutoffs": self.resolved_dprc_env_cutoffs(),
+            "dprc_atom_types": self.resolved_dprc_atom_types(),
+            "qmmm": self.qmmm,
+            "include_topology": self.include_topology,
+            "skin_ang": self.skin_ang,
+        }
+        base.update(overrides)
+        return PotentialBundle(**base)
 
     def _validate_spatial_dd(self) -> None:
         """Reject terms that the spatial DD model loaders would silently discard."""
@@ -556,6 +566,18 @@ class PotentialBundle:
                 "Spatial domain decomposition does not support species subsets"
             )
 
+    def _reset_subset(self, **overrides: Any) -> PotentialBundle:
+        n = len(self.so_paths)
+        kw: dict[str, Any] = {
+            "active_species": (None,) * n,
+            "active_atoms": (None,) * n,
+            "dprc_modes": (False,) * n,
+            "dprc_env_cutoffs": (0.0,) * n,
+            "dprc_atom_types": (None,) * n,
+        }
+        kw.update(overrides)
+        return self._with_resolved(**kw)
+
     def dprc(
         self,
         center_atoms: list[int] | tuple[int, ...],
@@ -574,18 +596,11 @@ class PotentialBundle:
             raise ValueError("dprc(...) requires at least one center atom index")
         t_tuple = tuple(int(t) for t in atom_types) if atom_types is not None else None
         n = len(self.so_paths)
-        return PotentialBundle(
-            so_paths=self.so_paths,
-            weights_paths=self.weights_paths,
-            scales=self.resolved_scales(),
-            active_species=(None,) * n,
+        return self._reset_subset(
             active_atoms=(c_tuple,) * n,
             dprc_modes=(True,) * n,
             dprc_env_cutoffs=(float(env_cutoff_ang),) * n,
             dprc_atom_types=(t_tuple,) * n,
-            qmmm=self.qmmm,
-            include_topology=self.include_topology,
-            skin_ang=self.skin_ang,
         )
 
     def on_species(self, species: str | list[str] | tuple[str, ...]) -> PotentialBundle:
@@ -595,38 +610,14 @@ class PotentialBundle:
         )
         if not sp_tuple:
             raise ValueError("on_species(...) requires at least one element symbol")
-        return PotentialBundle(
-            so_paths=self.so_paths,
-            weights_paths=self.weights_paths,
-            scales=self.resolved_scales(),
-            active_species=(sp_tuple,) * len(self.so_paths),
-            active_atoms=(None,) * len(self.so_paths),
-            dprc_modes=(False,) * len(self.so_paths),
-            dprc_env_cutoffs=(0.0,) * len(self.so_paths),
-            dprc_atom_types=(None,) * len(self.so_paths),
-            qmmm=self.qmmm,
-            include_topology=self.include_topology,
-            skin_ang=self.skin_ang,
-        )
+        return self._reset_subset(active_species=(sp_tuple,) * len(self.so_paths))
 
     def on_atoms(self, indices: list[int] | tuple[int, ...]) -> PotentialBundle:
         """Restrict all compiled sub-models in this bundle to explicit 0-based atom ``indices``."""
         idx_tuple = tuple(int(i) for i in indices)
         if not idx_tuple:
             raise ValueError("on_atoms(...) requires at least one atom index")
-        return PotentialBundle(
-            so_paths=self.so_paths,
-            weights_paths=self.weights_paths,
-            scales=self.resolved_scales(),
-            active_species=(None,) * len(self.so_paths),
-            active_atoms=(idx_tuple,) * len(self.so_paths),
-            dprc_modes=(False,) * len(self.so_paths),
-            dprc_env_cutoffs=(0.0,) * len(self.so_paths),
-            dprc_atom_types=(None,) * len(self.so_paths),
-            qmmm=self.qmmm,
-            include_topology=self.include_topology,
-            skin_ang=self.skin_ang,
-        )
+        return self._reset_subset(active_atoms=(idx_tuple,) * len(self.so_paths))
 
     def __mul__(self, factor: float) -> PotentialBundle:
         if not isinstance(factor, (int, float)):
@@ -637,19 +628,7 @@ class PotentialBundle:
                 "Scaling or subtracting a PotentialBundle with an attached QM/MM engine is not "
                 "supported (only unit scale 1.0 is allowed)"
             )
-        return PotentialBundle(
-            so_paths=self.so_paths,
-            weights_paths=self.weights_paths,
-            scales=tuple(s * f for s in self.resolved_scales()),
-            active_species=self.resolved_active_species(),
-            active_atoms=self.resolved_active_atoms(),
-            dprc_modes=self.resolved_dprc_modes(),
-            dprc_env_cutoffs=self.resolved_dprc_env_cutoffs(),
-            dprc_atom_types=self.resolved_dprc_atom_types(),
-            qmmm=self.qmmm,
-            include_topology=self.include_topology,
-            skin_ang=self.skin_ang,
-        )
+        return self._with_resolved(scales=tuple(s * f for s in self.resolved_scales()))
 
     def __rmul__(self, factor: float) -> PotentialBundle:
         return self.__mul__(factor)
@@ -723,16 +702,14 @@ def qmmm(
     skin: float = 1.0,
 ) -> PotentialBundle:
     """Create a composable ``PotentialBundle`` with native QM/MM electrostatic embedding."""
-    qa = tuple(int(i) for i in qm_atoms)
-    qz = tuple(int(z) for z in qm_atomic_numbers)
+    qa, qz = tuple(int(i) for i in qm_atoms), tuple(int(z) for z in qm_atomic_numbers)
     if not qa:
         raise ValueError("qmmm() requires at least one atom in qm_atoms")
     if len(qa) != len(qz):
         raise ValueError(
             f"qmmm() length mismatch: len(qm_atoms)={len(qa)} != len(qm_atomic_numbers)={len(qz)}"
         )
-    lq = tuple(int(i) for i in link_qm_atoms)
-    lm = tuple(int(i) for i in link_mm_atoms)
+    lq, lm = tuple(int(i) for i in link_qm_atoms), tuple(int(i) for i in link_mm_atoms)
     if len(lq) != len(lm):
         raise ValueError(
             f"qmmm() length mismatch: len(link_qm_atoms)={len(lq)} != len(link_mm_atoms)={len(lm)}"
@@ -784,24 +761,12 @@ def hybrid(
     """Combine multiple compiled/weighted/subset ``PotentialBundle`` instances into a hybrid potential."""
     if not potentials:
         raise ValueError("hybrid(...) requires at least one PotentialBundle")
-    acc = potentials[0]
-    for p in potentials[1:]:
-        acc = acc + p
-    if include_topology is not None:
-        acc = PotentialBundle(
-            so_paths=acc.so_paths,
-            weights_paths=acc.weights_paths,
-            scales=acc.resolved_scales(),
-            active_species=acc.resolved_active_species(),
-            active_atoms=acc.resolved_active_atoms(),
-            dprc_modes=acc.resolved_dprc_modes(),
-            dprc_env_cutoffs=acc.resolved_dprc_env_cutoffs(),
-            dprc_atom_types=acc.resolved_dprc_atom_types(),
-            qmmm=acc.qmmm,
-            include_topology=bool(include_topology),
-            skin_ang=acc.skin_ang,
-        )
-    return acc
+    acc = functools.reduce(lambda a, b: a + b, potentials)
+    return (
+        acc._with_resolved(include_topology=bool(include_topology))
+        if include_topology is not None
+        else acc
+    )
 
 
 def _infer_frontend(spec: str) -> tuple[str, str]:
@@ -815,46 +780,21 @@ def _infer_frontend(spec: str) -> tuple[str, str]:
     if low == "airebo":
         return "rebo", "airebo"
     if low in _KNOWN_FRONTENDS:
-        default_presets = {
-            "lj": "ar",
-            "mie": "lj96_ar",
-            "buckingham": "nacl",
-            "morse": "cu",
-            "yukawa": "colloid",
-            "zbl": "si",
-            "born_mayer_tt": "ar_sapt",
-            "sw": "si",
-            "eam": "cu",
-            "eam_fs": "fe",
-            "meam": "si",
-            "vashishta": "sio2",
-            "tersoff": "si",
-            "rebo": "airebo",
-            "reaxff": "cho",
-            "dftd3": "pbe",
-            "dftd4": "r2scan",
-        }
-        return low, default_presets.get(low, spec)
+        return low, _DEFAULT_PRESETS.get(low, spec)
 
     p = Path(spec)
-    suf = p.suffix.lower()
-    if suf in (".pt", ".pth", ".pt2", ".pte", ".dp", ".pb", ".jax") or (
-        suf == ".json" and "deepmd" in p.name.lower()
-    ):
+    suf, name_low = p.suffix.lower(), p.name.lower()
+    if suf in _SUFFIX_FRONTENDS:
+        return _SUFFIX_FRONTENDS[suf], spec
+    if suf == ".json" and "deepmd" in name_low:
         return "deepmd", spec
-    if suf == ".txt" or "nep" in p.name.lower():
+    if suf == ".txt" or "nep" in name_low:
         return "nep", spec
-    if suf == ".sw":
-        return "sw", spec
-    if ".eam.fs" in p.name.lower():
+    if ".eam.fs" in name_low:
         return "eam_fs", spec
-    if ".eam" in p.name.lower():
+    if ".eam" in name_low:
         return "eam", spec
-    if suf == ".tersoff":
-        return "tersoff", spec
-    if suf == ".vashishta":
-        return "vashishta", spec
-    if suf == ".reax" or p.name.lower().startswith("ffield.reax"):
+    if name_low.startswith("ffield.reax"):
         return "reaxff", spec
     raise ValueError(
         f"Cannot auto-infer potential frontend for {spec!r}; pass explicit `frontend=...` "
@@ -896,6 +836,115 @@ def _resolve_compile_target(target: str | None) -> str:
     return t
 
 
+def _resolve_compile_archs(
+    compile_target: str, cuda_archs: tuple[str, ...] | list[str] | None
+) -> tuple[str, ...]:
+    if compile_target == "cpu":
+        return ("cpu",)
+    return tuple(
+        str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
+    )
+
+
+def _file_signature(target: str | Path) -> str:
+    tp = Path(target)
+    if tp.is_file():
+        st = tp.stat()
+        return f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    return str(target)
+
+
+def _sanitize_tag(raw: Any, default: str) -> str:
+    s = str(raw).replace("<", "").replace(">", "")
+    return "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in s) or default
+
+
+def _target_suffix(compile_target: str) -> str:
+    return (
+        "_cpu"
+        if compile_target == "cpu"
+        else ("_both" if compile_target == "both" else "")
+    )
+
+
+def _cache_root(cache_dir: str | Path | None) -> Path:
+    return Path(
+        cache_dir
+        or os.environ.get("GMD_CACHE_DIR")
+        or (Path.home() / ".cache" / "generativemd")
+    )
+
+
+def _bundle_from_so(
+    so_path: Path,
+    *,
+    include_topology: bool,
+    skin: float,
+    weights_path: Path | None = None,
+) -> PotentialBundle:
+    so_res = so_path.resolve()
+    if weights_path is None:
+        w_cand = so_res.with_suffix(".weights.bin")
+        weights_path = w_cand if w_cand.is_file() else None
+    else:
+        weights_path = weights_path.resolve()
+    return PotentialBundle(
+        so_paths=(so_res,),
+        weights_paths=(weights_path,),
+        include_topology=include_topology,
+        skin_ang=float(skin),
+    )
+
+
+def _import_target_exporter(
+    compile_target: str,
+    *,
+    mode: str,
+    missing_cuda_msg: str,
+    nvcc_bin: str = "nvcc",
+) -> Callable[..., Any]:
+    """Import the `generative_compiler.mlip` exporter for ``'both'``, ``'cpu'``, or ``'cuda'``."""
+    is_compile = mode == "compile"
+    if compile_target == "both":
+        mod_name = "generative_compiler.mlip.universal_export"
+        fn_name = (
+            "compile_mlip_universal_bundle" if is_compile else "export_mlip_universal"
+        )
+        try:
+            fn = getattr(importlib.import_module(mod_name), fn_name)
+        except ImportError as exc:
+            raise ImportError(
+                "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
+                "requires a newer `generative-compiler` with "
+                "`generative_compiler.mlip.universal_export`.\n"
+                "  • Upgrade via: python -m pip install -U generative-compiler"
+            ) from exc
+        if shutil.which(nvcc_bin) is None and not Path(nvcc_bin).is_file():
+            raise FileNotFoundError(
+                f"Compiling a universal CPU+CUDA MLIP bundle (`target='both'`) requires `nvcc` "
+                f"on PATH (got nvcc={nvcc_bin!r}); use `target='cpu'` on CPU-only machines."
+            )
+        return fn
+    if compile_target == "cpu":
+        mod_name = "generative_compiler.mlip.cpu_export"
+        fn_name = "compile_mlip_cpu_bundle" if is_compile else "export_mlip_cpu"
+        try:
+            return getattr(importlib.import_module(mod_name), fn_name)
+        except ImportError as exc:
+            raise ImportError(
+                "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
+                "`generative-compiler` with `generative_compiler.mlip.cpu_export`.\n"
+                "  • Upgrade via: python -m pip install -U generative-compiler"
+            ) from exc
+    fn_name = "compile_mlip_cuda_bundle" if is_compile else "export_mlip_cuda"
+    try:
+        return getattr(
+            importlib.import_module("generative_compiler.mlip.cuda_export"), fn_name
+        )
+    except ImportError as exc:
+        raise ImportError(missing_cuda_msg) from exc
+
+
 def _compiler_supports_fp64_cuda() -> bool | None:
     """Return True/False if ``generative-compiler`` supports ``gemm_precision='fp64'``, or None if not installed."""
     try:
@@ -906,10 +955,9 @@ def _compiler_supports_fp64_cuda() -> bool | None:
     if supported is not None:
         return "fp64" in supported
     try:
-        src_lines = inspect.getsourcelines(emit_mod.emit_cuda_resident_dynamic_source)[
-            0
-        ][:40]
-        header_src = "".join(src_lines)
+        header_src = "".join(
+            inspect.getsourcelines(emit_mod.emit_cuda_resident_dynamic_source)[0][:40]
+        )
     except (OSError, TypeError, AttributeError):
         return True
     # Older generative-compiler versions validate gemm_precision in the function header
@@ -949,6 +997,59 @@ def _validate_precision(
     return prec
 
 
+def _compile_dual_cutoff(
+    *,
+    kind: str,
+    frontend_tag: str,
+    label: str,
+    src_target: str,
+    resolved_sp: tuple[str, ...],
+    precision: str,
+    compile_target: str,
+    archs: tuple[str, ...],
+    cache_dir: str | Path | None,
+    skin: float,
+    include_topology: bool,
+    force_recompile: bool,
+    extra_kwargs: dict[str, Any],
+    part_a: tuple[str, Callable[[], tuple[Any, Any]]],
+    part_b: tuple[str, Callable[[], tuple[Any, Any]]],
+) -> PotentialBundle:
+    """Compile and combine a dual-cutoff short/long-range split potential pair."""
+    missing_msg = (
+        f"AOT-compiling {label} requires `generative-compiler` (and `nvcc` for target='cuda', "
+        "or a C++17 compiler for target='cpu')."
+    )
+    base_key = {
+        "frontend": frontend_tag,
+        "target": _file_signature(src_target),
+        "compile_target": compile_target,
+        "species": resolved_sp,
+        "precision": precision,
+        "archs": archs,
+        "extra": {k: str(v) for k, v in sorted(extra_kwargs.items())},
+    }
+    bundles = [
+        _compile_or_load_cached_bundle(
+            kind=kind,
+            tag=tag,
+            key_dict={**base_key, "part": tag},
+            species=resolved_sp,
+            precision=precision,
+            compile_target=compile_target,
+            archs=archs,
+            cache_dir=cache_dir,
+            skin=skin,
+            include_topology=include_topology if idx == 0 else False,
+            force_recompile=force_recompile,
+            trace_fn=trace_fn,
+            missing_compiler_msg=missing_msg,
+        )
+        for idx, (tag, trace_fn) in enumerate((part_a, part_b))
+    ]
+    return bundles[0] + bundles[1]
+
+
 def potential(
     spec: Any = None,
     *,
@@ -980,49 +1081,35 @@ def potential(
     if isinstance(spec, PotentialBundle):
         return spec
 
-    # Auto-dispatch unmodified in-memory PyTorch nn.Module -> torch_potential(...)
+    # Auto-dispatch unmodified in-memory PyTorch nn.Module or Flax/JAX module.
     if spec is not None and not isinstance(spec, (str, Path)):
+        common_fw: dict[str, Any] = {
+            "species": species,
+            "precision": precision,
+            "target": target,
+            "cuda_archs": cuda_archs,
+            "cache_dir": cache_dir,
+            "skin": skin,
+            "include_topology": include_topology,
+            "force_recompile": force_recompile,
+            **frontend_kwargs,
+        }
         if (
             hasattr(spec, "state_dict")
             and callable(spec.state_dict)
             and hasattr(spec, "forward")
         ):
-            return torch_potential(
-                spec,
-                species=species,
-                precision=precision,
-                target=target,
-                cuda_archs=cuda_archs,
-                cache_dir=cache_dir,
-                skin=skin,
-                include_topology=include_topology,
-                force_recompile=force_recompile,
-                **frontend_kwargs,
-            )
+            return torch_potential(spec, **common_fw)
         if (
             hasattr(spec, "apply")
             and callable(spec.apply)
             and ("params" in frontend_kwargs or hasattr(spec, "params"))
         ):
-            return jax_potential(
-                spec,
-                species=species,
-                precision=precision,
-                target=target,
-                cuda_archs=cuda_archs,
-                cache_dir=cache_dir,
-                skin=skin,
-                include_topology=include_topology,
-                force_recompile=force_recompile,
-                **frontend_kwargs,
-            )
+            return jax_potential(spec, **common_fw)
 
     if spec is None or str(spec).lower() in ("topology", "mm", "classical"):
         return PotentialBundle(
-            so_paths=(),
-            weights_paths=(),
-            include_topology=True,
-            skin_ang=float(skin),
+            so_paths=(), weights_paths=(), include_topology=True, skin_ang=float(skin)
         )
 
     spec_str = str(spec)
@@ -1032,23 +1119,19 @@ def potential(
             raise FileNotFoundError(
                 f"Precompiled potential shared library not found: {p}"
             )
-        wp = Path(weights_path).resolve() if weights_path is not None else None
         return PotentialBundle(
             so_paths=(p.resolve(),),
-            weights_paths=(wp,),
+            weights_paths=(
+                Path(weights_path).resolve() if weights_path is not None else None,
+            ),
             include_topology=include_topology,
             skin_ang=float(skin),
         )
 
     # Native 3-tier `.pt2` / `.pte` dispatch:
-    #   Tier 1: `torch.export.save` ExportedProgram (`models/model.json`) -> zero-PyTorch
-    #           `generative_compiler.pt2_export` -> standalone zero-LibTorch CPU/CUDA `.so`.
-    #   Tier 2: DeePMD `pt_expt` (`extra/model.json` + optional AOTI) -> compiles via
-    #           `deepmd.dpmodel` when `deepmd-kit` is installed (default `backend='auto'`),
-    #           or runs directly via Tier 3 AOTI adapter when `deepmd-kit` is absent or
-    #           `backend='aoti'` is requested.
-    #   Tier 3: Pure AOTInductor (`data/aotinductor/model/*.wrapper.so`, e.g. `freeze_pt2.py`)
-    #           -> lightweight cached C++17 AOTI adapter loading user `libtorch` via `dlopen`.
+    #   Tier 1: `torch.export.save` ExportedProgram (`models/model.json`) -> zero-PyTorch TensorIR
+    #   Tier 2: DeePMD `pt_expt` (`extra/model.json` + optional AOTI) -> dpmodel or Tier 3 fallback
+    #   Tier 3: Pure AOTInductor (`data/aotinductor/model/*.wrapper.so`) -> dlopen libtorch adapter
     fe_in = frontend.strip().lower() if frontend is not None else None
     if (
         p.suffix.lower() in (".pt2", ".pte")
@@ -1080,17 +1163,8 @@ def potential(
                 )
             compile_target = _resolve_compile_target(target)
             precision = _validate_precision(precision, compile_target=compile_target)
-            archs = (
-                ("cpu",)
-                if compile_target == "cpu"
-                else tuple(
-                    str(a).removeprefix("sm_")
-                    for a in (cuda_archs or (detect_cuda_arch(),))
-                )
-            )
+            archs = _resolve_compile_archs(compile_target, cuda_archs)
             edge_dt = "float64" if precision == "fp64" else "float32"
-            st = p.stat()
-            file_sig = f"{p.resolve()}:{st.st_size}:{st.st_mtime_ns}"
             rcut_kw = frontend_kwargs.pop("rcut", None)
             custom_ops_kw = frontend_kwargs.pop("custom_op_handlers", None)
             if frontend_kwargs:
@@ -1100,7 +1174,6 @@ def potential(
                 )
             sp_tuple = tuple(species) if species is not None else None
 
-            # Fingerprint custom_op_handlers so different handlers never collide in cache.
             custom_ops_sig: str | None = ""
             bypass_cache = False
             if custom_ops_kw is not None:
@@ -1109,20 +1182,18 @@ def potential(
                     _update_fingerprint(h_ops, ("pt2_custom_ops", custom_ops_kw), {})
                     custom_ops_sig = h_ops.hexdigest()[:16]
                 except _UnfingerprintableTargetError:
-                    custom_ops_sig = None
-                    bypass_cache = True
+                    custom_ops_sig, bypass_cache = None, True
 
             def _trace_pt2_ep() -> tuple[Any, Any]:
                 try:
                     pt2_mod = importlib.import_module("generative_compiler.pt2_export")
-                    trace_pt2_edge_mlip = pt2_mod.trace_pt2_edge_mlip
                 except ImportError as exc:
                     raise ImportError(
                         "Compiling a `torch.export.save` (.pt2/.pte) ExportedProgram requires a "
                         "newer `generative-compiler` with `generative_compiler.pt2_export` "
                         "(zero PyTorch required). Upgrade via `pip install -U generative-compiler`."
                     ) from exc
-                return trace_pt2_edge_mlip(
+                return pt2_mod.trace_pt2_edge_mlip(
                     p,
                     rcut=float(rcut_kw) if rcut_kw is not None else None,
                     species=sp_tuple,
@@ -1130,9 +1201,8 @@ def potential(
                     custom_op_handlers=custom_ops_kw,
                 )
 
-            resolved_sp: tuple[str, ...]
             if sp_tuple is not None:
-                resolved_sp = sp_tuple
+                resolved_sp: tuple[str, ...] = sp_tuple
             else:
                 resolved_sp = ()
                 if pt2_info.deepmd_metadata_entry is not None:
@@ -1145,16 +1215,12 @@ def potential(
                         raw_sp = meta_d.get("type_map") or meta_d.get("species") or ()
                         resolved_sp = tuple(str(s) for s in raw_sp)
 
-            safe_tag = (
-                "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in p.stem)
-                or "pt2"
-            )
             return _compile_or_load_cached_bundle(
                 kind="pt2_export",
-                tag=safe_tag,
+                tag=_sanitize_tag(p.stem, "pt2"),
                 key_dict={
                     "frontend": "pt2_export_v1",
-                    "target": file_sig,
+                    "target": _file_signature(p),
                     "rcut": rcut_kw,
                     "species": resolved_sp,
                     "precision": precision,
@@ -1177,8 +1243,7 @@ def potential(
                 bypass_cache=bypass_cache,
             )
 
-        # Tier 3 (explicit `backend='aoti'`, or pure AOTI without `extra/model.json`,
-        # or Tier 2 automatic fallback when `deepmd-kit` is not installed).
+        # Tier 3 (explicit `backend='aoti'`, pure AOTI, or Tier 2 fallback when deepmd is absent).
         use_aoti = False
         if pt2_backend == "aoti":
             use_aoti = True
@@ -1195,9 +1260,7 @@ def potential(
         ):
             import importlib.util as _ilu
 
-            if _ilu.find_spec("deepmd") is None:
-                use_aoti = True
-
+            use_aoti = _ilu.find_spec("deepmd") is None
         if use_aoti:
             if frontend_kwargs:
                 raise TypeError(
@@ -1214,33 +1277,32 @@ def potential(
                 include_topology=include_topology,
                 force_recompile=force_recompile,
             )
-
-        # Tier 2 fallthrough to `deepmd` frontend: map explicit frontend='pt2' -> 'deepmd'.
         if fe_in == "pt2":
             frontend = "deepmd"
 
-    if frontend is None:
-        fe, src_target = _infer_frontend(spec_str)
-    else:
-        fe, src_target = frontend.lower(), spec_str
-
+    fe, src_target = (
+        _infer_frontend(spec_str) if frontend is None else (frontend.lower(), spec_str)
+    )
     compile_target = _resolve_compile_target(target)
     precision = _validate_precision(precision, compile_target=compile_target)
-    archs = (
-        ("cpu",)
-        if compile_target == "cpu"
-        else tuple(
-            str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
-        )
-    )
+    archs = _resolve_compile_archs(compile_target, cuda_archs)
     sp_tuple = tuple(species) if species is not None else None
+    edge_dt = "float64" if precision == "fp64" else "float32"
 
-    # Dual-cutoff ReaxFF fast path: split short-range many-body bond-order terms
-    # (rcut = 5.0 A, ~8x fewer edges) from long-range 2-body shielded Morse E_vdW
-    # (rcut = 10.0 A, CSR-spline BssInlineEdge zero-HBM fusion) automatically.
-    # Each sub-model builds its own exact-rcut CELL_AUTO neighbor list on GPU.
+    # Dual-cutoff fast paths: split short-range many-body terms from long-range 2-body terms
+    # so each sub-model builds its own exact-rcut CELL_AUTO neighbor list on GPU.
+    dual_ctx: dict[str, Any] = {
+        "src_target": src_target,
+        "precision": precision,
+        "compile_target": compile_target,
+        "archs": archs,
+        "cache_dir": cache_dir,
+        "skin": skin,
+        "include_topology": include_topology,
+        "force_recompile": force_recompile,
+    }
     if fe == "reaxff" and bool(frontend_kwargs.get("split_vdw", True)):
-        extra_reax = {k: v for k, v in frontend_kwargs.items() if k != "split_vdw"}
+        extra = {k: v for k, v in frontend_kwargs.items() if k != "split_vdw"}
         from ..potentials.ff.reaxff import (
             _resolve_reaxff_params,
             load_and_trace_reaxff_bo,
@@ -1248,66 +1310,29 @@ def potential(
         )
 
         _, resolved_sp, _ = _resolve_reaxff_params(src_target, sp_tuple)
-        edge_dt = "float64" if precision == "fp64" else "float32"
-        file_sig = str(src_target)
-        tp = Path(file_sig)
-        if tp.is_file():
-            st = tp.stat()
-            file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
-        missing_msg = (
-            "AOT-compiling ReaxFF requires `generative-compiler` (and `nvcc` for target='cuda', "
-            "or a C++17 compiler for target='cpu')."
-        )
-        base_key = {
-            "frontend": "reaxff_dual_v1",
-            "target": file_sig,
-            "compile_target": compile_target,
-            "species": resolved_sp,
-            "precision": precision,
-            "archs": archs,
-            "extra": {k: str(v) for k, v in sorted(extra_reax.items())},
-        }
-        bo_bundle = _compile_or_load_cached_bundle(
+        return _compile_dual_cutoff(
             kind="reaxff",
-            tag="bo",
-            key_dict={**base_key, "part": "bo"},
-            species=resolved_sp,
-            precision=precision,
-            compile_target=compile_target,
-            archs=archs,
-            cache_dir=cache_dir,
-            skin=skin,
-            include_topology=include_topology,
-            force_recompile=force_recompile,
-            trace_fn=lambda: load_and_trace_reaxff_bo(
-                src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_reax
+            frontend_tag="reaxff_dual_v1",
+            label="ReaxFF",
+            resolved_sp=resolved_sp,
+            extra_kwargs=extra,
+            part_a=(
+                "bo",
+                lambda: load_and_trace_reaxff_bo(
+                    src_target, species=resolved_sp, edge_dtype=edge_dt, **extra
+                ),
             ),
-            missing_compiler_msg=missing_msg,
-        )
-        vdw_bundle = _compile_or_load_cached_bundle(
-            kind="reaxff",
-            tag="vdw",
-            key_dict={**base_key, "part": "vdw"},
-            species=resolved_sp,
-            precision=precision,
-            compile_target=compile_target,
-            archs=archs,
-            cache_dir=cache_dir,
-            skin=skin,
-            include_topology=False,
-            force_recompile=force_recompile,
-            trace_fn=lambda: load_and_trace_reaxff_vdw(
-                src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_reax
+            part_b=(
+                "vdw",
+                lambda: load_and_trace_reaxff_vdw(
+                    src_target, species=resolved_sp, edge_dtype=edge_dt, **extra
+                ),
             ),
-            missing_compiler_msg=missing_msg,
+            **dual_ctx,
         )
-        return bo_bundle + vdw_bundle
 
-    # Dual-cutoff Vashishta fast path: split long-range 2-body pair terms (rcut=5.5-7.35 A,
-    # zero-HBM BssInlineEdge CSR spline) from short-range 3-body bond-bending (rcut=2.6-2.9 A,
-    # ~18x fewer edges!) whenever active 3-body rules have strictly shorter cutoff.
     if fe == "vashishta" and bool(frontend_kwargs.get("split_2b_3b", True)):
-        extra_v = {k: v for k, v in frontend_kwargs.items() if k != "split_2b_3b"}
+        extra = {k: v for k, v in frontend_kwargs.items() if k != "split_2b_3b"}
         from ..potentials.ff.vashishta import (
             load_and_trace_vashishta_2b,
             load_and_trace_vashishta_3b,
@@ -1319,74 +1344,37 @@ def potential(
         active_rules = [
             rl
             for rl in vparams.triplets
-            if (
-                rl.center in resolved_sp
-                and rl.nbr1 in resolved_sp
-                and rl.nbr2 in resolved_sp
-            )
+            if rl.center in resolved_sp
+            and rl.nbr1 in resolved_sp
+            and rl.nbr2 in resolved_sp
         ]
-        if active_rules:
-            rcut_3b = max(max(float(rl.r0_1), float(rl.r0_2)) for rl in active_rules)
-            if rcut_3b < float(vparams.rcut) - 0.1:
-                edge_dt = "float64" if precision == "fp64" else "float32"
-                file_sig = str(src_target)
-                tp = Path(file_sig)
-                if tp.is_file():
-                    st = tp.stat()
-                    file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
-                missing_msg = (
-                    "AOT-compiling Vashishta requires `generative-compiler` (and `nvcc` for target='cuda', "
-                    "or a C++17 compiler for target='cpu')."
-                )
-                base_key = {
-                    "frontend": "vashishta_dual_v1",
-                    "target": file_sig,
-                    "compile_target": compile_target,
-                    "species": resolved_sp,
-                    "precision": precision,
-                    "archs": archs,
-                    "extra": {k: str(v) for k, v in sorted(extra_v.items())},
-                }
-                b_2b = _compile_or_load_cached_bundle(
-                    kind="vashishta",
-                    tag="2b",
-                    key_dict={**base_key, "part": "2b"},
-                    species=resolved_sp,
-                    precision=precision,
-                    compile_target=compile_target,
-                    archs=archs,
-                    cache_dir=cache_dir,
-                    skin=skin,
-                    include_topology=include_topology,
-                    force_recompile=force_recompile,
-                    trace_fn=lambda: load_and_trace_vashishta_2b(
-                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
+        if active_rules and (
+            max(max(float(rl.r0_1), float(rl.r0_2)) for rl in active_rules)
+            < float(vparams.rcut) - 0.1
+        ):
+            return _compile_dual_cutoff(
+                kind="vashishta",
+                frontend_tag="vashishta_dual_v1",
+                label="Vashishta",
+                resolved_sp=resolved_sp,
+                extra_kwargs=extra,
+                part_a=(
+                    "2b",
+                    lambda: load_and_trace_vashishta_2b(
+                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra
                     ),
-                    missing_compiler_msg=missing_msg,
-                )
-                b_3b = _compile_or_load_cached_bundle(
-                    kind="vashishta",
-                    tag="3b",
-                    key_dict={**base_key, "part": "3b"},
-                    species=resolved_sp,
-                    precision=precision,
-                    compile_target=compile_target,
-                    archs=archs,
-                    cache_dir=cache_dir,
-                    skin=skin,
-                    include_topology=False,
-                    force_recompile=force_recompile,
-                    trace_fn=lambda: load_and_trace_vashishta_3b(
-                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_v
+                ),
+                part_b=(
+                    "3b",
+                    lambda: load_and_trace_vashishta_3b(
+                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra
                     ),
-                    missing_compiler_msg=missing_msg,
-                )
-                return b_2b + b_3b
+                ),
+                **dual_ctx,
+            )
 
-    # Dual-cutoff AIREBO fast path: split short-range covalent REBO bond-order (~2.05 A,
-    # ~40x fewer edges!) from long-range switched LJ dispersion (8.5 A, zero-HBM CSR spline).
     if fe == "rebo" and bool(frontend_kwargs.get("split_lj", True)):
-        extra_r = {k: v for k, v in frontend_kwargs.items() if k != "split_lj"}
+        extra = {k: v for k, v in frontend_kwargs.items() if k != "split_lj"}
         from ..potentials.ff.rebo import (
             load_and_trace_airebo_lj,
             load_and_trace_rebo_cov,
@@ -1405,74 +1393,35 @@ def potential(
         )
         if rparams.include_lj:
             idx_r = [rparams.species.index(s) for s in resolved_sp]
-            rcut_cov = float(rparams.dmax[idx_r][:, idx_r].max()) + 0.05
-            if rcut_cov < float(rparams.rcut) - 0.1:
-                edge_dt = "float64" if precision == "fp64" else "float32"
-                file_sig = str(src_target)
-                tp = Path(file_sig)
-                if tp.is_file():
-                    st = tp.stat()
-                    file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
-                missing_msg = (
-                    "AOT-compiling AIREBO requires `generative-compiler` (and `nvcc` for target='cuda', "
-                    "or a C++17 compiler for target='cpu')."
-                )
-                base_key = {
-                    "frontend": "airebo_dual_v1",
-                    "target": file_sig,
-                    "compile_target": compile_target,
-                    "species": resolved_sp,
-                    "precision": precision,
-                    "archs": archs,
-                    "extra": {k: str(v) for k, v in sorted(extra_r.items())},
-                }
-                b_cov = _compile_or_load_cached_bundle(
+            if (
+                float(rparams.dmax[idx_r][:, idx_r].max()) + 0.05
+                < float(rparams.rcut) - 0.1
+            ):
+                return _compile_dual_cutoff(
                     kind="airebo",
-                    tag="cov",
-                    key_dict={**base_key, "part": "cov"},
-                    species=resolved_sp,
-                    precision=precision,
-                    compile_target=compile_target,
-                    archs=archs,
-                    cache_dir=cache_dir,
-                    skin=skin,
-                    include_topology=include_topology,
-                    force_recompile=force_recompile,
-                    trace_fn=lambda: load_and_trace_rebo_cov(
-                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
+                    frontend_tag="airebo_dual_v1",
+                    label="AIREBO",
+                    resolved_sp=resolved_sp,
+                    extra_kwargs=extra,
+                    part_a=(
+                        "cov",
+                        lambda: load_and_trace_rebo_cov(
+                            src_target, species=resolved_sp, edge_dtype=edge_dt, **extra
+                        ),
                     ),
-                    missing_compiler_msg=missing_msg,
-                )
-                b_lj = _compile_or_load_cached_bundle(
-                    kind="airebo",
-                    tag="lj",
-                    key_dict={**base_key, "part": "lj"},
-                    species=resolved_sp,
-                    precision=precision,
-                    compile_target=compile_target,
-                    archs=archs,
-                    cache_dir=cache_dir,
-                    skin=skin,
-                    include_topology=False,
-                    force_recompile=force_recompile,
-                    trace_fn=lambda: load_and_trace_airebo_lj(
-                        src_target, species=resolved_sp, edge_dtype=edge_dt, **extra_r
+                    part_b=(
+                        "lj",
+                        lambda: load_and_trace_airebo_lj(
+                            src_target, species=resolved_sp, edge_dtype=edge_dt, **extra
+                        ),
                     ),
-                    missing_compiler_msg=missing_msg,
+                    **dual_ctx,
                 )
-                return b_cov + b_lj
-
-    # Compute deterministic cache key including file digest (when target is an existing file).
-    file_sig = src_target
-    tp = Path(src_target)
-    if tp.is_file():
-        st = tp.stat()
-        file_sig = f"{tp.resolve()}:{st.st_size}:{st.st_mtime_ns}"
 
     key_payload = json.dumps(
         {
             "frontend": fe,
-            "target": file_sig,
+            "target": _file_signature(src_target),
             "compile_target": compile_target,
             "species": sp_tuple,
             "precision": precision,
@@ -1483,107 +1432,19 @@ def potential(
         default=str,
     )
     digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
-    root = Path(
-        cache_dir
-        or os.environ.get("GMD_CACHE_DIR")
-        or (Path.home() / ".cache" / "generativemd")
-    )
-    tgt_tag = (
-        "_cpu"
-        if compile_target == "cpu"
-        else ("_both" if compile_target == "both" else "")
-    )
-    out_dir = root / f"{fe}{tgt_tag}_{precision}_{digest}"
+    tgt_tag = _target_suffix(compile_target)
+    out_dir = _cache_root(cache_dir) / f"{fe}{tgt_tag}_{precision}_{digest}"
     model_id = f"gmd_{fe}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
-    cached_w = out_dir / f"{model_id}.weights.bin"
 
     if not force_recompile and cached_so.is_file():
-        return PotentialBundle(
-            so_paths=(cached_so.resolve(),),
-            weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
-            include_topology=include_topology,
-            skin_ang=float(skin),
-        )
+        return _bundle_from_so(cached_so, include_topology=include_topology, skin=skin)
 
-    if compile_target == "both":
-        try:
-            univ_mod = importlib.import_module(
-                "generative_compiler.mlip.universal_export"
-            )
-            export_mlip_universal = univ_mod.export_mlip_universal
-        except ImportError as exc:
-            raise ImportError(
-                "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
-                "requires a newer `generative-compiler` with "
-                "`generative_compiler.mlip.universal_export`.\n"
-                "  • Upgrade via: python -m pip install -U generative-compiler"
-            ) from exc
-
-        nvcc_bin = str(frontend_kwargs.get("nvcc", "nvcc"))
-        if shutil.which(nvcc_bin) is None and not Path(nvcc_bin).is_file():
-            raise FileNotFoundError(
-                f"Compiling a universal CPU+CUDA MLIP bundle (`target='both'`) requires `nvcc` "
-                f"on PATH (got nvcc={nvcc_bin!r}); use `target='cpu'` on CPU-only machines."
-            )
-        out_dir.mkdir(parents=True, exist_ok=True)
-        univ_kwargs: dict[str, Any] = {
-            "frontend": fe,
-            "model_id": model_id,
-            "precision_mode": precision,
-            "weight_storage_dtype": "float64" if precision == "fp64" else "float32",
-            "cuda_archs": archs,
-            "edge_dtype": "float64" if precision == "fp64" else "float32",
-            **frontend_kwargs,
-        }
-        if sp_tuple is not None:
-            univ_kwargs["species"] = sp_tuple
-        art = export_mlip_universal(src_target, str(out_dir), **univ_kwargs)
-        so_out = Path(art.so_path).resolve()
-        w_cand = so_out.with_suffix(".weights.bin")
-        return PotentialBundle(
-            so_paths=(so_out,),
-            weights_paths=(w_cand if w_cand.is_file() else None,),
-            include_topology=include_topology,
-            skin_ang=float(skin),
-        )
-
-    if compile_target == "cpu":
-        try:
-            cpu_mod = importlib.import_module("generative_compiler.mlip.cpu_export")
-            export_mlip_cpu = cpu_mod.export_mlip_cpu
-        except ImportError as exc:
-            raise ImportError(
-                "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
-                "`generative-compiler` with `generative_compiler.mlip.cpu_export`.\n"
-                "  • Upgrade via: python -m pip install -U generative-compiler"
-            ) from exc
-
-        out_dir.mkdir(parents=True, exist_ok=True)
-        cpu_kwargs: dict[str, Any] = {
-            "frontend": fe,
-            "model_id": model_id,
-            "precision_mode": precision,
-            "weight_storage_dtype": "float64" if precision == "fp64" else "float32",
-            "edge_dtype": "float64" if precision == "fp64" else "float32",
-            **frontend_kwargs,
-        }
-        if sp_tuple is not None:
-            cpu_kwargs["species"] = sp_tuple
-        art = export_mlip_cpu(src_target, str(out_dir), **cpu_kwargs)
-        so_out = Path(art.so_path).resolve()
-        w_cand = so_out.with_suffix(".weights.bin")
-        return PotentialBundle(
-            so_paths=(so_out,),
-            weights_paths=(w_cand if w_cand.is_file() else None,),
-            include_topology=include_topology,
-            skin_ang=float(skin),
-        )
-
-    try:
-        from generative_compiler.mlip.cuda_export import export_mlip_cuda
-    except ImportError as exc:
-        raise ImportError(
+    exporter = _import_target_exporter(
+        compile_target,
+        mode="export",
+        nvcc_bin=str(frontend_kwargs.get("nvcc", "nvcc")),
+        missing_cuda_msg=(
             "AOT-compiling a potential requires the standalone Generative Compiler "
             "(`generative-compiler`, Apache-2.0 WITH LLVM-exception) and `nvcc` on PATH "
             "(or pass `target='cpu'` on CPU-only machines without `nvcc`).\n"
@@ -1594,29 +1455,25 @@ def potential(
             "  • Or clone into ~/.cache/generativemd via:\n"
             "      gmd-py setup-compiler\n"
             "  • Or pass a precompiled `<model>.so` bundle, which requires zero compiler at runtime."
-        ) from exc
-
+        ),
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    kwargs: dict[str, Any] = {
+    export_kwargs: dict[str, Any] = {
         "frontend": fe,
         "model_id": model_id,
         "precision_mode": precision,
-        "weight_storage_dtype": "float64" if precision == "fp64" else "float32",
-        "cuda_archs": archs,
-        "edge_dtype": "float64" if precision == "fp64" else "float32",
+        "weight_storage_dtype": edge_dt,
+        "edge_dtype": edge_dt,
         **frontend_kwargs,
     }
+    if compile_target != "cpu":
+        export_kwargs["cuda_archs"] = archs
     if sp_tuple is not None:
-        kwargs["species"] = sp_tuple
+        export_kwargs["species"] = sp_tuple
 
-    art = export_mlip_cuda(src_target, str(out_dir), **kwargs)
-    so_out = Path(art.so_path).resolve()
-    w_cand = so_out.with_suffix(".weights.bin")
-    return PotentialBundle(
-        so_paths=(so_out,),
-        weights_paths=(w_cand if w_cand.is_file() else None,),
-        include_topology=include_topology,
-        skin_ang=float(skin),
+    art = exporter(src_target, str(out_dir), **export_kwargs)
+    return _bundle_from_so(
+        Path(art.so_path), include_topology=include_topology, skin=skin
     )
 
 
@@ -1649,124 +1506,41 @@ def _compile_or_load_cached_bundle(
     digest = hashlib.sha256(
         json.dumps(full_key, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
-    root = Path(
-        cache_dir
-        or os.environ.get("GMD_CACHE_DIR")
-        or (Path.home() / ".cache" / "generativemd")
-    )
-    tgt_tag = (
-        "_cpu"
-        if compile_target == "cpu"
-        else ("_both" if compile_target == "both" else "")
-    )
+    tgt_tag = _target_suffix(compile_target)
     out_dir = (
-        root
+        _cache_root(cache_dir)
         / f"{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{precision}_{digest}"
     )
     model_id = f"gmd_{kind}_{_BUNDLE_CACHE_SCHEMA_VERSION}_{tag}{tgt_tag}_{digest}"
     cached_so = out_dir / f"{model_id}.so"
-    cached_w = out_dir / f"{model_id}.weights.bin"
 
     if not force_recompile and not bypass_cache and cached_so.is_file():
-        return PotentialBundle(
-            so_paths=(cached_so.resolve(),),
-            weights_paths=(cached_w.resolve() if cached_w.is_file() else None,),
-            include_topology=include_topology,
-            skin_ang=float(skin),
-        )
+        return _bundle_from_so(cached_so, include_topology=include_topology, skin=skin)
 
-    if compile_target == "both":
-        try:
-            univ_mod = importlib.import_module(
-                "generative_compiler.mlip.universal_export"
-            )
-            compile_mlip_universal_bundle = univ_mod.compile_mlip_universal_bundle
-        except ImportError as exc:
-            raise ImportError(
-                "Compiling a universal CPU+CUDA MLIP bundle (`target='both'` / `'universal'`) "
-                "requires a newer `generative-compiler` with "
-                "`generative_compiler.mlip.universal_export`. "
-                "Upgrade via `python -m pip install -U generative-compiler`."
-            ) from exc
-
-        if shutil.which("nvcc") is None:
-            raise FileNotFoundError(
-                "Compiling a universal CPU+CUDA MLIP bundle (`target='both'`) requires `nvcc` "
-                "on PATH; use `target='cpu'` on CPU-only machines."
-            )
-        traced, spec = trace_fn()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        art = compile_mlip_universal_bundle(
-            traced,
-            spec,
-            str(out_dir),
-            model_id=model_id,
-            species=species,
-            precision_mode=precision,
-            weight_storage_dtype="float64" if precision == "fp64" else "float32",
-            cuda_archs=archs,
-        )
-    elif compile_target == "cpu":
-        try:
-            cpu_mod = importlib.import_module("generative_compiler.mlip.cpu_export")
-            compile_mlip_cpu_bundle = cpu_mod.compile_mlip_cpu_bundle
-        except ImportError as exc:
-            raise ImportError(
-                "Compiling a CPU/OpenMP MLIP bundle (`target='cpu'`) requires a newer "
-                "`generative-compiler` with `generative_compiler.mlip.cpu_export`. "
-                "Upgrade via `python -m pip install -U generative-compiler`."
-            ) from exc
-
-        traced, spec = trace_fn()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        art = compile_mlip_cpu_bundle(
-            traced,
-            spec,
-            str(out_dir),
-            model_id=model_id,
-            species=species,
-            precision_mode=precision,
-            weight_storage_dtype="float64" if precision == "fp64" else "float32",
-        )
-    else:
-        try:
-            from generative_compiler.mlip.cuda_export import compile_mlip_cuda_bundle
-        except ImportError as exc:
-            raise ImportError(missing_compiler_msg) from exc
-
-        traced, spec = trace_fn()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        art = compile_mlip_cuda_bundle(
-            traced,
-            spec,
-            str(out_dir),
-            model_id=model_id,
-            species=species,
-            precision_mode=precision,
-            weight_storage_dtype="float64" if precision == "fp64" else "float32",
-            cuda_archs=archs,
-        )
-    so_out = Path(art.so_path).resolve()
-    w_cand = so_out.with_suffix(".weights.bin")
-    return PotentialBundle(
-        so_paths=(so_out,),
-        weights_paths=(w_cand if w_cand.is_file() else None,),
-        include_topology=include_topology,
-        skin_ang=float(skin),
+    compiler_fn = _import_target_exporter(
+        compile_target, mode="compile", missing_cuda_msg=missing_compiler_msg
+    )
+    traced, spec = trace_fn()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    compile_kwargs: dict[str, Any] = {
+        "model_id": model_id,
+        "species": species,
+        "precision_mode": precision,
+        "weight_storage_dtype": "float64" if precision == "fp64" else "float32",
+    }
+    if compile_target != "cpu":
+        compile_kwargs["cuda_archs"] = archs
+    art = compiler_fn(traced, spec, str(out_dir), **compile_kwargs)
+    return _bundle_from_so(
+        Path(art.so_path), include_topology=include_topology, skin=skin
     )
 
 
 def _hash_custom_callable(fn: Callable[..., Any]) -> str | None:
-    """Build a deterministic digest from a user Python potential's bytecode, globals, and closure.
-
-    Uses the recursive fingerprinter so large captured NumPy arrays (whose ``repr`` truncates),
-    nested dicts/tuples, and referenced global constants hash accurately. Returns ``None`` when
-    an opaque non-fingerprintable object is captured, signalling the caller to bypass cache reuse.
-    """
+    """Build a deterministic digest from a user Python potential's bytecode, globals, and closure."""
     h = hashlib.sha256()
-    seen: dict[int, int] = {}
     try:
-        _update_fingerprint(h, ("custom_callable", fn), seen)
+        _update_fingerprint(h, ("custom_callable", fn), {})
     except _UnfingerprintableTargetError:
         return None
     return h.hexdigest()[:16]
@@ -1860,23 +1634,8 @@ def custom_potential(
 
     def _compile_fn(user_fn: Callable[..., Any]) -> PotentialBundle:
         prec = _validate_precision(prec_norm, compile_target=compile_target)
-        archs = (
-            ("cpu",)
-            if compile_target == "cpu"
-            else tuple(
-                str(a).removeprefix("sm_")
-                for a in (cuda_archs or (detect_cuda_arch(),))
-            )
-        )
-        fn_tag = (
-            (name or getattr(user_fn, "__name__", "custom"))
-            .replace("<", "")
-            .replace(">", "")
-        )
-        fn_tag = (
-            "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in fn_tag)
-            or "custom"
-        )
+        archs = _resolve_compile_archs(compile_target, cuda_archs)
+        fn_tag = _sanitize_tag(name or getattr(user_fn, "__name__", "custom"), "custom")
         edge_dt = "float64" if prec == "fp64" else "float32"
 
         def _trace_custom() -> tuple[Any, Any]:
@@ -1891,10 +1650,11 @@ def custom_potential(
                     return res, xp.zeros((g.n_atoms,), dtype=edge_dt)
                 r2 = xp.sum(g.edge_vec * g.edge_vec, axis=-1)
                 r = xp.sqrt(xp.maximum(r2, 1e-16))
-                if mode_l == "pair":
-                    v_raw = user_fn(r, xp)
-                else:
-                    v_raw = user_fn(r, g.dst_type_e, g.src_type_e, xp)
+                v_raw = (
+                    user_fn(r, xp)
+                    if mode_l == "pair"
+                    else user_fn(r, g.dst_type_e, g.src_type_e, xp)
+                )
                 v_edge = xp.where(r2 < (rc * rc), v_raw, 0.0)
                 atom_e = xp.scatter_add(
                     xp.zeros((g.n_atoms,), dtype=edge_dt),
@@ -1913,13 +1673,11 @@ def custom_potential(
                 include_src_idx=(bool(include_src_idx) if mode_l == "graph" else False),
             )
 
-        if cache_key is not None:
-            fn_hash: str | None = f"user:{cache_key}"
-            bypass_cache = False
-        else:
-            fn_hash = _hash_custom_callable(user_fn)
-            bypass_cache = fn_hash is None
-
+        fn_hash = (
+            f"user:{cache_key}"
+            if cache_key is not None
+            else _hash_custom_callable(user_fn)
+        )
         return _compile_or_load_cached_bundle(
             kind="custom",
             tag=fn_tag,
@@ -1946,12 +1704,49 @@ def custom_potential(
                 "Compiling a `@gmd.custom_potential` requires `generative-compiler` "
                 "and `nvcc` on PATH."
             ),
-            bypass_cache=bypass_cache,
+            bypass_cache=fn_hash is None,
         )
 
-    if fn is not None:
-        return _compile_fn(fn)
-    return _compile_fn
+    return _compile_fn(fn) if fn is not None else _compile_fn
+
+
+def _hash_framework_target(
+    kind_tag: str,
+    model_or_fn: Any,
+    edge_fn: Callable[..., Any],
+    *,
+    adapter: str,
+    inferred_arch: str,
+    params: Any = None,
+) -> str | None:
+    """Shared deterministic cache fingerprinter for PyTorch and JAX/Flax targets."""
+    h = hashlib.sha256()
+    seen: dict[int, int] = {}
+    try:
+        _update_fingerprint(h, (kind_tag, adapter, inferred_arch), seen)
+        _update_fingerprint(h, model_or_fn, seen)
+        # Include adapter wrapper code when distinct from `model_or_fn` so adapter logic
+        # changes invalidate stale bundles without re-traversing cloned state.
+        if edge_fn is not model_or_fn and isinstance(edge_fn, types.FunctionType):
+            _update_code_fingerprint(h, edge_fn.__code__, seen)
+            h.update(f"ADAPTERFN:{edge_fn.__module__}.{edge_fn.__qualname__};".encode())
+        if params is not None:
+            jax_mod = sys.modules.get("jax")
+            if jax_mod is None:
+                try:
+                    import jax as jax_mod
+                except ImportError:
+                    jax_mod = None
+            if jax_mod is not None:
+                leaves, treedef = jax_mod.tree_util.tree_flatten(params)
+                _update_fingerprint(h, ("treedef", repr(treedef)), seen)
+                for leaf in leaves:
+                    _update_fingerprint(h, leaf, seen)
+            else:
+                _update_fingerprint(h, params, seen)
+    except _UnfingerprintableTargetError:
+        return None
+    return h.hexdigest()[:16]
 
 
 def _hash_torch_target(
@@ -1961,25 +1756,86 @@ def _hash_torch_target(
     adapter: str = "auto",
     inferred_arch: str = "",
 ) -> str | None:
-    """Build a deterministic cache digest from PyTorch computation, static config, and weights.
+    """Build a deterministic cache digest from PyTorch computation, static config, and weights."""
+    return _hash_framework_target(
+        "torch_target",
+        model_or_fn,
+        edge_fn,
+        adapter=adapter,
+        inferred_arch=inferred_arch,
+    )
 
-    Returns ``None`` when reliable identity cannot be established (e.g. opaque Python objects
-    stored on a module or closure), signalling the caller to bypass disk-cache reuse unless an
-    explicit ``cache_key`` was provided.
-    """
-    h = hashlib.sha256()
-    seen: dict[int, int] = {}
-    try:
-        _update_fingerprint(h, ("torch_target", adapter, inferred_arch), seen)
-        _update_fingerprint(h, model_or_fn, seen)
-        # Also include the adapter wrapper's own code object when distinct from `model_or_fn`
-        # so adapter logic changes invalidate stale bundles without re-traversing cloned state.
-        if edge_fn is not model_or_fn and isinstance(edge_fn, types.FunctionType):
-            _update_code_fingerprint(h, edge_fn.__code__, seen)
-            h.update(f"ADAPTERFN:{edge_fn.__module__}.{edge_fn.__qualname__};".encode())
-    except _UnfingerprintableTargetError:
-        return None
-    return h.hexdigest()[:16]
+
+def _hash_jax_target(
+    model_or_fn: Any,
+    params: Any,
+    edge_fn: Callable[..., Any],
+    *,
+    adapter: str = "auto",
+    inferred_arch: str = "",
+) -> str | None:
+    """Build a deterministic cache digest from JAX callable, static config, and pytree structure."""
+    return _hash_framework_target(
+        "jax_target",
+        model_or_fn,
+        edge_fn,
+        adapter=adapter,
+        inferred_arch=inferred_arch,
+        params=params,
+    )
+
+
+def _compile_adapted_mlip(
+    *,
+    kind: str,
+    default_tag: str,
+    adapter: str,
+    inferred_arch: str,
+    rc: float,
+    sp_tuple: tuple[str, ...],
+    precision: str,
+    compile_target: str,
+    cuda_archs: tuple[str, ...] | list[str] | None,
+    cache_dir: str | Path | None,
+    skin: float,
+    include_topology: bool,
+    name: str | None,
+    auto_tabulate_radial_rcut: float | None,
+    force_recompile: bool,
+    cache_key: str | None,
+    target_hash_fn: Callable[[], str | None],
+    trace_fn: Callable[[], tuple[Any, Any]],
+    missing_compiler_msg: str,
+) -> PotentialBundle:
+    archs = _resolve_compile_archs(compile_target, cuda_archs)
+    tag = _sanitize_tag(name or inferred_arch, default_tag)
+    target_hash = f"user:{cache_key}" if cache_key is not None else target_hash_fn()
+    return _compile_or_load_cached_bundle(
+        kind=kind,
+        tag=tag,
+        key_dict={
+            "target_hash": target_hash,
+            "adapter": str(adapter).strip().lower(),
+            "inferred_arch": inferred_arch,
+            "tag": tag,
+            "rcut": rc,
+            "species": sp_tuple,
+            "precision": precision,
+            "archs": archs,
+            "auto_tabulate": auto_tabulate_radial_rcut,
+        },
+        species=sp_tuple,
+        precision=precision,
+        compile_target=compile_target,
+        archs=archs,
+        cache_dir=cache_dir,
+        skin=skin,
+        include_topology=include_topology,
+        force_recompile=force_recompile,
+        trace_fn=trace_fn,
+        missing_compiler_msg=missing_compiler_msg,
+        bypass_cache=target_hash is None,
+    )
 
 
 def torch_potential(
@@ -2005,15 +1861,6 @@ def torch_potential(
     functional Core ATen FX graph straight into dynamic ``(N, E)`` TensorIR, derive
     exact analytical forces ``-dE/dR`` and 6-component virials via reverse-mode AD,
     and AOT-compile a standalone zero-PyTorch CUDA ``PotentialBundle``.
-
-    Supported inputs (zero Array-API rewrite required)
-    --------------------------------------------------
-    - Unmodified ``mace.modules.MACE`` / ``ScaleShiftMACE`` modules (``rcut`` and
-      ``species`` are auto-inferred from the module when omitted).
-    - Unmodified ``nequip`` ``SequentialGraphNetwork`` modules.
-    - Any custom PyTorch ``nn.Module`` or function taking
-      ``(edge_vec, dst_idx, src_idx, dst_type)`` (or 6 args with per-edge types)
-      and returning ``total_energy`` or ``(total_energy, atom_energy)``.
     """
     compile_target = _resolve_compile_target(target)
     precision = _validate_precision(precision, compile_target=compile_target)
@@ -2021,23 +1868,7 @@ def torch_potential(
     from .torch_adapters import adapt_torch_mlip
 
     edge_fn, rc, sp_tuple, inferred_arch = adapt_torch_mlip(
-        model_or_fn,
-        adapter=adapter,
-        rcut=rcut,
-        species=species,
-        edge_dtype=edge_dt,
-    )
-    archs = (
-        ("cpu",)
-        if compile_target == "cpu"
-        else tuple(
-            str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
-        )
-    )
-    tag_raw = name or inferred_arch
-    tag = (
-        "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw))
-        or "torch_mlip"
+        model_or_fn, adapter=adapter, rcut=rcut, species=species, edge_dtype=edge_dt
     )
 
     def _trace_torch() -> tuple[Any, Any]:
@@ -2054,84 +1885,32 @@ def torch_potential(
             unscript_e3nn=False,  # adapters already unscript e3nn modules
         )
 
-    if cache_key is not None:
-        target_hash: str | None = f"user:{cache_key}"
-        bypass_cache = False
-    else:
-        target_hash = _hash_torch_target(
-            model_or_fn, edge_fn, adapter=adapter, inferred_arch=inferred_arch
-        )
-        bypass_cache = target_hash is None
-
-    return _compile_or_load_cached_bundle(
+    return _compile_adapted_mlip(
         kind="torch",
-        tag=tag,
-        key_dict={
-            "target_hash": target_hash,
-            "adapter": str(adapter).strip().lower(),
-            "inferred_arch": inferred_arch,
-            "tag": tag,
-            "rcut": rc,
-            "species": sp_tuple,
-            "precision": precision,
-            "archs": archs,
-            "auto_tabulate": auto_tabulate_radial_rcut,
-        },
-        species=sp_tuple,
+        default_tag="torch_mlip",
+        adapter=adapter,
+        inferred_arch=inferred_arch,
+        rc=rc,
+        sp_tuple=sp_tuple,
         precision=precision,
         compile_target=compile_target,
-        archs=archs,
+        cuda_archs=cuda_archs,
         cache_dir=cache_dir,
         skin=skin,
         include_topology=include_topology,
+        name=name,
+        auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
         force_recompile=force_recompile,
+        cache_key=cache_key,
+        target_hash_fn=lambda: _hash_torch_target(
+            model_or_fn, edge_fn, adapter=adapter, inferred_arch=inferred_arch
+        ),
         trace_fn=_trace_torch,
         missing_compiler_msg=(
             "Compiling a PyTorch MLIP with `gmd.torch_potential` requires "
             "`generative-compiler` (with `torch_fx`), PyTorch, and `nvcc` on PATH."
         ),
-        bypass_cache=bypass_cache,
     )
-
-
-def _hash_jax_target(
-    model_or_fn: Any,
-    params: Any,
-    edge_fn: Callable[..., Any],
-    *,
-    adapter: str = "auto",
-    inferred_arch: str = "",
-) -> str | None:
-    """Build a deterministic cache digest from JAX callable, static config, and pytree structure.
-
-    Includes both the JAX pytree structure (dict keys, container nesting, custom pytree treedef)
-    and exact leaf content. Returns ``None`` if reliable identity cannot be determined.
-    """
-    h = hashlib.sha256()
-    seen: dict[int, int] = {}
-    try:
-        _update_fingerprint(h, ("jax_target", adapter, inferred_arch), seen)
-        _update_fingerprint(h, model_or_fn, seen)
-        if edge_fn is not model_or_fn and isinstance(edge_fn, types.FunctionType):
-            _update_code_fingerprint(h, edge_fn.__code__, seen)
-            h.update(f"ADAPTERFN:{edge_fn.__module__}.{edge_fn.__qualname__};".encode())
-        if params is not None:
-            jax_mod = sys.modules.get("jax")
-            if jax_mod is None:
-                try:
-                    import jax as jax_mod
-                except ImportError:
-                    jax_mod = None
-            if jax_mod is not None:
-                leaves, treedef = jax_mod.tree_util.tree_flatten(params)
-                _update_fingerprint(h, ("treedef", repr(treedef)), seen)
-                for leaf in leaves:
-                    _update_fingerprint(h, leaf, seen)
-            else:
-                _update_fingerprint(h, params, seen)
-    except _UnfingerprintableTargetError:
-        return None
-    return h.hexdigest()[:16]
 
 
 def jax_potential(
@@ -2158,14 +1937,6 @@ def jax_potential(
     ``ClosedJaxpr`` straight into dynamic ``(N, E)`` TensorIR, derive exact
     analytical forces ``-dE/dR`` and 6-component virials via reverse-mode AD, and
     AOT-compile a standalone zero-JAX CUDA ``PotentialBundle``.
-
-    Supported inputs (zero Array-API rewrite required)
-    --------------------------------------------------
-    - Unmodified Flax ``linen.Module`` + ``params=variables``.
-    - Unmodified GRACE (``tensorpotential``) JAX/Flax models.
-    - Any pure JAX callable taking ``(edge_vec, dst_idx, src_idx, dst_type)``
-      (or 6 args with per-edge types, or leading ``params`` when ``params=...``
-      is provided) and returning ``total_energy`` or ``(total_energy, atom_energy)``.
     """
     compile_target = _resolve_compile_target(target)
     precision = _validate_precision(precision, compile_target=compile_target)
@@ -2173,23 +1944,7 @@ def jax_potential(
     from .jax_adapters import adapt_jax_mlip
 
     edge_fn, rc, sp_tuple, inferred_arch = adapt_jax_mlip(
-        model_or_fn,
-        params=params,
-        adapter=adapter,
-        rcut=rcut,
-        species=species,
-    )
-    archs = (
-        ("cpu",)
-        if compile_target == "cpu"
-        else tuple(
-            str(a).removeprefix("sm_") for a in (cuda_archs or (detect_cuda_arch(),))
-        )
-    )
-    tag_raw = name or inferred_arch
-    tag = (
-        "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(tag_raw))
-        or "jax_mlip"
+        model_or_fn, params=params, adapter=adapter, rcut=rcut, species=species
     )
 
     def _trace_jax() -> tuple[Any, Any]:
@@ -2205,43 +1960,31 @@ def jax_potential(
             auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
         )
 
-    if cache_key is not None:
-        target_hash: str | None = f"user:{cache_key}"
-        bypass_cache = False
-    else:
-        target_hash = _hash_jax_target(
-            model_or_fn, params, edge_fn, adapter=adapter, inferred_arch=inferred_arch
-        )
-        bypass_cache = target_hash is None
-
-    return _compile_or_load_cached_bundle(
+    return _compile_adapted_mlip(
         kind="jax",
-        tag=tag,
-        key_dict={
-            "target_hash": target_hash,
-            "adapter": str(adapter).strip().lower(),
-            "inferred_arch": inferred_arch,
-            "tag": tag,
-            "rcut": rc,
-            "species": sp_tuple,
-            "precision": precision,
-            "archs": archs,
-            "auto_tabulate": auto_tabulate_radial_rcut,
-        },
-        species=sp_tuple,
+        default_tag="jax_mlip",
+        adapter=adapter,
+        inferred_arch=inferred_arch,
+        rc=rc,
+        sp_tuple=sp_tuple,
         precision=precision,
         compile_target=compile_target,
-        archs=archs,
+        cuda_archs=cuda_archs,
         cache_dir=cache_dir,
         skin=skin,
         include_topology=include_topology,
+        name=name,
+        auto_tabulate_radial_rcut=auto_tabulate_radial_rcut,
         force_recompile=force_recompile,
+        cache_key=cache_key,
+        target_hash_fn=lambda: _hash_jax_target(
+            model_or_fn, params, edge_fn, adapter=adapter, inferred_arch=inferred_arch
+        ),
         trace_fn=_trace_jax,
         missing_compiler_msg=(
             "Compiling a JAX MLIP with `gmd.jax_potential` requires "
             "`generative-compiler` (with `jax_jaxpr`), JAX, and `nvcc` on PATH."
         ),
-        bypass_cache=bypass_cache,
     )
 
 
@@ -2253,13 +1996,7 @@ def setup_gqc_compiler(
     update: bool = False,
     pth_dir: str | Path | None = None,
 ) -> Path:
-    """Install/link the standalone `generative-compiler` TensorIR compiler from GitHub.
-
-    Because `generative_compiler` is 100% pure Python + header assets (invoking local
-    `nvcc` directly when compiling `<model>.so`), registering `<generative-compiler>/python`
-    via a `.pth` file (or `pip install "generativemd[compiler]"`) makes the full AOT
-    compiler available in seconds without any C++ quantum-chemistry build.
-    """
+    """Install/link the standalone `generative-compiler` TensorIR compiler from GitHub."""
     if src_dir is not None:
         gqc_root = Path(src_dir).expanduser().resolve()
     else:
@@ -2297,28 +2034,22 @@ def setup_gqc_compiler(
     if pth_dir is not None:
         candidates.append(Path(pth_dir).expanduser().resolve())
     else:
-        purelib = sysconfig.get_path("purelib")
-        if purelib:
+        if purelib := sysconfig.get_path("purelib"):
             candidates.append(Path(purelib))
         candidates.append(Path(site.getusersitepackages()))
 
-    pth_written: Path | None = None
     for target_site in candidates:
         try:
             target_site.mkdir(parents=True, exist_ok=True)
             cand = target_site / "generativemd_gqc_compiler.pth"
             cand.write_text(f"{py_dir}\n", encoding="utf-8")
-            pth_written = cand
-            break
+            if str(py_dir) not in sys.path:
+                sys.path.insert(0, str(py_dir))
+            return cand
         except OSError:
             continue
 
-    if pth_written is None:
-        raise PermissionError(
-            f"Could not write `generativemd_gqc_compiler.pth` to any site-packages directory ({candidates}); "
-            f"set PYTHONPATH={py_dir} instead."
-        )
-
-    if str(py_dir) not in sys.path:
-        sys.path.insert(0, str(py_dir))
-    return pth_written
+    raise PermissionError(
+        f"Could not write `generativemd_gqc_compiler.pth` to any site-packages directory ({candidates}); "
+        f"set PYTHONPATH={py_dir} instead."
+    )

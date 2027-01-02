@@ -1,12 +1,11 @@
 """Thin JAX / Flax-to-edge-graph adapters for zero-Array-API MLIP compilation.
 
 Instead of duplicating JAX/Flax MLIP architectures (GRACE, Flax Linen MPNNs,
-Equinox, Haiku, or JAX-MD potentials) in Array API, each adapter is a thin
-20–35 line wrapper that maps GenerativeMD's dynamic
-``(edge_vec, dst_idx, src_idx, dst_type)`` tensors into the unmodified JAX
-callable so ``generativemd.compiler.jax_export.trace_jax_edge_mlip`` lowers the
-``ClosedJaxpr`` directly into dynamic ``(N, E)`` TensorIR and compiles a
-standalone zero-JAX CUDA/CPU ``.so``.
+Equinox, Haiku, or JAX-MD potentials) in Array API, each adapter wraps
+GenerativeMD's dynamic ``(edge_vec, dst_idx, src_idx, dst_type)`` tensors into
+the unmodified JAX callable so ``generativemd.compiler.jax_export.trace_jax_edge_mlip``
+lowers the ``ClosedJaxpr`` directly into dynamic ``(N, E)`` TensorIR and compiles
+a standalone zero-JAX CUDA/CPU ``.so``.
 """
 
 from __future__ import annotations
@@ -19,16 +18,14 @@ JAX_ADAPTERS: tuple[str, ...] = ("flax", "grace", "callable")
 
 
 def _is_flax_module(obj: Any) -> bool:
-    cls = type(obj)
-    mod = getattr(cls, "__module__", "")
+    mod = getattr(type(obj), "__module__", "")
     return (
         mod.startswith("flax.") or (hasattr(obj, "apply") and hasattr(obj, "init"))
     ) and callable(getattr(obj, "apply", None))
 
 
 def _is_grace_model(obj: Any) -> bool:
-    cls = type(obj)
-    mod = getattr(cls, "__module__", "")
+    mod = getattr(type(obj), "__module__", "")
     return any(tok in mod for tok in ("tensorpotential", "grace")) and (
         hasattr(obj, "apply") or callable(obj)
     )
@@ -41,16 +38,30 @@ def _infer_callable_arity(
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return 4
-    params = [
-        p
-        for p in sig.parameters.values()
-        if p.kind
-        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
     if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
         return 4
-    n_pos = len(params) - (1 if has_leading_params else 0)
+    n_pos = sum(
+        p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for p in sig.parameters.values()
+    ) - (1 if has_leading_params else 0)
     return 6 if n_pos >= 6 else 4
+
+
+def _bind_params_arity(
+    call_fn: typing.Callable[..., Any], params: Any, arity: int
+) -> typing.Callable[..., Any]:
+    if arity >= 6:
+
+        def _bound_6(ev: Any, di: Any, si: Any, dt: Any, dte: Any, ste: Any) -> Any:
+            return call_fn(params, ev, di, si, dt, dte, ste)
+
+        return _bound_6
+
+    def _bound_4(ev: Any, di: Any, si: Any, dt: Any) -> Any:
+        return call_fn(params, ev, di, si, dt)
+
+    return _bound_4
 
 
 def _adapt_flax(
@@ -77,22 +88,8 @@ def _adapt_flax(
 
     call_target = type(module).__call__ if callable(module) else module
     arity = _infer_callable_arity(call_target, has_leading_params=callable(module))
-
-    if arity >= 6:
-
-        def _flax_edge_6(ev: Any, di: Any, si: Any, dt: Any, dte: Any, ste: Any) -> Any:
-            return module.apply(params, ev, di, si, dt, dte, ste)
-
-        edge_fn: typing.Callable[..., Any] = _flax_edge_6
-    else:
-
-        def _flax_edge_4(ev: Any, di: Any, si: Any, dt: Any) -> Any:
-            return module.apply(params, ev, di, si, dt)
-
-        edge_fn = _flax_edge_4
-
-    arch = f"jax-flax-{type(module).__name__.lower()}"
-    return edge_fn, float(rcut), species, arch
+    edge_fn = _bind_params_arity(module.apply, params, arity)
+    return edge_fn, float(rcut), species, f"jax-flax-{type(module).__name__.lower()}"
 
 
 def _adapt_grace(
@@ -140,8 +137,7 @@ def _adapt_grace(
         out = model.apply(params, graph) if use_apply else model(graph)
         if isinstance(out, dict):
             atom_e = out.get("atomic_energies", out.get("energies"))
-            total_e = out.get("energy", jnp.sum(atom_e))
-            return total_e, atom_e
+            return out.get("energy", jnp.sum(atom_e)), atom_e
         if isinstance(out, tuple) and len(out) == 2:
             return out
         atom_e = jnp.reshape(out, (-1,))
@@ -167,7 +163,6 @@ def adapt_jax_mlip(
 
     if mode == "grace" or (mode == "auto" and _is_grace_model(model_or_fn)):
         return _adapt_grace(model_or_fn, params=params, rcut=rcut, species=sp_tuple)
-
     if mode == "flax" or (mode == "auto" and _is_flax_module(model_or_fn)):
         return _adapt_flax(model_or_fn, params=params, rcut=rcut, species=sp_tuple)
 
@@ -184,23 +179,15 @@ def adapt_jax_mlip(
             "jax_potential requires a non-empty `species` sequence for generic JAX callables"
         )
 
-    if params is not None:
-        arity = _infer_callable_arity(model_or_fn, has_leading_params=True)
-        if arity >= 6:
-
-            def _bound_6(ev: Any, di: Any, si: Any, dt: Any, dte: Any, ste: Any) -> Any:
-                return model_or_fn(params, ev, di, si, dt, dte, ste)
-
-            edge_fn: typing.Callable[..., Any] = _bound_6
-        else:
-
-            def _bound_4(ev: Any, di: Any, si: Any, dt: Any) -> Any:
-                return model_or_fn(params, ev, di, si, dt)
-
-            edge_fn = _bound_4
-    else:
-        edge_fn = model_or_fn
-
+    edge_fn = (
+        _bind_params_arity(
+            model_or_fn,
+            params,
+            _infer_callable_arity(model_or_fn, has_leading_params=True),
+        )
+        if params is not None
+        else model_or_fn
+    )
     arch_name = getattr(model_or_fn, "__name__", None) or type(model_or_fn).__name__
     arch = f"jax-{''.join(c if c.isalnum() or c == '_' else '_' for c in str(arch_name).lower())}"
     return edge_fn, float(rcut), sp_tuple, arch
