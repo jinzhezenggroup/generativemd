@@ -17,23 +17,16 @@
 //     multi-core OpenMP CPU (`backend="cpu"`, hybrid MPI/TCP + OpenMP) execution per rank.
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_dd_core.cuh"
 #include "gmd_dd_potential.hpp"
 
-#include "gmd_cell.hpp"
 #include "gmd_comm.hpp"
 #include "gmd_cpu_engine.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_progress.hpp"
 #ifdef GMD_HAS_CUDA
-#include <generativeqc/c_api/mlip_cuda.h>
 #include "gmd_fused_loops.cuh"
-#include "gmd_kernels.cuh"
-#include "gmd_nb_cluster.cuh"
 #include "gmd_pme.cuh"
-
-#include <cub/device/device_scan.cuh>
-#include <cuda_runtime.h>
-#include <dlfcn.h>
 #endif
 #include <omp.h>
 
@@ -101,34 +94,6 @@ inline __global__ void langevin_global_tag_kernel(
   d_v[3 * i + 1] = c1 * d_v[3 * i + 1] + sd * g1;
   d_v[3 * i + 2] = c1 * d_v[3 * i + 2] + sd * g2;
 }
-#endif
-
-#ifdef GMD_HAS_CUDA
-struct DistLoadedModel {
-  void* dl = nullptr;
-  const gqc_mlip_cuda_info_t* info = nullptr;
-  gqc_mlip_cuda_handle_t handle = nullptr;
-  gqc_mlip_cuda_destroy_fn destroy_fn = nullptr;
-  gqc_mlip_cuda_eval_device_fn eval_dev = nullptr;
-  gqc_mlip_cuda_last_error_fn last_err = nullptr;
-  std::vector<int32_t> sys_to_model;
-  int32_t* d_sys_to_model = nullptr;
-  int32_t* d_model_type = nullptr;
-
-  void close(int32_t dev_id, bool use_cuda) {
-    if (use_cuda) {
-      cudaSetDevice(dev_id);
-      if (d_sys_to_model) cudaFree(d_sys_to_model);
-      if (d_model_type) cudaFree(d_model_type);
-      d_sys_to_model = nullptr;
-      d_model_type = nullptr;
-      if (handle && destroy_fn) destroy_fn(handle);
-      handle = nullptr;
-    }
-    if (dl) dlclose(dl);
-    dl = nullptr;
-  }
-};
 #endif
 
 struct OwnedAtomRecord {
@@ -214,7 +179,11 @@ void choose_3d_brick_grid(int32_t P,
 // ============================================================================
 // Multi-Node 3D Brick Spatial Domain Decomposition Engine (`gmd_dist_dd_t`)
 // ============================================================================
-struct gmd_dist_dd_t {
+struct gmd_dist_dd_t : gmd::DdNonbondedHostData
+#ifdef GMD_HAS_CUDA
+                     , gmd::DdGpuSubdomain
+#endif
+{
   std::string last_error;
   std::shared_ptr<gmd::CommBackend> comm;
 
@@ -252,30 +221,10 @@ struct gmd_dist_dd_t {
 
   bool has_mlip_models = false;
   bool single_model_direct_types = false;
-#ifdef GMD_HAS_CUDA
-  std::vector<DistLoadedModel> models;
-#endif
 
-  // Classical nonbonded + intramolecular topology metadata
-  bool enable_nonbonded = false;
-  double nb_rcut = 0.0;
-  double coul_alpha = 0.20;
-  int32_t comb_rule = GMD_COMB_RULE_LORENTZ_BERTHELOT;
-  int32_t coul_method = GMD_COUL_DSF;
-  double pme_grid_spacing = 1.0;
-  int32_t disp_lrc = 0;
-  double lrc_pe_coeff = 0.0;  // E_lrc = lrc_pe_coeff / V
-  double lrc_vir_coeff = 0.0; // W_lrc_trace = 2 * E_lrc (Wait: dE/dV = -E/V => P_lrc*V = -V dE/dV = E_lrc => each diag virial = +2*E_lrc/3? Let's match exact `gmd_engine.cu` LRC!)
-
-  std::vector<double> h_q;
-  std::vector<double> h_sigma;
-  std::vector<double> h_epsilon;
-  std::vector<int32_t> excl_row_ptr;
-  std::vector<int32_t> excl_col_idx;
-  int32_t n_lj_types = 0;
-  std::vector<int32_t> h_atom_lj_type;
-  std::vector<double> h_lj_sig_tab;
-  std::vector<double> h_lj_eps_tab;
+  // Long-range isotropic dispersion LRC coefficients
+  double lrc_pe_coeff = 0.0;   // E_lrc = lrc_pe_coeff / V
+  double lrc_vir_coeff = 0.0;
 
   bool has_bonded = false;
   std::vector<int32_t> bond_atoms;
@@ -328,12 +277,8 @@ struct gmd_dist_dd_t {
   std::vector<int32_t> cpu_col_idx;
 
 #ifdef GMD_HAS_CUDA
-  // GPU device buffers (when `use_cuda`)
+  // Plimpton swap-specific GPU buffers (common subdomain buffers live in `gmd::DdGpuSubdomain`).
   bool use_gpu_direct_mpi = false;
-  int32_t cap_local = 0;
-  int32_t cap_nall = 0;
-  int32_t cap_cells = 0;
-  int32_t cap_edges = 0;
   int32_t cap_swap_idx = 0;
   int32_t cap_swap_atoms = 0;
   int32_t cap_pin_atoms = 0;
@@ -342,53 +287,6 @@ struct gmd_dist_dd_t {
   double* d_swap_recv_buf = nullptr;
   double* h_pin_send_buf = nullptr;
   double* h_pin_recv_buf = nullptr;
-  int32_t nc[3] = {1, 1, 1};
-  double cell_origin[3] = {};
-  double inv_cell_h[3] = {};
-  int32_t total_edges = 0;
-
-  double* d_v = nullptr;
-  double* d_x_hold = nullptr;
-  double* d_mass = nullptr;
-  double* d_inv_mass = nullptr;
-  double* d_halo_df = nullptr;
-  int32_t* d_nlist_cnt = nullptr;
-  int32_t* d_row_ptr = nullptr;
-  int32_t* d_map_array = nullptr;
-
-  double* d_x = nullptr;
-  double* d_f = nullptr;
-  int32_t* d_sys_type = nullptr;
-  int32_t* d_tag = nullptr;
-  int32_t* d_atom_cell = nullptr;
-  float4* d_cell_x4 = nullptr;
-
-  int32_t* d_cell_counts = nullptr;
-  int32_t* d_cell_start = nullptr;
-  int32_t* d_cell_write = nullptr;
-  int32_t* d_col_idx = nullptr;
-
-  double* d_q = nullptr;
-  double* d_sigma = nullptr;
-  double* d_epsilon = nullptr;
-  int32_t* d_excl_row_ptr = nullptr;
-  int32_t* d_excl_col_idx = nullptr;
-  int32_t nb_csr_n_types = 0;
-  int32_t* d_nb_csr_type = nullptr;
-  double* d_nb_csr_tab4 = nullptr;
-
-  void* d_cub_tmp = nullptr;
-  size_t cub_tmp_bytes = 0;
-  int32_t* d_need_rebuild = nullptr;
-  double* d_ke = nullptr;
-  double* d_topo_ev7 = nullptr;
-  double* d_fire4 = nullptr;
-
-  int32_t* h_need_rebuild = nullptr;
-  int32_t* h_scalar_i32 = nullptr;
-  double* h_ke = nullptr;
-  double* h_topo_ev7 = nullptr;
-  double* h_fire4 = nullptr;
 #endif
 
   ~gmd_dist_dd_t() { destroy(); }
@@ -425,65 +323,6 @@ struct gmd_dist_dd_t {
   }
 
 #ifdef GMD_HAS_CUDA
-  void ensure_gpu_local_cap(int32_t req_local) {
-    if (!use_cuda || req_local <= cap_local) return;
-    GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    cap_local = req_local + req_local / 4 + 128;
-    const size_t n = static_cast<size_t>(cap_local);
-    gmd::realloc_dev(d_v, n * 3, "dist.v");
-    gmd::realloc_dev(d_x_hold, n * 3, "dist.x_hold");
-    gmd::realloc_dev(d_mass, n, "dist.mass");
-    gmd::realloc_dev(d_inv_mass, n, "dist.inv_mass");
-    gmd::realloc_dev(d_halo_df, n * 3, "dist.halo_df");
-    gmd::realloc_dev(d_nlist_cnt, n + 1, "dist.nlist_cnt");
-    gmd::realloc_dev(d_row_ptr, n + 1, "dist.row_ptr");
-  }
-
-  void ensure_gpu_nall_cap(int32_t req_nall) {
-    if (!use_cuda || req_nall <= cap_nall) return;
-    GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    cap_nall = req_nall + req_nall / 4 + 256;
-    const size_t n = static_cast<size_t>(cap_nall);
-    gmd::realloc_dev(d_x, n * 3, "dist.x");
-    gmd::realloc_dev(d_f, n * 3, "dist.f");
-    gmd::realloc_dev(d_sys_type, n, "dist.sys_type");
-    gmd::realloc_dev(d_tag, n, "dist.tag");
-    gmd::realloc_dev(d_atom_cell, n, "dist.atom_cell");
-    gmd::realloc_dev(d_cell_x4, n, "dist.cell_x4");
-    if (!single_model_direct_types) {
-      for (auto& m : models) gmd::realloc_dev(m.d_model_type, n, "dist.model_type");
-    }
-  }
-
-  void ensure_gpu_cell_cap(int32_t ncells) {
-    if (!use_cuda || ncells <= cap_cells) return;
-    GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    cap_cells = ncells + 64;
-    const size_t c = static_cast<size_t>(cap_cells) + 1;
-    gmd::realloc_dev(d_cell_counts, c, "dist.cell_counts");
-    gmd::realloc_dev(d_cell_start, c, "dist.cell_start");
-    gmd::realloc_dev(d_cell_write, c, "dist.cell_write");
-  }
-
-  void ensure_gpu_cub_cap(int32_t max_items) {
-    if (!use_cuda) return;
-    size_t need = 0;
-    GMD_DIST_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-        nullptr, need, static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), max_items));
-    if (need > cub_tmp_bytes) {
-      cub_tmp_bytes = std::max<size_t>(need, 4096);
-      gmd::free_dev_ptr(d_cub_tmp);
-      GMD_DIST_CUDA_TRY(cudaMalloc(&d_cub_tmp, cub_tmp_bytes));
-    }
-  }
-
-  void ensure_gpu_edge_cap(int32_t req_edges) {
-    if (!use_cuda || req_edges <= cap_edges) return;
-    GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-    cap_edges = req_edges + req_edges / 4 + 1024;
-    gmd::realloc_dev(d_col_idx, static_cast<size_t>(cap_edges), "dist.col_idx");
-  }
-
   void ensure_gpu_swap_caps(int32_t req_idx, int32_t req_dev_atoms, int32_t req_pin_atoms) {
     if (!use_cuda) return;
     GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
@@ -510,19 +349,13 @@ struct gmd_dist_dd_t {
   void destroy() {
 #ifdef GMD_HAS_CUDA
     root_pme_gpu.reset();
-    for (auto& m : models) m.close(device_id, use_cuda);
-    models.clear();
     if (use_cuda) {
       cudaSetDevice(device_id);
-      gmd::free_dev_all(
-          d_swap_send_idx, d_swap_send_buf, d_swap_recv_buf, d_v, d_x_hold, d_mass, d_inv_mass,
-          d_halo_df, d_nlist_cnt, d_row_ptr, d_map_array, d_x, d_f, d_sys_type, d_tag, d_atom_cell,
-          d_cell_x4, d_cell_counts, d_cell_start, d_cell_write, d_col_idx, d_q, d_sigma, d_epsilon,
-          d_excl_row_ptr, d_excl_col_idx, d_nb_csr_type, d_nb_csr_tab4, d_cub_tmp, d_need_rebuild,
-          d_ke, d_topo_ev7, d_fire4);
-      nb_csr_n_types = 0;
-      gmd::free_host_all(h_pin_send_buf, h_pin_recv_buf, h_need_rebuild, h_scalar_i32, h_ke,
-                         h_topo_ev7, h_fire4);
+      gmd::free_dev_all(d_swap_send_idx, d_swap_send_buf, d_swap_recv_buf);
+      gmd::free_host_all(h_pin_send_buf, h_pin_recv_buf);
+    }
+    destroy_common(device_id, use_cuda);
+    if (use_cuda) {
       gmd::destroy_streams_all(stream);
     }
 #endif
@@ -850,8 +683,8 @@ struct gmd_dist_dd_t {
 #ifdef GMD_HAS_CUDA
     if (use_cuda) {
       GMD_DIST_CUDA_TRY(cudaSetDevice(device_id));
-      ensure_gpu_local_cap(std::max(1, nlocal));
-      ensure_gpu_nall_cap(std::max(1, nall));
+      ensure_local_cap(std::max(1, nlocal), "dist");
+      ensure_nall_cap(std::max(1, nall), single_model_direct_types, "dist");
 
       if (nlocal > 0) {
         GMD_DIST_CUDA_TRY(cudaMemcpyAsync(d_x_hold, h_x_all.data(),
@@ -883,36 +716,9 @@ struct gmd_dist_dd_t {
                                         cudaMemcpyHostToDevice, stream));
       GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_need_rebuild, 0, sizeof(int32_t), stream));
 
-      if (!single_model_direct_types && !models.empty() && nall > 0) {
-        const int blk_all = (nall + 255) / 256;
-        for (auto& m : models) {
-          gmd::remap_model_types_kernel<<<blk_all, 256, 0, stream>>>(
-              nall, d_sys_type, m.d_sys_to_model, m.d_model_type);
-        }
-      }
-
-      if (nlocal > 0 && r_list > 0.0) {
-        const double cell_rc = std::max(r_list, 1.0);
-        for (int a = 0; a < 3; ++a) {
-          const double pad_c = r_list + 1.0;
-          cell_origin[a] = bmin[a] - pad_c;
-          const double span = (bmax[a] - bmin[a]) + 2.0 * pad_c;
-          nc[a] = std::max(1, static_cast<int32_t>(std::floor(span / cell_rc)));
-          inv_cell_h[a] = static_cast<double>(nc[a]) / span;
-        }
-        const int32_t ncells = nc[0] * nc[1] * nc[2];
-        ensure_gpu_cell_cap(ncells);
-        ensure_gpu_cub_cap(std::max(nlocal + 1, ncells + 1));
-
-        total_edges = gmd::build_gpu_csr_nlist(
-            nlocal, nall, cell_origin, inv_cell_h, nc, r_list,
-            d_x, d_atom_cell, d_cell_counts, d_cell_start,
-            d_cell_write, d_cell_x4, d_nlist_cnt, d_row_ptr, d_col_idx,
-            d_cub_tmp, cub_tmp_bytes, h_scalar_i32,
-            [this](int32_t req) { ensure_gpu_edge_cap(req); }, stream);
-      } else {
-        total_edges = 0;
-      }
+      remap_types_and_build_nlist_gpu(
+          nlocal, nall, r_list, /*build_nlist=*/(r_list > 0.0), bmin, bmax,
+          single_model_direct_types, stream);
 
       // Upload flat Plimpton swap send-index table once per rebuild for GPU-resident halo exchange.
       std::vector<int32_t> flat_swap_idx;
@@ -1174,17 +980,7 @@ struct gmd_dist_dd_t {
       const int32_t gids[2] = {pairs14_atoms[2 * pid + 0], pairs14_atoms[2 * pid + 1]};
       const double s_lj = pairs14_scales[2 * pid + 0], s_qq = pairs14_scales[2 * pid + 1];
       double sig = 0.0, eps = 0.0;
-      if (n_lj_types > 0) {
-        const int32_t ta = h_atom_lj_type[gids[0]], tb = h_atom_lj_type[gids[1]];
-        sig = h_lj_sig_tab[ta * n_lj_types + tb];
-        eps = h_lj_eps_tab[ta * n_lj_types + tb];
-      } else if (comb_rule == GMD_COMB_RULE_GEOMETRIC) {
-        sig = std::sqrt(h_sigma[gids[0]] * h_sigma[gids[1]]);
-        eps = std::sqrt(h_epsilon[gids[0]] * h_epsilon[gids[1]]);
-      } else {
-        sig = 0.5 * (h_sigma[gids[0]] + h_sigma[gids[1]]);
-        eps = std::sqrt(h_epsilon[gids[0]] * h_epsilon[gids[1]]);
-      }
+      resolve_lj_pair(gids[0], gids[1], sig, eps);
       eps *= s_lj;
       if (eps <= 0.0 || sig <= 0.0) sig = eps = 0.0;
       const double p14_p[3] = {sig, eps, s_qq * gmd::kCoulombEvAng};
@@ -1215,63 +1011,9 @@ struct gmd_dist_dd_t {
                                           static_cast<size_t>(nall) * 3 * sizeof(double), stream));
       }
 
-      if (nlocal > 0) {
-        for (auto& m : models) {
-          const auto nv = gmd::make_csr_nlist_view(
-              nlocal, nall, d_row_ptr, d_col_idx, total_edges, d_x,
-              single_model_direct_types ? d_sys_type : m.d_model_type,
-              d_tag, d_map_array, n_total, ago, need_e, need_v);
-
-          double pe_m = 0.0;
-          double vir_m[6] = {};
-          const int32_t rc = m.eval_dev(m.handle, &nv, d_f, nullptr,
-                                        need_e ? &pe_m : nullptr,
-                                        need_v ? vir_m : nullptr, stream);
-          if (rc != 0) {
-            const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-            throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
-                "DistDD gqc_mlip_cuda_eval_device", msg,
-                m.info ? m.info->model_id : nullptr,
-                m.info ? m.info->architecture : nullptr,
-                m.info ? m.info->precision_mode : nullptr,
-                nlocal, nall, total_edges));
-          }
-          if (need_e) pe_local += pe_m;
-          if (need_v) {
-            for (int c = 0; c < 6; ++c) vir_local[c] += vir_m[c];
-          }
-        }
-
-        if (enable_nonbonded) {
-          double* d_pe_ptr = nullptr;
-          double* d_vir_ptr = nullptr;
-          if (need_e || need_v) {
-            GMD_DIST_CUDA_TRY(cudaMemsetAsync(d_topo_ev7, 0, 7 * sizeof(double), stream));
-            if (need_e) d_pe_ptr = d_topo_ev7;
-            if (need_v) d_vir_ptr = d_topo_ev7 + 1;
-          }
-          const auto box_nb = gmd::GmdBox::ortho(lo, box, pbc);
-          const int32_t pbc_mask = (pbc[0] ? 1 : 0) | (pbc[1] ? 2 : 0) | (pbc[2] ? 4 : 0);
-          double A_rc = 0.0, B_rc = 0.0;
-          gmd::compute_dsf_shift_coeffs(coul_method, coul_alpha, nb_rcut, A_rc, B_rc);
-          const double sf_flag = disp_lrc ? 0.0 : 1.0;
-          GMD_DIST_CUDA_TRY(gmd::compiled_pairs::launch_nb_csr_lj12_fp64(
-              nlocal, nb_csr_n_types, &box_nb.lx, &box_nb.inv_lx, pbc_mask, nullptr,
-              nb_rcut, gmd::kCoulombEvAng, nb_rcut, coul_alpha, A_rc, B_rc, sf_flag,
-              d_row_ptr, d_col_idx, d_tag, d_excl_row_ptr, d_excl_col_idx,
-              d_nb_csr_type, d_nb_csr_tab4, d_q, d_x, d_f,
-              d_pe_ptr, d_vir_ptr, stream));
-          if (need_e || need_v) {
-            GMD_DIST_CUDA_TRY(cudaMemcpyAsync(h_topo_ev7, d_topo_ev7, 7 * sizeof(double),
-                                              cudaMemcpyDeviceToHost, stream));
-            GMD_DIST_CUDA_TRY(cudaStreamSynchronize(stream));
-            if (need_e) pe_local += h_topo_ev7[0];
-            if (need_v) {
-              for (int c = 0; c < 6; ++c) vir_local[c] += h_topo_ev7[1 + c];
-            }
-          }
-        }
-      }
+      eval_models_and_nb_gpu(
+          "DistDD gqc_mlip_cuda_eval_device", nlocal, nall, n_total, ago, need_e, need_v,
+          single_model_direct_types, *this, lo, box, pbc, pe_local, vir_local, stream);
 
       // GPU-resident Plimpton 6-way reverse remote-ghost force folding directly into `d_f`.
       if (has_mlip_models && !swaps.empty()) {
@@ -1366,17 +1108,7 @@ struct gmd_dist_dd_t {
             }
 
             double sig = 0.0, eps = 0.0;
-            if (n_lj_types > 0) {
-              const int32_t ti = h_atom_lj_type[gi], tj = h_atom_lj_type[gj];
-              sig = h_lj_sig_tab[ti * n_lj_types + tj];
-              eps = h_lj_eps_tab[ti * n_lj_types + tj];
-            } else if (comb_rule == GMD_COMB_RULE_GEOMETRIC) {
-              sig = std::sqrt(h_sigma[gi] * h_sigma[gj]);
-              eps = std::sqrt(h_epsilon[gi] * h_epsilon[gj]);
-            } else {
-              sig = 0.5 * (h_sigma[gi] + h_sigma[gj]);
-              eps = std::sqrt(h_epsilon[gi] * h_epsilon[gj]);
-            }
+            resolve_lj_pair(gi, gj, sig, eps);
             double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
             if (eps > 0.0 && sig > 0.0) {
               const double s2 = sig * sig, s6 = s2 * s2 * s2, s12 = s6 * s6;
@@ -1929,17 +1661,9 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
       eng->models.resize(pot->n_models);
       for (int32_t m_idx = 0; m_idx < pot->n_models; ++m_idx) {
         auto& mb = eng->models[m_idx];
-        const char* so_p = pot->models[m_idx].so_path;
-        if (!so_p || !so_p[0]) throw std::runtime_error("Empty model so_path in DistDD");
-        GMD_DIST_CUDA_TRY(cudaSetDevice(eng->device_id));
-        gmd::open_mlip_cuda_so(so_p, pot->models[m_idx].weights_path, mb.dl, mb.handle, mb.info,
-                               mb.destroy_fn, mb.eval_dev, mb.last_err, nullptr,
-                               /*auto_weights_bin=*/true);
+        mb.open_and_map(pot->models[m_idx].so_path, pot->models[m_idx].weights_path,
+                        eng->species_names, eng->device_id, /*auto_weights_bin=*/true);
         max_rcut = std::max(max_rcut, mb.info->rcut_angstrom);
-        mb.sys_to_model = gmd::map_species_to_model_types(
-            eng->species_names, mb.info, so_p, /*strict_t_ordinal=*/false);
-        gmd::upload_dev(mb.d_sys_to_model, mb.sys_to_model.data(),
-                        static_cast<size_t>(eng->n_species));
       }
       eng->single_model_direct_types = (pot->n_models == 1);
     }
@@ -1953,36 +1677,9 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
             "Virtual sites in DistDD should use single-node engine or ReplicaPool; general FF/MLIP supported");
       }
       if (tp.enable_nonbonded && tp.nb_rcut_ang > 0.0) {
-        eng->enable_nonbonded = true;
-        eng->nb_rcut = tp.nb_rcut_ang;
-        eng->coul_alpha = (tp.coul_alpha > 0.0) ? tp.coul_alpha : 0.20;
-        eng->comb_rule = tp.comb_rule;
-        eng->coul_method = tp.coul_method;
-        eng->pme_grid_spacing = (tp.pme_grid_spacing > 0.0) ? tp.pme_grid_spacing : 1.0;
-        eng->disp_lrc = tp.disp_lrc;
+        eng->parse_topology(eng->n_total, tp, /*default_rcut=*/0.0, /*allow_zero_alpha=*/false,
+                            &eng->pme_excl_pairs);
         max_rcut = std::max(max_rcut, eng->nb_rcut);
-
-        eng->h_q.assign(eng->n_total, 0.0);
-        eng->h_sigma.assign(eng->n_total, 0.0);
-        eng->h_epsilon.assign(eng->n_total, 0.0);
-        if (tp.charges) eng->h_q.assign(tp.charges, tp.charges + eng->n_total);
-        if (tp.sigma) eng->h_sigma.assign(tp.sigma, tp.sigma + eng->n_total);
-        if (tp.epsilon) eng->h_epsilon.assign(tp.epsilon, tp.epsilon + eng->n_total);
-
-        if (tp.n_lj_types > 0 && tp.atom_lj_types && tp.lj_sigma_table && tp.lj_epsilon_table) {
-          eng->n_lj_types = tp.n_lj_types;
-          eng->h_atom_lj_type.assign(tp.atom_lj_types, tp.atom_lj_types + eng->n_total);
-          const size_t t2 = static_cast<size_t>(tp.n_lj_types) * tp.n_lj_types;
-          eng->h_lj_sig_tab.assign(tp.lj_sigma_table, tp.lj_sigma_table + t2);
-          eng->h_lj_eps_tab.assign(tp.lj_epsilon_table, tp.lj_epsilon_table + t2);
-        }
-
-        // Build global exclusion CSR (sorted 0-based partner IDs per atom)
-        if (tp.n_exclusions > 0 && tp.excl_pairs) {
-          eng->pme_excl_pairs.assign(tp.excl_pairs, tp.excl_pairs + 2 * tp.n_exclusions);
-        }
-        gmd::build_excl_csr_host(eng->n_total, tp.n_exclusions, tp.excl_pairs,
-                                 eng->excl_row_ptr, eng->excl_col_idx);
 
         // Precompute exact multi-component isotropic LJ dispersion LRC coefficients
         if (eng->disp_lrc != 0) {
@@ -2049,43 +1746,9 @@ int32_t gmd_dist_dd_create(const gmd_system_desc_t* sys,
 #ifdef GMD_HAS_CUDA
     if (eng->use_cuda) {
       GMD_DIST_CUDA_TRY(cudaSetDevice(eng->device_id));
-      gmd::alloc_dev(eng->d_map_array, static_cast<size_t>(eng->n_total + 1));
-      gmd::alloc_dev(eng->d_need_rebuild, 1);
-      gmd::alloc_dev(eng->d_ke, 6);
-      gmd::alloc_dev(eng->d_topo_ev7, 7);
-      gmd::alloc_dev(eng->d_fire4, 4);
-
-      gmd::alloc_host(eng->h_need_rebuild, 1);
-      gmd::alloc_host(eng->h_scalar_i32, 1);
-      gmd::alloc_host(eng->h_ke, 6);
-      gmd::alloc_host(eng->h_topo_ev7, 7);
-      gmd::alloc_host(eng->h_fire4, 4);
-
+      eng->init_common_scalars(eng->n_total, /*ke_count=*/6);
       if (eng->enable_nonbonded) {
-        const size_t nt = static_cast<size_t>(eng->n_total);
-        gmd::upload_dev(eng->d_q, eng->h_q.data(), nt);
-        gmd::upload_dev(eng->d_sigma, eng->h_sigma.data(), nt);
-        gmd::upload_dev(eng->d_epsilon, eng->h_epsilon.data(), nt);
-        gmd::upload_dev(eng->d_excl_row_ptr, eng->excl_row_ptr.data(), nt + 1);
-        if (!eng->excl_col_idx.empty()) {
-          gmd::upload_dev(eng->d_excl_col_idx, eng->excl_col_idx.data(), eng->excl_col_idx.size());
-        }
-        int32_t csr_T = 0;
-        std::vector<int32_t> csr_types;
-        std::vector<double> csr_tab4;
-        if (gmd::build_nb_tab4_host(
-                eng->n_total, 0, eng->comb_rule, eng->nb_rcut, 1024,
-                eng->n_lj_types,
-                eng->h_atom_lj_type.empty() ? nullptr : eng->h_atom_lj_type.data(),
-                eng->h_lj_sig_tab.empty() ? nullptr : eng->h_lj_sig_tab.data(),
-                eng->h_lj_eps_tab.empty() ? nullptr : eng->h_lj_eps_tab.data(),
-                eng->h_sigma.empty() ? nullptr : eng->h_sigma.data(),
-                eng->h_epsilon.empty() ? nullptr : eng->h_epsilon.data(),
-                csr_T, csr_types, csr_tab4)) {
-          eng->nb_csr_n_types = csr_T;
-          gmd::upload_dev(eng->d_nb_csr_type, csr_types.data(), nt);
-          gmd::upload_dev(eng->d_nb_csr_tab4, csr_tab4.data(), csr_tab4.size());
-        }
+        eng->upload_nonbonded_tables(eng->n_total, *eng);
       }
     }
 #endif
