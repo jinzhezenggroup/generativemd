@@ -6,7 +6,16 @@ import argparse
 import importlib
 import sys
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+if TYPE_CHECKING:
+    from generative_compiler.low_ir.target_backend import (
+        TargetCapabilities,
+        TargetCodegenArtifact,
+    )
+
+DeviceTarget = Literal["cuda", "hip", "dual_gpu"]
+LowIrTarget = Literal["cuda", "hip", "metal", "cpp", "wgsl"]
 
 # Explicit contract between GenerativeMD's build-time codegen and the domain-agnostic
 # tensor codegen modules in `generative-compiler`. Verified at CMake configure time.
@@ -20,7 +29,14 @@ REQUIRED_COMPILER_CONTRACT: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
         "generative_compiler.tensor.constraint_kernel",
         ("ConstraintSuiteSpec", "emit_constraint_header"),
     ),
-    ("generative_compiler.tensor.fused_loop", ("emit_fused_loop_header",)),
+    (
+        "generative_compiler.tensor.fused_loop",
+        (
+            "can_lower_fused_loop_to_low_ir",
+            "emit_fused_loop_for_target",
+            "emit_fused_loop_header",
+        ),
+    ),
     (
         "generative_compiler.tensor.spatial_tile_pair",
         ("emit_spatial_tile_pair_header",),
@@ -84,7 +100,12 @@ def _write_if_changed(path: Path, content: str) -> bool:
     return True
 
 
-def generate_target_headers(out_dir: Path, target: str) -> dict[str, int]:
+def generate_target_headers(
+    out_dir: Path,
+    target: str,
+    *,
+    device_target: DeviceTarget = "dual_gpu",
+) -> dict[str, int]:
     """Generate a single codegen target group into ``out_dir``."""
     _ensure_python_root()
 
@@ -159,6 +180,7 @@ def generate_target_headers(out_dir: Path, target: str) -> dict[str, int]:
             namespace="gmd::compiled_loops",
             symbol_prefix="gmd_loop",
             block_threads=256,
+            device_target=device_target,
         )
         w = _write_if_changed(out_dir / "gmd_fused_loops.cuh", loop_hdr)
         return {"sincos_fused": n_loop_sincos, "written": int(w)}
@@ -227,15 +249,70 @@ def generate_target_headers(out_dir: Path, target: str) -> dict[str, int]:
     raise ValueError(msg)
 
 
-def generate_all_headers(out_dir: Path) -> dict[str, int]:
-    """Generate all build-time TensorIR-compiled CUDA/C++17 headers into ``out_dir``."""
+def generate_all_headers(
+    out_dir: Path,
+    *,
+    device_target: DeviceTarget = "dual_gpu",
+) -> dict[str, int]:
+    """Generate all build-time TensorIR-compiled GPU/C++17 headers into ``out_dir``."""
     total_sincos = 0
     total_written = 0
     for target in CODEGEN_TARGETS:
-        res = generate_target_headers(out_dir, target)
+        res = generate_target_headers(out_dir, target, device_target=device_target)
         total_sincos += res["sincos_fused"]
         total_written += res["written"]
     return {"sincos_fused": total_sincos, "written": total_written}
+
+
+def compile_integrator_loops_for_target(
+    target_name: LowIrTarget,
+    *,
+    capabilities: TargetCapabilities | None = None,
+    block_threads: int = 256,
+    atomic_free_only: bool = False,
+) -> dict[str, Any]:
+    """Compile eligible MD integrator loops through ``generative-compiler``'s ``low_ir``.
+
+    Supports all registered ``low_ir`` targets (``"cuda"``, ``"hip"``, ``"metal"``,
+    ``"cpp"``, and ``"wgsl"``). Specs using stateful/counter PRNG intrinsics not yet
+    modeled in ``low_ir`` are reported under ``skipped_specs``. When ``atomic_free_only``
+    is true (e.g. for Apple Silicon Metal Dekker ``df64`` emulation where ``f64``
+    ``AtomicAdd`` intentionally fails closed), specs with ``sum``/``max_pos`` FP64
+    reductions are also separated into ``skipped_specs``.
+    """
+    _ensure_python_root()
+    from generative_compiler.tensor.fused_loop import (
+        can_lower_fused_loop_to_low_ir,
+        emit_fused_loop_for_target,
+    )
+
+    from generativemd._codegen.integrator_specs import all_integrator_loop_specs
+
+    eligible = []
+    skipped: list[str] = []
+    for spec in all_integrator_loop_specs():
+        if not can_lower_fused_loop_to_low_ir(spec):
+            skipped.append(spec.name)
+            continue
+        if atomic_free_only and any(
+            red.kind != "flag_nonzero" for red in spec.reductions
+        ):
+            skipped.append(spec.name)
+            continue
+        eligible.append(spec)
+
+    artifact: TargetCodegenArtifact = emit_fused_loop_for_target(
+        eligible,
+        target_name,
+        capabilities=capabilities,
+        symbol_prefix="gmd_loop",
+        block_threads=block_threads,
+    )
+    return {
+        "artifact": artifact,
+        "compiled_specs": tuple(s.name for s in eligible),
+        "skipped_specs": tuple(skipped),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -258,6 +335,18 @@ def main(argv: list[str] | None = None) -> int:
         default="all",
         help="Generate only one incremental header group or all headers.",
     )
+    parser.add_argument(
+        "--device-target",
+        choices=("cuda", "hip", "dual_gpu"),
+        default="dual_gpu",
+        help="GPU target guard mode for emitted dual headers (default: dual_gpu).",
+    )
+    parser.add_argument(
+        "--low-ir-target",
+        choices=("cuda", "hip", "metal", "cpp", "wgsl"),
+        default=None,
+        help="If set, emit standalone low_ir integrator loop source for the given target.",
+    )
     args = parser.parse_args(argv)
     if args.check_compiler:
         missing = check_compiler_contract()
@@ -278,13 +367,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.out_dir is None:
         parser.error("--out-dir is required unless --check-compiler is set")
 
+    if args.low_ir_target is not None:
+        res = compile_integrator_loops_for_target(args.low_ir_target)
+        artifact = res["artifact"]
+        ext_map = {
+            "cuda": ".cu",
+            "hip": ".hip",
+            "metal": ".metal",
+            "cpp": ".cpp",
+            "wgsl": ".wgsl",
+        }
+        out_path = (
+            args.out_dir
+            / f"gmd_fused_loops_{args.low_ir_target}{ext_map[args.low_ir_target]}"
+        )
+        written = _write_if_changed(out_path, artifact.source)
+        print(
+            f"[generativemd._codegen] low_ir target={args.low_ir_target} "
+            f"file={out_path} (written={int(written)}, "
+            f"compiled={len(res['compiled_specs'])}, skipped={len(res['skipped_specs'])})"
+        )
+        return 0
+
     if args.target == "all":
-        stats = generate_all_headers(args.out_dir)
+        stats = generate_all_headers(args.out_dir, device_target=args.device_target)
     else:
-        stats = generate_target_headers(args.out_dir, args.target)
+        stats = generate_target_headers(
+            args.out_dir, args.target, device_target=args.device_target
+        )
     print(
-        f"[generativemd._codegen] target={args.target} dir={args.out_dir} "
-        f"(written={stats['written']}, sincos_fused={stats['sincos_fused']})"
+        f"[generativemd._codegen] target={args.target} device={args.device_target} "
+        f"dir={args.out_dir} (written={stats['written']}, sincos_fused={stats['sincos_fused']})"
     )
     return 0
 

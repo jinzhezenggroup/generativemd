@@ -187,13 +187,14 @@ def test_device_runtime_hal_cpu_cpp17_unit(tmp_path: Path) -> None:
 
 
 def test_vendor_runtime_apis_isolated_to_src_runtime() -> None:
-    """Ensure vendor CUDA Runtime, CUB, and cuFFT APIs only appear in `src/runtime/`."""
+    """Ensure vendor CUDA/HIP runtime, CUB/hipCUB, and cuFFT/hipFFT APIs stay in `src/runtime/`."""
     forbidden = re.compile(
         r"""
-        \#\s*include\s*<\s*(?:cuda_runtime\.h|cub/|cufft\.h)
-        | \bcub::
-        | \bcufft[A-Za-z0-9_]*\b
-        | \bcuda(?:Malloc|Free|FreeHost|HostAlloc|Memcpy|MemcpyAsync|MemcpyPeerAsync
+        \#\s*include\s*<\s*(?:cuda_runtime\.h|cub/|cufft\.h|hip/|hipcub/|hipfft/)
+        | \b(?:cub|hipcub)::
+        | \b(?:cufft|hipfft)[A-Za-z0-9_]*\b
+        | \b(?:cuda|hip)(?:Malloc|Free|FreeHost|HostAlloc|HostMalloc|HostFree
+                  |Memcpy|MemcpyAsync|MemcpyPeerAsync
                   |Memset|MemsetAsync|MemGetInfo|SetDevice|GetDeviceCount
                   |DeviceCanAccessPeer|DeviceEnablePeerAccess|DeviceGetStreamPriorityRange
                   |StreamCreate|StreamCreateWithFlags|StreamCreateWithPriority
@@ -228,6 +229,38 @@ def test_vendor_runtime_apis_isolated_to_src_runtime() -> None:
                 offenders.append(f"{rel}:{lineno}: {match.group(0)}")
 
     assert not offenders, (
-        "Direct vendor CUDA/CUB/cuFFT runtime APIs must be routed through src/runtime/:\n"
+        "Direct vendor CUDA/HIP/CUB/hipCUB/cuFFT/hipFFT runtime APIs must be routed through src/runtime/:\n"
         + "\n".join(offenders)
     )
+
+
+def test_device_runtime_hal_declares_cuda_hip_and_cpu_backends() -> None:
+    """Verify the HAL headers provide complete CUDA, AMD ROCm HIP, and CPU branches."""
+    dev_hdr = (RUNTIME_DIR / "gmd_device_runtime.hpp").read_text(encoding="utf-8")
+    fft_hdr = (RUNTIME_DIR / "gmd_fft_runtime.hpp").read_text(encoding="utf-8")
+
+    for tok in (
+        "BackendKind::Cpu",
+        "BackendKind::Cuda",
+        "BackendKind::Hip",
+        "GMD_HAS_HIP",
+        "<hip/hip_runtime.h>",
+        "hipcub::DeviceScan::ExclusiveSum",
+        "hipcub::DeviceRadixSort::SortPairs",
+        "hipGraphExecUpdate",
+    ):
+        assert tok in dev_hdr, (
+            f"Missing HIP HAL symbol {tok!r} in gmd_device_runtime.hpp"
+        )
+
+    for tok in (
+        "GMD_HAS_HIP",
+        "<hipfft/hipfft.h>",
+        "libhipfft.so",
+        "hipfftPlan3d",
+        "hipfftExecD2Z",
+        "hipfftExecR2C",
+    ):
+        assert tok in fft_hdr, (
+            f"Missing hipFFT HAL symbol {tok!r} in gmd_fft_runtime.hpp"
+        )
