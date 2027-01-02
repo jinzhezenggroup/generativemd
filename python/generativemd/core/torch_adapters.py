@@ -2,9 +2,9 @@
 
 Instead of rewriting upstream PyTorch MLIPs (MACE, NequIP, Allegro, SevenNet,
 Orb, MatterSim, PET-MAD, FAIRChem eSEN/eqV2/UMA, TorchANI, or custom
-``torch.nn.Module``s) in Array API, each adapter is a thin 20–35 line wrapper
-that feeds GenerativeMD's dynamic ``(edge_vec, dst_idx, src_idx, dst_type)``
-tensors into the unmodified PyTorch module's pure-tensor forward pass so
+``torch.nn.Module``s) in Array API, each adapter is a thin wrapper that feeds
+GenerativeMD's dynamic ``(edge_vec, dst_idx, src_idx, dst_type)`` tensors into
+the unmodified PyTorch module's pure-tensor forward pass so
 ``generative_compiler.torch_fx`` traces and AOT-compiles it directly into a
 standalone zero-PyTorch CUDA/CPU ``.so``.
 """
@@ -27,6 +27,16 @@ TORCH_ADAPTERS: tuple[str, ...] = (
     "fairchem",
     "torchani",
     "callable",
+)
+
+# (adapter_name, module_prefixes, needs_e3nn_unscript)
+_GRAPH_DICT_ADAPTERS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
+    ("sevennet", ("sevenn.",), True),
+    ("orb", ("orb_models.",), False),
+    ("mattersim", ("mattersim.",), False),
+    ("pet", ("pet.", "upet.", "metatrain."), False),
+    ("fairchem", ("fairchem.", "ocpmodels."), True),
+    ("torchani", ("torchani.",), False),
 )
 
 
@@ -54,39 +64,12 @@ def _is_nequip_or_allegro(obj: Any) -> str | None:
         return "allegro"
     if mod.startswith("nequip.") and hasattr(obj, "forward"):
         # Allegro models are often wrapped in nequip.nn.SequentialGraphNetwork.
-        name = type(obj).__name__.lower()
-        if "allegro" in name or any(
+        if "allegro" in type(obj).__name__.lower() or any(
             "allegro" in type(m).__module__ for m in obj.modules()
         ):
             return "allegro"
         return "nequip"
     return None
-
-
-def _is_sevennet_module(obj: Any) -> bool:
-    return _mod_prefix(obj).startswith("sevenn.") and hasattr(obj, "forward")
-
-
-def _is_orb_module(obj: Any) -> bool:
-    return _mod_prefix(obj).startswith("orb_models.") and hasattr(obj, "forward")
-
-
-def _is_mattersim_module(obj: Any) -> bool:
-    return _mod_prefix(obj).startswith("mattersim.") and hasattr(obj, "forward")
-
-
-def _is_pet_module(obj: Any) -> bool:
-    mod = _mod_prefix(obj)
-    return mod.startswith(("pet.", "upet.", "metatrain.")) and hasattr(obj, "forward")
-
-
-def _is_fairchem_module(obj: Any) -> bool:
-    mod = _mod_prefix(obj)
-    return mod.startswith(("fairchem.", "ocpmodels.")) and hasattr(obj, "forward")
-
-
-def _is_torchani_module(obj: Any) -> bool:
-    return _mod_prefix(obj).startswith("torchani.") and hasattr(obj, "forward")
 
 
 def _prepare_torch_module(
@@ -103,8 +86,19 @@ def _prepare_torch_module(
     return target.to(device="cpu", dtype=torch_dt).eval()
 
 
-def _infer_species_from_z(z_values: typing.Sequence[int]) -> tuple[str, ...]:
-    return tuple(_Z_TO_SYMBOL.get(int(z), f"Z{int(z)}") for z in z_values)
+def _infer_rcut(
+    model: Any, rcut: float | None, attrs: tuple[str, ...], kind: str
+) -> float:
+    if rcut is None:
+        for attr in attrs:
+            if (val := getattr(model, attr, None)) is not None:
+                rcut = float(val.item() if hasattr(val, "item") else val)
+                break
+    if rcut is None or float(rcut) <= 0.0:
+        raise ValueError(
+            f"{kind} adapter requires positive `rcut` when not embedded on the module"
+        )
+    return float(rcut)
 
 
 def _adapt_mace(
@@ -123,12 +117,11 @@ def _adapt_mace(
     inferred_rcut = float(rcut) if rcut is not None else float(clean_model.r_max.item())
     if species is None:
         z_list = [int(z) for z in clean_model.atomic_numbers.detach().cpu().tolist()]
-        inferred_species = _infer_species_from_z(z_list)
+        inferred_species = tuple(_Z_TO_SYMBOL.get(z, f"Z{z}") for z in z_list)
     else:
         inferred_species = tuple(str(s) for s in species)
 
-    n_species = len(inferred_species)
-    eye_sp = torch.eye(n_species, dtype=torch_dt)
+    eye_sp = torch.eye(len(inferred_species), dtype=torch_dt)
     scale_shift = getattr(clean_model, "scale_shift", None)
 
     def _mace_edge_forward(
@@ -164,14 +157,18 @@ def _adapt_mace(
         for layer_e in inter_es[1:]:
             node_inter_es = node_inter_es + layer_e
         if scale_shift is not None:
-            sc_val = getattr(scale_shift, "scale", 1.0)
-            sh_val = getattr(scale_shift, "shift", 0.0)
-            node_inter_es = node_inter_es * sc_val + sh_val
+            node_inter_es = node_inter_es * getattr(
+                scale_shift, "scale", 1.0
+            ) + getattr(scale_shift, "shift", 0.0)
         atom_e = node_e0 + node_inter_es
         return atom_e.sum(), atom_e
 
-    arch = f"torch-fx-{type(model).__name__.lower()}"
-    return _mace_edge_forward, inferred_rcut, inferred_species, arch
+    return (
+        _mace_edge_forward,
+        inferred_rcut,
+        inferred_species,
+        f"torch-fx-{type(model).__name__.lower()}",
+    )
 
 
 def _adapt_nequip_family(
@@ -185,32 +182,26 @@ def _adapt_nequip_family(
     """Adapt an unmodified NequIP or Allegro ``SequentialGraphNetwork`` module."""
     import torch
 
-    if rcut is None:
-        inferred = getattr(model, "r_max", None) or getattr(model, "cutoff", None)
-        if inferred is None:
-            raise ValueError(
-                f"{kind} adapter requires explicit `rcut` when not embedded on the module"
-            )
-        rcut = float(inferred)
+    rc = _infer_rcut(model, rcut, ("r_max", "cutoff"), kind)
     if not species:
         raise ValueError(f"{kind} adapter requires explicit `species` sequence")
-
     clean_model = _prepare_torch_module(model, edge_dtype=edge_dtype, unscript=True)
 
     def _nequip_edge_forward(
         edge_vec: Any, dst_idx: Any, src_idx: Any, dst_type: Any
     ) -> tuple[Any, Any]:
-        data = {
-            "edge_vectors": edge_vec,
-            "edge_lengths": torch.linalg.vector_norm(edge_vec, dim=-1),
-            "edge_index": torch.stack([src_idx, dst_idx], dim=0),
-            "atom_types": dst_type,
-        }
-        out = clean_model(data)
+        out = clean_model(
+            {
+                "edge_vectors": edge_vec,
+                "edge_lengths": torch.linalg.vector_norm(edge_vec, dim=-1),
+                "edge_index": torch.stack([src_idx, dst_idx], dim=0),
+                "atom_types": dst_type,
+            }
+        )
         atom_e = out["atomic_energy"].squeeze(-1)
         return atom_e.sum(), atom_e
 
-    return _nequip_edge_forward, float(rcut), species, f"torch-fx-{kind}"
+    return _nequip_edge_forward, rc, species, f"torch-fx-{kind}"
 
 
 def _adapt_graph_dict_module(
@@ -225,36 +216,26 @@ def _adapt_graph_dict_module(
     """Generic thin adapter for PyTorch graph-dict MLIPs (SevenNet, Orb, MatterSim, PET, FAIRChem)."""
     import torch
 
-    if rcut is None:
-        for attr in ("cutoff", "r_max", "rcut", "max_radius"):
-            val = getattr(model, attr, None)
-            if val is not None:
-                rcut = float(val.item() if hasattr(val, "item") else val)
-                break
-    if rcut is None or float(rcut) <= 0.0:
-        raise ValueError(
-            f"{kind} adapter requires positive `rcut` when not embedded on the module"
-        )
+    rc = _infer_rcut(model, rcut, ("cutoff", "r_max", "rcut", "max_radius"), kind)
     if not species:
         raise ValueError(f"{kind} adapter requires a non-empty `species` sequence")
-
     clean_model = _prepare_torch_module(model, edge_dtype=edge_dtype, unscript=unscript)
 
     def _graph_edge_forward(
         edge_vec: Any, dst_idx: Any, src_idx: Any, dst_type: Any
     ) -> tuple[Any, Any]:
-        edge_lengths = torch.linalg.vector_norm(edge_vec, dim=-1)
-        data = {
-            "edge_vec": edge_vec,
-            "edge_vectors": edge_vec,
-            "edge_lengths": edge_lengths,
-            "edge_index": torch.stack([src_idx, dst_idx], dim=0),
-            "dst_idx": dst_idx,
-            "src_idx": src_idx,
-            "atom_types": dst_type,
-            "atomic_numbers": dst_type,
-        }
-        out = clean_model(data)
+        out = clean_model(
+            {
+                "edge_vec": edge_vec,
+                "edge_vectors": edge_vec,
+                "edge_lengths": torch.linalg.vector_norm(edge_vec, dim=-1),
+                "edge_index": torch.stack([src_idx, dst_idx], dim=0),
+                "dst_idx": dst_idx,
+                "src_idx": src_idx,
+                "atom_types": dst_type,
+                "atomic_numbers": dst_type,
+            }
+        )
         if isinstance(out, dict):
             for key in (
                 "atomic_energy",
@@ -265,15 +246,14 @@ def _adapt_graph_dict_module(
                 if key in out:
                     atom_e = out[key].squeeze(-1)
                     return atom_e.sum(), atom_e
-            tot = out.get("total_energy", out.get("energy"))
-            if tot is not None:
+            if (tot := out.get("total_energy", out.get("energy"))) is not None:
                 return tot.sum(), None
         if isinstance(out, tuple) and len(out) == 2:
             return out
         out_t = out.squeeze(-1) if getattr(out, "ndim", 0) > 1 else out
         return out_t.sum(), (out_t if getattr(out_t, "ndim", 0) == 1 else None)
 
-    return _graph_edge_forward, float(rcut), species, f"torch-fx-{kind}"
+    return _graph_edge_forward, rc, species, f"torch-fx-{kind}"
 
 
 def adapt_torch_mlip(
@@ -296,26 +276,22 @@ def adapt_torch_mlip(
             model_or_fn, rcut=rcut, species=sp_tuple, edge_dtype=edge_dtype
         )
 
-    if mode in ("nequip", "allegro"):
+    nf = (
+        mode
+        if mode in ("nequip", "allegro")
+        else (_is_nequip_or_allegro(model_or_fn) if mode == "auto" else None)
+    )
+    if nf is not None:
         return _adapt_nequip_family(
-            model_or_fn, kind=mode, rcut=rcut, species=sp_tuple, edge_dtype=edge_dtype
+            model_or_fn, kind=nf, rcut=rcut, species=sp_tuple, edge_dtype=edge_dtype
         )
-    if mode == "auto":
-        nf = _is_nequip_or_allegro(model_or_fn)
-        if nf is not None:
-            return _adapt_nequip_family(
-                model_or_fn, kind=nf, rcut=rcut, species=sp_tuple, edge_dtype=edge_dtype
-            )
 
-    for kind, pred, needs_unscript in (
-        ("sevennet", _is_sevennet_module, True),
-        ("orb", _is_orb_module, False),
-        ("mattersim", _is_mattersim_module, False),
-        ("pet", _is_pet_module, False),
-        ("fairchem", _is_fairchem_module, True),
-        ("torchani", _is_torchani_module, False),
-    ):
-        if mode == kind or (mode == "auto" and pred(model_or_fn)):
+    mod_pfx = _mod_prefix(model_or_fn)
+    has_fwd = hasattr(model_or_fn, "forward")
+    for kind, prefixes, needs_unscript in _GRAPH_DICT_ADAPTERS:
+        if mode == kind or (
+            mode == "auto" and has_fwd and mod_pfx.startswith(prefixes)
+        ):
             return _adapt_graph_dict_module(
                 model_or_fn,
                 kind=kind,

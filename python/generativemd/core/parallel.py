@@ -17,10 +17,10 @@ from __future__ import annotations
 import ctypes
 import math
 from concurrent.futures import ThreadPoolExecutor
-from ctypes import c_char_p, c_double, c_void_p
+from ctypes import c_double, c_void_p
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import numpy as np
 
@@ -35,7 +35,6 @@ from .compiler import PotentialBundle
 from .compiler import potential as make_potential
 from .distributed import DistributedContext, run_distributed_remd
 from .simulation import (
-    _BARO_MODE_MAP,
     CSVR,
     NVE,
     Integrator,
@@ -43,16 +42,14 @@ from .simulation import (
     ProgressEvent,
     Simulation,
     StageResult,
-    _CModelBundle,
-    _CPotentialDesc,
+    _build_c_potential_desc,
+    _build_c_stage_desc,
+    _build_c_system_desc,
     _CStageDesc,
     _CStageResult,
-    _CSystemDesc,
-    _CTopologyDesc,
+    _decode_err,
     _load_core_lib,
-    _normalize_barostat_mode,
-    _populate_c_topology,
-    _prepare_progress_binding,
+    _NativeEngineBase,
     _ptr_f64,
     _ptr_i32,
 )
@@ -61,8 +58,11 @@ BOLTZMANN_EV_K = 8.617333262145179e-5
 T = TypeVar("T")
 
 
-class DomainDecomposedSimulation:
+class DomainDecomposedSimulation(_NativeEngineBase):
     """Multi-GPU spatial domain-decomposed simulation session (`gmd_dd_engine_*`)."""
+
+    _c_prefix: ClassVar[str] = "gmd_dd_engine"
+    _err_label: ClassVar[str] = "GenerativeMD DD engine"
 
     def __init__(
         self,
@@ -93,52 +93,12 @@ class DomainDecomposedSimulation:
                     "`devices` must contain at least one GPU device ordinal"
                 )
         else:
-            ndom = int(n_domains) if n_domains is not None else 2
-            dev_list = [0] * max(1, ndom)
+            dev_list = [0] * max(1, int(n_domains) if n_domains is not None else 2)
         self.devices = tuple(dev_list)
         self.n_domains = len(self.devices)
 
-        sp_names, atom_sp = self.system.species_encoding()
-        sp_bytes = [s.encode("utf-8") for s in sp_names]
-        c_sp_arr = (c_char_p * len(sp_bytes))(*sp_bytes)
-
-        csys = _CSystemDesc()
-        csys.n_atoms = self.system.n_atoms
-        csys.n_species = len(sp_names)
-        csys.species_names = c_sp_arr
-        csys.atom_species = _ptr_i32(atom_sp)
-        csys.masses = _ptr_f64(self.system.masses)
-        csys.positions = _ptr_f64(self.system.positions)
-        csys.velocities = _ptr_f64(self.system.velocities)
-        csys.atom_ids = _ptr_i32(self.system.atom_ids)
-        for a in range(3):
-            csys.lo[a] = float(self.system.lo[a])
-            csys.box[a] = float(self.system.box[a])
-            csys.tilt[a] = float(self.system.tilt[a])
-            csys.pbc[a] = 1 if self.system.pbc[a] else 0
-
-        so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]
-        w_bytes = [
-            str(w).encode("utf-8") if w is not None else None
-            for w in self.bundle.weights_paths
-        ]
-        n_mod = len(so_bytes)
-        c_models = (_CModelBundle * max(1, n_mod))()
-        for m in range(n_mod):
-            c_models[m].so_path = so_bytes[m]
-            c_models[m].weights_path = w_bytes[m]
-
-        ctopo = _CTopologyDesc()
-        use_topo = self.bundle.include_topology and (self.system.topology is not None)
-        if use_topo and self.system.topology is not None:
-            _populate_c_topology(self.system.topology, ctopo)
-
-        cpot = _CPotentialDesc()
-        cpot.n_models = n_mod
-        cpot.models = c_models if n_mod > 0 else None
-        cpot.topology = ctypes.pointer(ctopo) if use_topo else None
-        cpot.skin_ang = float(skin if skin is not None else self.bundle.skin_ang)
-
+        csys, _sys_keep = _build_c_system_desc(self.system)
+        cpot, _pot_keep = _build_c_potential_desc(self.system, self.bundle, skin=skin)
         dev_arr = np.asarray(self.devices, dtype=np.int32)
         handle = c_void_p(None)
         rc = self._lib.gmd_dd_engine_create(
@@ -149,87 +109,9 @@ class DomainDecomposedSimulation:
             ctypes.byref(handle),
         )
         if rc != 0 or not handle.value:
-            err = self._lib.gmd_dd_engine_last_error(None)
-            msg = err.decode("utf-8", errors="replace") if err else "unknown error"
+            msg = _decode_err(self._lib.gmd_dd_engine_last_error)
             raise RuntimeError(f"Failed to create Multi-GPU DD engine: {msg}")
         self._handle = handle
-
-    def close(self) -> None:
-        if getattr(self, "_handle", None) is not None and self._handle.value:
-            self._lib.gmd_dd_engine_destroy(self._handle)
-            self._handle = c_void_p(None)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()
-
-    def _check_rc(self, rc: int) -> None:
-        if rc != 0:
-            err = self._lib.gmd_dd_engine_last_error(self._handle)
-            msg = err.decode("utf-8", errors="replace") if err else "unknown error"
-            raise RuntimeError(f"GenerativeMD DD engine error: {msg}")
-
-    @property
-    def n_atoms(self) -> int:
-        return self.system.n_atoms
-
-    def eval(
-        self, *, compute_virial: bool = True
-    ) -> tuple[float, np.ndarray, np.ndarray]:
-        """Evaluate single-point `(pe_ev, forces_N3, virial6_ev)` across `n_domains` subdomains."""
-        pe = c_double(0.0)
-        forces = np.empty((self.n_atoms, 3), dtype=np.float64)
-        vir = np.zeros(6, dtype=np.float64)
-        rc = self._lib.gmd_dd_engine_eval(
-            self._handle,
-            ctypes.byref(pe),
-            _ptr_f64(forces),
-            _ptr_f64(vir) if compute_virial else None,
-        )
-        self._check_rc(rc)
-        return float(pe.value), forces, vir
-
-    @property
-    def positions(self) -> np.ndarray:
-        out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(
-            self._lib.gmd_dd_engine_get_positions(self._handle, _ptr_f64(out))
-        )
-        return out
-
-    @positions.setter
-    def positions(self, xyz: np.ndarray) -> None:
-        arr = np.ascontiguousarray(xyz, dtype=np.float64).reshape(self.n_atoms, 3)
-        self._check_rc(
-            self._lib.gmd_dd_engine_set_positions(self._handle, _ptr_f64(arr))
-        )
-
-    @property
-    def velocities(self) -> np.ndarray:
-        out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(
-            self._lib.gmd_dd_engine_get_velocities(self._handle, _ptr_f64(out))
-        )
-        return out
-
-    @velocities.setter
-    def velocities(self, vel: np.ndarray) -> None:
-        arr = np.ascontiguousarray(vel, dtype=np.float64).reshape(self.n_atoms, 3)
-        self._check_rc(
-            self._lib.gmd_dd_engine_set_velocities(self._handle, _ptr_f64(arr))
-        )
-        self._has_initialized_vel = True
-
-    @property
-    def forces(self) -> np.ndarray:
-        out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_dd_engine_get_forces(self._handle, _ptr_f64(out)))
-        return out
 
     def run(
         self,
@@ -252,78 +134,24 @@ class DomainDecomposedSimulation:
         progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> StageResult:
         """Run `steps` domain-decomposed MD steps concurrently across `n_domains` GPUs."""
-        integ = integrator if integrator is not None else self.integrator
-
-        if init_temp is not None:
-            init_t = float(init_temp)
-        elif not self._has_initialized_vel and integ.ensemble != "nve":
-            init_t = float(integ.temp_k)
-        else:
-            init_t = -1.0
-
-        ens_b = integ.ensemble.encode("utf-8")
-        name_b = (stage_name if stage_name is not None else "production").encode(
-            "utf-8"
+        return self._run_md_stage(
+            steps,
+            warmup=warmup,
+            integrator=integrator,
+            init_temp=init_temp,
+            thermo=thermo,
+            check_every=check_every,
+            virial=virial,
+            traj=traj,
+            traj_every=traj_every,
+            traj_append=traj_append,
+            dump_forces=dump_forces,
+            seed=seed,
+            verbose=verbose,
+            stage_name=stage_name,
+            progress_every_steps=progress_every_steps,
+            progress_callback=progress_callback,
         )
-        traj_b = str(traj).encode("utf-8") if traj is not None else None
-        dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
-
-        sd = _CStageDesc()
-        sd.name = name_b
-        sd.ensemble = ens_b
-        sd.steps = int(steps)
-        sd.warmup = int(warmup)
-        sd.dt_fs = float(integ.dt_fs)
-        sd.temp_k = float(integ.temp_k)
-        sd.tau_fs = float(integ.tau_fs)
-        sd.init_temp_k = init_t
-        sd.press_bar = float(getattr(integ, "press_bar", 1.0))
-        sd.tau_p_fs = float(getattr(integ, "tau_p_fs", 1000.0))
-        sd.compressibility_bar_inv = float(
-            getattr(integ, "compressibility_bar_inv", 4.5e-5)
-        )
-        sd.barostat_mode = _BARO_MODE_MAP[
-            _normalize_barostat_mode(getattr(integ, "barostat_mode", "isotropic"))
-        ]
-        press_tensor = getattr(integ, "press_target6_bar", None)
-        if press_tensor is not None:
-            sd.has_press_tensor = 1
-            for c_i in range(6):
-                sd.press_target6_bar[c_i] = float(press_tensor[c_i])
-        else:
-            sd.has_press_tensor = 0
-        sd.surface_tension_bar_ang = (
-            float(getattr(integ, "surface_tension", 0.0)) * 100.0
-        )
-        sd.seed = int(seed if seed is not None else self.seed)
-        sd.thermo_every = int(thermo)
-        sd.check_every = int(check_every)
-        sd.compute_virial = 1 if virial else 0
-        sd.traj_path = traj_b
-        sd.traj_every = int(traj_every) if traj is not None else 0
-        sd.traj_append = 1 if traj_append else 0
-        sd.dump_forces_path = dump_b
-        sd.verbose = 1 if verbose else 0
-        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
-            progress_every_steps,
-            progress_callback,
-            default_steps=max(int(steps), int(warmup)),
-        )
-        sd.progress_every_steps = prog_every
-        sd.progress_callback = prog_cb
-        sd.progress_user_data = None
-
-        cr = _CStageResult()
-        rc = self._lib.gmd_dd_engine_run_stage(
-            self._handle, ctypes.byref(sd), ctypes.byref(cr)
-        )
-        if prog_exc:
-            raise prog_exc[0]
-        self._check_rc(rc)
-        self.integrator = integ
-        self._has_initialized_vel = True
-        self.seed = (self.seed + 1) & 0xFFFFFFFFFFFFFFFF
-        return StageResult._from_c(cr)
 
 
 class ReplicaPool:
@@ -355,7 +183,6 @@ class ReplicaPool:
         bundle = make_potential(potential)
 
         def _run_one(idx: int) -> T:
-            dev_id = self.devices[idx % len(self.devices)]
             with Simulation(
                 systems[idx],
                 bundle,
@@ -363,7 +190,7 @@ class ReplicaPool:
                 seed=base_seed + idx * 7919,
                 device=self.backend,
                 threads=self.threads_per_worker,
-                device_id=dev_id,
+                device_id=self.devices[idx % len(self.devices)],
             ) as sim:
                 return worker_fn(idx, sim)
 
@@ -395,8 +222,7 @@ def run_windows(
     max_workers
         Maximum concurrent windows per node (defaults to ``min(n_local_windows, max(4, len(devices)))``).
     devices
-        CUDA GPU device ordinals to round-robin across (e.g. ``(0, 1, 2, 3)``); defaults to ``(0,)``
-        (multiple non-blocking CUDA streams concurrently share GPU 0 for high small-system utilization).
+        CUDA GPU device ordinals to round-robin across (e.g. ``(0, 1, 2, 3)``); defaults to ``(0,)``.
     comm
         Optional ``DistributedContext`` (MPI or zero-dep TCP): partitions windows round-robin across
         nodes (``window_idx % comm.size == comm.rank``) and runs each rank's slice concurrently.
@@ -421,8 +247,12 @@ def run_windows(
 
     def _exec(local_pos: int) -> object:
         w_idx = local_indices[local_pos]
-        dev_id = dev_ids[local_pos % len(dev_ids)]
-        return worker_fn(w_idx, window_configs[w_idx], dev_id, base_seed + w_idx * 7919)
+        return worker_fn(
+            w_idx,
+            window_configs[w_idx],
+            dev_ids[local_pos % len(dev_ids)],
+            base_seed + w_idx * 7919,
+        )
 
     if n_threads == 1 or len(local_indices) == 1:
         return [_exec(k) for k in range(len(local_indices))]
@@ -492,6 +322,126 @@ def remd_metropolis_delta(
     )
 
 
+def _eval_bias_pot(
+    bias: BiasPotential | None,
+    sys_obj: System,
+    pe_ev: float,
+    temp_k: float,
+    step: int,
+) -> float:
+    """Static (non-depositing) evaluation of optional replica bias potential."""
+    if bias is None:
+        return 0.0
+    return float(
+        bias.potential(sys_obj, potential_energy_ev=pe_ev, temp_k=temp_k, step=step)
+    )
+
+
+def _make_remd_integrator(
+    ensemble: str, temp_k: float, dt_fs: float, tau_fs: float
+) -> Integrator:
+    if "langevin" in ensemble.lower():
+        return Langevin(temp=temp_k, dt_fs=dt_fs, tau_fs=tau_fs)
+    return CSVR(temp=temp_k, dt_fs=dt_fs, tau_fs=tau_fs)
+
+
+def _equil_remd_slot(
+    sim: Simulation,
+    cur_sys: System,
+    rep_bias: BiasPotential | None,
+    *,
+    equil_steps: int,
+    temp_k: float,
+    dt_fs: float,
+    tau_fs: float,
+    ensemble: str,
+    rng: np.random.Generator,
+    total_prod_steps: int,
+) -> None:
+    if equil_steps <= 0:
+        return
+    if rep_bias is None:
+        sim.run(equil_steps, init_temp=temp_k)
+        cur_sys.positions = sim.positions
+        cur_sys.velocities = sim.velocities
+        return
+    from ..sampling.bias import _propagate_biased_steps
+
+    _propagate_biased_steps(
+        sim,
+        cur_sys,
+        rep_bias,
+        steps=0,
+        warmup_steps=equil_steps,
+        temp=temp_k,
+        dt_fs=dt_fs,
+        tau_fs=tau_fs,
+        ensemble=ensemble,
+        rng=rng,
+        step_offset=0,
+        total_prod_steps=total_prod_steps,
+        record_samples=False,
+    )
+
+
+def _step_remd_slot(
+    sim: Simulation,
+    cur_sys: System,
+    rep_bias: BiasPotential | None,
+    *,
+    steps_per_exchange: int,
+    temp_k: float,
+    dt_fs: float,
+    tau_fs: float,
+    ensemble: str,
+    rng: np.random.Generator,
+    step_offset: int,
+    total_prod_steps: int,
+) -> tuple[float, float, float]:
+    if rep_bias is None:
+        sr = sim.run(steps_per_exchange, thermo=steps_per_exchange)
+        cur_sys.positions = sim.positions
+        cur_sys.velocities = sim.velocities
+        return float(sr.final_pe_ev), 0.0, float(sr.final_temp_k)
+    from ..sampling.bias import _propagate_biased_steps
+
+    pe_f, vb_f, kt_f, _ = _propagate_biased_steps(
+        sim,
+        cur_sys,
+        rep_bias,
+        steps=steps_per_exchange,
+        warmup_steps=0,
+        temp=temp_k,
+        dt_fs=dt_fs,
+        tau_fs=tau_fs,
+        ensemble=ensemble,
+        rng=rng,
+        step_offset=step_offset,
+        total_prod_steps=total_prod_steps,
+        record_samples=False,
+    )
+    return pe_f, vb_f, kt_f
+
+
+def _swap_local_replicas(
+    sim_i: Simulation,
+    sim_j: Simulation,
+    sys_i: System,
+    sys_j: System,
+    temp_i: float,
+    temp_j: float,
+) -> None:
+    """Swap coordinates and Boltzmann-rescaled velocities between two local replica slots."""
+    xi, xj = sim_i.positions, sim_j.positions
+    vi, vj = sim_i.velocities, sim_j.velocities
+    new_vi = vj * math.sqrt(temp_i / temp_j)
+    new_vj = vi * math.sqrt(temp_j / temp_i)
+    sim_i.positions, sim_j.positions = xj, xi
+    sim_i.velocities, sim_j.velocities = new_vi, new_vj
+    sys_i.positions, sys_j.positions = xj.copy(), xi.copy()
+    sys_i.velocities, sys_j.velocities = new_vi.copy(), new_vj.copy()
+
+
 def _normalize_remd_inputs(
     temperatures_k: Sequence[float] | float,
     biases: Sequence[BiasPotential | None] | BiasPotential | None,
@@ -501,23 +451,20 @@ def _normalize_remd_inputs(
     from ..sampling.bias import BiasPotential as _BiasBase
 
     bias_list: list[BiasPotential | None]
-    if biases is None:
+    if biases is None or isinstance(biases, _BiasBase):
         if isinstance(temperatures_k, (int, float)):
-            raise ValueError(
+            msg = (
                 "Unbiased REMD requires a sequence of at least 2 temperatures"
+                if biases is None
+                else "Passing a single BiasPotential requires a sequence of at least 2 temperatures"
             )
-        temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
-        m_rep = int(temps.size)
-        bias_list = [None] * m_rep
-    elif isinstance(biases, _BiasBase):
-        if isinstance(temperatures_k, (int, float)):
-            raise ValueError(
-                "Passing a single BiasPotential requires a sequence of at least 2 temperatures"
-            )
+            raise ValueError(msg)
         temps = np.asarray(sorted(float(t) for t in temperatures_k), dtype=np.float64)
         m_rep = int(temps.size)
         # Clone per replica so stateful biases evolve independently per temperature slot
-        bias_list = [biases.clone() for _ in range(m_rep)]
+        bias_list = (
+            [None] * m_rep if biases is None else [biases.clone() for _ in range(m_rep)]
+        )
     else:
         bias_list = list(biases)
         m_rep = len(bias_list)
@@ -542,12 +489,11 @@ def _normalize_remd_inputs(
     has_any_bias = any(b is not None for b in bias_list)
     mode_l = str(exchange_mode).strip().lower()
     if mode_l == "auto":
-        if not has_any_bias:
-            mode_resolved = "pt"
-        elif bool(np.allclose(temps, temps[0])):
-            mode_resolved = "reus"
-        else:
-            mode_resolved = "biased_pt"
+        mode_resolved = (
+            "pt"
+            if not has_any_bias
+            else ("reus" if bool(np.allclose(temps, temps[0])) else "biased_pt")
+        )
     else:
         mode_resolved = mode_l
 
@@ -600,13 +546,12 @@ def run_replica_exchange_remd(
             seed=seed,
         )
 
-    from ..sampling.bias import _propagate_biased_steps
-
     temps, bias_list, mode_resolved = _normalize_remd_inputs(
         temperatures_k, biases, exchange_mode
     )
     m_rep = int(temps.size)
     has_any_bias = any(b is not None for b in bias_list)
+    total_prod = max(1, n_exchanges * steps_per_exchange)
 
     bundle = make_potential(potential)
     dev_ids = tuple(int(d) for d in devices) if devices else (0,)
@@ -618,17 +563,13 @@ def run_replica_exchange_remd(
     sims: list[Simulation] = []
     try:
         for r in range(m_rep):
-            t_r = float(temps[r])
-            integ = (
-                Langevin(temp=t_r, dt_fs=dt_fs, tau_fs=tau_fs)
-                if "langevin" in ensemble.lower()
-                else CSVR(temp=t_r, dt_fs=dt_fs, tau_fs=tau_fs)
-            )
             sims.append(
                 Simulation(
                     cur_systems[r],
                     bundle,
-                    integrator=integ,
+                    integrator=_make_remd_integrator(
+                        ensemble, float(temps[r]), dt_fs, tau_fs
+                    ),
                     seed=seed + r * 104729,
                     device=device,
                     threads=threads_per_replica,
@@ -636,58 +577,25 @@ def run_replica_exchange_remd(
                 )
             )
 
-        def _equil_one(r: int) -> None:
-            if equil_steps <= 0:
-                return
-            rep_bias = bias_list[r]
-            if rep_bias is None:
-                sims[r].run(equil_steps, init_temp=float(temps[r]))
-                cur_systems[r].positions = sims[r].positions
-                cur_systems[r].velocities = sims[r].velocities
-            else:
-                _propagate_biased_steps(
-                    sims[r],
-                    cur_systems[r],
-                    rep_bias,
-                    steps=0,
-                    warmup_steps=equil_steps,
-                    temp=float(temps[r]),
-                    dt_fs=dt_fs,
-                    tau_fs=tau_fs,
-                    ensemble=ensemble,
-                    rng=rep_rngs[r],
-                    step_offset=0,
-                    total_prod_steps=max(1, n_exchanges * steps_per_exchange),
-                    record_samples=False,
-                )
-
-        def _step_one(r: int, ex_idx: int) -> tuple[float, float, float]:
-            rep_bias = bias_list[r]
-            if rep_bias is None:
-                sr = sims[r].run(steps_per_exchange, thermo=steps_per_exchange)
-                cur_systems[r].positions = sims[r].positions
-                cur_systems[r].velocities = sims[r].velocities
-                return float(sr.final_pe_ev), 0.0, float(sr.final_temp_k)
-            pe_f, vb_f, kt_f, _ = _propagate_biased_steps(
-                sims[r],
-                cur_systems[r],
-                rep_bias,
-                steps=steps_per_exchange,
-                warmup_steps=0,
-                temp=float(temps[r]),
-                dt_fs=dt_fs,
-                tau_fs=tau_fs,
-                ensemble=ensemble,
-                rng=rep_rngs[r],
-                step_offset=ex_idx * steps_per_exchange,
-                total_prod_steps=max(1, n_exchanges * steps_per_exchange),
-                record_samples=False,
-            )
-            return pe_f, vb_f, kt_f
-
         with ThreadPoolExecutor(max_workers=m_rep) as pool:
             if equil_steps > 0:
-                list(pool.map(_equil_one, range(m_rep)))
+                list(
+                    pool.map(
+                        lambda r: _equil_remd_slot(
+                            sims[r],
+                            cur_systems[r],
+                            bias_list[r],
+                            equil_steps=equil_steps,
+                            temp_k=float(temps[r]),
+                            dt_fs=dt_fs,
+                            tau_fs=tau_fs,
+                            ensemble=ensemble,
+                            rng=rep_rngs[r],
+                            total_prod_steps=total_prod,
+                        ),
+                        range(m_rep),
+                    )
+                )
 
             attempts = np.zeros(m_rep - 1, dtype=np.int64)
             accepts = np.zeros(m_rep - 1, dtype=np.int64)
@@ -697,91 +605,58 @@ def run_replica_exchange_remd(
 
             for ex in range(n_exchanges):
                 step_out = list(
-                    pool.map(lambda r, ex_i=ex: _step_one(r, ex_i), range(m_rep))
+                    pool.map(
+                        lambda r, ex_i=ex: _step_remd_slot(
+                            sims[r],
+                            cur_systems[r],
+                            bias_list[r],
+                            steps_per_exchange=steps_per_exchange,
+                            temp_k=float(temps[r]),
+                            dt_fs=dt_fs,
+                            tau_fs=tau_fs,
+                            ensemble=ensemble,
+                            rng=rep_rngs[r],
+                            step_offset=ex_i * steps_per_exchange,
+                            total_prod_steps=total_prod,
+                        ),
+                        range(m_rep),
+                    )
                 )
                 energies = np.array([row[0] for row in step_out], dtype=np.float64)
-                for r in range(m_rep):
-                    pe_traces[r, ex] = energies[r]
-                    vb_traces[r, ex] = step_out[r][1]
-                    temp_acc[r] += step_out[r][2]
+                pe_traces[:, ex] = energies
+                vb_traces[:, ex] = [row[1] for row in step_out]
+                temp_acc += [row[2] for row in step_out]
 
                 cur_step = (ex + 1) * steps_per_exchange
                 # Alternate even (0,1),(2,3)... and odd (1,2),(3,4)... adjacent pair swaps
-                parity = ex & 1
-                for i in range(parity, m_rep - 1, 2):
+                for i in range(ex & 1, m_rep - 1, 2):
                     j = i + 1
                     attempts[i] += 1
-
-                    # Static (non-depositing) cross-evaluation of V_i and V_j on both replicas
-                    bi = bias_list[i]
-                    bj = bias_list[j]
-                    vi_on_i = (
-                        bi.potential(
-                            cur_systems[i],
-                            potential_energy_ev=float(energies[i]),
-                            temp_k=float(temps[i]),
-                            step=cur_step,
-                        )
-                        if bi is not None
-                        else 0.0
-                    )
-                    vi_on_j = (
-                        bi.potential(
-                            cur_systems[j],
-                            potential_energy_ev=float(energies[j]),
-                            temp_k=float(temps[i]),
-                            step=cur_step,
-                        )
-                        if bi is not None
-                        else 0.0
-                    )
-                    vj_on_i = (
-                        bj.potential(
-                            cur_systems[i],
-                            potential_energy_ev=float(energies[i]),
-                            temp_k=float(temps[j]),
-                            step=cur_step,
-                        )
-                        if bj is not None
-                        else 0.0
-                    )
-                    vj_on_j = (
-                        bj.potential(
-                            cur_systems[j],
-                            potential_energy_ev=float(energies[j]),
-                            temp_k=float(temps[j]),
-                            step=cur_step,
-                        )
-                        if bj is not None
-                        else 0.0
-                    )
-
+                    ti, tj = float(temps[i]), float(temps[j])
+                    ei, ej = float(energies[i]), float(energies[j])
                     delta = remd_metropolis_delta(
                         float(betas[i]),
                         float(betas[j]),
-                        float(energies[i]),
-                        float(energies[j]),
-                        vi_on_i=vi_on_i,
-                        vi_on_j=vi_on_j,
-                        vj_on_i=vj_on_i,
-                        vj_on_j=vj_on_j,
+                        ei,
+                        ej,
+                        vi_on_i=_eval_bias_pot(
+                            bias_list[i], cur_systems[i], ei, ti, cur_step
+                        ),
+                        vi_on_j=_eval_bias_pot(
+                            bias_list[i], cur_systems[j], ej, ti, cur_step
+                        ),
+                        vj_on_i=_eval_bias_pot(
+                            bias_list[j], cur_systems[i], ei, tj, cur_step
+                        ),
+                        vj_on_j=_eval_bias_pot(
+                            bias_list[j], cur_systems[j], ej, tj, cur_step
+                        ),
                     )
                     if delta <= 0.0 or rng.random() < math.exp(max(-delta, -700.0)):
                         accepts[i] += 1
-                        xi = sims[i].positions
-                        xj = sims[j].positions
-                        vi = sims[i].velocities
-                        vj = sims[j].velocities
-                        scale_i = math.sqrt(temps[i] / temps[j])
-                        scale_j = math.sqrt(temps[j] / temps[i])
-                        sims[i].positions = xj
-                        sims[j].positions = xi
-                        sims[i].velocities = vj * scale_i
-                        sims[j].velocities = vi * scale_j
-                        cur_systems[i].positions = xj.copy()
-                        cur_systems[j].positions = xi.copy()
-                        cur_systems[i].velocities = (vj * scale_i).copy()
-                        cur_systems[j].velocities = (vi * scale_j).copy()
+                        _swap_local_replicas(
+                            sims[i], sims[j], cur_systems[i], cur_systems[j], ti, tj
+                        )
                         energies[i], energies[j] = energies[j], energies[i]
 
         final_sys: list[System] = []
@@ -791,10 +666,11 @@ def run_replica_exchange_remd(
             s_out.velocities = sims[r].velocities
             final_sys.append(s_out)
 
-        acc_rates = np.where(attempts > 0, accepts / np.maximum(attempts, 1), 0.0)
         return RemdResult(
             temperatures_k=temps,
-            acceptance_rates=acc_rates,
+            acceptance_rates=np.where(
+                attempts > 0, accepts / np.maximum(attempts, 1), 0.0
+            ),
             potential_energy_traces=pe_traces,
             mean_potential_energies=np.mean(pe_traces, axis=1),
             mean_temperatures_k=temp_acc / max(1, n_exchanges),
@@ -858,7 +734,15 @@ def run_ptwte_wtm(
     if m_rep < 2:
         raise ValueError("PTWTE-WTM requires at least 2 replica temperatures")
 
-    # Stage 1: Well-Tempered Ensemble (WTE) on CV.energy()
+    common_kw: dict[str, Any] = {
+        "dt_fs": dt_fs,
+        "tau_fs": tau_fs,
+        "ensemble": ensemble,
+        "device": device,
+        "devices": devices,
+        "threads_per_replica": threads_per_replica,
+        "comm": comm,
+    }
     wte_list = [
         _WTM(
             _CV.energy(),
@@ -877,14 +761,8 @@ def run_ptwte_wtm(
         n_exchanges=wte_exchanges,
         steps_per_exchange=wte_steps_per_exchange,
         equil_steps=equil_steps,
-        dt_fs=dt_fs,
-        tau_fs=tau_fs,
-        ensemble=ensemble,
-        device=device,
-        devices=devices,
-        threads_per_replica=threads_per_replica,
-        comm=comm,
         seed=seed,
+        **common_kw,
     )
 
     ckpt_paths: list[Path] = []
@@ -899,10 +777,8 @@ def run_ptwte_wtm(
             assert isinstance(loaded, _WTM)
             frozen_wte.append(loaded.freeze())
     else:
-        for wte_b in wte_list:
-            frozen_wte.append(wte_b.freeze())
+        frozen_wte = [wte_b.freeze() for wte_b in wte_list]
 
-    # Stage 2: Frozen WTE + Active WTM on target CVs (+ optional extra_bias e.g. walls)
     wtm_list = [
         _WTM(
             cvs,
@@ -913,13 +789,12 @@ def run_ptwte_wtm(
         )
         for _ in range(m_rep)
     ]
-    stage2_biases: list[_BiasBase] = []
-    for r in range(m_rep):
-        b_r: _BiasBase = frozen_wte[r] + wtm_list[r]
-        if extra_bias is not None:
-            b_r = b_r + extra_bias.clone()
-        stage2_biases.append(b_r)
-
+    stage2_biases: list[_BiasBase] = [
+        (frozen_wte[r] + wtm_list[r] + extra_bias.clone())
+        if extra_bias is not None
+        else (frozen_wte[r] + wtm_list[r])
+        for r in range(m_rep)
+    ]
     res_wtm = run_replica_exchange_remd(
         res_wte.final_systems[0],
         potential,
@@ -928,14 +803,8 @@ def run_ptwte_wtm(
         n_exchanges=wtm_exchanges,
         steps_per_exchange=wtm_steps_per_exchange,
         equil_steps=0,
-        dt_fs=dt_fs,
-        tau_fs=tau_fs,
-        ensemble=ensemble,
-        device=device,
-        devices=devices,
-        threads_per_replica=threads_per_replica,
-        comm=comm,
         seed=seed + 99991,
+        **common_kw,
     )
     return PtwteWtmResult(
         stage1_wte=res_wte,
@@ -962,10 +831,8 @@ def eval_batched_qmmm(
     pe_arr = np.zeros(n_win, dtype=np.float64)
     forces_list = [np.empty((s.n_atoms, 3), dtype=np.float64) for s in sims]
     c_fptrs = (ctypes.POINTER(c_double) * n_win)(*[_ptr_f64(f) for f in forces_list])
-    rc = lib.gmd_engine_batch_eval_qmmm(c_handles, n_win, _ptr_f64(pe_arr), c_fptrs)
-    if rc != 0:
-        err = lib.gmd_engine_last_error(sims[0]._handle)
-        msg = err.decode("utf-8", errors="replace") if err else "unknown error"
+    if lib.gmd_engine_batch_eval_qmmm(c_handles, n_win, _ptr_f64(pe_arr), c_fptrs) != 0:
+        msg = _decode_err(lib.gmd_engine_last_error, sims[0]._handle)
         raise RuntimeError(f"Batched QM/MM evaluation failed: {msg}")
     return pe_arr, forces_list
 
@@ -1000,48 +867,34 @@ def run_batched_qmmm(
         raise ValueError(f"Expected {n_win} traj_paths, got {len(traj_paths)}")
     lib = _load_core_lib()
     integ = integrator if integrator is not None else sims[0].integrator
-    ens_b = integ.ensemble.encode("utf-8")
 
     c_handles = (c_void_p * n_win)(*[s._handle for s in sims])
     c_stages = (_CStageDesc * n_win)()
     c_results = (_CStageResult * n_win)()
-    traj_bytes: list[bytes | None] = []
+    keepalive: list[Any] = []
 
     for i, sim in enumerate(sims):
-        if init_temp is not None:
-            init_t = float(init_temp)
-        elif not sim._has_initialized_vel and integ.ensemble != "nve":
-            init_t = float(integ.temp_k)
-        else:
-            init_t = -1.0
+        sd, keep, _ = _build_c_stage_desc(
+            integ,
+            steps=steps,
+            warmup=warmup,
+            init_temp=init_temp,
+            has_initialized_vel=sim._has_initialized_vel,
+            thermo=thermo,
+            check_every=check_every,
+            virial=False,
+            traj=traj_paths[i] if traj_paths is not None else None,
+            traj_every=traj_every,
+            traj_append=traj_append,
+            seed=seeds[i] if seeds is not None else sim.seed,
+            verbose=verbose,
+            stage_name=integ.ensemble,
+        )
+        c_stages[i] = sd
+        keepalive.append(keep)
 
-        tp = traj_paths[i] if traj_paths is not None else None
-        tb = str(tp).encode("utf-8") if tp is not None else None
-        traj_bytes.append(tb)
-
-        sd = c_stages[i]
-        sd.name = ens_b
-        sd.ensemble = ens_b
-        sd.steps = int(steps)
-        sd.warmup = int(warmup)
-        sd.dt_fs = float(integ.dt_fs)
-        sd.temp_k = float(integ.temp_k)
-        sd.tau_fs = float(integ.tau_fs)
-        sd.init_temp_k = init_t
-        sd.seed = int(seeds[i] if seeds is not None else sim.seed)
-        sd.thermo_every = int(thermo)
-        sd.check_every = int(check_every)
-        sd.compute_virial = 0
-        sd.traj_path = tb
-        sd.traj_every = int(traj_every) if tb is not None else 0
-        sd.traj_append = 1 if traj_append else 0
-        sd.dump_forces_path = None
-        sd.verbose = 1 if verbose else 0
-
-    rc = lib.gmd_engine_batch_run_stage_qmmm(c_handles, n_win, c_stages, c_results)
-    if rc != 0:
-        err = lib.gmd_engine_last_error(sims[0]._handle)
-        msg = err.decode("utf-8", errors="replace") if err else "unknown error"
+    if lib.gmd_engine_batch_run_stage_qmmm(c_handles, n_win, c_stages, c_results) != 0:
+        msg = _decode_err(lib.gmd_engine_last_error, sims[0]._handle)
         raise RuntimeError(f"Batched QM/MM MD stage failed: {msg}")
     for sim in sims:
         sim.integrator = integ

@@ -24,7 +24,7 @@ from ctypes import (
 )
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import numpy as np
 
@@ -40,6 +40,7 @@ BARO_SEMIISOTROPIC = 1
 BARO_ANISOTROPIC = 2
 BARO_TRICLINIC = 3
 
+_BARO_MODE_NAMES = ("isotropic", "semiisotropic", "anisotropic", "triclinic")
 _BARO_MODE_MAP: dict[str, int] = {
     "isotropic": BARO_ISOTROPIC,
     "iso": BARO_ISOTROPIC,
@@ -51,27 +52,43 @@ _BARO_MODE_MAP: dict[str, int] = {
     "triclinic": BARO_TRICLINIC,
     "tri": BARO_TRICLINIC,
 }
+_RELAX_CELL_PRESETS: dict[str, tuple[list[int], int]] = {
+    "none": ([0, 0, 0, 0, 0, 0], 0),
+    "false": ([0, 0, 0, 0, 0, 0], 0),
+    "fixed": ([0, 0, 0, 0, 0, 0], 0),
+    "": ([0, 0, 0, 0, 0, 0], 0),
+    "iso": ([1, 1, 1, 0, 0, 0], 1),
+    "isotropic": ([1, 1, 1, 0, 0, 0], 1),
+    "aniso": ([1, 1, 1, 0, 0, 0], 0),
+    "anisotropic": ([1, 1, 1, 0, 0, 0], 0),
+    "xy": ([1, 1, 0, 0, 0, 0], 2),
+    "z": ([0, 0, 1, 0, 0, 0], 0),
+    "1d": ([0, 0, 1, 0, 0, 0], 0),
+    "triclinic": ([1, 1, 1, 1, 1, 1], 0),
+    "full": ([1, 1, 1, 1, 1, 1], 0),
+}
+_COUPLE_MODE_MAP: dict[str, int] = {
+    "none": 0,
+    "aniso": 0,
+    "anisotropic": 0,
+    "iso": 1,
+    "isotropic": 1,
+    "xy": 2,
+}
 
 
 def _normalize_barostat_mode(mode: str | int) -> str:
     if isinstance(mode, int):
-        rev = {
-            BARO_ISOTROPIC: "isotropic",
-            BARO_SEMIISOTROPIC: "semiisotropic",
-            BARO_ANISOTROPIC: "anisotropic",
-            BARO_TRICLINIC: "triclinic",
-        }
-        if mode not in rev:
-            raise ValueError(f"Unknown barostat_mode code {mode!r}")
-        return rev[mode]
+        if 0 <= mode < len(_BARO_MODE_NAMES):
+            return _BARO_MODE_NAMES[mode]
+        raise ValueError(f"Unknown barostat_mode code {mode!r}")
     key = str(mode).strip().lower()
     if key not in _BARO_MODE_MAP:
         raise ValueError(
             f"Unknown barostat coupling/mode {mode!r}; expected 'isotropic', "
             "'semiisotropic', 'anisotropic', or 'triclinic'"
         )
-    code = _BARO_MODE_MAP[key]
-    return ("isotropic", "semiisotropic", "anisotropic", "triclinic")[code]
+    return _BARO_MODE_NAMES[_BARO_MODE_MAP[key]]
 
 
 # ============================================================================
@@ -373,46 +390,151 @@ class _CCvStageResult(ctypes.Structure):
 
 _CORE_LIB: ctypes.CDLL | None = None
 _CORE_LIB_NAMES = ("libgmd_core.so", "libgmd_core.dylib", "gmd_core.dll")
+_PF64 = POINTER(c_double)
+_PI32 = POINTER(c_int32)
+_PV = POINTER(c_void_p)
+
+_CORE_FUNC_SPECS: tuple[tuple[str | tuple[str, ...], list[Any], Any], ...] = (
+    ("gmd_api_version", [], c_uint32),
+    (
+        "gmd_engine_create",
+        [POINTER(_CSystemDesc), POINTER(_CPotentialDesc), _PV],
+        c_int32,
+    ),
+    (
+        "gmd_engine_create_ex",
+        [POINTER(_CSystemDesc), POINTER(_CPotentialDesc), POINTER(_CExecOptions), _PV],
+        c_int32,
+    ),
+    ("gmd_engine_backend", [c_void_p], c_char_p),
+    (("gmd_engine_num_threads", "gmd_engine_n_atoms"), [c_void_p], c_int32),
+    (("gmd_engine_destroy", "gmd_dd_engine_destroy"), [c_void_p], None),
+    (
+        "gmd_dd_engine_create",
+        [POINTER(_CSystemDesc), POINTER(_CPotentialDesc), c_int32, _PI32, _PV],
+        c_int32,
+    ),
+    (
+        ("gmd_engine_eval", "gmd_dd_engine_eval"),
+        [c_void_p, _PF64, _PF64, _PF64],
+        c_int32,
+    ),
+    (
+        ("gmd_engine_run_stage", "gmd_dd_engine_run_stage"),
+        [c_void_p, POINTER(_CStageDesc), POINTER(_CStageResult)],
+        c_int32,
+    ),
+    (
+        (
+            "gmd_engine_get_positions",
+            "gmd_engine_set_positions",
+            "gmd_engine_get_velocities",
+            "gmd_engine_set_velocities",
+            "gmd_engine_get_forces",
+            "gmd_dd_engine_get_positions",
+            "gmd_dd_engine_set_positions",
+            "gmd_dd_engine_get_velocities",
+            "gmd_dd_engine_set_velocities",
+            "gmd_dd_engine_get_forces",
+        ),
+        [c_void_p, _PF64],
+        c_int32,
+    ),
+    (("gmd_engine_last_error", "gmd_dd_engine_last_error"), [c_void_p], c_char_p),
+    (
+        "gmd_engine_batch_eval_qmmm",
+        [_PV, c_int32, _PF64, POINTER(_PF64)],
+        c_int32,
+    ),
+    (
+        "gmd_engine_batch_run_stage_qmmm",
+        [_PV, c_int32, POINTER(_CStageDesc), POINTER(_CStageResult)],
+        c_int32,
+    ),
+    (
+        "gmd_engine_run_nemd",
+        [
+            c_void_p,
+            POINTER(_CNemdDesc),
+            *([_PF64] * 6),
+            c_int64,
+            POINTER(_CNemdResult),
+        ],
+        c_int32,
+    ),
+    (
+        "gmd_engine_run_cv_stage",
+        [
+            c_void_p,
+            POINTER(_CCvStageDesc),
+            *([_PF64] * 3),
+            c_int64,
+            POINTER(_CCvStageResult),
+        ],
+        c_int32,
+    ),
+    (("gmd_engine_get_box", "gmd_engine_set_box"), [c_void_p, _PF64, _PF64], c_int32),
+    (
+        ("gmd_engine_get_cell", "gmd_engine_set_cell"),
+        [c_void_p, _PF64, _PF64, _PF64],
+        c_int32,
+    ),
+    ("gmd_run_toml_file", [c_char_p, c_int32], c_int32),
+)
+
+
+def _bind_funcs(
+    lib: ctypes.CDLL,
+    specs: Sequence[tuple[str | tuple[str, ...], list[Any], Any]],
+    *,
+    optional: bool = False,
+) -> None:
+    """Bind ctypes ``argtypes``/``restype`` from a declarative signature table."""
+    for names, argtypes, restype in specs:
+        for name in (names,) if isinstance(names, str) else names:
+            if optional and not hasattr(lib, name):
+                continue
+            fn = getattr(lib, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
+
+
+def _decode_err(err_fn: Any, handle: Any = None) -> str:
+    """Fetch and UTF-8 decode a C ABI ``*_last_error`` message."""
+    err = err_fn(handle)
+    return err.decode("utf-8", errors="replace") if err else "unknown error"
 
 
 def _find_core_lib() -> Path | None:
     """Locate the compiled ``libgmd_core`` shared library across env, wheel, and CMake paths."""
     env_path = os.environ.get("GMD_CORE_LIB")
-    if env_path:
-        p = Path(env_path)
-        if p.is_file():
-            return p
+    if env_path and (p := Path(env_path)).is_file():
+        return p
 
     pkg_core_dir = Path(__file__).resolve().parent
     repo_root = Path(__file__).resolve().parents[3]
     search_dirs: list[Path] = [pkg_core_dir]
-
-    platlib = sysconfig.get_path("platlib")
-    if platlib:
+    if platlib := sysconfig.get_path("platlib"):
         search_dirs.append(Path(platlib) / "generativemd" / "core")
     search_dirs.append(repo_root / "build")
 
     for directory in search_dirs:
         for name in _CORE_LIB_NAMES:
-            cand = directory / name
-            if cand.is_file():
+            if (cand := directory / name).is_file():
                 return cand
     return None
 
 
-def _find_gmd_cli() -> Path | None:
+def _find_gmd_cli(*, include_path: bool = True) -> Path | None:
     """Locate the native ``gmd`` CLI executable next to ``libgmd_core``, in ``build/``, or on ``PATH``."""
+    exe = "gmd.exe" if os.name == "nt" else "gmd"
     core_lib = _find_core_lib()
-    if core_lib is not None:
-        sibling = core_lib.parent / ("gmd.exe" if os.name == "nt" else "gmd")
-        if sibling.is_file():
-            return sibling
-    repo_root = Path(__file__).resolve().parents[3]
-    build_bin = repo_root / "build" / ("gmd.exe" if os.name == "nt" else "gmd")
+    if core_lib is not None and (sibling := core_lib.parent / exe).is_file():
+        return sibling
+    build_bin = Path(__file__).resolve().parents[3] / "build" / exe
     if build_bin.is_file():
         return build_bin
-    on_path = shutil.which("gmd")
-    if on_path:
+    if include_path and (on_path := shutil.which("gmd")):
         return Path(on_path)
     return None
 
@@ -421,17 +543,7 @@ def main_gmd_cli() -> None:
     """Console-script launcher forwarding ``gmd`` on ``PATH`` to the bundled native ``gmd`` binary."""
     import sys
 
-    core_lib = _find_core_lib()
-    bin_path: Path | None = None
-    if core_lib is not None:
-        sibling = core_lib.parent / ("gmd.exe" if os.name == "nt" else "gmd")
-        if sibling.is_file():
-            bin_path = sibling
-    if bin_path is None:
-        repo_root = Path(__file__).resolve().parents[3]
-        build_bin = repo_root / "build" / ("gmd.exe" if os.name == "nt" else "gmd")
-        if build_bin.is_file():
-            bin_path = build_bin
+    bin_path = _find_gmd_cli(include_path=False)
     if bin_path is None:
         raise SystemExit(
             "Native `gmd` executable not found next to libgmd_core.so. "
@@ -449,9 +561,7 @@ def _core_has_cuda() -> bool:
     if _find_core_lib() is None:
         return False
     lib = _load_core_lib()
-    if hasattr(lib, "gmd_has_cuda"):
-        return bool(lib.gmd_has_cuda())
-    return True
+    return bool(lib.gmd_has_cuda()) if hasattr(lib, "gmd_has_cuda") else True
 
 
 def _preload_nvidia_cufft() -> None:
@@ -463,8 +573,7 @@ def _preload_nvidia_cufft() -> None:
     automatically on GPU hosts without requiring ``LD_LIBRARY_PATH`` configuration.
     """
     candidates: list[Path] = []
-    env_cufft = os.environ.get("GMD_CUFFT_LIB")
-    if env_cufft:
+    if env_cufft := os.environ.get("GMD_CUFFT_LIB"):
         candidates.append(Path(env_cufft))
     try:
         import importlib.util
@@ -474,8 +583,7 @@ def _preload_nvidia_cufft() -> None:
         spec = None
     if spec and spec.submodule_search_locations:
         for loc in spec.submodule_search_locations:
-            lib_dir = Path(loc) / "lib"
-            if lib_dir.is_dir():
+            if (lib_dir := Path(loc) / "lib").is_dir():
                 candidates.extend(sorted(lib_dir.glob("libcufft.so*")))
     for cand in candidates:
         if cand.is_file():
@@ -502,174 +610,8 @@ def _load_core_lib() -> ctypes.CDLL:
 
     _preload_nvidia_cufft()
     lib = ctypes.CDLL(str(lib_path))
-    lib.gmd_api_version.argtypes = []
-    lib.gmd_api_version.restype = c_uint32
-
-    if hasattr(lib, "gmd_has_cuda"):
-        lib.gmd_has_cuda.argtypes = []
-        lib.gmd_has_cuda.restype = c_int32
-
-    lib.gmd_engine_create.argtypes = [
-        POINTER(_CSystemDesc),
-        POINTER(_CPotentialDesc),
-        POINTER(c_void_p),
-    ]
-    lib.gmd_engine_create.restype = c_int32
-
-    lib.gmd_engine_create_ex.argtypes = [
-        POINTER(_CSystemDesc),
-        POINTER(_CPotentialDesc),
-        POINTER(_CExecOptions),
-        POINTER(c_void_p),
-    ]
-    lib.gmd_engine_create_ex.restype = c_int32
-
-    lib.gmd_engine_backend.argtypes = [c_void_p]
-    lib.gmd_engine_backend.restype = c_char_p
-
-    lib.gmd_engine_num_threads.argtypes = [c_void_p]
-    lib.gmd_engine_num_threads.restype = c_int32
-
-    lib.gmd_engine_destroy.argtypes = [c_void_p]
-    lib.gmd_engine_destroy.restype = None
-
-    # Multi-GPU Spatial Domain Decomposition C ABI
-    lib.gmd_dd_engine_create.argtypes = [
-        POINTER(_CSystemDesc),
-        POINTER(_CPotentialDesc),
-        c_int32,
-        POINTER(c_int32),
-        POINTER(c_void_p),
-    ]
-    lib.gmd_dd_engine_create.restype = c_int32
-    lib.gmd_dd_engine_destroy.argtypes = [c_void_p]
-    lib.gmd_dd_engine_destroy.restype = None
-    lib.gmd_dd_engine_eval.argtypes = [
-        c_void_p,
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-    ]
-    lib.gmd_dd_engine_eval.restype = c_int32
-    lib.gmd_dd_engine_run_stage.argtypes = [
-        c_void_p,
-        POINTER(_CStageDesc),
-        POINTER(_CStageResult),
-    ]
-    lib.gmd_dd_engine_run_stage.restype = c_int32
-    for fn_name in (
-        "gmd_dd_engine_get_positions",
-        "gmd_dd_engine_set_positions",
-        "gmd_dd_engine_get_velocities",
-        "gmd_dd_engine_set_velocities",
-        "gmd_dd_engine_get_forces",
-    ):
-        fn = getattr(lib, fn_name)
-        fn.argtypes = [c_void_p, POINTER(c_double)]
-        fn.restype = c_int32
-    lib.gmd_dd_engine_last_error.argtypes = [c_void_p]
-    lib.gmd_dd_engine_last_error.restype = c_char_p
-
-    lib.gmd_engine_eval.argtypes = [
-        c_void_p,
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-    ]
-    lib.gmd_engine_eval.restype = c_int32
-
-    lib.gmd_engine_batch_eval_qmmm.argtypes = [
-        POINTER(c_void_p),
-        c_int32,
-        POINTER(c_double),
-        POINTER(POINTER(c_double)),
-    ]
-    lib.gmd_engine_batch_eval_qmmm.restype = c_int32
-
-    lib.gmd_engine_batch_run_stage_qmmm.argtypes = [
-        POINTER(c_void_p),
-        c_int32,
-        POINTER(_CStageDesc),
-        POINTER(_CStageResult),
-    ]
-    lib.gmd_engine_batch_run_stage_qmmm.restype = c_int32
-
-    lib.gmd_engine_run_stage.argtypes = [
-        c_void_p,
-        POINTER(_CStageDesc),
-        POINTER(_CStageResult),
-    ]
-    lib.gmd_engine_run_stage.restype = c_int32
-
-    lib.gmd_engine_run_nemd.argtypes = [
-        c_void_p,
-        POINTER(_CNemdDesc),
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-        c_int64,
-        POINTER(_CNemdResult),
-    ]
-    lib.gmd_engine_run_nemd.restype = c_int32
-
-    lib.gmd_engine_run_cv_stage.argtypes = [
-        c_void_p,
-        POINTER(_CCvStageDesc),
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-        c_int64,
-        POINTER(_CCvStageResult),
-    ]
-    lib.gmd_engine_run_cv_stage.restype = c_int32
-
-    lib.gmd_engine_n_atoms.argtypes = [c_void_p]
-    lib.gmd_engine_n_atoms.restype = c_int32
-
-    for fn_name in (
-        "gmd_engine_get_positions",
-        "gmd_engine_get_velocities",
-        "gmd_engine_get_forces",
-    ):
-        fn = getattr(lib, fn_name)
-        fn.argtypes = [c_void_p, POINTER(c_double)]
-        fn.restype = c_int32
-
-    for fn_name in ("gmd_engine_set_positions", "gmd_engine_set_velocities"):
-        fn = getattr(lib, fn_name)
-        fn.argtypes = [c_void_p, POINTER(c_double)]
-        fn.restype = c_int32
-
-    lib.gmd_engine_get_box.argtypes = [c_void_p, POINTER(c_double), POINTER(c_double)]
-    lib.gmd_engine_get_box.restype = c_int32
-
-    lib.gmd_engine_set_box.argtypes = [c_void_p, POINTER(c_double), POINTER(c_double)]
-    lib.gmd_engine_set_box.restype = c_int32
-
-    lib.gmd_engine_get_cell.argtypes = [
-        c_void_p,
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-    ]
-    lib.gmd_engine_get_cell.restype = c_int32
-
-    lib.gmd_engine_set_cell.argtypes = [
-        c_void_p,
-        POINTER(c_double),
-        POINTER(c_double),
-        POINTER(c_double),
-    ]
-    lib.gmd_engine_set_cell.restype = c_int32
-
-    lib.gmd_engine_last_error.argtypes = [c_void_p]
-    lib.gmd_engine_last_error.restype = c_char_p
-
-    lib.gmd_run_toml_file.argtypes = [c_char_p, c_int32]
-    lib.gmd_run_toml_file.restype = c_int32
+    _bind_funcs(lib, _CORE_FUNC_SPECS)
+    _bind_funcs(lib, (("gmd_has_cuda", [], c_int32),), optional=True)
 
     if lib.gmd_api_version() != 1:
         raise RuntimeError(
@@ -760,35 +702,23 @@ def CRescale(
         p_arr = np.asarray(p_raw, dtype=np.float64).reshape(-1)
         if p_arr.size == 1:
             p_scalar = float(p_arr[0])
-        elif p_arr.size == 2:
-            pxy, pz = float(p_arr[0]), float(p_arr[1])
-            p_tensor = (pxy, pxy, pz, 0.0, 0.0, 0.0)
-            p_scalar = (2.0 * pxy + pz) / 3.0
-            inferred_mode = "semiisotropic"
-        elif p_arr.size == 3:
-            px, py, pz = float(p_arr[0]), float(p_arr[1]), float(p_arr[2])
-            p_tensor = (px, py, pz, 0.0, 0.0, 0.0)
-            p_scalar = (px + py + pz) / 3.0
-            inferred_mode = "anisotropic"
-        elif p_arr.size == 6:
-            p_tensor = (
-                float(p_arr[0]),
-                float(p_arr[1]),
-                float(p_arr[2]),
-                float(p_arr[3]),
-                float(p_arr[4]),
-                float(p_arr[5]),
-            )
-            p_scalar = float((p_arr[0] + p_arr[1] + p_arr[2]) / 3.0)
-            inferred_mode = "triclinic"
+        elif p_arr.size in (2, 3, 6):
+            vals = [float(v) for v in p_arr]
+            if len(vals) == 2:
+                p_tensor = (vals[0], vals[0], vals[1], 0.0, 0.0, 0.0)
+                inferred_mode = "semiisotropic"
+            elif len(vals) == 3:
+                p_tensor = (vals[0], vals[1], vals[2], 0.0, 0.0, 0.0)
+                inferred_mode = "anisotropic"
+            else:
+                p_tensor = (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+                inferred_mode = "triclinic"
+            p_scalar = (p_tensor[0] + p_tensor[1] + p_tensor[2]) / 3.0
         else:
             raise ValueError(
                 f"pressure must be scalar or length 2, 3, or 6; got length {p_arr.size}"
             )
 
-    mode_str = _normalize_barostat_mode(
-        mode_arg if mode_arg is not None else inferred_mode
-    )
     return Integrator(
         ensemble="npt_crescale",
         dt_fs=dt_fs,
@@ -797,7 +727,9 @@ def CRescale(
         press_bar=p_scalar,
         tau_p_fs=tau_p_fs,
         compressibility_bar_inv=compressibility,
-        barostat_mode=mode_str,
+        barostat_mode=_normalize_barostat_mode(
+            mode_arg if mode_arg is not None else inferred_mode
+        ),
         press_target6_bar=p_tensor,
         surface_tension=float(surface_tension),
     )
@@ -840,9 +772,11 @@ class ProgressEvent:
     @property
     def fraction(self) -> float:
         """Completed fraction of the current stage in ``[0.0, 1.0]``."""
-        if self.total_steps <= 0:
-            return 1.0
-        return min(1.0, max(0.0, self.step / self.total_steps))
+        return (
+            1.0
+            if self.total_steps <= 0
+            else min(1.0, max(0.0, self.step / self.total_steps))
+        )
 
     @property
     def percent(self) -> float:
@@ -912,13 +846,12 @@ def _prepare_progress_binding(
     def _trampoline(ev_ptr: Any, _user_data: Any) -> int:
         try:
             c_ev = ev_ptr.contents
-            stage_s = (
-                c_ev.stage.decode("utf-8", errors="replace")
-                if c_ev.stage
-                else "production"
-            )
             py_ev = ProgressEvent(
-                stage=stage_s,
+                stage=(
+                    c_ev.stage.decode("utf-8", errors="replace")
+                    if c_ev.stage
+                    else "production"
+                ),
                 step=int(c_ev.step),
                 total_steps=int(c_ev.total_steps),
                 elapsed_seconds=float(c_ev.elapsed_seconds),
@@ -926,8 +859,7 @@ def _prepare_progress_binding(
                 ns_per_day=float(c_ev.ns_per_day),
                 eta_seconds=float(c_ev.eta_seconds),
             )
-            ret = progress_callback(py_ev)
-            return 1 if ret is False else 0
+            return 1 if progress_callback(py_ev) is False else 0
         except BaseException as exc:  # noqa: BLE001 - ctypes FFI boundary must capture & re-raise
             exc_box.append(exc)
             return 1
@@ -958,17 +890,11 @@ class StageResult:
     @property
     def final_cell(self) -> np.ndarray:
         """Return final ``(3, 3)`` row-vector cell matrix after the stage."""
-        b = (
-            self.final_box_ang
-            if self.final_box_ang is not None
-            else np.zeros(3, dtype=np.float64)
+        z = np.zeros(3, dtype=np.float64)
+        return cell_from_box_tilt(
+            self.final_box_ang if self.final_box_ang is not None else z,
+            self.final_tilt_ang if self.final_tilt_ang is not None else z,
         )
-        t = (
-            self.final_tilt_ang
-            if self.final_tilt_ang is not None
-            else np.zeros(3, dtype=np.float64)
-        )
-        return cell_from_box_tilt(b, t)
 
     @classmethod
     def _from_c(cls, cr: _CStageResult) -> StageResult:
@@ -985,94 +911,434 @@ class StageResult:
             final_fmax_ev_ang=float(cr.final_fmax_ev_ang),
             final_volume_ang3=float(cr.final_volume_ang3),
             nve_drift_mev_per_atom=float(cr.nve_drift_mev_per_atom),
-            virial6_ev=np.array([cr.virial6_ev[i] for i in range(6)], dtype=np.float64),
+            virial6_ev=np.array(cr.virial6_ev, dtype=np.float64),
             converged=bool(cr.converged),
-            final_press6_bar=np.array(
-                [cr.final_press6_bar[i] for i in range(6)], dtype=np.float64
-            ),
-            final_box_ang=np.array(
-                [cr.final_box_ang[i] for i in range(3)], dtype=np.float64
-            ),
-            final_tilt_ang=np.array(
-                [cr.final_tilt_ang[i] for i in range(3)], dtype=np.float64
-            ),
+            final_press6_bar=np.array(cr.final_press6_bar, dtype=np.float64),
+            final_box_ang=np.array(cr.final_box_ang, dtype=np.float64),
+            final_tilt_ang=np.array(cr.final_tilt_ang, dtype=np.float64),
         )
 
 
 def _ptr_f64(arr: np.ndarray | None) -> Any:
-    if arr is None or arr.size == 0:
-        return None
-    return arr.ctypes.data_as(POINTER(c_double))
+    return (
+        None
+        if (arr is None or arr.size == 0)
+        else arr.ctypes.data_as(POINTER(c_double))
+    )
 
 
 def _ptr_i32(arr: np.ndarray | None) -> Any:
-    if arr is None or arr.size == 0:
-        return None
-    return arr.ctypes.data_as(POINTER(c_int32))
+    return (
+        None if (arr is None or arr.size == 0) else arr.ctypes.data_as(POINTER(c_int32))
+    )
+
+
+_TOPO_FIELD_ALIASES: dict[str, str] = {
+    "coul_method": "coul_method_code",
+    "lj_form": "lj_form_code",
+}
 
 
 def _populate_c_topology(tp: Topology, ctopo: _CTopologyDesc) -> None:
-    ctopo.n_bonds = tp.n_bonds
-    ctopo.bond_atoms = _ptr_i32(tp.bond_atoms)
-    ctopo.bond_params = _ptr_f64(tp.bond_params)
-    ctopo.n_angles = tp.n_angles
-    ctopo.angle_atoms = _ptr_i32(tp.angle_atoms)
-    ctopo.angle_params = _ptr_f64(tp.angle_params)
-    ctopo.n_dihedrals = tp.n_dihedrals
-    ctopo.dihedral_atoms = _ptr_i32(tp.dihedral_atoms)
-    ctopo.dihedral_params = _ptr_f64(tp.dihedral_params)
-    ctopo.enable_nonbonded = 1 if tp.enable_nonbonded else 0
-    ctopo.nb_rcut_ang = float(tp.nb_rcut_ang)
-    ctopo.coul_alpha = float(tp.coul_alpha)
-    ctopo.comb_rule = int(tp.comb_rule)
-    ctopo.charges = _ptr_f64(tp.charges)
-    ctopo.sigma = _ptr_f64(tp.sigma)
-    ctopo.epsilon = _ptr_f64(tp.epsilon)
-    ctopo.n_exclusions = tp.n_exclusions
-    ctopo.excl_pairs = _ptr_i32(tp.excl_pairs)
-    ctopo.n_pairs14 = tp.n_pairs14
-    ctopo.pairs14_atoms = _ptr_i32(tp.pairs14_atoms)
-    ctopo.pairs14_scales = _ptr_f64(tp.pairs14_scales)
-    ctopo.coul_method = tp.coul_method_code
-    ctopo.pme_grid_spacing = float(tp.pme_grid_spacing)
-    ctopo.disp_lrc = 1 if tp.disp_lrc else 0
-    ctopo.n_lj_types = tp.n_lj_types
-    ctopo.atom_lj_types = _ptr_i32(tp.atom_lj_types)
-    ctopo.lj_sigma_table = _ptr_f64(tp.lj_sigma_table)
-    ctopo.lj_epsilon_table = _ptr_f64(tp.lj_epsilon_table)
-    ctopo.n_vsites = tp.n_vsites
-    ctopo.vsite_types = _ptr_i32(tp.vsite_types)
-    ctopo.vsite_atoms = _ptr_i32(tp.vsite_atoms)
-    ctopo.vsite_params = _ptr_f64(tp.vsite_params)
-    ctopo.lj_form = tp.lj_form_code
-    ctopo.n_urey_bradley = tp.n_urey_bradley
-    ctopo.ub_atoms = _ptr_i32(tp.ub_atoms)
-    ctopo.ub_params = _ptr_f64(tp.ub_params)
-    ctopo.n_impropers = tp.n_impropers
-    ctopo.improper_atoms = _ptr_i32(tp.improper_atoms)
-    ctopo.improper_params = _ptr_f64(tp.improper_params)
-    ctopo.n_cmaps = tp.n_cmaps
-    ctopo.n_cmap_tables = tp.n_cmap_tables
-    ctopo.cmap_grid_dim = tp.cmap_grid_dim
-    ctopo.cmap_atoms = _ptr_i32(tp.cmap_atoms)
-    ctopo.cmap_tables = _ptr_f64(tp.cmap_tables)
-    ctopo.n_quartic_bonds = tp.n_quartic_bonds
-    ctopo.qbond_atoms = _ptr_i32(tp.qbond_atoms)
-    ctopo.qbond_params = _ptr_f64(tp.qbond_params)
-    ctopo.n_bond_angle_cross = tp.n_bond_angle_cross
-    ctopo.ba_atoms = _ptr_i32(tp.ba_atoms)
-    ctopo.ba_params = _ptr_f64(tp.ba_params)
-    ctopo.n_settle = tp.n_settle
-    ctopo.settle_atoms = _ptr_i32(tp.settle_atoms)
-    ctopo.settle_params = _ptr_f64(tp.settle_params)
-    ctopo.n_constraints = tp.n_constraints
-    ctopo.constraint_atoms = _ptr_i32(tp.constraint_atoms)
-    ctopo.constraint_dists = _ptr_f64(tp.constraint_dists)
-    ctopo.mixed_precision = 1 if tp.mixed_precision else 0
+    """Populate a ``_CTopologyDesc`` C ABI struct from a Python ``Topology``."""
+    for c_name, c_type in _CTopologyDesc._fields_:
+        val = getattr(tp, _TOPO_FIELD_ALIASES.get(c_name, c_name))
+        if c_type is c_int32:
+            setattr(ctopo, c_name, int(val))
+        elif c_type is c_double:
+            setattr(ctopo, c_name, float(val))
+        elif c_type is _PI32:
+            setattr(ctopo, c_name, _ptr_i32(val))
+        elif c_type is _PF64:
+            setattr(ctopo, c_name, _ptr_f64(val))
 
 
-class Simulation:
+def _build_c_system_desc(system: System) -> tuple[_CSystemDesc, list[Any]]:
+    """Build a ``_CSystemDesc`` and keepalive list for a ``System``."""
+    sp_names, atom_sp = system.species_encoding()
+    sp_bytes = [s.encode("utf-8") for s in sp_names]
+    c_sp_arr = (c_char_p * len(sp_bytes))(*sp_bytes)
+
+    csys = _CSystemDesc()
+    csys.n_atoms = system.n_atoms
+    csys.n_species = len(sp_names)
+    csys.species_names = c_sp_arr
+    csys.atom_species = _ptr_i32(atom_sp)
+    csys.masses = _ptr_f64(system.masses)
+    csys.positions = _ptr_f64(system.positions)
+    csys.velocities = _ptr_f64(system.velocities)
+    csys.atom_ids = _ptr_i32(system.atom_ids)
+    for a in range(3):
+        csys.lo[a] = float(system.lo[a])
+        csys.box[a] = float(system.box[a])
+        csys.tilt[a] = float(system.tilt[a])
+        csys.pbc[a] = 1 if system.pbc[a] else 0
+    return csys, [sp_bytes, c_sp_arr, atom_sp]
+
+
+def _build_c_potential_desc(
+    system: System,
+    bundle: PotentialBundle,
+    *,
+    skin: float | None = None,
+) -> tuple[_CPotentialDesc, list[Any]]:
+    """Build a ``_CPotentialDesc`` (models, topology, QM/MM) and keepalive list."""
+    keepalive: list[Any] = []
+    so_bytes = [str(p).encode("utf-8") for p in bundle.so_paths]
+    w_paths = (
+        bundle.weights_paths
+        if len(bundle.weights_paths) == len(bundle.so_paths)
+        else (None,) * len(bundle.so_paths)
+    )
+    w_bytes = [str(w).encode("utf-8") if w is not None else None for w in w_paths]
+    scales = bundle.resolved_scales()
+    act_sp = bundle.resolved_active_species()
+    act_at = bundle.resolved_active_atoms()
+    dprc_modes = bundle.resolved_dprc_modes()
+    dprc_cuts = bundle.resolved_dprc_env_cutoffs()
+    dprc_types = bundle.resolved_dprc_atom_types()
+
+    n_mod = len(so_bytes)
+    c_models = (_CModelBundle * max(1, n_mod))()
+    keepalive.extend([so_bytes, w_bytes, c_models])
+    for m in range(n_mod):
+        c_models[m].so_path = so_bytes[m]
+        c_models[m].weights_path = w_bytes[m]
+        c_models[m].scale = float(scales[m])
+        c_models[m].has_scale = 1 if float(scales[m]) != 1.0 else 0
+        c_models[m].dprc_mode = 1 if dprc_modes[m] else 0
+        c_models[m].dprc_env_cutoff = float(dprc_cuts[m])
+        if dprc_types[m] is not None:
+            arr_dt = np.ascontiguousarray(dprc_types[m], dtype=np.int32)
+            if arr_dt.size != system.n_atoms:
+                raise ValueError(
+                    f"dprc atom_types length ({arr_dt.size}) must equal system.n_atoms ({system.n_atoms})"
+                )
+            keepalive.append(arr_dt)
+            c_models[m].dprc_atom_types = _ptr_i32(arr_dt)
+        else:
+            c_models[m].dprc_atom_types = None
+
+        idx_list: list[int] | None = None
+        act_at_m, act_sp_m = act_at[m], act_sp[m]
+        if act_at_m is not None:
+            idx_list = list(act_at_m)
+        elif act_sp_m is not None:
+            sp_set = set(act_sp_m)
+            idx_list = [i for i, sym in enumerate(system.symbols) if sym in sp_set]
+            if not idx_list:
+                raise ValueError(
+                    f"Hybrid sub-potential species filter {act_sp_m!r} matched 0 atoms in system"
+                )
+        if idx_list is not None:
+            arr_idx = np.ascontiguousarray(idx_list, dtype=np.int32)
+            keepalive.append(arr_idx)
+            c_models[m].n_active_atoms = int(arr_idx.size)
+            c_models[m].active_atoms = _ptr_i32(arr_idx)
+        else:
+            c_models[m].n_active_atoms = 0
+            c_models[m].active_atoms = None
+
+    ctopo = _CTopologyDesc()
+    use_topo = bundle.include_topology and (system.topology is not None)
+    if use_topo and system.topology is not None:
+        _populate_c_topology(system.topology, ctopo)
+    keepalive.append(ctopo)
+
+    cqmmm = _CQmmmDesc()
+    use_qmmm = bundle.qmmm is not None
+    if use_qmmm and bundle.qmmm is not None:
+        qc = bundle.qmmm
+        for c_name, c_type in _CQmmmDesc._fields_:
+            if c_name in ("n_qm_atoms", "n_links") or not hasattr(qc, c_name):
+                continue
+            val = getattr(qc, c_name)
+            if c_type is c_char_p:
+                if val:
+                    enc = val.encode("utf-8")
+                    keepalive.append(enc)
+                    setattr(cqmmm, c_name, enc)
+                else:
+                    setattr(cqmmm, c_name, None)
+            elif c_type is c_int32:
+                setattr(cqmmm, c_name, int(val))
+            elif c_type is c_double:
+                setattr(cqmmm, c_name, float(val))
+        if len(qc.image_kmax) != 3:
+            raise ValueError(
+                f"QMMMConfig.image_kmax must have 3 entries, got {len(qc.image_kmax)}"
+            )
+        for d in range(3):
+            cqmmm.image_kmax[d] = int(qc.image_kmax[d])
+
+        arr_qa = np.ascontiguousarray(qc.qm_atoms, dtype=np.int32).ravel()
+        arr_qz = np.ascontiguousarray(qc.qm_atomic_numbers, dtype=np.int32).ravel()
+        if arr_qa.size == 0 or arr_qa.size != arr_qz.size:
+            raise ValueError(
+                f"QMMMConfig requires non-empty equal-length qm_atoms ({arr_qa.size}) "
+                f"and qm_atomic_numbers ({arr_qz.size})"
+            )
+        arr_lq = np.ascontiguousarray(qc.link_qm_atoms, dtype=np.int32).ravel()
+        arr_lm = np.ascontiguousarray(qc.link_mm_atoms, dtype=np.int32).ravel()
+        if arr_lq.size != arr_lm.size:
+            raise ValueError(
+                f"QMMMConfig requires equal-length link_qm_atoms ({arr_lq.size}) "
+                f"and link_mm_atoms ({arr_lm.size})"
+            )
+        keepalive.extend([arr_qa, arr_qz, arr_lq, arr_lm])
+        cqmmm.n_qm_atoms = int(arr_qa.size)
+        cqmmm.qm_atoms = _ptr_i32(arr_qa)
+        cqmmm.qm_atomic_numbers = _ptr_i32(arr_qz)
+        cqmmm.n_links = int(arr_lq.size)
+        cqmmm.link_qm_atoms = _ptr_i32(arr_lq) if arr_lq.size > 0 else None
+        cqmmm.link_mm_atoms = _ptr_i32(arr_lm) if arr_lm.size > 0 else None
+    keepalive.append(cqmmm)
+
+    cpot = _CPotentialDesc()
+    cpot.n_models = n_mod
+    cpot.models = c_models if n_mod > 0 else None
+    cpot.topology = ctypes.pointer(ctopo) if use_topo else None
+    cpot.skin_ang = float(skin if skin is not None else bundle.skin_ang)
+    cpot.qmmm = ctypes.pointer(cqmmm) if use_qmmm else None
+    return cpot, keepalive
+
+
+def _build_c_stage_desc(
+    integ: Integrator,
+    *,
+    steps: int,
+    warmup: int = 0,
+    init_temp: float | None = None,
+    has_initialized_vel: bool = False,
+    thermo: int = 0,
+    check_every: int | None = None,
+    virial: bool = False,
+    traj: str | Path | None = None,
+    traj_every: int = 100,
+    traj_append: bool = False,
+    dump_forces: str | Path | None = None,
+    seed: int = 0,
+    verbose: bool = False,
+    stage_name: str | None = None,
+    progress_every_steps: int | None = None,
+    progress_callback: Callable[[ProgressEvent], Any] | None = None,
+    include_min_defaults: bool = False,
+) -> tuple[_CStageDesc, list[Any], list[BaseException]]:
+    """Build a ``_CStageDesc`` for MD stages across single-GPU, slab-DD, and multi-node engines."""
+    if init_temp is not None:
+        init_t = float(init_temp)
+    elif not has_initialized_vel and integ.ensemble not in ("nve", "minimize"):
+        init_t = float(integ.temp_k)
+    else:
+        init_t = -1.0
+
+    ens_b = integ.ensemble.encode("utf-8")
+    name_b = (stage_name if stage_name is not None else "production").encode("utf-8")
+    traj_b = str(traj).encode("utf-8") if traj is not None else None
+    dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
+
+    sd = _CStageDesc()
+    sd.name = name_b
+    sd.ensemble = ens_b
+    sd.steps = int(steps)
+    sd.warmup = int(warmup)
+    sd.dt_fs = float(integ.dt_fs)
+    sd.temp_k = float(integ.temp_k)
+    sd.tau_fs = float(integ.tau_fs)
+    sd.init_temp_k = init_t
+    sd.press_bar = float(getattr(integ, "press_bar", 1.0))
+    sd.tau_p_fs = float(getattr(integ, "tau_p_fs", 1000.0))
+    sd.compressibility_bar_inv = float(
+        getattr(integ, "compressibility_bar_inv", 4.5e-5)
+    )
+    sd.barostat_mode = _BARO_MODE_MAP[
+        _normalize_barostat_mode(getattr(integ, "barostat_mode", "isotropic"))
+    ]
+    press_tensor = getattr(integ, "press_target6_bar", None)
+    if press_tensor is not None:
+        sd.has_press_tensor = 1
+        for c_i in range(6):
+            sd.press_target6_bar[c_i] = float(press_tensor[c_i])
+    else:
+        sd.has_press_tensor = 0
+    # Surface tension in Python API is mN/m (1 mN/m = 100 bar*Angstrom).
+    sd.surface_tension_bar_ang = float(getattr(integ, "surface_tension", 0.0)) * 100.0
+    if include_min_defaults:
+        sd.fmax_ev_ang = float(getattr(integ, "fmax_ev_ang", 0.05))
+        sd.max_step_ang = float(getattr(integ, "max_step_ang", 0.10))
+    sd.seed = int(seed)
+    sd.thermo_every = int(thermo)
+    sd.check_every = 0 if check_every is None else int(check_every)
+    sd.compute_virial = 1 if virial else 0
+    sd.traj_path = traj_b
+    sd.traj_every = int(traj_every) if traj is not None else 0
+    sd.traj_append = 1 if traj_append else 0
+    sd.dump_forces_path = dump_b
+    sd.verbose = 1 if verbose else 0
+
+    prog_every, prog_cb, prog_exc = _prepare_progress_binding(
+        progress_every_steps,
+        progress_callback,
+        default_steps=max(int(steps), int(warmup)),
+    )
+    sd.progress_every_steps = prog_every
+    sd.progress_callback = prog_cb
+    sd.progress_user_data = None
+    return sd, [ens_b, name_b, traj_b, dump_b, prog_cb], prog_exc
+
+
+class _NativeEngineBase:
+    """Shared lifecycle, error checking, and state-array accessors for native C ABI engines."""
+
+    _c_prefix: ClassVar[str]
+    _err_label: ClassVar[str]
+    _lib: ctypes.CDLL
+    _handle: c_void_p
+    system: System
+    integrator: Integrator
+    seed: int
+    _has_initialized_vel: bool
+
+    def _cfn(self, suffix: str) -> Any:
+        return getattr(self._lib, f"{self._c_prefix}_{suffix}")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None) is not None and self._handle.value:
+            self._cfn("destroy")(self._handle)
+            self._handle = c_void_p(None)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _check_rc(self, rc: int) -> None:
+        if rc != 0:
+            msg = _decode_err(self._cfn("last_error"), self._handle)
+            raise RuntimeError(f"{self._err_label} error: {msg}")
+
+    @property
+    def n_atoms(self) -> int:
+        return self.system.n_atoms
+
+    def eval(
+        self, *, compute_virial: bool = True
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        """Evaluate single-point ``(potential_energy_ev, forces_N3_ev_ang, virial6_ev)``."""
+        pe = c_double(0.0)
+        forces = np.empty((self.n_atoms, 3), dtype=np.float64)
+        vir = np.zeros(6, dtype=np.float64)
+        rc = self._cfn("eval")(
+            self._handle,
+            ctypes.byref(pe),
+            _ptr_f64(forces),
+            _ptr_f64(vir) if compute_virial else None,
+        )
+        self._check_rc(rc)
+        return float(pe.value), forces, vir
+
+    def _get_vec3(self, suffix: str) -> np.ndarray:
+        out = np.empty((self.n_atoms, 3), dtype=np.float64)
+        self._check_rc(self._cfn(suffix)(self._handle, _ptr_f64(out)))
+        return out
+
+    def _set_vec3(self, suffix: str, arr: np.ndarray) -> None:
+        buf = np.ascontiguousarray(arr, dtype=np.float64).reshape(self.n_atoms, 3)
+        self._check_rc(self._cfn(suffix)(self._handle, _ptr_f64(buf)))
+
+    @property
+    def positions(self) -> np.ndarray:
+        return self._get_vec3("get_positions")
+
+    @positions.setter
+    def positions(self, xyz: np.ndarray) -> None:
+        self._set_vec3("set_positions", xyz)
+
+    @property
+    def velocities(self) -> np.ndarray:
+        return self._get_vec3("get_velocities")
+
+    @velocities.setter
+    def velocities(self, vel: np.ndarray) -> None:
+        self._set_vec3("set_velocities", vel)
+        self._has_initialized_vel = True
+
+    @property
+    def forces(self) -> np.ndarray:
+        return self._get_vec3("get_forces")
+
+    def _run_c_stage(
+        self,
+        sd: _CStageDesc,
+        _keepalive: list[Any],
+        prog_exc: list[BaseException],
+    ) -> StageResult:
+        cr = _CStageResult()
+        rc = self._cfn("run_stage")(self._handle, ctypes.byref(sd), ctypes.byref(cr))
+        if prog_exc:
+            raise prog_exc[0]
+        self._check_rc(rc)
+        return StageResult._from_c(cr)
+
+    def _run_md_stage(
+        self,
+        steps: int,
+        *,
+        warmup: int = 0,
+        integrator: Integrator | None = None,
+        init_temp: float | None = None,
+        thermo: int = 0,
+        check_every: int | None = None,
+        virial: bool = False,
+        traj: str | Path | None = None,
+        traj_every: int = 100,
+        traj_append: bool = False,
+        dump_forces: str | Path | None = None,
+        seed: int | None = None,
+        verbose: bool = False,
+        stage_name: str | None = None,
+        progress_every_steps: int | None = None,
+        progress_callback: Callable[[ProgressEvent], Any] | None = None,
+        include_min_defaults: bool = False,
+    ) -> StageResult:
+        integ = integrator if integrator is not None else self.integrator
+        sd, keep, prog_exc = _build_c_stage_desc(
+            integ,
+            steps=steps,
+            warmup=warmup,
+            init_temp=init_temp,
+            has_initialized_vel=self._has_initialized_vel,
+            thermo=thermo,
+            check_every=check_every,
+            virial=virial,
+            traj=traj,
+            traj_every=traj_every,
+            traj_append=traj_append,
+            dump_forces=dump_forces,
+            seed=seed if seed is not None else self.seed,
+            verbose=verbose,
+            stage_name=stage_name,
+            progress_every_steps=progress_every_steps,
+            progress_callback=progress_callback,
+            include_min_defaults=include_min_defaults,
+        )
+        res = self._run_c_stage(sd, keep, prog_exc)
+        # Commit wrapper state only after the native stage succeeds.
+        self.integrator = integ
+        self._has_initialized_vel = True
+        self.seed = (self.seed + 1) & 0xFFFFFFFFFFFFFFFF
+        return res
+
+
+class Simulation(_NativeEngineBase):
     """GPU-resident or Multi-Core OpenMP molecular dynamics & energy minimization session."""
+
+    _c_prefix: ClassVar[str] = "gmd_engine"
+    _err_label: ClassVar[str] = "GenerativeMD engine"
 
     def __init__(
         self,
@@ -1097,166 +1363,13 @@ class Simulation:
         self.seed = int(seed)
         self._has_initialized_vel = system.velocities is not None
 
-        sp_names, atom_sp = self.system.species_encoding()
-        sp_bytes = [s.encode("utf-8") for s in sp_names]
-        c_sp_arr = (c_char_p * len(sp_bytes))(*sp_bytes)
-
-        csys = _CSystemDesc()
-        csys.n_atoms = self.system.n_atoms
-        csys.n_species = len(sp_names)
-        csys.species_names = c_sp_arr
-        csys.atom_species = _ptr_i32(atom_sp)
-        csys.masses = _ptr_f64(self.system.masses)
-        csys.positions = _ptr_f64(self.system.positions)
-        csys.velocities = _ptr_f64(self.system.velocities)
-        csys.atom_ids = _ptr_i32(self.system.atom_ids)
-        for a in range(3):
-            csys.lo[a] = float(self.system.lo[a])
-            csys.box[a] = float(self.system.box[a])
-            csys.tilt[a] = float(self.system.tilt[a])
-            csys.pbc[a] = 1 if self.system.pbc[a] else 0
-
-        so_bytes = [str(p).encode("utf-8") for p in self.bundle.so_paths]
-        w_paths = (
-            self.bundle.weights_paths
-            if len(self.bundle.weights_paths) == len(self.bundle.so_paths)
-            else (None,) * len(self.bundle.so_paths)
-        )
-        w_bytes = [str(w).encode("utf-8") if w is not None else None for w in w_paths]
-        scales = self.bundle.resolved_scales()
-        act_sp = self.bundle.resolved_active_species()
-        act_at = self.bundle.resolved_active_atoms()
-        dprc_modes = self.bundle.resolved_dprc_modes()
-        dprc_cuts = self.bundle.resolved_dprc_env_cutoffs()
-        dprc_types = self.bundle.resolved_dprc_atom_types()
-        act_keepalive: list[np.ndarray] = []
-        n_mod = len(so_bytes)
-        c_models = (_CModelBundle * max(1, n_mod))()
-        for m in range(n_mod):
-            c_models[m].so_path = so_bytes[m]
-            c_models[m].weights_path = w_bytes[m]
-            c_models[m].scale = float(scales[m])
-            c_models[m].has_scale = 1 if float(scales[m]) != 1.0 else 0
-            c_models[m].dprc_mode = 1 if dprc_modes[m] else 0
-            c_models[m].dprc_env_cutoff = float(dprc_cuts[m])
-            if dprc_types[m] is not None:
-                arr_dt = np.ascontiguousarray(dprc_types[m], dtype=np.int32)
-                if arr_dt.size != self.system.n_atoms:
-                    raise ValueError(
-                        f"dprc atom_types length ({arr_dt.size}) must equal system.n_atoms ({self.system.n_atoms})"
-                    )
-                act_keepalive.append(arr_dt)
-                c_models[m].dprc_atom_types = _ptr_i32(arr_dt)
-            else:
-                c_models[m].dprc_atom_types = None
-            idx_list: list[int] | None = None
-            act_at_m = act_at[m]
-            act_sp_m = act_sp[m]
-            if act_at_m is not None:
-                idx_list = list(act_at_m)
-            elif act_sp_m is not None:
-                sp_set = set(act_sp_m)
-                idx_list = [
-                    i for i, sym in enumerate(self.system.symbols) if sym in sp_set
-                ]
-                if not idx_list:
-                    raise ValueError(
-                        f"Hybrid sub-potential species filter {act_sp[m]!r} matched 0 atoms in system"
-                    )
-            if idx_list is not None:
-                arr_idx = np.ascontiguousarray(idx_list, dtype=np.int32)
-                act_keepalive.append(arr_idx)
-                c_models[m].n_active_atoms = int(arr_idx.size)
-                c_models[m].active_atoms = _ptr_i32(arr_idx)
-            else:
-                c_models[m].n_active_atoms = 0
-                c_models[m].active_atoms = None
-
-        ctopo = _CTopologyDesc()
-        use_topo = self.bundle.include_topology and (self.system.topology is not None)
-        if use_topo and self.system.topology is not None:
-            _populate_c_topology(self.system.topology, ctopo)
-
-        cqmmm = _CQmmmDesc()
-        qmmm_bytes_keepalive: list[bytes] = []
-        use_qmmm = self.bundle.qmmm is not None
-        if use_qmmm and self.bundle.qmmm is not None:
-            qc = self.bundle.qmmm
-
-            def _b(s: str) -> bytes | None:
-                if not s:
-                    return None
-                enc = s.encode("utf-8")
-                qmmm_bytes_keepalive.append(enc)
-                return enc
-
-            cqmmm.engine = _b(qc.engine)
-            cqmmm.lib_path = _b(qc.lib_path)
-            cqmmm.method = _b(qc.method)
-            cqmmm.basis = _b(qc.basis)
-            cqmmm.aux_basis = _b(qc.aux_basis)
-            cqmmm.df_mode = _b(qc.df_mode)
-            cqmmm.precision = _b(qc.precision)
-            cqmmm.initial_guess = _b(qc.initial_guess)
-            cqmmm.backend = _b(qc.backend)
-            cqmmm.device_id = int(qc.device_id)
-            cqmmm.charge = int(qc.charge)
-            cqmmm.multiplicity = int(qc.multiplicity)
-            cqmmm.etemp_k = float(qc.etemp_k)
-            cqmmm.max_iterations = int(qc.max_iterations)
-            cqmmm.energy_tol = float(qc.energy_tol)
-            cqmmm.density_tol = float(qc.density_tol)
-            cqmmm.mm_hardness = float(qc.mm_hardness)
-            cqmmm.cutoff_ang = float(qc.cutoff_ang)
-            cqmmm.periodic = 1 if qc.periodic else 0
-            cqmmm.image_alpha = float(qc.image_alpha)
-            if len(qc.image_kmax) != 3:
-                raise ValueError(
-                    f"QMMMConfig.image_kmax must have 3 entries, got {len(qc.image_kmax)}"
-                )
-            for d in range(3):
-                cqmmm.image_kmax[d] = int(qc.image_kmax[d])
-            cqmmm.image_ksqmax = int(qc.image_ksqmax)
-            arr_qa = np.ascontiguousarray(qc.qm_atoms, dtype=np.int32).ravel()
-            arr_qz = np.ascontiguousarray(qc.qm_atomic_numbers, dtype=np.int32).ravel()
-            if arr_qa.size == 0 or arr_qa.size != arr_qz.size:
-                raise ValueError(
-                    f"QMMMConfig requires non-empty equal-length qm_atoms ({arr_qa.size}) "
-                    f"and qm_atomic_numbers ({arr_qz.size})"
-                )
-            act_keepalive.extend([arr_qa, arr_qz])
-            cqmmm.n_qm_atoms = int(arr_qa.size)
-            cqmmm.qm_atoms = _ptr_i32(arr_qa)
-            cqmmm.qm_atomic_numbers = _ptr_i32(arr_qz)
-            arr_lq = np.ascontiguousarray(qc.link_qm_atoms, dtype=np.int32).ravel()
-            arr_lm = np.ascontiguousarray(qc.link_mm_atoms, dtype=np.int32).ravel()
-            if arr_lq.size != arr_lm.size:
-                raise ValueError(
-                    f"QMMMConfig requires equal-length link_qm_atoms ({arr_lq.size}) "
-                    f"and link_mm_atoms ({arr_lm.size})"
-                )
-            act_keepalive.extend([arr_lq, arr_lm])
-            cqmmm.n_links = int(arr_lq.size)
-            cqmmm.link_qm_atoms = _ptr_i32(arr_lq) if arr_lq.size > 0 else None
-            cqmmm.link_mm_atoms = _ptr_i32(arr_lm) if arr_lm.size > 0 else None
-            cqmmm.link_atomic_number = int(qc.link_atomic_number)
-            cqmmm.link_use_scale = 1 if qc.link_use_scale else 0
-            cqmmm.link_distance = float(qc.link_distance)
-            cqmmm.link_scale = float(qc.link_scale)
-
-        cpot = _CPotentialDesc()
-        cpot.n_models = n_mod
-        cpot.models = c_models if n_mod > 0 else None
-        cpot.topology = ctypes.pointer(ctopo) if use_topo else None
-        cpot.skin_ang = float(skin if skin is not None else self.bundle.skin_ang)
-        cpot.qmmm = ctypes.pointer(cqmmm) if use_qmmm else None
+        csys, _sys_keep = _build_c_system_desc(self.system)
+        cpot, _pot_keep = _build_c_potential_desc(self.system, self.bundle, skin=skin)
 
         dev_bytes = str(device).encode("utf-8")
-        copts = _CExecOptions()
-        copts.backend = dev_bytes
-        copts.num_threads = int(threads)
-        copts.device_id = int(device_id)
-
+        copts = _CExecOptions(
+            backend=dev_bytes, num_threads=int(threads), device_id=int(device_id)
+        )
         handle = c_void_p(None)
         rc = self._lib.gmd_engine_create_ex(
             ctypes.byref(csys),
@@ -1265,8 +1378,7 @@ class Simulation:
             ctypes.byref(handle),
         )
         if rc != 0 or not handle.value:
-            err = self._lib.gmd_engine_last_error(None)
-            msg = err.decode("utf-8", errors="replace") if err else "unknown error"
+            msg = _decode_err(self._lib.gmd_engine_last_error)
             raise RuntimeError(f"Failed to create GenerativeMD engine: {msg}")
         self._handle = handle
 
@@ -1279,46 +1391,6 @@ class Simulation:
     def num_threads(self) -> int:
         return int(self._lib.gmd_engine_num_threads(self._handle))
 
-    def close(self) -> None:
-        if getattr(self, "_handle", None) is not None and self._handle.value:
-            self._lib.gmd_engine_destroy(self._handle)
-            self._handle = c_void_p(None)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()
-
-    def _check_rc(self, rc: int) -> None:
-        if rc != 0:
-            err = self._lib.gmd_engine_last_error(self._handle)
-            msg = err.decode("utf-8", errors="replace") if err else "unknown error"
-            raise RuntimeError(f"GenerativeMD engine error: {msg}")
-
-    @property
-    def n_atoms(self) -> int:
-        return self.system.n_atoms
-
-    def eval(
-        self, *, compute_virial: bool = True
-    ) -> tuple[float, np.ndarray, np.ndarray]:
-        """Evaluate single-point `(potential_energy_ev, forces_N3_ev_ang, virial6_ev)` on GPU."""
-        pe = c_double(0.0)
-        forces = np.empty((self.n_atoms, 3), dtype=np.float64)
-        vir = np.zeros(6, dtype=np.float64)
-        rc = self._lib.gmd_engine_eval(
-            self._handle,
-            ctypes.byref(pe),
-            _ptr_f64(forces),
-            _ptr_f64(vir) if compute_virial else None,
-        )
-        self._check_rc(rc)
-        return float(pe.value), forces, vir
-
     @property
     def potential_energy(self) -> float:
         pe = c_double(0.0)
@@ -1327,39 +1399,20 @@ class Simulation:
         )
         return float(pe.value)
 
-    @property
-    def positions(self) -> np.ndarray:
-        out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_engine_get_positions(self._handle, _ptr_f64(out)))
-        return out
-
-    @positions.setter
-    def positions(self, xyz: np.ndarray) -> None:
-        arr = np.ascontiguousarray(xyz, dtype=np.float64).reshape(self.n_atoms, 3)
-        self._check_rc(self._lib.gmd_engine_set_positions(self._handle, _ptr_f64(arr)))
-
-    @property
-    def velocities(self) -> np.ndarray:
-        out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_engine_get_velocities(self._handle, _ptr_f64(out)))
-        return out
-
-    @velocities.setter
-    def velocities(self, vel: np.ndarray) -> None:
-        arr = np.ascontiguousarray(vel, dtype=np.float64).reshape(self.n_atoms, 3)
-        self._check_rc(self._lib.gmd_engine_set_velocities(self._handle, _ptr_f64(arr)))
-        self._has_initialized_vel = True
-
-    @property
-    def forces(self) -> np.ndarray:
-        out = np.empty((self.n_atoms, 3), dtype=np.float64)
-        self._check_rc(self._lib.gmd_engine_get_forces(self._handle, _ptr_f64(out)))
-        return out
+    def _get_cell_parts(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        lo = np.empty(3, dtype=np.float64)
+        bx = np.empty(3, dtype=np.float64)
+        tl = np.empty(3, dtype=np.float64)
+        self._check_rc(
+            self._lib.gmd_engine_get_cell(
+                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl)
+            )
+        )
+        return lo, bx, tl
 
     @property
     def box(self) -> np.ndarray:
-        lo = np.empty(3, dtype=np.float64)
-        bx = np.empty(3, dtype=np.float64)
+        lo, bx = np.empty(3, dtype=np.float64), np.empty(3, dtype=np.float64)
         self._check_rc(
             self._lib.gmd_engine_get_box(self._handle, _ptr_f64(lo), _ptr_f64(bx))
         )
@@ -1367,8 +1420,7 @@ class Simulation:
 
     @box.setter
     def box(self, new_box: np.ndarray | tuple[float, float, float]) -> None:
-        lo = np.empty(3, dtype=np.float64)
-        cur = np.empty(3, dtype=np.float64)
+        lo, cur = np.empty(3, dtype=np.float64), np.empty(3, dtype=np.float64)
         self._check_rc(
             self._lib.gmd_engine_get_box(self._handle, _ptr_f64(lo), _ptr_f64(cur))
         )
@@ -1379,26 +1431,11 @@ class Simulation:
 
     @property
     def tilt(self) -> np.ndarray:
-        lo = np.empty(3, dtype=np.float64)
-        bx = np.empty(3, dtype=np.float64)
-        tl = np.empty(3, dtype=np.float64)
-        self._check_rc(
-            self._lib.gmd_engine_get_cell(
-                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl)
-            )
-        )
-        return tl
+        return self._get_cell_parts()[2]
 
     @tilt.setter
     def tilt(self, new_tilt: np.ndarray | tuple[float, float, float]) -> None:
-        lo = np.empty(3, dtype=np.float64)
-        bx = np.empty(3, dtype=np.float64)
-        cur_tl = np.empty(3, dtype=np.float64)
-        self._check_rc(
-            self._lib.gmd_engine_get_cell(
-                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(cur_tl)
-            )
-        )
+        lo, bx, _ = self._get_cell_parts()
         tl = np.ascontiguousarray(new_tilt, dtype=np.float64).reshape(3)
         self._check_rc(
             self._lib.gmd_engine_set_cell(
@@ -1409,26 +1446,12 @@ class Simulation:
     @property
     def cell(self) -> np.ndarray:
         """Return live ``(3, 3)`` row-vector cell matrix ``[[lx, 0, 0], [xy, ly, 0], [xz, yz, lz]]``."""
-        lo = np.empty(3, dtype=np.float64)
-        bx = np.empty(3, dtype=np.float64)
-        tl = np.empty(3, dtype=np.float64)
-        self._check_rc(
-            self._lib.gmd_engine_get_cell(
-                self._handle, _ptr_f64(lo), _ptr_f64(bx), _ptr_f64(tl)
-            )
-        )
+        _, bx, tl = self._get_cell_parts()
         return cell_from_box_tilt(bx, tl)
 
     @cell.setter
     def cell(self, new_cell: np.ndarray | list[list[float]]) -> None:
-        lo = np.empty(3, dtype=np.float64)
-        cur_bx = np.empty(3, dtype=np.float64)
-        cur_tl = np.empty(3, dtype=np.float64)
-        self._check_rc(
-            self._lib.gmd_engine_get_cell(
-                self._handle, _ptr_f64(lo), _ptr_f64(cur_bx), _ptr_f64(cur_tl)
-            )
-        )
+        lo, _, _ = self._get_cell_parts()
         bx, tl, _, _, _, rot = canonicalize_cell(np.asarray(new_cell, dtype=np.float64))
         if not np.allclose(rot, np.eye(3), atol=1e-12):
             self.positions = self.positions @ rot.T
@@ -1479,20 +1502,12 @@ class Simulation:
             Conjugate Gradient (``"cg"``), or Nocedal two-loop L-BFGS (``"lbfgs"``).
         relax_cell : bool | str | Sequence[bool] | None
             Optional LAMMPS ``fix box/relax``-style cell relaxation mask:
-
-            - ``None`` or ``False``: fixed cell (default).
-            - ``True`` or ``"iso"`` / ``"isotropic"``: isotropic 3D cell relaxation.
-            - ``"aniso"`` / ``"anisotropic"``: independent (x, y, z) lengths.
-            - ``"xy"``: coupled (x, y) slab/bilayer relaxation with fixed z vacuum.
-            - ``"z"`` / ``"1d"``: 1D axial relaxation along z with fixed x, y vacuum.
-            - ``"triclinic"`` / ``"full"``: all 6 cell components (xx, yy, zz, xy, xz, yz).
-            - 3-element bool sequence ``(rx, ry, rz)`` or 6-element bool sequence
-              ``(xx, yy, zz, xy, xz, yz)`` for arbitrary selective axis relaxation.
+            ``None``/``False`` (fixed), ``True``/``"iso"``, ``"aniso"``, ``"xy"``,
+            ``"z"``/``"1d"``, ``"triclinic"``/``"full"``, or 3-/6-element bool sequence.
         couple : {"none", "aniso", "iso", "xy"} | None
             Cell-axis coupling mode overriding the default inferred from ``relax_cell``.
         target_pressure : float | Sequence[float]
-            Target pressure/stress in bar: scalar isotropic ``P``, 3-tuple
-            ``(Px, Py, Pz)``, or 6-tuple ``(Pxx, Pyy, Pzz, Pxy, Pxz, Pyz)``.
+            Target pressure/stress in bar (scalar, 3-tuple, or 6-tuple).
         pmax_bar : float
             Active cell-stress convergence tolerance in bar when ``relax_cell`` is enabled.
         lbfgs_memory : int
@@ -1509,32 +1524,16 @@ class Simulation:
         mask6 = [0, 0, 0, 0, 0, 0]
         couple_id = 0
         if relax_cell is True:
-            mask6 = [1, 1, 1, 0, 0, 0]
-            couple_id = 1
+            mask6, couple_id = [1, 1, 1, 0, 0, 0], 1
         elif isinstance(relax_cell, str):
             rc_s = relax_cell.strip().lower()
-            if rc_s in ("none", "false", "fixed", ""):
-                pass
-            elif rc_s in ("iso", "isotropic"):
-                mask6 = [1, 1, 1, 0, 0, 0]
-                couple_id = 1
-            elif rc_s in ("aniso", "anisotropic"):
-                mask6 = [1, 1, 1, 0, 0, 0]
-                couple_id = 0
-            elif rc_s == "xy":
-                mask6 = [1, 1, 0, 0, 0, 0]
-                couple_id = 2
-            elif rc_s in ("z", "1d"):
-                mask6 = [0, 0, 1, 0, 0, 0]
-                couple_id = 0
-            elif rc_s in ("triclinic", "full"):
-                mask6 = [1, 1, 1, 1, 1, 1]
-                couple_id = 0
-            else:
+            if rc_s not in _RELAX_CELL_PRESETS:
                 raise ValueError(
                     f"Unknown relax_cell preset {relax_cell!r}; expected bool, "
                     "'iso', 'aniso', 'xy', 'z', 'triclinic', or 3-/6-bool sequence"
                 )
+            preset_mask, couple_id = _RELAX_CELL_PRESETS[rc_s]
+            mask6 = list(preset_mask)
         elif relax_cell is not None and relax_cell is not False:
             seq = list(relax_cell)
             if len(seq) not in (3, 6):
@@ -1546,21 +1545,17 @@ class Simulation:
 
         if couple is not None:
             cp_s = str(couple).strip().lower()
-            if cp_s in ("none", "aniso", "anisotropic"):
-                couple_id = 0
-            elif cp_s in ("iso", "isotropic"):
-                couple_id = 1
-            elif cp_s == "xy":
-                couple_id = 2
-            else:
+            if cp_s not in _COUPLE_MODE_MAP:
                 raise ValueError(
                     f"Unknown couple mode {couple!r}; expected 'none', 'aniso', 'iso', or 'xy'"
                 )
+            couple_id = _COUPLE_MODE_MAP[cp_s]
 
         if int(lbfgs_memory) < 1:
             raise ValueError(f"lbfgs_memory must be >= 1, got {lbfgs_memory}")
         if float(pmax_bar) <= 0.0:
             raise ValueError(f"pmax_bar must be positive, got {pmax_bar}")
+
         any_relax = any(mask6)
         if any_relax:
             pbc_flags = tuple(bool(b) for b in self.system.pbc)
@@ -1580,10 +1575,13 @@ class Simulation:
                         f"Cannot relax triclinic '{cname}' shear component when "
                         f"system.pbc={pbc_flags} is non-periodic along that plane."
                     )
+
         sd = _CStageDesc()
         min_name_b = (stage_name if stage_name is not None else "minimize").encode(
             "utf-8"
         )
+        style_b = style_s.encode("utf-8")
+        traj_b = str(traj).encode("utf-8") if traj is not None else None
         sd.name = min_name_b
         sd.ensemble = b"minimize"
         sd.steps = int(steps)
@@ -1594,13 +1592,13 @@ class Simulation:
         sd.thermo_every = int(thermo)
         sd.check_every = 1
         sd.compute_virial = 1 if (any_relax if virial is None else virial) else 0
-        style_b = style_s.encode("utf-8")
         sd.min_style = style_b
         for c_i in range(6):
             sd.relax_cell_mask[c_i] = mask6[c_i]
         sd.relax_cell_couple = int(couple_id)
         sd.pmax_bar = float(pmax_bar)
         sd.lbfgs_memory = int(lbfgs_memory)
+
         if isinstance(target_pressure, bool):
             raise TypeError(
                 "target_pressure must be a float or sequence of floats, not bool"
@@ -1611,7 +1609,7 @@ class Simulation:
         else:
             tp_seq = [float(v) for v in target_pressure]
             if len(tp_seq) == 3:
-                tp6 = [tp_seq[0], tp_seq[1], tp_seq[2], 0.0, 0.0, 0.0]
+                tp6 = [*tp_seq, 0.0, 0.0, 0.0]
             elif len(tp_seq) == 6:
                 tp6 = tp_seq
             else:
@@ -1622,7 +1620,7 @@ class Simulation:
             sd.press_bar = (tp6[0] + tp6[1] + tp6[2]) / 3.0
             for c_i in range(6):
                 sd.press_target6_bar[c_i] = tp6[c_i]
-        traj_b = str(traj).encode("utf-8") if traj is not None else None
+
         sd.traj_path = traj_b
         sd.traj_every = int(traj_every) if traj is not None else 0
         sd.verbose = 1 if verbose else 0
@@ -1633,16 +1631,9 @@ class Simulation:
         sd.progress_callback = prog_cb
         sd.progress_user_data = None
 
-        cr = _CStageResult()
         # Minimization zeroes (or overwrites with fictitious FIRE) velocities even if aborted.
         self._has_initialized_vel = False
-        rc = self._lib.gmd_engine_run_stage(
-            self._handle, ctypes.byref(sd), ctypes.byref(cr)
-        )
-        if prog_exc:
-            raise prog_exc[0]
-        self._check_rc(rc)
-        return StageResult._from_c(cr)
+        return self._run_c_stage(sd, [min_name_b, style_b, traj_b, prog_cb], prog_exc)
 
     def run(
         self,
@@ -1665,74 +1656,24 @@ class Simulation:
         progress_callback: Callable[[ProgressEvent], Any] | None = None,
     ) -> StageResult:
         """Execute ``steps`` GPU-resident MD steps without Python per-step overhead."""
-        integ = integrator if integrator is not None else self.integrator
-        self.integrator = integ
-
-        if init_temp is not None:
-            init_t = float(init_temp)
-            self._has_initialized_vel = True
-        elif not self._has_initialized_vel and integ.ensemble != "nve":
-            init_t = float(integ.temp_k)
-            self._has_initialized_vel = True
-        else:
-            init_t = -1.0
-            self._has_initialized_vel = True
-
-        ens_b = integ.ensemble.encode("utf-8")
-        name_b = (stage_name if stage_name is not None else "production").encode(
-            "utf-8"
+        return self._run_md_stage(
+            steps,
+            warmup=warmup,
+            integrator=integrator,
+            init_temp=init_temp,
+            thermo=thermo,
+            check_every=check_every,
+            virial=virial,
+            traj=traj,
+            traj_every=traj_every,
+            traj_append=traj_append,
+            dump_forces=dump_forces,
+            seed=seed,
+            verbose=verbose,
+            stage_name=stage_name,
+            progress_every_steps=progress_every_steps,
+            progress_callback=progress_callback,
         )
-        traj_b = str(traj).encode("utf-8") if traj is not None else None
-        dump_b = str(dump_forces).encode("utf-8") if dump_forces is not None else None
-
-        sd = _CStageDesc()
-        sd.name = name_b
-        sd.ensemble = ens_b
-        sd.steps = int(steps)
-        sd.warmup = int(warmup)
-        sd.dt_fs = float(integ.dt_fs)
-        sd.temp_k = float(integ.temp_k)
-        sd.tau_fs = float(integ.tau_fs)
-        sd.init_temp_k = init_t
-        sd.press_bar = float(integ.press_bar)
-        sd.tau_p_fs = float(integ.tau_p_fs)
-        sd.compressibility_bar_inv = float(integ.compressibility_bar_inv)
-        sd.barostat_mode = _BARO_MODE_MAP[_normalize_barostat_mode(integ.barostat_mode)]
-        if integ.press_target6_bar is not None:
-            sd.has_press_tensor = 1
-            for c_i in range(6):
-                sd.press_target6_bar[c_i] = float(integ.press_target6_bar[c_i])
-        else:
-            sd.has_press_tensor = 0
-        # Surface tension in Python API is mN/m (1 mN/m = 100 bar*Angstrom).
-        sd.surface_tension_bar_ang = float(integ.surface_tension) * 100.0
-        sd.seed = int(seed if seed is not None else self.seed)
-        sd.thermo_every = int(thermo)
-        sd.check_every = 0 if check_every is None else int(check_every)
-        sd.compute_virial = 1 if virial else 0
-        sd.traj_path = traj_b
-        sd.traj_every = int(traj_every) if traj is not None else 0
-        sd.traj_append = 1 if traj_append else 0
-        sd.dump_forces_path = dump_b
-        sd.verbose = 1 if verbose else 0
-        prog_every, prog_cb, prog_exc = _prepare_progress_binding(
-            progress_every_steps,
-            progress_callback,
-            default_steps=max(int(steps), int(warmup)),
-        )
-        sd.progress_every_steps = prog_every
-        sd.progress_callback = prog_cb
-        sd.progress_user_data = None
-
-        cr = _CStageResult()
-        rc = self._lib.gmd_engine_run_stage(
-            self._handle, ctypes.byref(sd), ctypes.byref(cr)
-        )
-        if prog_exc:
-            raise prog_exc[0]
-        self._check_rc(rc)
-        self.seed = (self.seed + 1) & 0xFFFFFFFFFFFFFFFF
-        return StageResult._from_c(cr)
 
     def run_nemd_raw(
         self,
@@ -1765,39 +1706,35 @@ class Simulation:
         np.ndarray,
     ]:
         """Low-level GPU Dual-Bath NEMD driver returning raw C summary and profile arrays."""
-        nd = _CNemdDesc()
-        nd.axis = int(axis)
-        nd.geometry = int(geometry)
-        nd.dynamic_slabs = 1 if dynamic_slabs else 0
-        nd.n_bins = int(n_bins)
-        nd.bath_width_frac = float(bath_width_frac)
-        nd.fix_width_frac = float(fix_width_frac)
-        nd.temp_hot_k = float(temp_hot_k)
-        nd.temp_cold_k = float(temp_cold_k)
-        nd.tau_fs = float(tau_fs)
-        nd.dt_fs = float(dt_fs)
-        nd.warmup_steps = int(warmup_steps)
-        nd.production_steps = int(production_steps)
-        nd.sample_every = max(1, int(sample_every))
-        nd.check_every = max(1, int(check_every))
-        nd.seed = int(seed if seed is not None else self.seed)
-        nd.verbose = 1 if verbose else 0
         prog_every, prog_cb, prog_exc = _prepare_progress_binding(
             progress_every_steps,
             progress_callback,
             default_steps=max(int(production_steps), int(warmup_steps)),
         )
-        nd.progress_every_steps = prog_every
-        nd.progress_callback = prog_cb
-        nd.progress_user_data = None
-
+        nd = _CNemdDesc(
+            axis=int(axis),
+            geometry=int(geometry),
+            dynamic_slabs=1 if dynamic_slabs else 0,
+            n_bins=int(n_bins),
+            bath_width_frac=float(bath_width_frac),
+            fix_width_frac=float(fix_width_frac),
+            temp_hot_k=float(temp_hot_k),
+            temp_cold_k=float(temp_cold_k),
+            tau_fs=float(tau_fs),
+            dt_fs=float(dt_fs),
+            warmup_steps=int(warmup_steps),
+            production_steps=int(production_steps),
+            sample_every=max(1, int(sample_every)),
+            check_every=max(1, int(check_every)),
+            seed=int(seed if seed is not None else self.seed),
+            verbose=1 if verbose else 0,
+            progress_every_steps=prog_every,
+            progress_callback=prog_cb,
+            progress_user_data=None,
+        )
         max_s = max(1, int(production_steps) // nd.sample_every + 2)
-        b_z = np.zeros(nd.n_bins, dtype=np.float64)
-        b_t = np.zeros(nd.n_bins, dtype=np.float64)
-        b_c = np.zeros(nd.n_bins, dtype=np.float64)
-        f_t = np.zeros(max_s, dtype=np.float64)
-        e_h = np.zeros(max_s, dtype=np.float64)
-        e_c = np.zeros(max_s, dtype=np.float64)
+        b_z, b_t, b_c = (np.zeros(nd.n_bins, dtype=np.float64) for _ in range(3))
+        f_t, e_h, e_c = (np.zeros(max_s, dtype=np.float64) for _ in range(3))
         nr = _CNemdResult()
 
         rc = self._lib.gmd_engine_run_nemd(
@@ -1839,29 +1776,28 @@ class Simulation:
         verbose: bool = False,
     ) -> tuple[_CCvStageResult, np.ndarray, np.ndarray, np.ndarray]:
         """Low-level GPU collective-variable harmonic bias / umbrella / SMD runner."""
-        cd = _CCvStageDesc()
-        cd.cv_kind = int(cv_kind)
-        for idx in range(4):
-            cd.atoms[idx] = int(atoms[idx]) if idx < len(atoms) else 0
-        cd.k_spring = float(k_spring)
-        cd.target_start = float(target_start)
-        cd.target_end = float(target_end)
         ens_b = ensemble.encode("utf-8")
-        cd.ensemble = ens_b
-        cd.warmup_steps = int(warmup_steps)
-        cd.production_steps = int(production_steps)
-        cd.sample_every = max(1, int(sample_every))
-        cd.check_every = max(1, int(check_every))
-        cd.dt_fs = float(dt_fs)
-        cd.temp_k = float(temp_k)
-        cd.tau_fs = float(tau_fs)
-        cd.seed = int(seed if seed is not None else self.seed)
-        cd.verbose = 1 if verbose else 0
-
+        cd = _CCvStageDesc(
+            cv_kind=int(cv_kind),
+            atoms=(c_int32 * 4)(
+                *(int(atoms[i]) if i < len(atoms) else 0 for i in range(4))
+            ),
+            k_spring=float(k_spring),
+            target_start=float(target_start),
+            target_end=float(target_end),
+            ensemble=ens_b,
+            warmup_steps=int(warmup_steps),
+            production_steps=int(production_steps),
+            sample_every=max(1, int(sample_every)),
+            check_every=max(1, int(check_every)),
+            dt_fs=float(dt_fs),
+            temp_k=float(temp_k),
+            tau_fs=float(tau_fs),
+            seed=int(seed if seed is not None else self.seed),
+            verbose=1 if verbose else 0,
+        )
         max_s = max(1, int(production_steps) // cd.sample_every + 2)
-        cv_arr = np.zeros(max_s, dtype=np.float64)
-        tgt_arr = np.zeros(max_s, dtype=np.float64)
-        wrk_arr = np.zeros(max_s, dtype=np.float64)
+        cv_arr, tgt_arr, wrk_arr = (np.zeros(max_s, dtype=np.float64) for _ in range(3))
         cr = _CCvStageResult()
 
         rc = self._lib.gmd_engine_run_cv_stage(
@@ -1900,6 +1836,5 @@ def run_toml(
     else:
         rc = lib.gmd_run_toml_file(p_bytes, 1 if verbose else 0)
     if rc != 0:
-        err = lib.gmd_engine_last_error(None)
-        msg = err.decode("utf-8", errors="replace") if err else "unknown error"
+        msg = _decode_err(lib.gmd_engine_last_error)
         raise RuntimeError(f"gmd_run_toml_file({toml_path}) failed: {msg}")
