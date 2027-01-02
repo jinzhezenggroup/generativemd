@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib
 import inspect
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from . import potentials as _potentials_pkg
 from .core import simulation as _sim_mod
@@ -77,6 +79,72 @@ class ClassMethodCatalogEntry:
     signature: str
     summary_en: str
     summary_zh: str
+
+
+@dataclass(frozen=True)
+class CompiledKernelGroupEntry:
+    """Introspected metadata for one build-time compiled kernel codegen group."""
+
+    target: str
+    spec_module: str
+    ir_layer: str
+    kernel_count: int
+    headers: tuple[str, ...]
+    hardware_targets: tuple[str, ...]
+    summary: str
+
+
+@dataclass(frozen=True)
+class CApiFunctionEntry:
+    """Introspected public C ABI function declaration from ``include/generativemd/gmd_*.h``."""
+
+    header: str
+    name: str
+    return_type: str
+    params: str
+
+
+@dataclass(frozen=True)
+class CApiHeaderEntry:
+    """Introspected summary of one public C ABI header under ``include/generativemd/``."""
+
+    header: str
+    summary: str
+    functions: tuple[CApiFunctionEntry, ...]
+    structs: tuple[str, ...]
+    handles: tuple[str, ...]
+    enum_count: int
+
+
+@dataclass(frozen=True)
+class CliOptionEntry:
+    """Introspected CLI flag or positional argument."""
+
+    flags: tuple[str, ...]
+    metavar: str
+    default: str
+    choices: tuple[str, ...]
+    help: str
+
+
+@dataclass(frozen=True)
+class CliSubcommandEntry:
+    """Introspected ``gmd-py`` subcommand."""
+
+    name: str
+    help: str
+    options: tuple[CliOptionEntry, ...]
+
+
+@dataclass(frozen=True)
+class TomlKeyEntry:
+    """Introspected ``gmd.toml`` configuration key from ``src/engine/gmd_toml_runner.cpp``."""
+
+    section: str
+    key: str
+    aliases: tuple[str, ...]
+    default: str
+    description: str
 
 
 # Curated bilingual enrichment keyed by canonical frontend name; any newly added
@@ -434,9 +502,1003 @@ def discover_integrators() -> tuple[ClassMethodCatalogEntry, ...]:
     return tuple(out)
 
 
+def _repo_root(repo_root: str | Path | None = None) -> Path:
+    """Resolve the repository root containing ``python/``, ``include/``, and ``src/``."""
+    if repo_root is not None:
+        return Path(repo_root).resolve()
+    return Path(__file__).resolve().parents[2]
+
+
+def _const_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _static_iter_len(node: ast.AST) -> int | None:
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return len(node.elts)
+    return None
+
+
+def _count_appends_in_stmts(stmts: list[ast.stmt], target_var: str) -> int:
+    """Count static ``<target_var>.append(...)`` executions including nested constant loops."""
+    total = 0
+    for stmt in stmts:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            fn = stmt.value.func
+            if (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == target_var
+                and fn.attr == "append"
+            ):
+                total += 1
+        elif isinstance(stmt, ast.For):
+            n_iter = _static_iter_len(stmt.iter)
+            inner = _count_appends_in_stmts(stmt.body, target_var)
+            total += inner * (n_iter if n_iter is not None else 1)
+        elif isinstance(stmt, ast.If):
+            total += _count_appends_in_stmts(stmt.body, target_var)
+            total += _count_appends_in_stmts(stmt.orelse, target_var)
+    return total
+
+
+def _ast_count_specs_in_func(fn_node: ast.FunctionDef) -> int:
+    """Count kernel/spec objects returned by a ``_codegen/*_specs.py`` builder function."""
+    # Case 1: direct `return (spec1(), spec2(), ...)` or `return LowIrModule(kernels=(...))`
+    for stmt in fn_node.body:
+        if isinstance(stmt, ast.Return) and stmt.value is not None:
+            ret = stmt.value
+            if isinstance(ret, (ast.Tuple, ast.List)):
+                return len(ret.elts)
+            if isinstance(ret, ast.Call):
+                for kw in ret.keywords:
+                    if kw.arg == "kernels" and isinstance(
+                        kw.value, (ast.Tuple, ast.List)
+                    ):
+                        return len(kw.value.elts)
+
+    # Case 2: local list variable (`kernels = [...]` or `specs = []`) mutated by
+    # `.append(...)`, `.insert(...)`, `.extend([...])` inside loops or `if not atomic_free_only:`
+    list_counts: dict[str, int] = {}
+    for stmt in fn_node.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.List)
+        ):
+            list_counts[stmt.targets[0].id] = len(stmt.value.elts)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.value, ast.List)
+        ):
+            list_counts[stmt.target.id] = len(stmt.value.elts)
+
+    for var_name, base_count in list(list_counts.items()):
+        extra = 0
+        for stmt in fn_node.body:
+            if isinstance(stmt, ast.For):
+                extra += _count_appends_in_stmts([stmt], var_name)
+            elif isinstance(stmt, ast.If):
+                for sub in stmt.body:
+                    if isinstance(sub, ast.Expr) and isinstance(sub.value, ast.Call):
+                        fn = sub.value.func
+                        if (
+                            isinstance(fn, ast.Attribute)
+                            and isinstance(fn.value, ast.Name)
+                            and fn.value.id == var_name
+                        ):
+                            if fn.attr in ("append", "insert"):
+                                extra += 1
+                            elif (
+                                fn.attr == "extend"
+                                and sub.value.args
+                                and isinstance(sub.value.args[0], (ast.List, ast.Tuple))
+                            ):
+                                extra += len(sub.value.args[0].elts)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                fn = stmt.value.func
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == var_name
+                    and fn.attr in ("append", "insert")
+                ):
+                    extra += 1
+        list_counts[var_name] = base_count + extra
+
+    for preferred in ("kernels", "specs"):
+        if preferred in list_counts and list_counts[preferred] > 0:
+            return list_counts[preferred]
+    return max(list_counts.values(), default=1)
+
+
+_INLINE_CODEGEN_SUMMARIES: dict[str, str] = {
+    "particle_mesh": "Smooth Particle-Mesh Ewald (B-spline spread, charge gather, reciprocal-space force/virial)",
+    "constraints": "Holonomic rigid constraints (analytic 3-site SETTLE & coupled-cluster RATTLE/SHAKE)",
+}
+
+
+def discover_compiled_kernel_groups(
+    repo_root: str | Path | None = None,
+) -> tuple[CompiledKernelGroupEntry, ...]:
+    """AST-introspect all build-time compiled kernel codegen groups in ``generativemd._codegen``.
+
+    Parses ``compile_kernels.py`` and every referenced ``*_specs.py`` without importing
+    optional ``generative_compiler`` modules so Read the Docs builds work out of the box.
+    """
+    root = _repo_root(repo_root)
+    codegen_dir = root / "python" / "generativemd" / "_codegen"
+    driver_path = codegen_dir / "compile_kernels.py"
+    if not driver_path.is_file():
+        return ()
+
+    tree = ast.parse(driver_path.read_text(encoding="utf-8"), filename=str(driver_path))
+    ordered_targets: list[str] = []
+    has_low_ir_loop_export = False
+    gen_fn: ast.FunctionDef | None = None
+
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            if node.name == "generate_target_headers":
+                gen_fn = node
+            elif node.name == "compile_integrator_loops_for_target":
+                has_low_ir_loop_export = True
+        target_name = ""
+        val_node: ast.AST | None = None
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            target_name = node.targets[0].id
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            val_node = node.value
+        if target_name == "CODEGEN_TARGETS" and isinstance(val_node, ast.Tuple):
+            for elt in val_node.elts:
+                s = _const_str(elt)
+                if s is not None:
+                    ordered_targets.append(s)
+
+    branch_map: dict[str, list[ast.stmt]] = {}
+    if gen_fn is not None:
+        for stmt in gen_fn.body:
+            if (
+                isinstance(stmt, ast.If)
+                and isinstance(stmt.test, ast.Compare)
+                and len(stmt.test.ops) == 1
+                and isinstance(stmt.test.ops[0], ast.Eq)
+                and isinstance(stmt.test.left, ast.Name)
+                and stmt.test.left.id == "target"
+                and len(stmt.test.comparators) == 1
+            ):
+                tname = _const_str(stmt.test.comparators[0])
+                if tname is not None:
+                    branch_map[tname] = stmt.body
+
+    entries: list[CompiledKernelGroupEntry] = []
+    for target in ordered_targets:
+        body = branch_map.get(target, [])
+        spec_modules: list[str] = []
+        spec_funcs_by_mod: dict[str, list[str]] = {}
+        headers: list[str] = []
+        uses_low_ir = False
+        uses_fused_loop = False
+        inline_spec_mod = ""
+
+        for sub in ast.walk(ast.Module(body=body, type_ignores=[])):
+            if isinstance(sub, ast.ImportFrom) and sub.module:
+                if sub.module.startswith("generativemd._codegen."):
+                    mod_short = sub.module.removeprefix("generativemd._codegen.")
+                    if mod_short not in spec_modules:
+                        spec_modules.append(mod_short)
+                    spec_funcs_by_mod.setdefault(mod_short, []).extend(
+                        alias.name for alias in sub.names
+                    )
+                elif sub.module == "generative_compiler.low_ir.target_backend":
+                    uses_low_ir = True
+                elif sub.module == "generative_compiler.tensor.fused_loop":
+                    uses_fused_loop = True
+                elif sub.module.startswith("generative_compiler.tensor."):
+                    inline_spec_mod = sub.module
+            elif (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "_write_if_changed"
+                and sub.args
+            ):
+                arg0 = sub.args[0]
+                if isinstance(arg0, ast.BinOp) and isinstance(arg0.op, ast.Div):
+                    hdr = _const_str(arg0.right)
+                    if hdr is not None and hdr not in headers:
+                        headers.append(hdr)
+
+        kernel_count = 0
+        summary = ""
+        if spec_modules:
+            for mod_short in spec_modules:
+                sp_path = codegen_dir / f"{mod_short}.py"
+                if not sp_path.is_file():
+                    continue
+                sp_tree = ast.parse(
+                    sp_path.read_text(encoding="utf-8"), filename=str(sp_path)
+                )
+                if not summary:
+                    summary = _first_doc_line(ast.get_docstring(sp_tree))
+                fn_defs = {
+                    n.name: n for n in sp_tree.body if isinstance(n, ast.FunctionDef)
+                }
+                for fn_name in spec_funcs_by_mod.get(mod_short, []):
+                    if fn_name in fn_defs:
+                        kernel_count += _ast_count_specs_in_func(fn_defs[fn_name])
+            spec_module_label = ", ".join(
+                f"generativemd._codegen.{m}" for m in spec_modules
+            )
+        else:
+            kernel_count = 1
+            spec_module_label = (
+                inline_spec_mod or "generativemd._codegen.compile_kernels"
+            )
+            summary = _INLINE_CODEGEN_SUMMARIES.get(
+                target, f"Compiled `{target}` kernel suite"
+            )
+
+        if uses_low_ir:
+            ir_layer = "low_ir"
+            hw_targets: tuple[str, ...] = (
+                "CUDA",
+                "AMD HIP",
+                "Apple Metal",
+                "C++17",
+                "WGSL",
+            )
+        elif uses_fused_loop and has_low_ir_loop_export:
+            ir_layer = "TensorIR + low_ir"
+            hw_targets = ("CUDA", "AMD HIP", "Apple Metal", "C++17", "WGSL")
+        else:
+            ir_layer = "TensorIR"
+            hw_targets = ("CUDA", "AMD HIP", "C++17")
+
+        entries.append(
+            CompiledKernelGroupEntry(
+                target=target,
+                spec_module=spec_module_label,
+                ir_layer=ir_layer,
+                kernel_count=kernel_count,
+                headers=tuple(headers),
+                hardware_targets=hw_targets,
+                summary=summary,
+            )
+        )
+
+    return tuple(entries)
+
+
+def _strip_c_comments(text: str) -> str:
+    """Strip ``/* ... */`` and ``// ...`` comments from C header source."""
+    no_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", no_block)
+
+
+def _extract_c_header_summary(text: str) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("//"):
+            body = s.removeprefix("//").strip()
+            if not body or body.startswith("SPDX-License-Identifier:"):
+                continue
+            return body.rstrip(".")
+        break
+    return ""
+
+
+def _parse_c_header(path: Path) -> CApiHeaderEntry:
+    raw = path.read_text(encoding="utf-8")
+    summary = _extract_c_header_summary(raw)
+    clean = _strip_c_comments(raw)
+
+    structs = tuple(
+        dict.fromkeys(re.findall(r"typedef\s+struct\s+(gmd_[A-Za-z0-9_]+)\s*\{", clean))
+    )
+    handles = tuple(
+        dict.fromkeys(
+            [
+                *re.findall(
+                    r"typedef\s+struct\s+[A-Za-z0-9_]+\s*\*\s*(gmd_[A-Za-z0-9_]+)\s*;",
+                    clean,
+                ),
+                *re.findall(
+                    r"typedef\s+[A-Za-z0-9_\s\*]+\(\s*\*\s*(gmd_[A-Za-z0-9_]+)\s*\)",
+                    clean,
+                ),
+            ]
+        )
+    )
+    enum_count = len(set(re.findall(r"\b(GMD_[A-Z0-9_]+)\s*=", clean)))
+
+    # Remove preprocessor lines and brace-enclosed struct/enum bodies so only
+    # top-level declarations inside `extern "C"` remain for prototype matching.
+    no_pp = "\n".join(
+        ln for ln in clean.splitlines() if not ln.lstrip().startswith("#")
+    )
+    no_pp = re.sub(r'extern\s+"C"\s*\{', "", no_pp)
+    # Strip brace blocks (`struct { ... }` and `enum { ... }`) iteratively.
+    prev = ""
+    stripped_blocks = no_pp
+    while stripped_blocks != prev:
+        prev = stripped_blocks
+        stripped_blocks = re.sub(r"\{[^{}]*\}", "", stripped_blocks)
+
+    fn_re = re.compile(
+        r"^\s*(?P<ret>(?:const\s+)?[A-Za-z_][A-Za-z0-9_\s\*]*?)\s*(?P<name>gmd_[A-Za-z0-9_]+)\s*\((?P<params>[^;]*)\)\s*$"
+    )
+    functions: list[CApiFunctionEntry] = []
+    for raw_stmt in stripped_blocks.split(";"):
+        stmt = " ".join(raw_stmt.replace("}", " ").split())
+        if not stmt or stmt.startswith("typedef "):
+            continue
+        m = fn_re.match(stmt)
+        if not m:
+            continue
+        ret_type = " ".join(m.group("ret").split())
+        name = m.group("name").strip()
+        params = " ".join(m.group("params").split())
+        functions.append(
+            CApiFunctionEntry(
+                header=path.name,
+                name=name,
+                return_type=ret_type,
+                params=params,
+            )
+        )
+
+    return CApiHeaderEntry(
+        header=path.name,
+        summary=summary,
+        functions=tuple(functions),
+        structs=structs,
+        handles=handles,
+        enum_count=enum_count,
+    )
+
+
+def discover_c_api(
+    repo_root: str | Path | None = None,
+) -> tuple[CApiHeaderEntry, ...]:
+    """Parse ``include/generativemd/gmd_*.h`` directly to introspect the public C ABI."""
+    root = _repo_root(repo_root)
+    inc_dir = root / "include" / "generativemd"
+    if not inc_dir.is_dir():
+        return ()
+
+    all_headers = {p.name: p for p in sorted(inc_dir.glob("gmd_*.h"))}
+    ordered_names: list[str] = []
+    if "gmd_c_api.h" in all_headers:
+        ordered_names.append("gmd_c_api.h")
+        umbrella = all_headers["gmd_c_api.h"].read_text(encoding="utf-8")
+        for inc_name in re.findall(
+            r'#include\s+"generativemd/(gmd_[A-Za-z0-9_]+\.h)"', umbrella
+        ):
+            if inc_name in all_headers and inc_name not in ordered_names:
+                ordered_names.append(inc_name)
+    for name in sorted(all_headers):
+        if name not in ordered_names:
+            ordered_names.append(name)
+
+    return tuple(_parse_c_header(all_headers[name]) for name in ordered_names)
+
+
+def discover_py_cli() -> tuple[CliSubcommandEntry, ...]:
+    """Live-introspect all ``gmd-py`` subcommands and options from ``generativemd.cli``."""
+    from . import cli as _cli_mod
+
+    parser = _cli_mod.build_parser()
+    sub_action: argparse._SubParsersAction[Any] | None = None
+    for act in parser._actions:
+        if isinstance(act, argparse._SubParsersAction):
+            sub_action = act
+            break
+    if sub_action is None:
+        return ()
+
+    help_by_cmd: dict[str, str] = {}
+    for choice_act in getattr(sub_action, "_choices_actions", ()):
+        dest = str(getattr(choice_act, "dest", ""))
+        help_text = str(getattr(choice_act, "help", "") or "")
+        if dest:
+            help_by_cmd[dest] = help_text
+
+    entries: list[CliSubcommandEntry] = []
+    for cmd_name, sub_parser in sub_action.choices.items():
+        if not isinstance(sub_parser, argparse.ArgumentParser):
+            continue
+        opts: list[CliOptionEntry] = []
+        for act in sub_parser._actions:
+            if isinstance(act, argparse._HelpAction):
+                continue
+            flags = tuple(act.option_strings) if act.option_strings else (act.dest,)
+            metavar = str(act.metavar) if act.metavar is not None else ""
+            if not metavar and act.option_strings and act.nargs != 0:
+                metavar = f"<{act.dest}>"
+            choices = (
+                tuple(str(c) for c in act.choices) if act.choices is not None else ()
+            )
+            if act.default is argparse.SUPPRESS or act.default is None:
+                default_str = "—"
+            elif isinstance(act.default, bool):
+                default_str = "off" if not act.default else "on"
+            else:
+                default_str = f"`{act.default}`"
+            opts.append(
+                CliOptionEntry(
+                    flags=flags,
+                    metavar=metavar,
+                    default=default_str,
+                    choices=choices,
+                    help=str(act.help or "").strip(),
+                )
+            )
+        entries.append(
+            CliSubcommandEntry(
+                name=str(cmd_name),
+                help=help_by_cmd.get(str(cmd_name), ""),
+                options=tuple(opts),
+            )
+        )
+    return tuple(entries)
+
+
+def discover_cpp_cli_flags(
+    repo_root: str | Path | None = None,
+) -> tuple[CliOptionEntry, ...]:
+    """Parse standalone ``gmd`` CLI flags directly from ``src/cli/main.cpp``."""
+    root = _repo_root(repo_root)
+    cli_path = root / "src" / "cli" / "main.cpp"
+    if not cli_path.is_file():
+        return ()
+    text = cli_path.read_text(encoding="utf-8")
+
+    # Collect aliases from `else if (a == "--flag" || a == "--alias")`.
+    aliases: dict[str, list[str]] = {}
+    for m in re.finditer(
+        r'a\s*==\s*"(--[a-z0-9-]+)"\s*\|\|\s*a\s*==\s*"(--[a-z0-9-]+)"', text
+    ):
+        aliases.setdefault(m.group(1), []).append(m.group(2))
+
+    # Extract each option line from `print_usage()`.
+    usage_m = re.search(r"void\s+print_usage\([^)]*\)\s*\{(.*?)\n\}", text, re.DOTALL)
+    if not usage_m:
+        return ()
+    usage_body = usage_m.group(1)
+
+    opt_re = re.compile(r'"\s{2}(--[a-z0-9-]+)(?:\s+(<[^>]+>))?\s{2,}([^"]+?)\\n"')
+    entries: list[CliOptionEntry] = []
+    for m in opt_re.finditer(usage_body):
+        flag = m.group(1)
+        metavar = m.group(2) or ""
+        desc = m.group(3).strip()
+        def_m = re.search(r"\(default:\s*([^)]+)\)", desc)
+        default_str = (
+            f"`{def_m.group(1).strip()}`" if def_m else ("off" if not metavar else "—")
+        )
+        all_flags = (flag, *aliases.get(flag, ()))
+        entries.append(
+            CliOptionEntry(
+                flags=all_flags,
+                metavar=metavar,
+                default=default_str,
+                choices=(),
+                help=desc,
+            )
+        )
+    return tuple(entries)
+
+
+_TOML_KEY_DESCRIPTIONS: dict[tuple[str, str], str] = {
+    (
+        "[system]",
+        "file",
+    ): "Path to structure file (resolved relative to the TOML directory)",
+    (
+        "[system]",
+        "topology",
+    ): "Optional GROMACS `.top` or AMBER `.prmtop` molecular topology path",
+    (
+        "[system]",
+        "format",
+    ): "Optional explicit format override (`extxyz`, `poscar`, `lammps_data`, `gro`, `amber`)",
+    (
+        "[system]",
+        "elements",
+    ): 'Element symbols mapping numeric LAMMPS atom types `1..K` (e.g. `["O", "H"]`)',
+    ("[system]", "pbc"): "Periodic boundary flags (`bool` or `[bx, by, bz]`)",
+    (
+        "[system]",
+        "box",
+    ): "Override box lengths `[Lx, Ly, Lz]` or `[Lx, Ly, Lz, xy, xz, yz]` in Å",
+    (
+        "[system]",
+        "tilt",
+    ): "LAMMPS upper-triangular triclinic tilt factors `[xy, xz, yz]` in Å",
+    (
+        "[system]",
+        "cell",
+    ): "General 3×3 lattice row-vector matrix in Å (auto-canonicalized)",
+    ("[potential]", "bundle"): "Primary compiled `.so` potential bundle path",
+    (
+        "[potential]",
+        "models",
+    ): 'Array of additive compiled `.so` bundles (e.g. `["mlip.so", "zbl.so"]`)',
+    (
+        "[potential]",
+        "weights",
+    ): "Optional explicit `.weights.bin` path for the primary bundle",
+    ("[potential]", "nb_rcut"): "Classical nonbonded real-space cutoff in Å",
+    (
+        "[potential]",
+        "coul_alpha",
+    ): "DSF / Ewald electrostatic damping parameter α in 1/Å",
+    ("[potential]", "nonbonded"): "Enable or disable classical LJ + Coulomb evaluation",
+    (
+        "[potential]",
+        "constraints",
+    ): "Holonomic rigid bond constraints (`none`, `water`, `h-bonds`, `all-bonds`)",
+    ("[potential]", "coul_method"): "Electrostatics method (`dsf` or `pme` / `ewald`)",
+    ("[potential]", "pme_grid_spacing"): "Smooth PME 3D FFT grid spacing in Å",
+    (
+        "[potential]",
+        "disp_lrc",
+    ): "Enable analytical isotropic long-range LJ dispersion tail correction",
+    (
+        "[potential]",
+        "lj_form",
+    ): "Lennard-Jones functional form (`12-6` or Class-II `9-6`)",
+    (
+        "[potential]",
+        "comb_rule",
+    ): "LJ combination rule (`lorentz-berthelot`, `geometric`, or `sixthpower`)",
+    ("[potential]", "skin"): "Verlet neighbor-list skin buffer in Å",
+    ("[execution]", "device"): "Execution backend (`auto`, `cuda`, or `cpu`)",
+    ("[execution]", "threads"): "OpenMP CPU threads per process (`0` = all cores)",
+    (
+        "[execution]",
+        "gpus",
+    ): "Single-node multi-GPU slab DD device ordinal list (e.g. `[0, 1]`)",
+    (
+        "[distributed]",
+        "backend",
+    ): "Multi-node communicator (`auto`, `mpi`, `tcp`, or `loopback`)",
+    (
+        "[distributed]",
+        "grid",
+    ): "Explicit 3D brick DD processor grid `[Px, Py, Pz]` (`[0, 0, 0]` = auto)",
+    (
+        "[distributed]",
+        "halo_layers",
+    ): "Multi-hop ghost halo multiplier `L` (`r_halo = L * r_cut + skin`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "name",
+    ): "Stage label for logging and progress reporting",
+    (
+        "[[stage]] (MD & Minimization)",
+        "ensemble",
+    ): "Stage mode (`minimize`, `nve`, `nvt_csvr`, `nvt_langevin`, `npt_crescale`, `thermal_nemd`, `pimd`, `rpmd`, `trpmd`, `cmd`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "traj",
+    ): "Output trajectory path (`.extxyz`, `.xyz`, or binary `.dcd`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "traj_every",
+    ): "Trajectory frame output stride in steps",
+    (
+        "[[stage]] (MD & Minimization)",
+        "dump",
+    ): 'Inline trajectory table `{ file = "...", every = 100 }`',
+    (
+        "[[stage]] (MD & Minimization)",
+        "dump_forces",
+    ): "ASCII output file for final-step atomic forces (`id fx fy fz`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "steps",
+    ): "Production MD or minimization step count",
+    (
+        "[[stage]] (MD & Minimization)",
+        "warmup",
+    ): "Warmup steps executed prior to production timing",
+    ("[[stage]] (MD & Minimization)", "dt_fs"): "Integration timestep in fs",
+    ("[[stage]] (MD & Minimization)", "temp"): "Target temperature in K",
+    ("[[stage]] (MD & Minimization)", "tau_fs"): "Thermostat coupling time in fs",
+    (
+        "[[stage]] (MD & Minimization)",
+        "init_temp",
+    ): "Initial velocity temperature in K (`<0` keeps velocities; `0` zeroes velocities)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "zero_vel",
+    ): "Set initial velocities to zero before starting the stage",
+    (
+        "[[stage]] (MD & Minimization)",
+        "press_bar",
+    ): "Target pressure in bar (scalar, `[Pxy, Pz]`, `[Px, Py, Pz]`, or 6-component tensor)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "barostat_mode",
+    ): "Barostat coupling (`isotropic`, `semiisotropic`, `anisotropic`, `triclinic`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "surface_tension",
+    ): "Total box surface tension γ in mN/m for semi-isotropic NPT",
+    ("[[stage]] (MD & Minimization)", "tau_p_fs"): "Barostat relaxation time in fs",
+    (
+        "[[stage]] (MD & Minimization)",
+        "compressibility",
+    ): "Isothermal compressibility in 1/bar",
+    (
+        "[[stage]] (MD & Minimization)",
+        "fmax",
+    ): "Maximum atomic force convergence threshold in eV/Å (`minimize`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "max_step",
+    ): "Maximum per-step atomic displacement in Å (`minimize`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "min_style",
+    ): "Minimization algorithm (`fire`, `cg`, or `lbfgs`)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "pmax_bar",
+    ): "Cell stress convergence tolerance in bar when `relax_cell` is active",
+    (
+        "[[stage]] (MD & Minimization)",
+        "lbfgs_memory",
+    ): 'L-BFGS history depth `m` when `min_style = "lbfgs"`',
+    (
+        "[[stage]] (MD & Minimization)",
+        "relax_cell",
+    ): "Cell relaxation mask (`false`, `true`/`iso`, `aniso`, `xy`, `z`, `triclinic`, or 3/6 bool array)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "relax_cell_couple",
+    ): "Cell relaxation coupling (`none`/`aniso`, `iso`, or `xy`)",
+    ("[[stage]] (MD & Minimization)", "seed"): "Deterministic RNG seed",
+    (
+        "[[stage]] (MD & Minimization)",
+        "thermo_every",
+    ): "Thermodynamic summary logging stride in steps (`0` disables)",
+    (
+        "[[stage]] (MD & Minimization)",
+        "check_every",
+    ): "Neighbor-list skin displacement check stride in steps",
+    (
+        "[[stage]] (MD & Minimization)",
+        "virial",
+    ): "Compute full 6-component virial tensor on thermo steps",
+    (
+        "[[stage]] (MD & Minimization)",
+        "progress_every_steps",
+    ): "Emit flushed step/rate/ETA progress line every `K` steps (`0` disables)",
+    ("[[stage]] (thermal_nemd)", "axis"): "Heat-transport axis (`x`, `y`, or `z`)",
+    (
+        "[[stage]] (thermal_nemd)",
+        "geometry",
+    ): "Bath geometry (`symmetric_periodic` or `fixed_ends`)",
+    (
+        "[[stage]] (thermal_nemd)",
+        "dynamic_slabs",
+    ): "Assign bath slabs dynamically by coordinate (`true` for fluids, `false` for crystals)",
+    (
+        "[[stage]] (thermal_nemd)",
+        "n_bins",
+    ): "Number of spatial temperature-profile bins along `axis`",
+    (
+        "[[stage]] (thermal_nemd)",
+        "bath_width_frac",
+    ): "Fractional width of hot and cold Langevin bath slabs",
+    (
+        "[[stage]] (thermal_nemd)",
+        "fix_width_frac",
+    ): 'Fractional width of fixed end walls when `geometry = "fixed_ends"`',
+    ("[[stage]] (thermal_nemd)", "temp_hot"): "Hot bath target temperature in K",
+    ("[[stage]] (thermal_nemd)", "temp_cold"): "Cold bath target temperature in K",
+    ("[[stage]] (thermal_nemd)", "tau_fs"): "Langevin bath coupling time in fs",
+    ("[[stage]] (thermal_nemd)", "dt_fs"): "Integration timestep in fs",
+    (
+        "[[stage]] (thermal_nemd)",
+        "warmup",
+    ): "Steady-state thermal-gradient warmup steps",
+    ("[[stage]] (thermal_nemd)", "steps"): "Production averaging steps",
+    (
+        "[[stage]] (thermal_nemd)",
+        "sample_every",
+    ): "Temperature-bin and cumulative heat-work sampling stride",
+    ("[[stage]] (thermal_nemd)", "check_every"): "Neighbor-list skin check stride",
+    ("[[stage]] (thermal_nemd)", "seed"): "Deterministic RNG seed",
+    (
+        "[[stage]] (thermal_nemd)",
+        "progress_every_steps",
+    ): "Progress/ETA reporting stride in steps (`0` disables)",
+    (
+        "[[stage]] (pimd / rpmd / trpmd / cmd)",
+        "n_beads",
+    ): "Number of imaginary-time Trotter ring-polymer beads `P`",
+    (
+        "[[stage]] (pimd / rpmd / trpmd / cmd)",
+        "cmd_gamma",
+    ): "PA-CMD adiabatic frequency separation factor γ_ad",
+}
+
+
+def discover_toml_schema(
+    repo_root: str | Path | None = None,
+) -> tuple[TomlKeyEntry, ...]:
+    """Parse ``src/engine/gmd_toml_runner.cpp`` to extract every supported ``gmd.toml`` key."""
+    root = _repo_root(repo_root)
+    runner_path = root / "src" / "engine" / "gmd_toml_runner.cpp"
+    if not runner_path.is_file():
+        return ()
+    text = runner_path.read_text(encoding="utf-8")
+
+    tbl_to_section = {
+        "sys_tbl": "[system]",
+        "pot_tbl": "[potential]",
+        "exec_tbl": "[execution]",
+        "dist_tbl": "[distributed]",
+    }
+
+    seen: dict[tuple[str, str], TomlKeyEntry] = {}
+    ordered_keys: list[tuple[str, str]] = []
+
+    def _record(section: str, keys: list[str], default: str = "—") -> None:
+        if not keys:
+            return
+        primary = keys[0]
+        alias_tuple = tuple(k for k in keys[1:] if k != primary)
+        ident = (section, primary)
+        if ident in seen:
+            prev = seen[ident]
+            merged_aliases = tuple(dict.fromkeys([*prev.aliases, *alias_tuple]))
+            seen[ident] = TomlKeyEntry(
+                section=section,
+                key=primary,
+                aliases=merged_aliases,
+                default=prev.default if prev.default != "—" else default,
+                description=prev.description,
+            )
+            return
+        desc = _TOML_KEY_DESCRIPTIONS.get(ident, f"TOML key `{primary}` in `{section}`")
+        seen[ident] = TomlKeyEntry(
+            section=section,
+            key=primary,
+            aliases=alias_tuple,
+            default=default,
+            description=desc,
+        )
+        ordered_keys.append(ident)
+
+    # Track stage sub-mode regions (`thermal_nemd` vs `pimd`) in `gmd_toml_runner.cpp`.
+    nemd_marker = text.find('== "thermal_nemd"')
+    pimd_marker = text.find('ens_low == "pimd"')
+
+    def _stage_section_for_pos(pos: int) -> str:
+        if pimd_marker != -1 and pos >= pimd_marker:
+            return "[[stage]] (pimd / rpmd / trpmd / cmd)"
+        if nemd_marker != -1 and pos >= nemd_marker:
+            return "[[stage]] (thermal_nemd)"
+        return "[[stage]] (MD & Minimization)"
+
+    def _parse_key_list(raw_keys: str) -> list[str]:
+        return re.findall(r'"([^"]+)"', raw_keys)
+
+    def _clean_default(raw_def: str | None) -> str:
+        if not raw_def:
+            return "—"
+        s = raw_def.strip()
+        if not s or "(" in s or "?" in s or "sdata." in s or "default_" in s:
+            return "auto"
+        if s == '""':
+            return '`""`'
+        return f"`{s}`"
+
+    # Combine all key-access patterns with source offset so section ordering matches C++.
+    events: list[tuple[int, str, list[str], str]] = []
+
+    # 1. `get_str(tbl, {"k1", "k2"}[, def])`
+    for m in re.finditer(
+        r"get_str\(\s*(sys_tbl|pot_tbl|exec_tbl|dist_tbl|st)\s*,\s*\{([^}]+)\}(?:\s*,\s*([^)]+))?\)",
+        text,
+    ):
+        tbl = m.group(1)
+        sec = _stage_section_for_pos(m.start()) if tbl == "st" else tbl_to_section[tbl]
+        # Skip fallback calls on `sys_tbl` / `exec_tbl` that appear inside another `get_str(...)` default.
+        prefix = text[max(0, m.start() - 40) : m.start()]
+        if tbl in ("sys_tbl", "exec_tbl") and "get_str(" in prefix and "," in prefix:
+            continue
+        events.append(
+            (m.start(), sec, _parse_key_list(m.group(2)), _clean_default(m.group(3)))
+        )
+
+    # 2. `get_num({"k1", ...}, def)` and `get_i64({"k1", ...}, def)` (always on `st`)
+    for m in re.finditer(
+        r"get_(?:num|i64)\(\s*\{([^}]+)\}\s*,\s*([^)]+)\)",
+        text,
+    ):
+        sec = _stage_section_for_pos(m.start())
+        events.append(
+            (m.start(), sec, _parse_key_list(m.group(1)), _clean_default(m.group(2)))
+        )
+
+    # 3. `<tbl>.find("key")`
+    for m in re.finditer(
+        r"\b(sys_tbl|pot_tbl|exec_tbl|dist_tbl|st)\.find\(\s*\"([^\"]+)\"\s*\)",
+        text,
+    ):
+        tbl, key = m.group(1), m.group(2)
+        # Skip secondary fallback lookups (`else if (auto it2 = sys_tbl.find(...))`)
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line_prefix = text[line_start : m.start()]
+        if "else if" in line_prefix and tbl in ("sys_tbl", "exec_tbl"):
+            continue
+        sec = _stage_section_for_pos(m.start()) if tbl == "st" else tbl_to_section[tbl]
+        # Look briefly ahead on nearby lines for `.as_float(def)` / `.as_int(def)` / `.as_bool(def)`.
+        snippet = text[m.end() : m.end() + 140]
+        def_m = re.search(r"\.as_(?:float|int|bool)\(([^)]+)\)", snippet)
+        events.append(
+            (m.start(), sec, [key], _clean_default(def_m.group(1) if def_m else None))
+        )
+
+    events.sort(key=lambda item: item[0])
+    # Skip `press_bar` duplicate alias order since `get_num` already captures it cleanly.
+    for _, sec, keys, default in events:
+        if sec == "[[stage]] (MD & Minimization)" and keys == ["ensemble", "mode"]:
+            # Skip pre-scan loop `has_non_pimd_stage` duplicate; real record happens inside stage loop.
+            pass
+        _record(sec, keys, default)
+
+    # Preserve clean logical section grouping order.
+    section_order = [
+        "[system]",
+        "[potential]",
+        "[execution]",
+        "[distributed]",
+        "[[stage]] (MD & Minimization)",
+        "[[stage]] (thermal_nemd)",
+        "[[stage]] (pimd / rpmd / trpmd / cmd)",
+    ]
+    ordered = sorted(
+        (seen[k] for k in ordered_keys),
+        key=lambda e: (
+            section_order.index(e.section) if e.section in section_order else 99,
+            ordered_keys.index((e.section, e.key)),
+        ),
+    )
+    return tuple(ordered)
+
+
+def discover_gpumd_keywords(
+    repo_root: str | Path | None = None,
+) -> tuple[str, ...]:
+    """AST-extract supported GPUMD ``run.in`` keywords from ``generativemd.core.toml_io``."""
+    root = _repo_root(repo_root)
+    toml_io_path = root / "python" / "generativemd" / "core" / "toml_io.py"
+    if not toml_io_path.is_file():
+        return ()
+    tree = ast.parse(
+        toml_io_path.read_text(encoding="utf-8"), filename=str(toml_io_path)
+    )
+    keywords: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == "kw"
+            and len(node.ops) == 1
+            and len(node.comparators) == 1
+        ):
+            op = node.ops[0]
+            comp = node.comparators[0]
+            if isinstance(op, ast.Eq):
+                val = _const_str(comp)
+                if val and val not in keywords:
+                    keywords.append(val)
+            elif isinstance(op, ast.In) and isinstance(
+                comp, (ast.Tuple, ast.List, ast.Set)
+            ):
+                for elt in comp.elts:
+                    val = _const_str(elt)
+                    if val and val not in keywords:
+                        keywords.append(val)
+    return tuple(keywords)
+
+
+def discover_module_api_members(module_name: str) -> tuple[str, ...]:
+    """Introspect the public API members of ``module_name`` for Sphinx ``autodoc``.
+
+    Uses ``__all__`` whenever the module defines it; otherwise inspects the module's
+    top-level AST definitions (public classes, functions, exported constants, and public
+    aliases) while excluding private helpers, ``TypeVar`` declarations, and foreign
+    imports so ``docs/reference/python-api.md`` never drifts when APIs are added.
+    """
+    mod = importlib.import_module(module_name)
+    mod_all = getattr(mod, "__all__", None)
+    if mod_all is not None:
+        return tuple(str(name) for name in mod_all if hasattr(mod, str(name)))
+
+    import generativemd as _gmd_pkg
+
+    top_all = set(getattr(_gmd_pkg, "__all__", ()))
+    mod_file = getattr(mod, "__file__", None)
+    if not mod_file or not Path(mod_file).is_file():
+        return tuple(
+            k
+            for k, v in vars(mod).items()
+            if not k.startswith("_")
+            and not inspect.ismodule(v)
+            and getattr(v, "__module__", None) == module_name
+        )
+
+    tree = ast.parse(Path(mod_file).read_text(encoding="utf-8"), filename=str(mod_file))
+    members: list[str] = []
+
+    def _is_typevar_call(val: ast.AST | None) -> bool:
+        if not isinstance(val, ast.Call):
+            return False
+        fn = val.func
+        name = (
+            fn.id
+            if isinstance(fn, ast.Name)
+            else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        )
+        return name in ("TypeVar", "ParamSpec", "TypeVarTuple")
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                not node.name.startswith("_")
+                and hasattr(mod, node.name)
+                and node.name not in members
+            ):
+                members.append(node.name)
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            tgt = node.targets[0]
+            if (
+                isinstance(tgt, ast.Name)
+                and not tgt.id.startswith("_")
+                and not _is_typevar_call(node.value)
+                and hasattr(mod, tgt.id)
+                and (tgt.id.isupper() or tgt.id in top_all)
+                and tgt.id not in members
+            ):
+                members.append(tgt.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+            if (
+                not name.startswith("_")
+                and not _is_typevar_call(node.value)
+                and hasattr(mod, name)
+                and (name.isupper() or name in top_all)
+                and name not in members
+            ):
+                members.append(name)
+
+    return tuple(members)
+
+
 def catalog_counts() -> dict[str, int]:
     """Return live method counts across all introspected subsystems."""
     pots = discover_potentials()
+    kernel_groups = discover_compiled_kernel_groups()
+    c_headers = discover_c_api()
     return {
         "n_potentials": len(pots),
         "n_mlips": sum(1 for p in pots if p.category == "mlip"),
@@ -446,6 +1508,13 @@ def catalog_counts() -> dict[str, int]:
         "n_cvs": len(discover_cvs()),
         "n_biases": len(discover_biases()),
         "n_integrators": len(discover_integrators()),
+        "n_kernel_groups": len(kernel_groups),
+        "n_compiled_kernels": sum(g.kernel_count for g in kernel_groups),
+        "n_c_headers": len(c_headers),
+        "n_c_functions": sum(len(h.functions) for h in c_headers),
+        "n_py_cli_commands": len(discover_py_cli()),
+        "n_cpp_cli_flags": len(discover_cpp_cli_flags()),
+        "n_toml_keys": len(discover_toml_schema()),
     }
 
 
@@ -575,6 +1644,143 @@ def render_catalog_markdown(section: str = "all", *, lang: str = "en") -> str:
             blocks.append(
                 f"| `{item.symbol}` | `{item.signature}` | {item.summary_en} |"
             )
+
+    if sec in ("kernels", "all"):
+        groups = discover_compiled_kernel_groups()
+        if sec == "all":
+            blocks.append(
+                "\n### Compiled GPU & CPU Kernel Codegen Groups (`generativemd._codegen`)\n"
+            )
+        blocks.append(
+            "| Codegen Group | Spec Module | IR Layer | Kernel / Spec Count | Emitted Header(s) | Hardware Targets |\n"
+            "| :--- | :--- | :--- | :---: | :--- | :--- |"
+        )
+        total_k = 0
+        for g in groups:
+            total_k += g.kernel_count
+            hdrs = ", ".join(f"`{h}`" for h in g.headers) if g.headers else "—"
+            hw = ", ".join(g.hardware_targets)
+            blocks.append(
+                f"| `{g.target}` | `{g.spec_module}` | `{g.ir_layer}` | {g.kernel_count} | {hdrs} | {hw} |"
+            )
+        blocks.append(
+            f"\n*Total: **{len(groups)}** compiled kernel codegen groups (**{total_k}** declarative kernel/spec definitions; zero hand-written `__global__` kernels in `src/`).*"
+        )
+
+    if sec in ("c-api", "all"):
+        headers = discover_c_api()
+        if sec == "all":
+            blocks.append(
+                "\n### Public C ABI Headers & Exported Functions (`include/generativemd/gmd_*.h`)\n"
+            )
+        blocks.append("#### Public C ABI Headers\n")
+        blocks.append(
+            "| Header | Role / Summary | Functions | Structs & Handles |\n"
+            "| :--- | :--- | :---: | :--- |"
+        )
+        for h in headers:
+            types_list = [*h.handles, *h.structs]
+            if len(types_list) > 5:
+                types_str = (
+                    ", ".join(f"`{t}`" for t in types_list[:5])
+                    + f", … ({len(types_list)})"
+                )
+            elif types_list:
+                types_str = ", ".join(f"`{t}`" for t in types_list)
+            elif h.header == "gmd_c_api.h":
+                types_str = "Umbrella include"
+            else:
+                types_str = "—"
+            blocks.append(
+                f"| `generativemd/{h.header}` | {h.summary or '—'} | {len(h.functions)} | {types_str} |"
+            )
+
+        blocks.append("\n#### Exported C Functions (`libgmd_core.so`)\n")
+        blocks.append(
+            "| Header | Exported Function | Return Type | Parameters |\n"
+            "| :--- | :--- | :--- | :--- |"
+        )
+        for h in headers:
+            for fn in h.functions:
+                p_clean = fn.params.replace("|", "\\|")
+                if len(p_clean) > 96:
+                    p_clean = p_clean[:93].rstrip() + "…"
+                blocks.append(
+                    f"| `{h.header}` | `{fn.name}` | `{fn.return_type}` | `{p_clean}` |"
+                )
+
+    if sec in ("cli-toml", "cli-gmd", "cli-py", "toml-schema"):
+        if sec in ("cli-toml", "cli-gmd"):
+            cpp_flags = discover_cpp_cli_flags()
+            blocks.append(
+                "### Standalone `gmd` Direct-Flag Options (`src/cli/main.cpp`)\n"
+            )
+            blocks.append(
+                "| Flag | Argument | Default | Description |\n"
+                "| :--- | :--- | :--- | :--- |"
+            )
+            for opt in cpp_flags:
+                flag_txt = ", ".join(f"`{f}`" for f in opt.flags)
+                mv = f"`{opt.metavar}`" if opt.metavar else "*(flag)*"
+                desc = opt.help.replace("|", "\\|")
+                blocks.append(f"| {flag_txt} | {mv} | {opt.default} | {desc} |")
+
+        if sec in ("cli-toml", "cli-py"):
+            py_cmds = discover_py_cli()
+            blocks.append("\n### `gmd-py` Subcommands & Options (`generativemd.cli`)\n")
+            for cmd in py_cmds:
+                blocks.append(f"#### `gmd-py {cmd.name}`\n")
+                if cmd.help:
+                    blocks.append(f"{cmd.help}.\n")
+                blocks.append(
+                    "| Argument / Flag | Default | Choices / Values | Description |\n"
+                    "| :--- | :--- | :--- | :--- |"
+                )
+                for opt in cmd.options:
+                    flag_txt = ", ".join(f"`{f}`" for f in opt.flags)
+                    is_positional = bool(opt.flags) and not opt.flags[0].startswith("-")
+                    ch_txt = (
+                        ", ".join(f"`{c}`" for c in opt.choices)
+                        if opt.choices
+                        else (
+                            f"`{opt.metavar}`"
+                            if opt.metavar
+                            else ("*(positional)*" if is_positional else "*(flag)*")
+                        )
+                    )
+                    desc = (opt.help or "—").replace("|", "\\|")
+                    blocks.append(f"| {flag_txt} | {opt.default} | {ch_txt} | {desc} |")
+                blocks.append("")
+
+        if sec in ("cli-toml", "toml-schema"):
+            toml_keys = discover_toml_schema()
+            blocks.append(
+                "### `gmd.toml` Schema Tables & Keys (`src/engine/gmd_toml_runner.cpp`)\n"
+            )
+            by_sec: dict[str, list[TomlKeyEntry]] = {}
+            for entry in toml_keys:
+                by_sec.setdefault(entry.section, []).append(entry)
+            for sec_name, sec_entries in by_sec.items():
+                blocks.append(f"#### `{sec_name}`\n")
+                blocks.append(
+                    "| Key | Aliases | Default | Description |\n"
+                    "| :--- | :--- | :--- | :--- |"
+                )
+                for e in sec_entries:
+                    al_txt = (
+                        ", ".join(f"`{a}`" for a in e.aliases) if e.aliases else "—"
+                    )
+                    desc = e.description.replace("|", "\\|")
+                    blocks.append(f"| `{e.key}` | {al_txt} | {e.default} | {desc} |")
+                blocks.append("")
+
+            gpumd_kws = discover_gpumd_keywords()
+            if gpumd_kws:
+                kw_txt = ", ".join(f"`{k}`" for k in gpumd_kws)
+                blocks.append(
+                    f"#### GPUMD `run.in` Importer Keywords (`generativemd.core.toml_io`)\n\n"
+                    f"Supported `run.in` directives translated by `gmd-py from-gpumd` / `convert_gpumd_run_in`: {kw_txt}.\n"
+                )
 
     return "\n".join(blocks)
 
@@ -1275,6 +2481,12 @@ def main(argv: list[str] | None = None) -> int:
             "analyzers",
             "sampling",
             "integrators",
+            "kernels",
+            "c-api",
+            "cli-toml",
+            "cli-gmd",
+            "cli-py",
+            "toml-schema",
             "readme_potentials",
         ),
     )

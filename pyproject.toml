@@ -213,8 +213,6 @@ ignore = ["E501", "E741", "B023", "ANN401", "S101", "S603", "S607"]
 "docs/conf.py" = ["E402"]
 # OpenMM/DMFF <ForceField> XML parser reads local force-field definitions.
 "python/generativemd/forcefields/dmff.py" = ["S314"]
-# C++ CUDA source template string triggers Bandit's SQL-expression heuristic.
-"python/generativemd/compiler/_train_export_bridge.py" = ["S608"]
 # Standard test allowances for temp paths, PRNG, XML fixtures, and hashes.
 "tests/**" = ["S108", "S311", "S314", "S324"]
 

@@ -1,4 +1,4 @@
-"""Dynamic graph tracing, static-weight folding, and AOT CUDA/WASM export utilities
+"""Dynamic graph tracing, static-weight folding, and AOT CUDA/CPU export utilities
 for atomistic MLIPs and graph-structured scientific potentials.
 """
 
@@ -26,9 +26,7 @@ from .auto_compress import (
 )
 from .bridges import (
     MlipLammpsAbiBridge,
-    MlipMolecularAbiBridge,
     lammps_abi_bridge,
-    molecular_abi_bridge,
 )
 from .cluster_nonbonded import (
     ClusterNonbondedArtifact,
@@ -92,12 +90,6 @@ from .spatial_cutoff_lowering import (
 )
 from .spec import MlipModelSpec, list_mlip_frontends
 from .torch_export import trace_torch_edge_mlip, unscript_e3nn_module
-from .train_export import (
-    MlipTrainingArtifact,
-    build_edge_directional_hessian_training_program,
-    build_edge_inference_program,
-    export_native_mlip_training_artifact,
-)
 from .universal_export import (
     MlipUniversalArtifact,
     compile_mlip_universal_bundle,
@@ -124,8 +116,6 @@ __all__ = [
     "MlipCpuArtifact",
     "MlipLammpsAbiBridge",
     "MlipModelSpec",
-    "MlipMolecularAbiBridge",
-    "MlipTrainingArtifact",
     "MlipUniversalArtifact",
     "OpPrecisionAssignment",
     "RematerializedMultihopGradResult",
@@ -144,9 +134,7 @@ __all__ = [
     "apply_conservative_amp_policy",
     "auto_compress_edge_mlip",
     "build_dual_stream_short_long_program",
-    "build_edge_directional_hessian_training_program",
     "build_edge_geometry_nodes",
-    "build_edge_inference_program",
     "build_edge_training_program",
     "build_flash_neighbor_attention_program",
     "build_mlip_energy_force_virial_program",
@@ -163,7 +151,6 @@ __all__ = [
     "emit_cluster_nonbonded_cuda",
     "export_mlip_cpu",
     "export_mlip_universal",
-    "export_native_mlip_training_artifact",
     "factorize_triplet_angular_to_o_e",
     "fit_certified_hermite_1d_table",
     "fit_certified_rational_1d",
@@ -173,7 +160,6 @@ __all__ = [
     "list_mlip_frontends",
     "lower_all_pairs_o_n2_to_o_n",
     "lower_singularity_surrogate",
-    "molecular_abi_bridge",
     "morton_reorder_atoms",
     "pack_csr_neighbors",
     "plan_cluster_nonbonded",

@@ -19,7 +19,8 @@ from .core.system import load
 from .core.toml_io import convert_gpumd_run_in
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Build the ``gmd-py`` command-line argument parser."""
     parser = argparse.ArgumentParser(
         prog="gmd-py",
         description="GenerativeMD Python driver: AOT potential compilation, format conversion, and TOML runner.",
@@ -67,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         "--precision",
         default="fp32",
         choices=VALID_CUDA_PRECISIONS,
+        help="Target numeric precision mode (default: fp32)",
     )
     p_comp.add_argument(
         "--target",
@@ -115,7 +117,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Verify README.md is in sync without writing",
     )
+    return parser
 
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.cmd == "setup-compiler":
         pth = setup_gqc_compiler(
