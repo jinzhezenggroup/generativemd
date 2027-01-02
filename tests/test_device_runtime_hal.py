@@ -17,12 +17,15 @@ RUNTIME_DIR = SRC_DIR / "runtime"
 
 _CPP_HAL_TEST_SRC = r"""
 #include "gmd_device_runtime.hpp"
+#include "gmd_dynamic_library.hpp"
 #include "gmd_fft_runtime.hpp"
 
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 int main() {
@@ -146,6 +149,58 @@ int main() {
   assert(fft_threw);
   fft.destroy();
 
+  // 7. Move-only RAII DynamicLibrary checks (process_symbol, error propagation, move, close).
+  static_assert(!std::is_copy_constructible_v<DynamicLibrary>, "DynamicLibrary must be move-only");
+  static_assert(!std::is_copy_assignable_v<DynamicLibrary>, "DynamicLibrary must be move-only");
+  static_assert(std::is_nothrow_move_constructible_v<DynamicLibrary>,
+                "DynamicLibrary must be nothrow move-constructible");
+  static_assert(std::is_nothrow_move_assignable_v<DynamicLibrary>,
+                "DynamicLibrary must be nothrow move-assignable");
+  DynamicLibrary empty_lib;
+  assert(!empty_lib.is_open());
+  assert(!static_cast<bool>(empty_lib));
+  assert(empty_lib.native_handle() == nullptr);
+  assert(empty_lib.raw_symbol("strlen") == nullptr);
+  empty_lib.close();
+  assert(empty_lib.release() == nullptr);
+
+  using StrlenFn = size_t (*)(const char*);
+  auto* fn_strlen = DynamicLibrary::process_symbol<StrlenFn>("strlen");
+  assert(fn_strlen != nullptr);
+  assert(fn_strlen("generativemd") == 12);
+
+  std::string dl_err;
+  assert(!empty_lib.open("/nonexistent/path/lib_does_not_exist_gmd.so", DlOpenMode::NowLocal,
+                         &dl_err));
+  assert(!dl_err.empty());
+
+  std::string first_err;
+  DynamicLibrary miss = DynamicLibrary::open_first(
+      {"/nonexistent/a_gmd.so", "/nonexistent/b_gmd.so"}, DlOpenMode::NowLocal, &first_err);
+  assert(!miss);
+  assert(!first_err.empty());
+
+  bool threw_open = false;
+  try {
+    (void)DynamicLibrary::open_or_throw("/nonexistent/c_gmd.so", DlOpenMode::NowLocal, "unit_test");
+  } catch (const std::runtime_error& ex) {
+    threw_open = (std::string(ex.what()).find("unit_test") != std::string::npos);
+  }
+  assert(threw_open);
+
+  bool threw_sym = false;
+  try {
+    (void)empty_lib.require_symbol<StrlenFn>("missing_sym", "unit_test");
+  } catch (const std::runtime_error& ex) {
+    threw_sym = (std::string(ex.what()).find("missing_sym") != std::string::npos);
+  }
+  assert(threw_sym);
+
+  DynamicLibrary moved_lib(std::move(miss));
+  assert(!moved_lib);
+  empty_lib = std::move(moved_lib);
+  assert(!empty_lib);
+
   destroy_events_all(ev);
   destroy_streams_all(stream);
   return 0;
@@ -179,6 +234,7 @@ def test_device_runtime_hal_cpu_cpp17_unit(tmp_path: Path) -> None:
         "-Werror",
         f"-I{RUNTIME_DIR}",
         str(src),
+        "-ldl",
         "-o",
         str(exe),
     ]
@@ -334,4 +390,43 @@ def test_host_engine_and_parallel_are_pure_cpp17() -> None:
     assert not bad_tokens, (
         "Host code outside src/runtime/ must use GMD_HAS_GPU and gmd::dev::Vec4f/Vec4i:\n"
         + "\n".join(bad_tokens)
+    )
+
+
+def test_dlfcn_isolated_to_dynamic_library_header() -> None:
+    """Enforce ZERO direct `<dlfcn.h>` or raw dlopen/dlsym/dlclose/dlerror outside `gmd_dynamic_library.hpp`."""
+    dynlib_hdr = RUNTIME_DIR / "gmd_dynamic_library.hpp"
+    assert dynlib_hdr.is_file(), f"Missing RAII dynamic library header: {dynlib_hdr}"
+
+    forbidden = re.compile(
+        r"""
+        \#\s*include\s*<\s*dlfcn\.h\s*>
+        | \b(?:dlopen|dlsym|dlclose|dlerror
+              |RTLD_NOW|RTLD_LAZY|RTLD_LOCAL|RTLD_GLOBAL|RTLD_DEFAULT|RTLD_NEXT)\b
+        """,
+        re.VERBOSE,
+    )
+
+    offenders: list[str] = []
+    for path in sorted(SRC_DIR.rglob("*")):
+        if not path.is_file() or path.suffix not in {
+            ".h",
+            ".hpp",
+            ".cuh",
+            ".c",
+            ".cpp",
+            ".cu",
+        }:
+            continue
+        if path.resolve() == dynlib_hdr.resolve():
+            continue
+        cleaned = _strip_cpp_comments_and_strings(path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            match = forbidden.search(line)
+            if match:
+                offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {match.group(0)}")
+
+    assert not offenders, (
+        "All dynamic library loading under src/ must use gmd::dev::DynamicLibrary "
+        "(src/runtime/gmd_dynamic_library.hpp):\n" + "\n".join(offenders)
     )

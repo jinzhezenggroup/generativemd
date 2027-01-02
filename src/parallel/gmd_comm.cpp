@@ -4,9 +4,9 @@
 
 #include "generativemd/gmd_parallel_api.h"
 #include "gmd_comm.hpp"
+#include "gmd_dynamic_library.hpp"
 
 #include <arpa/inet.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -784,13 +784,16 @@ bool CommBackend::cuda_aware_mpi() const {
         }
       }
       // Runtime-probe OpenMPI (`MPIX_Query_cuda_support`) and MPICH (`MPIX_GPU_query_support`)
-      // via dlsym so libgmd_core has zero link-time dependency on vendor-specific MPIX symbols.
+      // via DynamicLibrary::process_symbol so libgmd_core has zero link-time dependency on
+      // vendor-specific MPIX symbols.
       using OmpiQueryFn = int (*)();
-      if (auto* fn = reinterpret_cast<OmpiQueryFn>(dlsym(RTLD_DEFAULT, "MPIX_Query_cuda_support"))) {
+      if (auto* fn = gmd::dev::DynamicLibrary::process_symbol<OmpiQueryFn>(
+              "MPIX_Query_cuda_support")) {
         if (fn() == 1) return true;
       }
       using MpichQueryFn = int (*)(int, int*);
-      if (auto* fn = reinterpret_cast<MpichQueryFn>(dlsym(RTLD_DEFAULT, "MPIX_GPU_query_support"))) {
+      if (auto* fn = gmd::dev::DynamicLibrary::process_symbol<MpichQueryFn>(
+              "MPIX_GPU_query_support")) {
         int flag = 0;
         if (fn(0 /* MPIX_GPU_SUPPORT_CUDA */, &flag) == MPI_SUCCESS && flag != 0) return true;
       }

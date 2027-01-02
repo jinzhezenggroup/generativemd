@@ -9,6 +9,7 @@
 #define GENERATIVEMD_GMD_FFT_RUNTIME_HPP
 
 #include "gmd_device_runtime.hpp"
+#include "gmd_dynamic_library.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -18,9 +19,7 @@
 
 #ifdef GMD_HAS_CUDA
 #include <cufft.h>
-#include <dlfcn.h>
 #elif defined(GMD_HAS_HIP)
-#include <dlfcn.h>
 #include <hipfft/hipfft.h>
 #endif
 
@@ -56,19 +55,29 @@ struct CufftApi {
 inline const CufftApi& load_cufft_api() {
   static const CufftApi api = []() -> CufftApi {
     CufftApi a{};
-    auto bind_from = [&](void* h) -> bool {
-      a.plan3d = reinterpret_cast<CufftApi::Plan3dFn>(dlsym(h, "cufftPlan3d"));
-      a.set_stream = reinterpret_cast<CufftApi::SetStreamFn>(dlsym(h, "cufftSetStream"));
-      a.exec_d2z = reinterpret_cast<CufftApi::ExecD2ZFn>(dlsym(h, "cufftExecD2Z"));
-      a.exec_z2d = reinterpret_cast<CufftApi::ExecZ2DFn>(dlsym(h, "cufftExecZ2D"));
-      a.exec_r2c = reinterpret_cast<CufftApi::ExecR2CFn>(dlsym(h, "cufftExecR2C"));
-      a.exec_c2r = reinterpret_cast<CufftApi::ExecC2RFn>(dlsym(h, "cufftExecC2R"));
-      a.destroy = reinterpret_cast<CufftApi::DestroyFn>(dlsym(h, "cufftDestroy"));
+    auto bind_process = [&]() -> bool {
+      a.plan3d = DynamicLibrary::process_symbol<CufftApi::Plan3dFn>("cufftPlan3d");
+      a.set_stream = DynamicLibrary::process_symbol<CufftApi::SetStreamFn>("cufftSetStream");
+      a.exec_d2z = DynamicLibrary::process_symbol<CufftApi::ExecD2ZFn>("cufftExecD2Z");
+      a.exec_z2d = DynamicLibrary::process_symbol<CufftApi::ExecZ2DFn>("cufftExecZ2D");
+      a.exec_r2c = DynamicLibrary::process_symbol<CufftApi::ExecR2CFn>("cufftExecR2C");
+      a.exec_c2r = DynamicLibrary::process_symbol<CufftApi::ExecC2RFn>("cufftExecC2R");
+      a.destroy = DynamicLibrary::process_symbol<CufftApi::DestroyFn>("cufftDestroy");
+      return a.plan3d && a.set_stream && a.exec_d2z && a.exec_z2d && a.destroy;
+    };
+    auto bind_lib = [&](const DynamicLibrary& lib) -> bool {
+      a.plan3d = lib.symbol<CufftApi::Plan3dFn>("cufftPlan3d");
+      a.set_stream = lib.symbol<CufftApi::SetStreamFn>("cufftSetStream");
+      a.exec_d2z = lib.symbol<CufftApi::ExecD2ZFn>("cufftExecD2Z");
+      a.exec_z2d = lib.symbol<CufftApi::ExecZ2DFn>("cufftExecZ2D");
+      a.exec_r2c = lib.symbol<CufftApi::ExecR2CFn>("cufftExecR2C");
+      a.exec_c2r = lib.symbol<CufftApi::ExecC2RFn>("cufftExecC2R");
+      a.destroy = lib.symbol<CufftApi::DestroyFn>("cufftDestroy");
       return a.plan3d && a.set_stream && a.exec_d2z && a.exec_z2d && a.destroy;
     };
 
     // 1. Reuse already-loaded libcufft (e.g. preloaded by Python from `nvidia-cufft-cu12`).
-    if (bind_from(RTLD_DEFAULT)) return a;
+    if (bind_process()) return a;
 
     std::vector<std::string> candidates;
     if (const char* env = std::getenv("GMD_CUFFT_LIB"); env && env[0]) {
@@ -89,13 +98,13 @@ inline const CufftApi& load_cufft_api() {
     candidates.emplace_back("/usr/local/cuda/lib64/libcufft.so");
 
     for (const auto& name : candidates) {
-      void* h = dlopen(name.c_str(), RTLD_LAZY | RTLD_GLOBAL);
-      if (h) {
-        if (bind_from(h)) {
-          a.handle = h;
+      DynamicLibrary lib;
+      if (lib.open(name, DlOpenMode::LazyGlobal)) {
+        if (bind_lib(lib)) {
+          // Intentionally detach for process lifetime so static teardown never dlcloses cuFFT.
+          a.handle = lib.release();
           return a;
         }
-        dlclose(h);
       }
     }
     return CufftApi{};
@@ -218,18 +227,28 @@ struct HipfftApi {
 inline const HipfftApi& load_hipfft_api() {
   static const HipfftApi api = []() -> HipfftApi {
     HipfftApi a{};
-    auto bind_from = [&](void* h) -> bool {
-      a.plan3d = reinterpret_cast<HipfftApi::Plan3dFn>(dlsym(h, "hipfftPlan3d"));
-      a.set_stream = reinterpret_cast<HipfftApi::SetStreamFn>(dlsym(h, "hipfftSetStream"));
-      a.exec_d2z = reinterpret_cast<HipfftApi::ExecD2ZFn>(dlsym(h, "hipfftExecD2Z"));
-      a.exec_z2d = reinterpret_cast<HipfftApi::ExecZ2DFn>(dlsym(h, "hipfftExecZ2D"));
-      a.exec_r2c = reinterpret_cast<HipfftApi::ExecR2CFn>(dlsym(h, "hipfftExecR2C"));
-      a.exec_c2r = reinterpret_cast<HipfftApi::ExecC2RFn>(dlsym(h, "hipfftExecC2R"));
-      a.destroy = reinterpret_cast<HipfftApi::DestroyFn>(dlsym(h, "hipfftDestroy"));
+    auto bind_process = [&]() -> bool {
+      a.plan3d = DynamicLibrary::process_symbol<HipfftApi::Plan3dFn>("hipfftPlan3d");
+      a.set_stream = DynamicLibrary::process_symbol<HipfftApi::SetStreamFn>("hipfftSetStream");
+      a.exec_d2z = DynamicLibrary::process_symbol<HipfftApi::ExecD2ZFn>("hipfftExecD2Z");
+      a.exec_z2d = DynamicLibrary::process_symbol<HipfftApi::ExecZ2DFn>("hipfftExecZ2D");
+      a.exec_r2c = DynamicLibrary::process_symbol<HipfftApi::ExecR2CFn>("hipfftExecR2C");
+      a.exec_c2r = DynamicLibrary::process_symbol<HipfftApi::ExecC2RFn>("hipfftExecC2R");
+      a.destroy = DynamicLibrary::process_symbol<HipfftApi::DestroyFn>("hipfftDestroy");
+      return a.plan3d && a.set_stream && a.exec_d2z && a.exec_z2d && a.destroy;
+    };
+    auto bind_lib = [&](const DynamicLibrary& lib) -> bool {
+      a.plan3d = lib.symbol<HipfftApi::Plan3dFn>("hipfftPlan3d");
+      a.set_stream = lib.symbol<HipfftApi::SetStreamFn>("hipfftSetStream");
+      a.exec_d2z = lib.symbol<HipfftApi::ExecD2ZFn>("hipfftExecD2Z");
+      a.exec_z2d = lib.symbol<HipfftApi::ExecZ2DFn>("hipfftExecZ2D");
+      a.exec_r2c = lib.symbol<HipfftApi::ExecR2CFn>("hipfftExecR2C");
+      a.exec_c2r = lib.symbol<HipfftApi::ExecC2RFn>("hipfftExecC2R");
+      a.destroy = lib.symbol<HipfftApi::DestroyFn>("hipfftDestroy");
       return a.plan3d && a.set_stream && a.exec_d2z && a.exec_z2d && a.destroy;
     };
 
-    if (bind_from(RTLD_DEFAULT)) return a;
+    if (bind_process()) return a;
 
     std::vector<std::string> candidates;
     if (const char* env = std::getenv("GMD_HIPFFT_LIB"); env && env[0]) {
@@ -247,13 +266,13 @@ inline const HipfftApi& load_hipfft_api() {
     candidates.emplace_back("/opt/rocm/lib/libhipfft.so");
 
     for (const auto& name : candidates) {
-      void* h = dlopen(name.c_str(), RTLD_LAZY | RTLD_GLOBAL);
-      if (h) {
-        if (bind_from(h)) {
-          a.handle = h;
+      DynamicLibrary lib;
+      if (lib.open(name, DlOpenMode::LazyGlobal)) {
+        if (bind_lib(lib)) {
+          // Intentionally detach for process lifetime so static teardown never dlcloses hipFFT.
+          a.handle = lib.release();
           return a;
         }
-        dlclose(h);
       }
     }
     return HipfftApi{};
