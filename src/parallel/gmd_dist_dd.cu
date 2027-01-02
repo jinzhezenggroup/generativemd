@@ -54,41 +54,6 @@ namespace {
 
 thread_local std::string g_dist_dd_last_error;
 
-#ifdef GMD_HAS_CUDA
-// Tag-seeded Langevin thermostat kernel so stochastic thermal noise depends ONLY on
-// `(seed, step, global_atom_tag)` — making distributed trajectories invariant to brick count!
-inline __global__ void langevin_global_tag_kernel(
-    int32_t nlocal,
-    uint64_t step_seed,
-    double c1,
-    double c2_base,
-    const int32_t* __restrict__ d_tag,
-    const double* __restrict__ d_inv_mass,
-    double* __restrict__ d_v) {
-  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= nlocal) return;
-  const double inv_m = d_inv_mass[i];
-  if (inv_m <= 0.0) return;
-
-  const uint64_t gid = static_cast<uint64_t>(d_tag[i] - 1);
-  const uint64_t base = step_seed ^ (gid * 0x9e3779b97f4a7c15ULL);
-  const double u1 = gmd::u01(gmd::splitmix64(base + 1ULL));
-  const double u2 = gmd::u01(gmd::splitmix64(base + 2ULL));
-  const double u3 = gmd::u01(gmd::splitmix64(base + 3ULL));
-  const double u4 = gmd::u01(gmd::splitmix64(base + 4ULL));
-  const double r1 = sqrt(-2.0 * log(u1));
-  const double r2 = sqrt(-2.0 * log(u3));
-  const double g0 = r1 * cos(2.0 * gmd::kPi * u2);
-  const double g1 = r1 * sin(2.0 * gmd::kPi * u2);
-  const double g2 = r2 * cos(2.0 * gmd::kPi * u4);
-
-  const double sd = c2_base * sqrt(inv_m);
-  d_v[3 * i + 0] = c1 * d_v[3 * i + 0] + sd * g0;
-  d_v[3 * i + 1] = c1 * d_v[3 * i + 1] + sd * g1;
-  d_v[3 * i + 2] = c1 * d_v[3 * i + 2] + sd * g2;
-}
-#endif
-
 struct OwnedAtomRecord {
   int32_t global_idx;  // 0-based global index in [0 .. n_total)
   int32_t species;     // 0-based species index (or direct model type for single-model)
@@ -827,16 +792,18 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
         const bool is_self = (sw.dst_rank == my_rank && sw.src_rank == my_rank);
         if (is_self) {
           if (n_send > 0) {
-            gmd::gather_shifted_vec3_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
+            GMD_DIST_CUDA_TRY(gmd::compiled_ops::launch_gather_shifted_vec3(
                 n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, nullptr, sw.shift[0], sw.shift[1],
-                sw.shift[2], d_x + static_cast<size_t>(sw.recv_start) * 3);
+                sw.shift[2], d_x + static_cast<size_t>(sw.recv_start) * 3,
+                static_cast<uint32_t>((n_send + 255) / 256), 256u, 0, stream));
           }
           continue;
         }
         if (n_send > 0) {
-          gmd::gather_shifted_vec3_kernel<<<(n_send + 255) / 256, 256, 0, stream>>>(
+          GMD_DIST_CUDA_TRY(gmd::compiled_ops::launch_gather_shifted_vec3(
               n_send, d_x, d_swap_send_idx + sw.gpu_idx_offset, nullptr, sw.shift[0], sw.shift[1],
-              sw.shift[2], d_swap_send_buf);
+              sw.shift[2], d_swap_send_buf,
+              static_cast<uint32_t>((n_send + 255) / 256), 256u, 0, stream));
         }
         const size_t send_bytes = static_cast<size_t>(n_send) * 3 * sizeof(double);
         const size_t recv_bytes = static_cast<size_t>(n_recv) * 3 * sizeof(double);
@@ -1008,8 +975,9 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
               (n_send_back > 0) ? (d_f + static_cast<size_t>(sw.recv_start) * 3) : nullptr;
           if (is_self) {
             if (n_recv_back > 0) {
-              gmd::scatter_add_vec3_kernel<true><<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
-                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, src_f_dev, d_f);
+              GMD_DIST_CUDA_TRY(gmd::compiled_ops::launch_scatter_add_vec3_atomic(
+                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, src_f_dev, d_f,
+                  static_cast<uint32_t>((n_recv_back + 255) / 256), 256u, 0, stream));
             }
             continue;
           }
@@ -1021,8 +989,9 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
                                  n_recv_back > 0 ? d_swap_recv_buf : nullptr, recv_bytes,
                                  sw.dst_rank, 2500 + s_idx);
             if (n_recv_back > 0) {
-              gmd::scatter_add_vec3_kernel<true><<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
-                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, d_swap_recv_buf, d_f);
+              GMD_DIST_CUDA_TRY(gmd::compiled_ops::launch_scatter_add_vec3_atomic(
+                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, d_swap_recv_buf, d_f,
+                  static_cast<uint32_t>((n_recv_back + 255) / 256), 256u, 0, stream));
             }
           } else {
             if (n_send_back > 0) {
@@ -1038,8 +1007,9 @@ struct gmd_dist_dd_t : gmd::DdNonbondedHostData
               gmd::dev::copy_h2d_async(d_swap_recv_buf, h_pin_recv_buf,
                                        static_cast<size_t>(n_recv_back) * 3, stream,
                                        "dist.rev_recv");
-              gmd::scatter_add_vec3_kernel<true><<<(n_recv_back + 255) / 256, 256, 0, stream>>>(
-                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, d_swap_recv_buf, d_f);
+              GMD_DIST_CUDA_TRY(gmd::compiled_ops::launch_scatter_add_vec3_atomic(
+                  n_recv_back, 1.0, d_swap_send_idx + sw.gpu_idx_offset, d_swap_recv_buf, d_f,
+                  static_cast<uint32_t>((n_recv_back + 255) / 256), 256u, 0, stream));
             }
           }
         }
@@ -2396,14 +2366,13 @@ int32_t gmd_dist_dd_run_stage(gmd_dist_dd_handle_t handle,
       if (handle->use_cuda) {
         if (handle->nlocal > 0) {
           gmd::dev::set_device(handle->device_id, "dist.verlet_half2");
-          const int blk = (handle->nlocal + 255) / 256;
           GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
               handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
               handle->stream));
           if (use_langevin) {
-            langevin_global_tag_kernel<<<blk, 256, 0, handle->stream>>>(
-                handle->nlocal, step_seed, lang_c1, lang_c2_base,
-                handle->d_tag, handle->d_inv_mass, handle->d_v);
+            GMD_DIST_CUDA_TRY(gmd::compiled_loops::launch_langevin_global_tag(
+                handle->nlocal, lang_c1, lang_c2_base, step_seed, nullptr,
+                handle->d_tag, handle->d_inv_mass, handle->d_v, handle->stream));
           }
         }
       } else

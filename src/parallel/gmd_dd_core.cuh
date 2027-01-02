@@ -330,8 +330,11 @@ struct DdGpuSubdomain {
     if (!single_model_direct_types && !models.empty() && nall > 0) {
       const int blk_all = (nall + 255) / 256;
       for (auto& m : models) {
-        remap_model_types_kernel<<<blk_all, 256, 0, stream>>>(
-            nall, d_sys_type, m.d_sys_to_model, m.d_model_type);
+        dev::check_status(
+            compiled_ops::launch_remap_model_types(
+                nall, d_sys_type, m.d_sys_to_model, m.d_model_type,
+                static_cast<uint32_t>(blk_all), 256u, 0, stream),
+            "dd.remap_model_types");
       }
     }
     if (nlocal > 0 && build_nlist) {

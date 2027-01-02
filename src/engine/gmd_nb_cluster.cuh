@@ -64,44 +64,8 @@ inline __global__ void compute_col_z_keys_kernel(
   if (d_col_cnt != nullptr) atomicAdd(d_col_cnt + col, 1);
 }
 
-template <bool kFromBounds = false>
-inline __global__ void counts_to_cluster_counts_kernel(
-    int32_t n_buckets,
-    const int32_t* __restrict__ d_cnt_or_off,
-    int32_t* __restrict__ d_c_cnt,
-    const int32_t* __restrict__ d_seg_id_1b = nullptr) {
-  const int32_t b = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (b >= n_buckets) return;
-  if constexpr (kFromBounds) {
-    const int32_t n_segs = __ldg(d_seg_id_1b + n_buckets - 1);
-    if (b < n_segs) {
-      const int32_t cnt = __ldg(d_cnt_or_off + b + 1) - __ldg(d_cnt_or_off + b);
-      d_c_cnt[b] = (cnt + 7) >> 3;
-    } else {
-      d_c_cnt[b] = 0;
-    }
-  } else {
-    d_c_cnt[b] = (d_cnt_or_off[b] + 7) >> 3;
-  }
-}
-
-// Unified cluster slot initializer supporting generic atom clusters (d_c_owner/d_ctype/d_c_q),
-// shift-based solute clusters (d_c_shift/d_ctype/d_c_q), and water clusters (d_c_shift only).
-inline __global__ void init_cluster_slots_empty_kernel(
-    int32_t total_slots,
-    int32_t* __restrict__ d_c2a,
-    int32_t* __restrict__ d_c_owner,
-    int32_t* __restrict__ d_ctype,
-    float* __restrict__ d_c_q,
-    int4* __restrict__ d_c_shift = nullptr) {
-  const int32_t slot = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (slot >= total_slots) return;
-  d_c2a[slot] = -1;
-  if (d_c_owner) d_c_owner[slot] = -1;
-  if (d_ctype) d_ctype[slot] = -1;
-  if (d_c_q) d_c_q[slot] = 0.0f;
-  if (d_c_shift) d_c_shift[slot] = make_int4(0, 0, 0, 0);
-}
+// `counts_to_cluster_counts_*` and `init_cluster_slots_empty` are compiled via
+// generative-compiler into `gmd_lowir_ops.cuh` (`gmd::compiled_ops`).
 
 // Scatter sorted local atoms directly into per-column 8-atom clusters (never crossing columns).
 inline __global__ void scatter_local_col_clusters_kernel(
@@ -1002,8 +966,11 @@ struct GpuClusterNbState {
                                   d_idx_in, d_idx_out, nlocal, 0, 32, stream, "nb.sort_local");
       dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_bkt_cnt, d_bkt_a_off, n_cols + 1,
                                stream, "nb.scan_col_a");
-      counts_to_cluster_counts_kernel<<<(n_cols + 255) / 256, 256, 0, stream>>>(
-          n_cols, d_bkt_cnt, d_bkt_c_cnt);
+      dev::check_status(
+          compiled_ops::launch_counts_to_cluster_counts_direct(
+              n_cols, d_bkt_cnt, d_bkt_c_cnt, nullptr,
+              static_cast<uint32_t>((n_cols + 255) / 256), 256u, 0, stream),
+          "nb.counts_to_clusters_col");
       dev::zero_async(d_bkt_c_cnt + n_cols, 1, stream, "nb.zero_col_sentinel");
       dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_bkt_c_cnt, d_bkt_c_off, n_cols + 1,
                                stream, "nb.scan_col_c");
@@ -1023,8 +990,11 @@ struct GpuClusterNbState {
           static_cast<double>(gy) / span[1],
           static_cast<double>(gz) / span[2],
           gx, gy, gz, d_x, d_ghost_cell, d_cell_cnt);
-      counts_to_cluster_counts_kernel<<<(n_gcells + 255) / 256, 256, 0, stream>>>(
-          n_gcells, d_cell_cnt, d_bkt_c_cnt);
+      dev::check_status(
+          compiled_ops::launch_counts_to_cluster_counts_direct(
+              n_gcells, d_cell_cnt, d_bkt_c_cnt, nullptr,
+              static_cast<uint32_t>((n_gcells + 255) / 256), 256u, 0, stream),
+          "nb.counts_to_clusters_gcell");
       dev::zero_async(d_bkt_c_cnt + n_gcells, 1, stream, "nb.zero_gcell_sentinel");
       dev::exclusive_sum_async(d_sort_tmp, sort_tmp_bytes, d_bkt_c_cnt, d_cell_start,
                                n_gcells + 1, stream, "nb.scan_gcell");
@@ -1036,8 +1006,11 @@ struct GpuClusterNbState {
     n_call = n_ci + n_cg;
     ensure_cluster_cap(n_call);
     if (n_call > 0) {
-      init_cluster_slots_empty_kernel<<<(n_call * 8 + 255) / 256, 256, 0, stream>>>(
-          n_call * 8, d_c2a, d_c_owner, d_ctype, d_c_q);
+      dev::check_status(
+          compiled_ops::launch_init_cluster_slots_empty(
+              n_call * 8, d_c2a, d_c_owner, d_ctype, d_c_q, nullptr,
+              static_cast<uint32_t>((n_call * 8 + 255) / 256), 256u, 0, stream),
+          "nb.init_slots");
     }
     if (nlocal > 0) {
       scatter_local_col_clusters_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(

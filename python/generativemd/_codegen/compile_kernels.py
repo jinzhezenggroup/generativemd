@@ -54,6 +54,13 @@ REQUIRED_COMPILER_CONTRACT: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
             "emit_dense_fourier_pair_header",
         ),
     ),
+    (
+        "generative_compiler.low_ir.target_backend",
+        (
+            "compile_low_ir_for_target",
+            "emit_low_ir_dual_header",
+        ),
+    ),
 )
 
 CODEGEN_TARGETS: Final[tuple[str, ...]] = (
@@ -64,6 +71,7 @@ CODEGEN_TARGETS: Final[tuple[str, ...]] = (
     "pairs",
     "frames",
     "dense_fourier",
+    "lowir_ops",
 )
 
 
@@ -253,6 +261,19 @@ def generate_target_headers(
         w = _write_if_changed(out_dir / "gmd_dense_fourier.cuh", dfp_hdr)
         return {"sincos_fused": 0, "written": int(w)}
 
+    if target == "lowir_ops":
+        from generative_compiler.low_ir.target_backend import emit_low_ir_dual_header
+
+        from generativemd._codegen.tier1_specs import tier1_ops_low_ir_module
+
+        ops_hdr = emit_low_ir_dual_header(
+            tier1_ops_low_ir_module(),
+            namespace="gmd::compiled_ops",
+            device_target=device_target,
+        )
+        w = _write_if_changed(out_dir / "gmd_lowir_ops.cuh", ops_hdr)
+        return {"sincos_fused": 0, "written": int(w)}
+
     msg = f"Unknown codegen target {target!r}; expected one of {CODEGEN_TARGETS}"
     raise ValueError(msg)
 
@@ -321,6 +342,22 @@ def compile_integrator_loops_for_target(
         "compiled_specs": tuple(s.name for s in eligible),
         "skipped_specs": tuple(skipped),
     }
+
+
+def compile_lowir_ops_for_target(
+    target_name: LowIrTarget,
+    *,
+    capabilities: TargetCapabilities | None = None,
+    atomic_free_only: bool = False,
+) -> TargetCodegenArtifact:
+    """Compile Tier-1 structural MD kernels through ``low_ir`` for any target."""
+    _ensure_python_root()
+    from generative_compiler.low_ir.target_backend import compile_low_ir_for_target
+
+    from generativemd._codegen.tier1_specs import tier1_ops_low_ir_module
+
+    mod = tier1_ops_low_ir_module(atomic_free_only=atomic_free_only)
+    return compile_low_ir_for_target(mod, target_name, capabilities=capabilities)
 
 
 def main(argv: list[str] | None = None) -> int:

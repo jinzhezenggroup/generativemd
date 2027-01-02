@@ -464,14 +464,16 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
         }
       }
       if (dom.self_count > 0) {
-        gmd::gather_shifted_vec3_kernel<<<(dom.self_count + 255) / 256, 256, 0, dom.stream>>>(
+        GMD_DD_CUDA_TRY(gmd::compiled_ops::launch_gather_shifted_vec3(
             dom.self_count, dom.d_x, dom.d_self_src_idx, dom.d_self_shift, 0.0, 0.0, 0.0,
-            dom.d_x + static_cast<size_t>(dom.self_slot_offset) * 3);
+            dom.d_x + static_cast<size_t>(dom.self_slot_offset) * 3,
+            static_cast<uint32_t>((dom.self_count + 255) / 256), 256u, 0, dom.stream));
       }
       if (dom.out_total > 0) {
-        gmd::gather_shifted_vec3_kernel<<<(dom.out_total + 255) / 256, 256, 0, dom.stream>>>(
+        GMD_DD_CUDA_TRY(gmd::compiled_ops::launch_gather_shifted_vec3(
             dom.out_total, dom.d_x, dom.d_out_src_idx, dom.d_out_shift, 0.0, 0.0, 0.0,
-            dom.d_out_send_x);
+            dom.d_out_send_x, static_cast<uint32_t>((dom.out_total + 255) / 256), 256u, 0,
+            dom.stream));
         gmd::dev::record_event(dom.ev_pack, dom.stream, "dd.record_pack");
       }
     }
@@ -565,8 +567,9 @@ struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
                                       static_cast<size_t>(L.count) * 3, sdom.stream,
                                       "dd.rev_peer_copy");
           }
-          gmd::scatter_add_vec3_kernel<true><<<(sdom.out_total + 255) / 256, 256, 0, sdom.stream>>>(
-              sdom.out_total, 1.0, sdom.d_out_src_idx, sdom.d_out_recv_f, sdom.d_f);
+          GMD_DD_CUDA_TRY(gmd::compiled_ops::launch_scatter_add_vec3_atomic(
+              sdom.out_total, 1.0, sdom.d_out_src_idx, sdom.d_out_recv_f, sdom.d_f,
+              static_cast<uint32_t>((sdom.out_total + 255) / 256), 256u, 0, sdom.stream));
         }
         gmd::dev::record_event(sdom.ev_rev_done, sdom.stream, "dd.record_rev_done");
       }
