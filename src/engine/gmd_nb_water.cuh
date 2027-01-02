@@ -1081,16 +1081,22 @@ struct GpuWaterClusterNbState {
           n_water, cell, d_water_atoms, d_x, d_x_hold, d_tag);
     }
     if (n_solute > 0) {
-      wrap_and_hold_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, cell, d_x, d_x_hold, d_tag, d_solute_atoms);
+      dev::check_status(
+          compiled_spatial::launch_wrap_and_hold(
+              n_solute, GMD_CELL_ARGS(cell), d_x, d_x_hold, d_tag, d_solute_atoms,
+              static_cast<uint32_t>((n_solute + 255) / 256), 256u, 0, stream),
+          "nbw.wrap_and_hold_solute");
     }
   }
 
   void wrap_and_hold_solute_only(const GmdBox& cell, double* d_x, double* d_x_hold, int32_t* d_tag,
                                  dev::StreamHandle stream) const {
     if (n_solute > 0) {
-      wrap_and_hold_kernel<<<(n_solute + 255) / 256, 256, 0, stream>>>(
-          n_solute, cell, d_x, d_x_hold, d_tag, d_solute_atoms);
+      dev::check_status(
+          compiled_spatial::launch_wrap_and_hold(
+              n_solute, GMD_CELL_ARGS(cell), d_x, d_x_hold, d_tag, d_solute_atoms,
+              static_cast<uint32_t>((n_solute + 255) / 256), 256u, 0, stream),
+          "nbw.wrap_and_hold_solute");
     }
   }
 

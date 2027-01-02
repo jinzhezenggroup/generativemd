@@ -624,8 +624,9 @@ struct gmd_engine_t {
     }
 
     // 1. Wrap periodic coordinates & snapshot x_hold, then place virtual sites.
-    gmd::wrap_and_hold_kernel<<<blk_n, 256, 0, stream>>>(
-        nlocal, cell, d_x, d_x_hold, d_tag);
+    GMD_CUDA_TRY(gmd::compiled_spatial::launch_wrap_and_hold(
+        nlocal, GMD_CELL_ARGS(cell), d_x, d_x_hold, d_tag, nullptr,
+        static_cast<uint32_t>(blk_n), 256u, 0, stream));
     if (n_vsites > 0) {
       const int32_t pmask = (cell.pbc[0] ? 1 : 0) | (cell.pbc[1] ? 2 : 0) | (cell.pbc[2] ? 4 : 0);
       GMD_CUDA_TRY(gmd::compiled_frames::launch_place_virtual_sites(
@@ -638,9 +639,10 @@ struct gmd_engine_t {
     int32_t nghost = 0;
     if (ghost_rcut > 0.0 && (n_img[0] > 0 || n_img[1] > 0 || n_img[2] > 0)) {
       gmd::dev::zero_async(d_ghost_counts + nlocal, 1, stream, "engine.zero_ghost_tail");
-      gmd::ghosts_kernel<false><<<blk_n, 256, 0, stream>>>(
-          nlocal, cell, n_img[0], n_img[1], n_img[2], r_list, d_x,
-          nullptr, nullptr, d_ghost_counts, nullptr, nullptr);
+      GMD_CUDA_TRY(gmd::compiled_spatial::launch_ghosts_count(
+          nlocal, GMD_CELL_ARGS(cell), n_img[0], n_img[1], n_img[2], r_list, d_x,
+          nullptr, nullptr, d_ghost_counts, nullptr, nullptr,
+          static_cast<uint32_t>(blk_n), 256u, 0, stream));
 
       size_t tmp_bytes = cub_tmp_bytes;
       gmd::dev::exclusive_sum_async(d_cub_tmp, tmp_bytes, d_ghost_counts, d_ghost_off, nlocal + 1,
@@ -655,9 +657,11 @@ struct gmd_engine_t {
       ensure_ghost_cap(nghost);
 
       if (nghost > 0) {
-        gmd::ghosts_kernel<true><<<blk_n, 256, 0, stream>>>(
-            nlocal, cell, n_img[0], n_img[1], n_img[2], r_list,
-            d_x, d_sys_type, d_tag, d_ghost_off, d_ghost_owner, d_ghost_shift);
+        GMD_CUDA_TRY(gmd::compiled_spatial::launch_ghosts_fill(
+            nlocal, GMD_CELL_ARGS(cell), n_img[0], n_img[1], n_img[2], r_list,
+            d_x, d_sys_type, d_tag, d_ghost_off, d_ghost_owner,
+            reinterpret_cast<int32_t*>(d_ghost_shift),
+            static_cast<uint32_t>(blk_n), 256u, 0, stream));
       }
     } else {
       nall = nlocal;
@@ -719,8 +723,12 @@ struct gmd_engine_t {
           d_vsite_types, d_vsite_atoms, d_vsite_params, d_x, nullptr, stream));
     }
     const int blk_all = (nall + 255) / 256;
-    gmd::update_ghosts_and_zero_f_kernel<<<blk_all, 256, 0, stream>>>(
-        nlocal, nall, cell_arg, d_ghost_owner, d_ghost_shift, d_x, d_f, d_cell);
+    const double* d_cell_h6 = (d_cell != nullptr) ? &d_cell->lx : nullptr;
+    GMD_CUDA_TRY(gmd::compiled_spatial::launch_update_ghosts_and_zero_f(
+        nlocal, nall, cell_arg.lx, cell_arg.ly, cell_arg.lz,
+        cell_arg.xy, cell_arg.xz, cell_arg.yz,
+        d_ghost_owner, reinterpret_cast<const int32_t*>(d_ghost_shift), d_x, d_f, d_cell_h6,
+        static_cast<uint32_t>(blk_all), 256u, 0, stream));
   }
 
   double compute_dispersion_lrc(double& vir_diag_add) const {
@@ -966,12 +974,14 @@ struct gmd_engine_t {
         // Dynamic DPRc center_group halo: extract QM center + MM atoms within env_cutoff
         // unwrapped around center[0], build exact compact CSR, run AOT CUDA MLIP, scatter forces.
         gmd::dev::zero_async(m.d_dprc_count, 1, stream, "dprc.zero_count");
-        gmd::dprc_unwrap_centers_kernel<<<(m.dprc_n_center + 63) / 64, 64, 0, stream>>>(
-            m.dprc_n_center, cell, m.d_dprc_centers, d_x, m.d_dprc_center_x);
-        gmd::dprc_select_halo_kernel<<<(nlocal + 255) / 256, 256, 0, stream>>>(
-            nlocal, m.dprc_n_center, m.dprc_env_cutoff * m.dprc_env_cutoff, cell,
+        GMD_CUDA_TRY(gmd::compiled_aux::launch_dprc_unwrap_centers(
+            m.dprc_n_center, GMD_CELL_ARGS(cell), m.d_dprc_centers, d_x, m.d_dprc_center_x,
+            static_cast<uint32_t>((m.dprc_n_center + 63) / 64), 64u, 0, stream));
+        GMD_CUDA_TRY(gmd::compiled_aux::launch_dprc_select_halo(
+            nlocal, m.dprc_n_center, m.dprc_env_cutoff * m.dprc_env_cutoff, GMD_CELL_ARGS(cell),
             d_x, m.d_dprc_center_x, m.d_dprc_is_center, m.d_dprc_types,
-            m.d_dprc_count, m.d_halo_idx, m.d_halo_type, m.d_halo_x);
+            m.d_dprc_count, m.d_halo_idx, m.d_halo_type, m.d_halo_x,
+            static_cast<uint32_t>((nlocal + 255) / 256), 256u, 0, stream));
         gmd::dev::copy_d2h_async(h_scalar_i32, m.d_dprc_count, 1, stream, "dprc.copy_count");
         gmd::dev::sync_stream(stream, "dprc.sync_count");
         const int32_t nhalo = *h_scalar_i32;
@@ -981,8 +991,9 @@ struct gmd_engine_t {
         const double rc_m2 = rc_m * rc_m;
         const int blk_h = (nhalo + 127) / 128;
         gmd::dev::zero_async(m.d_halo_cnt + nhalo, 1, stream, "dprc.zero_tail");
-        gmd::dprc_halo_csr_kernel<false><<<blk_h, 128, 0, stream>>>(
-            nhalo, rc_m2, m.d_halo_x, m.d_halo_cnt, nullptr);
+        GMD_CUDA_TRY(gmd::compiled_aux::launch_dprc_halo_csr_count(
+            nhalo, rc_m2, m.d_halo_x, m.d_halo_cnt, nullptr,
+            static_cast<uint32_t>(blk_h), 128u, 0, stream));
         ensure_cub_cap(nhalo + 1);
         size_t tmp_bytes = cub_tmp_bytes;
         gmd::dev::exclusive_sum_async(d_cub_tmp, tmp_bytes, m.d_halo_cnt, m.d_halo_row_ptr,
@@ -998,8 +1009,9 @@ struct gmd_engine_t {
           m.cap_halo_edges = new_cap;
         }
         if (halo_edges > 0) {
-          gmd::dprc_halo_csr_kernel<true><<<blk_h, 128, 0, stream>>>(
-              nhalo, rc_m2, m.d_halo_x, m.d_halo_row_ptr, m.d_halo_col_idx);
+          GMD_CUDA_TRY(gmd::compiled_aux::launch_dprc_halo_csr_fill(
+              nhalo, rc_m2, m.d_halo_x, m.d_halo_row_ptr, m.d_halo_col_idx,
+              static_cast<uint32_t>(blk_h), 128u, 0, stream));
         }
         gmd::dev::zero_async(m.d_halo_f, static_cast<size_t>(nhalo) * 3, stream, "dprc.zero_f");
 
@@ -1411,20 +1423,22 @@ struct gmd_engine_t {
     const int32_t is_ortho = (cell.xy == 0.0 && cell.xz == 0.0 && cell.yz == 0.0) ? 1 : 0;
 
     // 1. Unwrap QM atoms + place Link-H virtual sites directly on GPU (zero full-box D2H copy).
-    gmd::qmmm_unwrap_qm_and_links_kernel<<<1, 128, 0, stream>>>(
+    GMD_CUDA_TRY(gmd::compiled_aux::launch_qmmm_unwrap_qm_and_links(
         qmmm.n_qm, qmmm.n_links, qmmm.link_use_scale ? 1 : 0, qmmm.link_distance, qmmm.link_scale,
-        cell, d_x, d_qmmm_atoms, d_qmmm_link_qm_local, d_qmmm_link_qm_sys, d_qmmm_link_mm_sys,
-        d_qmmm_qm_x, d_qmmm_link_u, d_qmmm_link_r, d_qmmm_link_alpha, d_qmmm_max_rad);
+        GMD_CELL_ARGS(cell), d_x, d_qmmm_atoms, d_qmmm_link_qm_local, d_qmmm_link_qm_sys,
+        d_qmmm_link_mm_sys, d_qmmm_qm_x, d_qmmm_link_u, d_qmmm_link_r, d_qmmm_link_alpha,
+        d_qmmm_max_rad, 1u, 128u, 0, stream));
 
     // 2. Select near-MM point charges on GPU into compact unwrapped buffers.
     gmd::dev::zero_async(d_qmmm_mm_count, 1, stream, "qmmm.zero_mm_count");
     if (d_q != nullptr) {
       const size_t smem_bytes =
           (nqt <= 512) ? (static_cast<size_t>(3 * nqt) * sizeof(double)) : 0u;
-      gmd::qmmm_select_mm_halo_kernel<<<(nlocal + 255) / 256, 256, smem_bytes, stream>>>(
-          nlocal, nqt, use_cut, qmmm.cutoff_ang, cut2, is_ortho, cell, d_x, d_q, d_qmmm_qm_x,
-          d_qmmm_max_rad, d_qmmm_is_qm_or_link, d_qmmm_mm_count, d_qmmm_mm_idx, d_qmmm_mm_x,
-          d_qmmm_mm_q);
+      GMD_CUDA_TRY(gmd::compiled_aux::launch_qmmm_select_mm_halo(
+          nlocal, nqt, use_cut, qmmm.cutoff_ang, cut2, is_ortho, GMD_CELL_ARGS(cell), d_x, d_q,
+          d_qmmm_qm_x, d_qmmm_max_rad, d_qmmm_is_qm_or_link, d_qmmm_mm_count, d_qmmm_mm_idx,
+          d_qmmm_mm_x, d_qmmm_mm_q, static_cast<uint32_t>((nlocal + 255) / 256), 256u, smem_bytes,
+          stream));
     }
 
     // 3. If periodic APCE, compute PME potential/E-field, erf-subtracted b_I shifts,
@@ -1567,9 +1581,10 @@ struct gmd_engine_t {
           d_qmmm_mm_idx, d_qmmm_mm_x, d_qmmm_mm_q, d_qmmm_f_mm_ha, d_f, stream));
     }
 
-    gmd::qmmm_project_links_and_scatter_qm_kernel<<<1, 128, 0, stream>>>(
+    GMD_CUDA_TRY(gmd::compiled_aux::launch_qmmm_project_links_and_scatter_qm(
         qmmm.n_qm, qmmm.n_links, qmmm.link_use_scale ? 1 : 0, d_qmmm_atoms, d_qmmm_link_qm_local,
-        d_qmmm_link_mm_sys, d_qmmm_link_u, d_qmmm_link_r, d_qmmm_link_alpha, d_qmmm_f_qm_ev, d_f);
+        d_qmmm_link_mm_sys, d_qmmm_link_u, d_qmmm_link_r, d_qmmm_link_alpha, d_qmmm_f_qm_ev, d_f,
+        1u, 128u, 0, stream));
 
     if (qmmm.periodic) {
       pme.eval_qm_reaction_forces_on_mm(nqt, d_qmmm_qm_x, d_qmmm_qm_q, nlocal, cell, d_x, d_q, d_f,
@@ -3244,9 +3259,9 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                           handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v, handle->d_ke,
                           handle->stream));
                     }
-                    gmd::compute_csvr_alpha_kernel<<<1, 1, 0, handle->stream>>>(
+                    GMD_CUDA_TRY(gmd::compiled_aux::launch_compute_csvr_alpha(
                         handle->d_ke, target_ke, ndof, dt_over_tau, seed,
-                        handle->d_thermo_rng_step, handle->d_csvr_alpha);
+                        handle->d_thermo_rng_step, handle->d_csvr_alpha, 1u, 1u, 0, handle->stream));
                     GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
                         handle->nlocal, 1.0, handle->d_csvr_alpha, handle->d_v, handle->stream));
                   }
@@ -3413,9 +3428,9 @@ int32_t gmd_engine_run_stage(gmd_engine_handle_t handle,
                 handle->nlocal, gmd::kMvv2e, handle->d_mass, handle->d_v, handle->d_ke,
                 handle->stream));
           }
-          gmd::compute_csvr_alpha_kernel<<<1, 1, 0, handle->stream>>>(
+          GMD_CUDA_TRY(gmd::compiled_aux::launch_compute_csvr_alpha(
               handle->d_ke, target_ke, ndof, dt_over_tau, seed,
-              handle->d_thermo_rng_step, handle->d_csvr_alpha);
+              handle->d_thermo_rng_step, handle->d_csvr_alpha, 1u, 1u, 0, handle->stream));
           GMD_CUDA_TRY(gmd::compiled_loops::launch_scale_velocities(
               handle->nlocal, 1.0, handle->d_csvr_alpha, handle->d_v, handle->stream));
         }
@@ -3728,11 +3743,11 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
       const int blk_n = (handle->nlocal + 255) / 256;
 
       // Zero fixed-wall initial velocities before starting dynamics.
-      gmd::nemd_langevin_bath_kernel<<<blk_n, 256, 0, handle->stream>>>(
+      GMD_CUDA_TRY(gmd::compiled_aux::launch_nemd_langevin_bath(
           handle->nlocal, ax, desc->dynamic_slabs, geom,
           handle->lo[ax], handle->box[ax], bath_w, fix_w, seed,
           1.0, 0.0, 0.0, d_role, handle->d_x, handle->d_mass, handle->d_inv_mass,
-          handle->d_v, d_work2);
+          handle->d_v, d_work2, static_cast<uint32_t>(blk_n), 256u, 0, handle->stream));
       gmd::dev::zero_async(d_work2, 2, handle->stream, "nemd.zero_work2");
 
       int32_t ago = 0;
@@ -3790,21 +3805,22 @@ int32_t gmd_engine_run_nemd(gmd_engine_handle_t handle,
             handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
             handle->stream));
 
-        gmd::nemd_langevin_bath_kernel<<<blk_n, 256, 0, handle->stream>>>(
+        GMD_CUDA_TRY(gmd::compiled_aux::launch_nemd_langevin_bath(
             handle->nlocal, ax, desc->dynamic_slabs, geom,
             handle->lo[ax], handle->box[ax], bath_w, fix_w,
             seed ^ (static_cast<uint64_t>(step) * 0x517cc1b727220a95ULL),
             c1, c2_hot, c2_cold, d_role, handle->d_x, handle->d_mass, handle->d_inv_mass,
-            handle->d_v, d_work2);
+            handle->d_v, d_work2, static_cast<uint32_t>(blk_n), 256u, 0, handle->stream));
 
         if (step > desc->warmup_steps) {
           const int64_t pstep = step - desc->warmup_steps;
           if (pstep % sample_every == 0) {
-            gmd::nemd_bin_profile_kernel<<<blk_n, 256, 0, handle->stream>>>(
+            GMD_CUDA_TRY(gmd::compiled_aux::launch_nemd_bin_profile(
                 handle->nlocal, ax, n_bins, desc->dynamic_slabs ? 0 : 1,
                 handle->lo[ax], handle->box[ax], d_role,
                 desc->dynamic_slabs ? handle->d_x : d_x_ref,
-                handle->d_mass, handle->d_v, d_bin_ke, d_bin_cnt);
+                handle->d_mass, handle->d_v, d_bin_ke, d_bin_cnt,
+                static_cast<uint32_t>(blk_n), 256u, 0, handle->stream));
             ++n_bin_frames;
 
             gmd::dev::copy_d2h_async(h_work2, d_work2, 2, handle->stream, "nemd.work2");
@@ -4037,10 +4053,11 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
       gmd::dev::zero_async(handle->d_f, static_cast<size_t>(handle->nall) * 3, handle->stream,
                            "cv.init_zero_f");
       handle->evaluate_potential(/*ago=*/0, /*need_e=*/false, /*need_v=*/false, nullptr, nullptr);
-      gmd::cv_harmonic_bias_kernel<<<1, 1, 0, handle->stream>>>(
+      GMD_CUDA_TRY(gmd::compiled_aux::launch_cv_harmonic_bias(
           cv_kind, desc->atoms[0], desc->atoms[1], desc->atoms[2], desc->atoms[3],
-          handle->cell, desc->k_spring, desc->target_start, 0.0, -1,
-          handle->d_x, handle->d_f, d_cum_work, nullptr, nullptr, nullptr);
+          GMD_CELL_ARGS(handle->cell), desc->k_spring, desc->target_start, 0.0, -1,
+          handle->d_x, handle->d_f, d_cum_work, nullptr, nullptr, nullptr,
+          1u, 1u, 0, handle->stream));
 
       std::mt19937_64 rng(seed ^ 0x9e3779b97f4a7c15ULL);
       const double half_dt_ftm2v = 0.5 * dt_ps * gmd::kFtm2v;
@@ -4113,10 +4130,11 @@ int32_t gmd_engine_run_cv_stage(gmd_engine_handle_t handle,
           slot = rec_idx++;
         }
 
-        gmd::cv_harmonic_bias_kernel<<<1, 1, 0, handle->stream>>>(
+        GMD_CUDA_TRY(gmd::compiled_aux::launch_cv_harmonic_bias(
             cv_kind, desc->atoms[0], desc->atoms[1], desc->atoms[2], desc->atoms[3],
-            handle->cell, desc->k_spring, tgt_now, d_tgt, slot,
-            handle->d_x, handle->d_f, d_cum_work, d_cv_buf, d_tgt_buf, d_wrk_buf);
+            GMD_CELL_ARGS(handle->cell), desc->k_spring, tgt_now, d_tgt, slot,
+            handle->d_x, handle->d_f, d_cum_work, d_cv_buf, d_tgt_buf, d_wrk_buf,
+            1u, 1u, 0, handle->stream));
 
         GMD_CUDA_TRY(gmd::compiled_loops::launch_verlet_half2(
             handle->nlocal, half_dt_ftm2v, handle->d_inv_mass, handle->d_f, handle->d_v,
