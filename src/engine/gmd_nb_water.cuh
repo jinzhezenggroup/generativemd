@@ -79,34 +79,6 @@ inline __global__ void wrap_and_hold_waters_kernel(
   d_tag[ih2] = ih2 + 1;
 }
 
-// Compute 2D-column + z-quantized sort key (zero atomics!) for compact z-gap-split clustering.
-// Columns of ~6.2 A (water) or ~4.2 A (solute) sorted by z yield ~95-98% cluster fill and
-// razor-tight ~6.2 A / ~4.2 A cubic clusters, while z-gap splitting prevents any cavity-bridging
-// mega-cluster across protein cores or scattered ions.
-inline __global__ void compute_col_z_keys_noatomic_kernel(
-    int32_t n_items,
-    int32_t stride,  // 3 for water O atoms, 1 for solute atoms
-    double ox, double oy, double oz,
-    double inv_sx, double inv_sy, double inv_sz,
-    int32_t nx, int32_t ny,
-    const int32_t* __restrict__ d_items,
-    const double* __restrict__ d_x,
-    uint32_t* __restrict__ d_keys,
-    int32_t* __restrict__ d_vals) {
-  const int32_t idx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= n_items) return;
-  const int32_t a = __ldg(d_items + stride * idx);
-  const float fx = static_cast<float>((__ldg(d_x + 3 * a + 0) - ox) * inv_sx);
-  const float fy = static_cast<float>((__ldg(d_x + 3 * a + 1) - oy) * inv_sy);
-  const float fz = static_cast<float>((__ldg(d_x + 3 * a + 2) - oz) * inv_sz);
-  const int32_t ix = min(nx - 1, max(0, static_cast<int32_t>(floorf(fx * static_cast<float>(nx)))));
-  const int32_t iy = min(ny - 1, max(0, static_cast<int32_t>(floorf(fy * static_cast<float>(ny)))));
-  const int32_t col = ix * ny + iy;
-  const uint32_t zq = static_cast<uint32_t>(fminf(fmaxf(fz * 65535.0f, 0.0f), 65535.0f));
-  d_keys[idx] = (static_cast<uint32_t>(col) << 16) | zq;
-  d_vals[idx] = idx;
-}
-
 // Mark starts of contiguous column+z-gap segments along the sorted array (1 = new segment).
 inline __global__ void mark_col_z_segments_kernel(
     int32_t n_items,
@@ -546,39 +518,55 @@ inline __global__ void count_canon_water_cells_kernel(
   atomicAdd(d_wcell_cnt + cid, 1);
 }
 
-// Single-GPU canonical periodic half-list W3-W3 pair counter:
-// Eliminates 100% of ghost water cluster duplication by keeping only the 13 canonical
-// positive periodic shifts (shift_code in 14..26) plus balanced checkerboard local pairs
-// (shift_code == 13). Requires ncx, ncy, ncz >= 2 with cell width >= r_list_W + max_span.
-template <bool kFill>
-inline __global__ void __launch_bounds__(128) canon_water_pairs_kernel(
-    int32_t n_wi,
+// Unified single-GPU canonical 27-shift periodic pair counter/filler:
+//   kSelfHalf=true:  W3-W3 half-list (keeps sc >= 13 + balanced checkerboard local pairs)
+//   kSelfHalf=false: S-W cross-list (all 27 periodic shifts against water 3D grid)
+template <bool kFill, bool kSelfHalf>
+inline __global__ void __launch_bounds__(128) canon_pairs_kernel(
+    int32_t n_i,
     GmdBox cell,
     int32_t ncx, int32_t ncy, int32_t ncz,
     float r_list_sq,
-    const int32_t* __restrict__ d_wc_cell,
-    const int32_t* __restrict__ d_wcell_start,
-    const int32_t* __restrict__ d_wcell_clusters,
-    const float4* __restrict__ d_wbbmin,
-    const float4* __restrict__ d_wbbmax,
+    const int32_t* __restrict__ d_ic_cell,
+    const float4* __restrict__ d_ibbmin,
+    const float4* __restrict__ d_ibbmax,
+    const int32_t* __restrict__ d_jcell_start,
+    const int32_t* __restrict__ d_jcell_clusters,
+    const float4* __restrict__ d_jbbmin,
+    const float4* __restrict__ d_jbbmax,
     int32_t* __restrict__ d_cnt_or_row_ptr,
-    int32_t* __restrict__ d_wp_ci,
-    int32_t* __restrict__ d_wp_col_idx) {
-  const int32_t wi = static_cast<int32_t>(blockIdx.x);
-  if (wi >= n_wi) return;
+    int32_t* __restrict__ d_out_ci,
+    int32_t* __restrict__ d_out_col_idx) {
+  const int32_t ci = static_cast<int32_t>(blockIdx.x);
+  if (ci >= n_i) return;
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
 
   __shared__ int32_t s_out_pos;
   if constexpr (kFill) {
-    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + wi);
+    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + ci);
     __syncthreads();
   }
 
-  const float4 bi_min = __ldg(d_wbbmin + wi);
-  const float4 bi_max = __ldg(d_wbbmax + wi);
-  const int32_t cid = __ldg(d_wc_cell + wi);
-  const int32_t iz = cid % ncz, tmp = cid / ncz, iy = tmp % ncy, ix = tmp / ncy;
+  const float4 bi_min = __ldg(d_ibbmin + ci);
+  const float4 bi_max = __ldg(d_ibbmax + ci);
+  int32_t ix, iy, iz;
+  if constexpr (kSelfHalf) {
+    const int32_t cid = __ldg(d_ic_cell + ci);
+    iz = cid % ncz;
+    const int32_t tmp = cid / ncz;
+    iy = tmp % ncy;
+    ix = tmp / ncy;
+  } else {
+    double fx, fy, fz;
+    cell.cart_to_frac(0.5 * static_cast<double>(bi_min.x + bi_max.x),
+                      0.5 * static_cast<double>(bi_min.y + bi_max.y),
+                      0.5 * static_cast<double>(bi_min.z + bi_max.z), fx, fy, fz);
+    fx -= floor(fx); fy -= floor(fy); fz -= floor(fz);
+    ix = min(ncx - 1, max(0, static_cast<int32_t>(floor(fx * static_cast<double>(ncx)))));
+    iy = min(ncy - 1, max(0, static_cast<int32_t>(floor(fy * static_cast<double>(ncy)))));
+    iz = min(ncz - 1, max(0, static_cast<int32_t>(floor(fz * static_cast<double>(ncz)))));
+  }
 
   int32_t cnt = 0;
   for (int c_off = wid; c_off < 27; c_off += 4) {
@@ -590,7 +578,9 @@ inline __global__ void __launch_bounds__(128) canon_water_pairs_kernel(
     if (ny < 0) { ny += ncy; sy = -1; } else if (ny >= ncy) { ny -= ncy; sy = 1; }
     if (nz < 0) { nz += ncz; sz = -1; } else if (nz >= ncz) { nz -= ncz; sz = 1; }
     const int sc = (sx + 1) * 9 + (sy + 1) * 3 + (sz + 1);
-    if (sc < 13) continue;
+    if constexpr (kSelfHalf) {
+      if (sc < 13) continue;
+    }
 
     float shx = 0.0f, shy = 0.0f, shz = 0.0f;
     if (sc != 13) {
@@ -599,18 +589,20 @@ inline __global__ void __launch_bounds__(128) canon_water_pairs_kernel(
       shz = static_cast<float>(sz * cell.lz);
     }
     const int ncid = (nx * ncy + ny) * ncz + nz;
-    const int beg = __ldg(d_wcell_start + ncid);
-    const int end = __ldg(d_wcell_start + ncid + 1);
+    const int beg = __ldg(d_jcell_start + ncid);
+    const int end = __ldg(d_jcell_start + ncid + 1);
     for (int p_base = beg; p_base < end; p_base += 32) {
       const int p = p_base + lane;
       int wj = -1;
       bool keep = false;
       if (p < end) {
-        wj = __ldg(d_wcell_clusters + p);
+        wj = __ldg(d_jcell_clusters + p);
         bool ok_half = true;
-        if (sc == 13 && wj != wi) ok_half = (((wi + wj) & 1) != 0) ? (wj > wi) : (wj < wi);
+        if constexpr (kSelfHalf) {
+          if (sc == 13 && wj != ci) ok_half = (((ci + wj) & 1) != 0) ? (wj > ci) : (wj < ci);
+        }
         if (ok_half) {
-          const float4 bj0 = __ldg(d_wbbmin + wj), bj1 = __ldg(d_wbbmax + wj);
+          const float4 bj0 = __ldg(d_jbbmin + wj), bj1 = __ldg(d_jbbmax + wj);
           keep = (aabb_dist2(bi_min, bi_max,
                              make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f),
                              make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f)) <= r_list_sq);
@@ -625,8 +617,10 @@ inline __global__ void __launch_bounds__(128) canon_water_pairs_kernel(
           w_base = __shfl_sync(0xffffffffu, w_base, 0);
           if (keep) {
             const int rank = __popc(mask & ((1u << lane) - 1u));
-            d_wp_ci[w_base + rank] = wi;
-            d_wp_col_idx[w_base + rank] = static_cast<int32_t>(
+            if constexpr (kSelfHalf) {
+              d_out_ci[w_base + rank] = ci;
+            }
+            d_out_col_idx[w_base + rank] = static_cast<int32_t>(
                 (static_cast<uint32_t>(sc) << 27) | static_cast<uint32_t>(wj));
           }
         }
@@ -641,100 +635,7 @@ inline __global__ void __launch_bounds__(128) canon_water_pairs_kernel(
     __shared__ int32_t s_wcnt[4];
     if (lane == 0) s_wcnt[wid] = cnt;
     __syncthreads();
-    if (threadIdx.x == 0) d_cnt_or_row_ptr[wi] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
-  }
-}
-
-template <bool kFill>
-inline __global__ void __launch_bounds__(128) canon_sw_pairs_kernel(
-    int32_t n_si,
-    GmdBox cell,
-    int32_t w_ncx, int32_t w_ncy, int32_t w_ncz,
-    float r_list_sw_sq,
-    const float4* __restrict__ d_sbbmin,
-    const float4* __restrict__ d_sbbmax,
-    const int32_t* __restrict__ d_wcell_start,
-    const int32_t* __restrict__ d_wcell_clusters,
-    const float4* __restrict__ d_wbbmin,
-    const float4* __restrict__ d_wbbmax,
-    int32_t* __restrict__ d_cnt_or_row_ptr,
-    int32_t* __restrict__ d_sw_col_idx) {
-  const int32_t si = static_cast<int32_t>(blockIdx.x);
-  if (si >= n_si) return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-
-  __shared__ int32_t s_out_pos;
-  if constexpr (kFill) {
-    if (threadIdx.x == 0) s_out_pos = __ldg(d_cnt_or_row_ptr + si);
-    __syncthreads();
-  }
-
-  const float4 bi_min = __ldg(d_sbbmin + si);
-  const float4 bi_max = __ldg(d_sbbmax + si);
-  double fx, fy, fz;
-  cell.cart_to_frac(0.5 * static_cast<double>(bi_min.x + bi_max.x),
-                    0.5 * static_cast<double>(bi_min.y + bi_max.y),
-                    0.5 * static_cast<double>(bi_min.z + bi_max.z), fx, fy, fz);
-  fx -= floor(fx); fy -= floor(fy); fz -= floor(fz);
-  const int32_t ix = min(w_ncx - 1, max(0, static_cast<int32_t>(floor(fx * static_cast<double>(w_ncx)))));
-  const int32_t iy = min(w_ncy - 1, max(0, static_cast<int32_t>(floor(fy * static_cast<double>(w_ncy)))));
-  const int32_t iz = min(w_ncz - 1, max(0, static_cast<int32_t>(floor(fz * static_cast<double>(w_ncz)))));
-
-  int32_t cnt = 0;
-  for (int c_off = wid; c_off < 27; c_off += 4) {
-    int nx = ix + (c_off / 9) - 1;
-    int ny = iy + ((c_off / 3) % 3) - 1;
-    int nz = iz + (c_off % 3) - 1;
-    int sx = 0, sy = 0, sz = 0;
-    if (nx < 0) { nx += w_ncx; sx = -1; } else if (nx >= w_ncx) { nx -= w_ncx; sx = 1; }
-    if (ny < 0) { ny += w_ncy; sy = -1; } else if (ny >= w_ncy) { ny -= w_ncy; sy = 1; }
-    if (nz < 0) { nz += w_ncz; sz = -1; } else if (nz >= w_ncz) { nz -= w_ncz; sz = 1; }
-    const int sc = (sx + 1) * 9 + (sy + 1) * 3 + (sz + 1);
-    float shx = 0.0f, shy = 0.0f, shz = 0.0f;
-    if (sc != 13) {
-      shx = static_cast<float>(sx * cell.lx + sy * cell.xy + sz * cell.xz);
-      shy = static_cast<float>(sy * cell.ly + sz * cell.yz);
-      shz = static_cast<float>(sz * cell.lz);
-    }
-    const int ncid = (nx * w_ncy + ny) * w_ncz + nz;
-    const int beg = __ldg(d_wcell_start + ncid);
-    const int end = __ldg(d_wcell_start + ncid + 1);
-    for (int p_base = beg; p_base < end; p_base += 32) {
-      const int p = p_base + lane;
-      int wj = -1;
-      bool keep = false;
-      if (p < end) {
-        wj = __ldg(d_wcell_clusters + p);
-        const float4 bj0 = __ldg(d_wbbmin + wj), bj1 = __ldg(d_wbbmax + wj);
-        keep = (aabb_dist2(bi_min, bi_max,
-                           make_float4(bj0.x + shx, bj0.y + shy, bj0.z + shz, 0.0f),
-                           make_float4(bj1.x + shx, bj1.y + shy, bj1.z + shz, 0.0f)) <= r_list_sw_sq);
-      }
-      if constexpr (kFill) {
-        const unsigned mask = __ballot_sync(0xffffffffu, keep);
-        const int pop = __popc(mask);
-        if (pop > 0) {
-          int32_t w_base = 0;
-          if (lane == 0) w_base = atomicAdd(&s_out_pos, pop);
-          w_base = __shfl_sync(0xffffffffu, w_base, 0);
-          if (keep) {
-            d_sw_col_idx[w_base + __popc(mask & ((1u << lane) - 1u))] = static_cast<int32_t>(
-                (static_cast<uint32_t>(sc) << 27) | static_cast<uint32_t>(wj));
-          }
-        }
-      } else {
-        if (keep) ++cnt;
-      }
-    }
-  }
-  if constexpr (!kFill) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
-    __shared__ int32_t s_wcnt[4];
-    if (lane == 0) s_wcnt[wid] = cnt;
-    __syncthreads();
-    if (threadIdx.x == 0) d_cnt_or_row_ptr[si] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
+    if (threadIdx.x == 0) d_cnt_or_row_ptr[ci] = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
   }
 }
 
@@ -1296,7 +1197,7 @@ struct GpuWaterClusterNbState {
     int col_bits = 1;
     while ((1 << col_bits) < nx * ny && col_bits < 16) ++col_bits;
     const int end_bit = std::min(32, 16 + col_bits);
-    compute_col_z_keys_noatomic_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
+    compute_col_z_keys_kernel<<<(n_items + 255) / 256, 256, 0, stream>>>(
         n_items, stride, loc_min[0], loc_min[1], loc_min[2],
         1.0 / loc_span[0], 1.0 / loc_span[1], 1.0 / loc_span[2],
         nx, ny, d_items, d_x, d_keys_in, d_idx_in);
@@ -1610,8 +1511,8 @@ struct GpuWaterClusterNbState {
       cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_wcell_cnt, d_wcell_start, w_ncells + 1, stream);
       cudaMemcpyAsync(d_wcell_write, d_wcell_start,
                       static_cast<size_t>(w_ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
-      scatter_cluster_cells_kernel<<<(n_wi + 255) / 256, 256, 0, stream>>>(
-          n_wi, d_wc_cell, d_wcell_write, d_wcell_clusters);
+      scatter_cells_kernel<<<(n_wi + 255) / 256, 256, 0, stream>>>(
+          n_wi, nullptr, d_wc_cell, d_wcell_write, nullptr, d_wcell_clusters);
     } else {
       const double w_cell_h =
           std::max(r_list_W + static_cast<double>(std::max(max_w_span, max_s_span)) + 0.05, 1.0);
@@ -1639,8 +1540,8 @@ struct GpuWaterClusterNbState {
       cudaMemcpyAsync(d_wcell_write, d_wcell_start,
                       static_cast<size_t>(w_ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
       if (n_wall > 0) {
-        scatter_cluster_cells_kernel<<<(n_wall + 255) / 256, 256, 0, stream>>>(
-            n_wall, d_wc_cell, d_wcell_write, d_wcell_clusters);
+        scatter_cells_kernel<<<(n_wall + 255) / 256, 256, 0, stream>>>(
+            n_wall, nullptr, d_wc_cell, d_wcell_write, nullptr, d_wcell_clusters);
       }
     }
 
@@ -1675,9 +1576,10 @@ struct GpuWaterClusterNbState {
     if (n_wi > 0) {
       cudaMemsetAsync(d_wp_cnt + n_wi, 0, sizeof(int32_t), stream);
       if (canon_water_pbc) {
-        canon_water_pairs_kernel<false><<<n_wi, 128, 0, stream>>>(
+        canon_pairs_kernel<false, true><<<n_wi, 128, 0, stream>>>(
             n_wi, cell, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_wp_cnt, nullptr, nullptr);
+            d_wc_cell, d_wbbmin, d_wbbmax, d_wcell_start, d_wcell_clusters,
+            d_wbbmin, d_wbbmax, d_wp_cnt, nullptr, nullptr);
       } else {
         cluster_pairs_kernel<false><<<n_wi, 128, 0, stream>>>(
             n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
@@ -1702,8 +1604,8 @@ struct GpuWaterClusterNbState {
       cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_scell_cnt, d_scell_start, s_ncells + 1, ss_rb_stream);
       cudaMemcpyAsync(d_scell_write, d_scell_start,
                       static_cast<size_t>(s_ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, ss_rb_stream);
-      scatter_cluster_cells_kernel<<<(n_sall + 255) / 256, 256, 0, ss_rb_stream>>>(
-          n_sall, d_sc_cell, d_scell_write, d_scell_clusters);
+      scatter_cells_kernel<<<(n_sall + 255) / 256, 256, 0, ss_rb_stream>>>(
+          n_sall, nullptr, d_sc_cell, d_scell_write, nullptr, d_scell_clusters);
 
       cudaMemsetAsync(d_sp_cnt + n_si, 0, sizeof(int32_t), ss_rb_stream);
       cluster_pairs_kernel<false><<<n_si, 128, 0, ss_rb_stream>>>(
@@ -1712,9 +1614,10 @@ struct GpuWaterClusterNbState {
 
       cudaMemsetAsync(d_sw_cnt + n_si, 0, sizeof(int32_t), sw_rb_stream);
       if (canon_water_pbc) {
-        canon_sw_pairs_kernel<false><<<n_si, 128, 0, sw_rb_stream>>>(
+        canon_pairs_kernel<false, false><<<n_si, 128, 0, sw_rb_stream>>>(
             n_si, cell, w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
+            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
+            d_wbbmin, d_wbbmax, d_sw_cnt, nullptr, nullptr);
       } else {
         sw_pairs_kernel<false><<<n_si, 128, 0, sw_rb_stream>>>(
             n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
@@ -1775,10 +1678,10 @@ struct GpuWaterClusterNbState {
 
     if (total_wp > 0) {
       if (canon_water_pbc) {
-        canon_water_pairs_kernel<true><<<n_wi, 128, 0, stream>>>(
+        canon_pairs_kernel<true, true><<<n_wi, 128, 0, stream>>>(
             n_wi, cell, w_ncx, w_ncy, w_ncz, r_list_W_sq,
-            d_wc_cell, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
-            d_wp_row_ptr, d_wp_ci, d_wp_col_idx);
+            d_wc_cell, d_wbbmin, d_wbbmax, d_wcell_start, d_wcell_clusters,
+            d_wbbmin, d_wbbmax, d_wp_row_ptr, d_wp_ci, d_wp_col_idx);
       } else {
         cluster_pairs_kernel<true><<<n_wi, 128, 0, stream>>>(
             n_wi, w_ncx, w_ncy, w_ncz, r_list_W_sq,
@@ -1799,10 +1702,10 @@ struct GpuWaterClusterNbState {
     }
     if (total_sw > 0) {
       if (canon_water_pbc) {
-        canon_sw_pairs_kernel<true><<<n_si, 128, 0, sw_fill_stream>>>(
+        canon_pairs_kernel<true, false><<<n_si, 128, 0, sw_fill_stream>>>(
             n_si, cell, w_ncx, w_ncy, w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
-            d_sw_row_ptr, d_sw_col_idx);
+            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
+            d_wbbmin, d_wbbmax, d_sw_row_ptr, nullptr, d_sw_col_idx);
       } else {
         sw_pairs_kernel<true><<<n_si, 128, 0, sw_fill_stream>>>(
             n_si, w_ox, w_oy, w_oz, w_inv_hx, w_inv_hy, w_inv_hz,
@@ -1960,9 +1863,10 @@ struct GpuWaterClusterNbState {
 
       cudaMemsetAsync(d_sw_cnt + n_si, 0, sizeof(int32_t), sw_sol_stream);
       if (canon_water_pbc) {
-        canon_sw_pairs_kernel<false><<<n_si, 128, 0, sw_sol_stream>>>(
+        canon_pairs_kernel<false, false><<<n_si, 128, 0, sw_sol_stream>>>(
             n_si, cell, cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax, d_sw_cnt, nullptr);
+            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
+            d_wbbmin, d_wbbmax, d_sw_cnt, nullptr, nullptr);
       } else {
         sw_pairs_kernel<false><<<n_si, 128, 0, sw_sol_stream>>>(
             n_si, cached_w_ox, cached_w_oy, cached_w_oz,
@@ -1979,8 +1883,8 @@ struct GpuWaterClusterNbState {
       cub::DeviceScan::ExclusiveSum(d_tmp, tb, d_scell_cnt, d_scell_start, s_ncells + 1, stream);
       cudaMemcpyAsync(d_scell_write, d_scell_start,
                       static_cast<size_t>(s_ncells) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
-      scatter_cluster_cells_kernel<<<(n_sall + 255) / 256, 256, 0, stream>>>(
-          n_sall, d_sc_cell, d_scell_write, d_scell_clusters);
+      scatter_cells_kernel<<<(n_sall + 255) / 256, 256, 0, stream>>>(
+          n_sall, nullptr, d_sc_cell, d_scell_write, nullptr, d_scell_clusters);
 
       cudaMemsetAsync(d_sp_cnt + n_si, 0, sizeof(int32_t), stream);
       cluster_pairs_kernel<false><<<n_si, 128, 0, stream>>>(
@@ -2029,10 +1933,10 @@ struct GpuWaterClusterNbState {
     }
     if (total_sw > 0) {
       if (canon_water_pbc) {
-        canon_sw_pairs_kernel<true><<<n_si, 128, 0, sw_sfill_stream>>>(
+        canon_pairs_kernel<true, false><<<n_si, 128, 0, sw_sfill_stream>>>(
             n_si, cell, cached_w_ncx, cached_w_ncy, cached_w_ncz, r_list_SW_sq,
-            d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters, d_wbbmin, d_wbbmax,
-            d_sw_row_ptr, d_sw_col_idx);
+            nullptr, d_sbbmin, d_sbbmax, d_wcell_start, d_wcell_clusters,
+            d_wbbmin, d_wbbmax, d_sw_row_ptr, nullptr, d_sw_col_idx);
       } else {
         sw_pairs_kernel<true><<<n_si, 128, 0, sw_sfill_stream>>>(
             n_si, cached_w_ox, cached_w_oy, cached_w_oz,
@@ -2075,15 +1979,10 @@ struct GpuWaterClusterNbState {
     const float r_cull_SW = static_cast<float>(rcut_d + r_oh + 0.05);
     const float r2_cull_SW = r_cull_SW * r_cull_SW;
 
-    float A_rc = 0.0f, B_rc = 0.0f;
-    if (coul_method != 1) {
-      const double ar = alpha_d * rcut_d;
-      const double erfc_arc = std::erfc(ar);
-      const double g_arc = kTwoOverSqrtPi * std::exp(-ar * ar);
-      const double inv_rc = 1.0 / rcut_d;
-      A_rc = static_cast<float>(erfc_arc * inv_rc);
-      B_rc = static_cast<float>(erfc_arc * inv_rc * inv_rc + g_arc * alpha_d * inv_rc);
-    }
+    double A_rc_d = 0.0, B_rc_d = 0.0;
+    compute_dsf_shift_coeffs(coul_method, alpha_d, rcut_d, A_rc_d, B_rc_d);
+    const float A_rc = static_cast<float>(A_rc_d);
+    const float B_rc = static_cast<float>(B_rc_d);
 
     const int ev_mode = (d_pe_ptr != nullptr) ? 2 : ((d_vir_ptr != nullptr) ? 1 : 0);
     if (!skip_memset_f32) {

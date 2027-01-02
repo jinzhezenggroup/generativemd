@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <random>
 #include <stdexcept>
+#include <vector>
 
 #include "generativemd/gmd_c_api.h"
 
@@ -678,6 +679,220 @@ inline double bussi_csvr_alpha(double ke,
   const double factor = (1.0 - c) * ke_target / (static_cast<double>(ndof) * ke);
   const double ratio = c + factor * (r1 * r1 + r_sum_sq) + 2.0 * r1 * std::sqrt(c * factor);
   return std::sqrt(std::max(ratio, 1e-12));
+}
+
+// Compute Damped Shifted-Force (Wolf/Fennell DSF) cutoff constants A_rc and B_rc.
+// Returns (0, 0) in PME mode (coul_method == GMD_COUL_PME) or non-positive cutoff.
+inline void compute_dsf_shift_coeffs(int32_t coul_method,
+                                     double alpha,
+                                     double rcut,
+                                     double& A_rc,
+                                     double& B_rc) {
+  if (coul_method == GMD_COUL_PME || rcut <= 0.0) {
+    A_rc = 0.0;
+    B_rc = 0.0;
+    return;
+  }
+  const double ar = alpha * rcut;
+  const double erfc_arc = std::erfc(ar);
+  const double g_arc = kTwoOverSqrtPi * std::exp(-ar * ar);
+  const double inv_rc = 1.0 / rcut;
+  A_rc = erfc_arc * inv_rc;
+  B_rc = erfc_arc * inv_rc * inv_rc + g_arc * alpha * inv_rc;
+}
+
+// Host Maxwell-Boltzmann velocity initializer with zero-momentum COM removal and optional
+// exact temperature rescaling (set rescale_to_temp=false when callers project constraints
+// before computing KE and rescaling).
+inline void init_maxwell_boltzmann_host(int32_t n_atoms,
+                                        const double* mass,
+                                        double temp_k,
+                                        uint64_t seed,
+                                        double* v_out,
+                                        bool rescale_to_temp = true,
+                                        int64_t ndof_override = -1) {
+  std::fill_n(v_out, static_cast<size_t>(n_atoms) * 3, 0.0);
+  if (temp_k <= 0.0 || n_atoms <= 0) return;
+  std::mt19937_64 rng(seed);
+  std::normal_distribution<double> norm(0.0, 1.0);
+  double px = 0.0, py = 0.0, pz = 0.0, m_tot = 0.0;
+  int32_t n_real = 0;
+  for (int32_t i = 0; i < n_atoms; ++i) {
+    const double m = mass[i];
+    if (m <= 0.0) continue;
+    ++n_real;
+    const double sd = std::sqrt(kBoltzEv * temp_k / (kMvv2e * m));
+    v_out[3 * i + 0] = sd * norm(rng);
+    v_out[3 * i + 1] = sd * norm(rng);
+    v_out[3 * i + 2] = sd * norm(rng);
+    px += m * v_out[3 * i + 0];
+    py += m * v_out[3 * i + 1];
+    pz += m * v_out[3 * i + 2];
+    m_tot += m;
+  }
+  if (n_real > 1 && m_tot > 0.0) {
+    for (int32_t i = 0; i < n_atoms; ++i) {
+      if (mass[i] <= 0.0) continue;
+      v_out[3 * i + 0] -= px / m_tot;
+      v_out[3 * i + 1] -= py / m_tot;
+      v_out[3 * i + 2] -= pz / m_tot;
+    }
+  }
+  if (!rescale_to_temp) return;
+  double ke = 0.0;
+  for (int32_t i = 0; i < n_atoms; ++i) {
+    const double m = mass[i];
+    if (m <= 0.0) continue;
+    const double vx = v_out[3 * i + 0];
+    const double vy = v_out[3 * i + 1];
+    const double vz = v_out[3 * i + 2];
+    ke += 0.5 * kMvv2e * m * (vx * vx + vy * vy + vz * vz);
+  }
+  const int64_t ndof = (ndof_override > 0)
+                           ? ndof_override
+                           : std::max<int64_t>(1, 3LL * n_real - (n_real > 1 ? 3LL : 0LL));
+  const double target_ke = 0.5 * static_cast<double>(ndof) * kBoltzEv * temp_k;
+  if (ke > 0.0) {
+    const double sc = std::sqrt(target_ke / ke);
+    for (size_t k = 0; k < static_cast<size_t>(n_atoms) * 3; ++k) v_out[k] *= sc;
+  }
+}
+
+// Host LJ combining rules: 0=Lorentz-Berthelot, 1=Geometric, 2=Sixth-Power (COMPASS/CLASS2).
+inline void combine_lj_pair(int32_t rule, double si, double sj, double ei, double ej,
+                            double& sig, double& eps) {
+  if (rule == 2) {
+    if (si > 0.0 && sj > 0.0) {
+      const double si3 = si * si * si, sj3 = sj * sj * sj;
+      const double s6_sum = si3 * si3 + sj3 * sj3;
+      sig = std::pow(0.5 * s6_sum, 1.0 / 6.0);
+      eps = 2.0 * std::sqrt(ei * ej) * (si3 * sj3) / s6_sum;
+    } else {
+      sig = 0.0;
+      eps = 0.0;
+    }
+  } else {
+    sig = (rule == 1) ? std::sqrt(si * sj) : 0.5 * (si + sj);
+    eps = std::sqrt(ei * ej);
+  }
+}
+
+// Build symmetric, sorted, deduplicated per-atom exclusion CSR from raw pair list.
+inline void build_excl_csr_host(int32_t n_atoms,
+                                int32_t n_exclusions,
+                                const int32_t* excl_pairs,
+                                std::vector<int32_t>& out_rp,
+                                std::vector<int32_t>& out_ci) {
+  std::vector<std::vector<int32_t>> adj(n_atoms);
+  if (n_exclusions > 0 && excl_pairs != nullptr) {
+    for (int32_t e = 0; e < n_exclusions; ++e) {
+      const int32_t u = excl_pairs[2 * e + 0];
+      const int32_t v = excl_pairs[2 * e + 1];
+      if (u >= 0 && u < n_atoms && v >= 0 && v < n_atoms && u != v) {
+        adj[u].push_back(v);
+        adj[v].push_back(u);
+      }
+    }
+  }
+  out_rp.assign(static_cast<size_t>(n_atoms) + 1, 0);
+  out_ci.clear();
+  for (int32_t i = 0; i < n_atoms; ++i) {
+    auto& v = adj[i];
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    out_rp[i] = static_cast<int32_t>(out_ci.size());
+    out_ci.insert(out_ci.end(), v.begin(), v.end());
+  }
+  out_rp[n_atoms] = static_cast<int32_t>(out_ci.size());
+}
+
+// Precompute multi-component isotropic LJ dispersion LRC sums (supports NBFix tables & 12-6/9-6).
+inline void precompute_lj_lrc_sums(int32_t n_atoms,
+                                   int32_t lj_form,
+                                   int32_t comb_rule,
+                                   int32_t n_lj_types,
+                                   const int32_t* atom_lj_type,
+                                   const double* lj_sig_tab,
+                                   const double* lj_eps_tab,
+                                   const double* sigma,
+                                   const double* epsilon,
+                                   double& lrc_c6_sum,
+                                   double& lrc_c12_sum) {
+  lrc_c6_sum = 0.0;
+  lrc_c12_sum = 0.0;
+  auto accum_pair = [&](double w, double sig, double eps) {
+    if (sig <= 0.0 || eps <= 0.0 || w <= 0.0) return;
+    const double s3 = sig * sig * sig;
+    const double s6 = s3 * s3;
+    if (lj_form == GMD_LJ_9_6) {
+      lrc_c6_sum += w * 3.0 * eps * s6;
+      lrc_c12_sum += w * 2.0 * eps * s6 * s3;  // stores C9 sum when lj_form == GMD_LJ_9_6
+    } else {
+      lrc_c6_sum += w * 4.0 * eps * s6;
+      lrc_c12_sum += w * 4.0 * eps * s6 * s6;
+    }
+  };
+  if (n_lj_types > 0 && atom_lj_type && lj_sig_tab && lj_eps_tab) {
+    std::vector<double> counts(n_lj_types, 0.0);
+    for (int32_t i = 0; i < n_atoms; ++i) counts[atom_lj_type[i]] += 1.0;
+    for (int32_t a = 0; a < n_lj_types; ++a) {
+      for (int32_t b = 0; b < n_lj_types; ++b) {
+        accum_pair(counts[a] * counts[b],
+                   lj_sig_tab[a * n_lj_types + b],
+                   lj_eps_tab[a * n_lj_types + b]);
+      }
+    }
+    return;
+  }
+  if (!sigma || !epsilon) return;
+  struct SigEpsClass {
+    double sig, eps, cnt;
+  };
+  std::vector<SigEpsClass> classes;
+  for (int32_t i = 0; i < n_atoms; ++i) {
+    if (epsilon[i] <= 0.0 || sigma[i] <= 0.0) continue;
+    bool found = false;
+    for (auto& c : classes) {
+      if (std::fabs(c.sig - sigma[i]) <= 1e-12 && std::fabs(c.eps - epsilon[i]) <= 1e-12) {
+        c.cnt += 1.0;
+        found = true;
+        break;
+      }
+    }
+    if (!found) classes.push_back({sigma[i], epsilon[i], 1.0});
+  }
+  for (const auto& ca : classes) {
+    for (const auto& cb : classes) {
+      double sig = 0.0, eps = 0.0;
+      combine_lj_pair(comb_rule, ca.sig, cb.sig, ca.eps, cb.eps, sig, eps);
+      accum_pair(ca.cnt * cb.cnt, sig, eps);
+    }
+  }
+}
+
+// Compute isotropic dispersion LRC energy and per-diagonal virial contribution from LRC sums.
+inline double compute_dispersion_lrc_from_sums(int32_t lj_form,
+                                               double nb_rcut,
+                                               double vol,
+                                               double lrc_c6_sum,
+                                               double lrc_c12_sum,
+                                               double& vir_diag_add) {
+  vir_diag_add = 0.0;
+  if (nb_rcut <= 0.0 || vol <= 0.0) return 0.0;
+  const double rc3 = nb_rcut * nb_rcut * nb_rcut;
+  if (lj_form == GMD_LJ_9_6) {
+    const double rc6 = rc3 * rc3;
+    const double e_lrc = (2.0 * kPi / vol) * (lrc_c12_sum / (6.0 * rc6) - lrc_c6_sum / (3.0 * rc3));
+    const double w_tot = (4.0 * kPi / vol) * (0.75 * lrc_c12_sum / rc6 - lrc_c6_sum / rc3);
+    vir_diag_add = w_tot / 3.0;
+    return e_lrc;
+  }
+  const double rc9 = rc3 * rc3 * rc3;
+  const double e_lrc = (2.0 * kPi / vol) * (lrc_c12_sum / (9.0 * rc9) - lrc_c6_sum / (3.0 * rc3));
+  const double w_tot =
+      (4.0 * kPi / vol) * (2.0 * lrc_c12_sum / (9.0 * rc9) - lrc_c6_sum / (3.0 * rc3));
+  vir_diag_add = w_tot / 3.0;
+  return e_lrc;
 }
 
 }  // namespace gmd

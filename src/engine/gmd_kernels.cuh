@@ -17,11 +17,18 @@
 #ifndef GENERATIVEMD_GMD_KERNELS_CUH
 #define GENERATIVEMD_GMD_KERNELS_CUH
 
+#include <cub/device/device_scan.cuh>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
+#include <generativeqc/c_api/mlip_cuda.h>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 #include "gmd_cell.hpp"
 
@@ -86,6 +93,11 @@ inline void destroy_streams_all(Ts&... strms) {
 template <typename T>
 inline void alloc_dev(T*& p, size_t count, const char* what = "cudaMalloc") {
   check_cuda_call(cudaMalloc(&p, count * sizeof(T)), what);
+}
+
+template <typename T>
+inline void alloc_host(T*& p, size_t count, const char* what = "cudaHostAlloc") {
+  check_cuda_call(cudaHostAlloc(&p, count * sizeof(T), cudaHostAllocDefault), what);
 }
 
 template <typename T>
@@ -296,22 +308,29 @@ inline __global__ void count_cells_kernel(
   atomicAdd(d_cell_counts + cid, 1);
 }
 
+// Scatter items [0..n_items) into 3D cell buckets: packs FP32 (x,y,z,a) into `d_cell_x4`
+// when non-null (atom CSR cell list), or writes raw item indices into `d_cell_items` (clusters).
 inline __global__ void scatter_cells_kernel(
-    int32_t nall,
+    int32_t n_items,
     const double* __restrict__ d_x,
-    const int32_t* __restrict__ d_atom_cell,
+    const int32_t* __restrict__ d_item_cell,
     int32_t* __restrict__ d_cell_write,
-    float4* __restrict__ d_cell_x4) {
+    float4* __restrict__ d_cell_x4,
+    int32_t* __restrict__ d_cell_items = nullptr) {
   const int32_t a = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (a >= nall) return;
+  if (a >= n_items) return;
 
-  const int32_t cid = d_atom_cell[a];
+  const int32_t cid = d_item_cell[a];
   const int32_t pos = atomicAdd(d_cell_write + cid, 1);
-  d_cell_x4[pos] = make_float4(
-      static_cast<float>(d_x[3 * a + 0]),
-      static_cast<float>(d_x[3 * a + 1]),
-      static_cast<float>(d_x[3 * a + 2]),
-      __int_as_float(a));
+  if (d_cell_x4 != nullptr) {
+    d_cell_x4[pos] = make_float4(
+        static_cast<float>(d_x[3 * a + 0]),
+        static_cast<float>(d_x[3 * a + 1]),
+        static_cast<float>(d_x[3 * a + 2]),
+        __int_as_float(a));
+  } else {
+    d_cell_items[pos] = a;
+  }
 }
 
 template <int kWarpsPerBlk, bool kFill>
@@ -550,23 +569,209 @@ inline __global__ void compute_csvr_alpha_kernel(
 // CMAP 2D bicubic splines, virtual-site placement/pullback, and halo force merges
 // are compiled from TensorIR into gmd_periodic_spline2d.cuh, gmd_frame_pullback.cuh, and gmd_fused_loops.cuh.
 
-inline __global__ void add_sparse_bias_forces_kernel(
-    int32_t n_active,
-    double force_scale,
-    int32_t nlocal,
-    const int32_t* __restrict__ d_idx,
-    const double* __restrict__ d_bias_f,
-    double* __restrict__ d_f) {
-  const int32_t tid = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (force_scale != 1.0 && tid < nlocal * 3) {
-    d_f[tid] *= force_scale;
+// Shared O(N) GPU 3D cell-list + warp-per-atom CSR neighbor list builder reused across
+// single-GPU, multi-GPU DD, and distributed MPI DD engines.
+template <typename EnsureEdgeCapFn>
+inline int32_t build_gpu_csr_nlist(
+    int32_t nlocal, int32_t nall,
+    const double cell_origin[3], const double inv_cell_h[3], const int32_t nc[3],
+    double r_list,
+    const double* d_x,
+    int32_t* d_atom_cell, int32_t* d_cell_counts, int32_t* d_cell_start,
+    int32_t* d_cell_write, float4* d_cell_x4,
+    int32_t* d_nlist_cnt, int32_t* d_row_ptr, int32_t*& d_col_idx,
+    void* d_cub_tmp, size_t cub_tmp_bytes,
+    int32_t* h_scalar_i32,
+    EnsureEdgeCapFn&& ensure_edge_cap,
+    cudaStream_t stream) {
+  const int32_t ncells = nc[0] * nc[1] * nc[2];
+  const int blk_all = (nall + 255) / 256;
+  check_cuda_call(cudaMemsetAsync(d_cell_counts, 0,
+                                  static_cast<size_t>(ncells + 1) * sizeof(int32_t), stream),
+                  "nlist memset cell_counts");
+  count_cells_kernel<<<blk_all, 256, 0, stream>>>(
+      nall, cell_origin[0], cell_origin[1], cell_origin[2],
+      inv_cell_h[0], inv_cell_h[1], inv_cell_h[2],
+      nc[0], nc[1], nc[2], d_x, d_atom_cell, d_cell_counts);
+
+  size_t tmp_bytes = cub_tmp_bytes;
+  check_cuda_call(cub::DeviceScan::ExclusiveSum(
+                      d_cub_tmp, tmp_bytes, d_cell_counts, d_cell_start, ncells + 1, stream),
+                  "nlist ExclusiveSum cells");
+  check_cuda_call(cudaMemcpyAsync(d_cell_write, d_cell_start,
+                                  static_cast<size_t>(ncells) * sizeof(int32_t),
+                                  cudaMemcpyDeviceToDevice, stream),
+                  "nlist copy cell_write");
+  scatter_cells_kernel<<<blk_all, 256, 0, stream>>>(
+      nall, d_x, d_atom_cell, d_cell_write, d_cell_x4);
+
+  const float r_csr_f = static_cast<float>(r_list) + 1e-3f;
+  const float r_csr_sq_f = r_csr_f * r_csr_f;
+  check_cuda_call(cudaMemsetAsync(d_nlist_cnt + nlocal, 0, sizeof(int32_t), stream),
+                  "nlist memset sentinel");
+  auto launch_nlist = [&](auto fill_tag, int32_t* row_arg, int32_t* col_arg) {
+    constexpr bool kFill = decltype(fill_tag)::value;
+    if (nlocal <= 512) {
+      nlist_warp_kernel<1, kFill><<<nlocal, 32, 0, stream>>>(
+          nlocal, nc[0], nc[1], nc[2], r_csr_sq_f,
+          d_x, d_atom_cell, d_cell_start, d_cell_x4, row_arg, col_arg);
+    } else {
+      nlist_warp_kernel<4, kFill><<<(nlocal + 3) / 4, 128, 0, stream>>>(
+          nlocal, nc[0], nc[1], nc[2], r_csr_sq_f,
+          d_x, d_atom_cell, d_cell_start, d_cell_x4, row_arg, col_arg);
+    }
+  };
+  launch_nlist(std::false_type{}, d_nlist_cnt, nullptr);
+
+  tmp_bytes = cub_tmp_bytes;
+  check_cuda_call(cub::DeviceScan::ExclusiveSum(
+                      d_cub_tmp, tmp_bytes, d_nlist_cnt, d_row_ptr, nlocal + 1, stream),
+                  "nlist ExclusiveSum edges");
+  check_cuda_call(cudaMemcpyAsync(h_scalar_i32, d_row_ptr + nlocal, sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, stream),
+                  "nlist D2H total_edges");
+  check_cuda_call(cudaStreamSynchronize(stream), "nlist sync");
+  const int32_t total_edges = *h_scalar_i32;
+
+  ensure_edge_cap(total_edges);
+  if (total_edges > 0) {
+    launch_nlist(std::true_type{}, d_row_ptr, d_col_idx);
   }
-  if (tid < n_active && d_idx != nullptr && d_bias_f != nullptr) {
-    const int32_t a = d_idx[tid];
-    atomicAdd(d_f + 3 * a + 0, d_bias_f[3 * tid + 0]);
-    atomicAdd(d_f + 3 * a + 1, d_bias_f[3 * tid + 1]);
-    atomicAdd(d_f + 3 * a + 2, d_bias_f[3 * tid + 2]);
+  return total_edges;
+}
+
+// Construct a populated `gqc_mlip_cuda_nlist_view_t` for CSR or CELL_AUTO evaluation.
+inline gqc_mlip_cuda_nlist_view_t make_csr_nlist_view(
+    int32_t nlocal, int32_t nall,
+    const int32_t* d_row_ptr, const int32_t* d_col_idx, int32_t total_edges,
+    const double* d_x, const int32_t* d_type,
+    const int32_t* d_tag, const int32_t* d_map_array, int32_t map_tag_max,
+    int32_t ago, bool compute_e, bool compute_v,
+    bool use_cell_auto = false, double skin_ang = 0.0) {
+  gqc_mlip_cuda_nlist_view_t nv{};
+  nv.nlocal = nlocal;
+  nv.nall = nall;
+  nv.inum = nlocal;
+  if (use_cell_auto) {
+    nv.neigh_stride = static_cast<int32_t>(std::llround(std::max(0.0, skin_ang) * 1000.0));
+    nv.neigh_layout = GQC_MLIP_NLIST_LAYOUT_CELL_AUTO;
+  } else {
+    nv.d_neighbors = d_col_idx;
+    nv.d_row_ptr = d_row_ptr;
+    nv.neigh_stride = total_edges;
+    nv.neigh_layout = GQC_MLIP_NLIST_LAYOUT_CSR;
   }
+  nv.d_x = d_x;
+  nv.d_type = d_type;
+  nv.d_tag = d_tag;
+  nv.d_map_array = d_map_array;
+  nv.tag_size = static_cast<int32_t>(sizeof(int32_t));
+  nv.map_tag_max = map_tag_max;
+  nv.coord_to_angstrom = 1.0;
+  nv.energy_from_ev = 1.0;
+  nv.force_from_ev_ang = 1.0;
+  nv.virial_from_ev = 1.0;
+  nv.ago = ago;
+  nv.compute_energy = compute_e ? 1 : 0;
+  nv.compute_virial = compute_v ? 1 : 0;
+  nv.newton_pair = 0;
+  return nv;
+}
+
+// Shared GQC MLIP CUDA `.so` loader (dlopen + dlsym + ABI verification + create).
+// Cleans up `dl` and resets outputs before throwing on any failure.
+inline void open_mlip_cuda_so(const char* so_path,
+                              const char* weights_path,
+                              void*& dl,
+                              gqc_mlip_cuda_handle_t& handle,
+                              const gqc_mlip_cuda_info_t*& info,
+                              gqc_mlip_cuda_destroy_fn& destroy_fn,
+                              gqc_mlip_cuda_eval_device_fn& eval_dev,
+                              gqc_mlip_cuda_last_error_fn& last_err,
+                              gqc_mlip_cuda_eval_device_async_fn* eval_dev_async = nullptr,
+                              bool auto_weights_bin = false) {
+  auto cleanup = [&]() {
+    if (handle && destroy_fn) destroy_fn(handle);
+    handle = nullptr;
+    if (dl) dlclose(dl);
+    dl = nullptr;
+    info = nullptr;
+    destroy_fn = nullptr;
+    eval_dev = nullptr;
+    last_err = nullptr;
+    if (eval_dev_async) *eval_dev_async = nullptr;
+  };
+  dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+  if (!dl) {
+    throw std::runtime_error(std::string("Failed to dlopen ") + so_path + ": " +
+                             (dlerror() ? dlerror() : "unknown"));
+  }
+  auto get_info = reinterpret_cast<gqc_mlip_cuda_get_info_fn>(dlsym(dl, "gqc_mlip_cuda_get_info"));
+  auto create_fn = reinterpret_cast<gqc_mlip_cuda_create_fn>(dlsym(dl, "gqc_mlip_cuda_create"));
+  destroy_fn = reinterpret_cast<gqc_mlip_cuda_destroy_fn>(dlsym(dl, "gqc_mlip_cuda_destroy"));
+  eval_dev = reinterpret_cast<gqc_mlip_cuda_eval_device_fn>(dlsym(dl, "gqc_mlip_cuda_eval_device"));
+  if (eval_dev_async) {
+    *eval_dev_async = reinterpret_cast<gqc_mlip_cuda_eval_device_async_fn>(
+        dlsym(dl, "gqc_mlip_cuda_eval_device_async"));
+  }
+  last_err = reinterpret_cast<gqc_mlip_cuda_last_error_fn>(dlsym(dl, "gqc_mlip_cuda_last_error"));
+  if (!get_info || !create_fn || !destroy_fn || !eval_dev) {
+    cleanup();
+    throw std::runtime_error(std::string("Shared library ") + so_path +
+                             " is missing gqc_mlip_cuda_* ABI symbols");
+  }
+  info = get_info();
+  if (!info || info->abi_version != GQC_MLIP_CUDA_ABI_VERSION) {
+    cleanup();
+    throw std::runtime_error(std::string("Incompatible GQC MLIP CUDA ABI in ") + so_path);
+  }
+  std::string wpath = (weights_path && weights_path[0]) ? std::string(weights_path) : std::string();
+  if (wpath.empty() && auto_weights_bin) {
+    std::string sp(so_path);
+    if (sp.size() > 3 && sp.substr(sp.size() - 3) == ".so") {
+      std::string cand = sp.substr(0, sp.size() - 3) + ".weights.bin";
+      std::ifstream ifs(cand, std::ios::binary);
+      if (ifs.good()) wpath = cand;
+    }
+  }
+  if (create_fn(wpath.empty() ? nullptr : wpath.c_str(), &handle) != 0 || !handle) {
+    std::string diag = last_err ? last_err(nullptr) : "unknown";
+    cleanup();
+    throw std::runtime_error(std::string("gqc_mlip_cuda_create failed for ") + so_path + ": " +
+                             diag);
+  }
+}
+
+// Map system species names to compiled model type indices.
+inline std::vector<int32_t> map_species_to_model_types(
+    const std::vector<std::string>& species_names,
+    const gqc_mlip_cuda_info_t* info,
+    const char* so_path,
+    bool strict_t_ordinal) {
+  const int32_t n_species = static_cast<int32_t>(species_names.size());
+  std::vector<int32_t> mapping(n_species, 0);
+  for (int32_t s = 0; s < n_species; ++s) {
+    const std::string& sym = species_names[s];
+    int found = -1;
+    for (int32_t a = 0; a < info->n_types; ++a) {
+      if (sym == info->type_names[a]) {
+        found = a;
+        break;
+      }
+    }
+    if (found < 0 && s < info->n_types) {
+      const bool allow_ordinal =
+          !strict_t_ordinal ||
+          (sym.size() >= 2 && sym[0] == 'T' && std::isdigit(static_cast<unsigned char>(sym[1])));
+      if (allow_ordinal) found = s;
+    }
+    if (found < 0) {
+      throw std::runtime_error("Element '" + sym + "' not found in model " +
+                               (info->model_id ? info->model_id : so_path));
+    }
+    mapping[s] = found;
+  }
+  return mapping;
 }
 
 // Bulk CSR nonbonded FP64/SPFP kernels are compiled from TensorIR into gmd_spatial_pairs.cuh.
