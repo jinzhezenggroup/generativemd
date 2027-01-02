@@ -13,22 +13,16 @@
 //   6. GPU-local Velocity Verlet / FIRE / CSVR / Langevin integration + automatic atom migration
 
 #include "generativemd/gmd_c_api.h"
+#include "gmd_dd_core.cuh"
 #include "gmd_dd_potential.hpp"
 
 #ifdef GMD_HAS_CUDA
 
-#include <generativeqc/c_api/mlip_cuda.h>
-#include "gmd_cell.hpp"
 #include "gmd_formats.hpp"
 #include "gmd_fused_loops.cuh"
 #include "gmd_indexed_kernels.cuh"
-#include "gmd_kernels.cuh"
-#include "gmd_nb_cluster.cuh"
 #include "gmd_progress.hpp"
 
-#include <cub/device/device_scan.cuh>
-#include <cuda_runtime.h>
-#include <dlfcn.h>
 #include <omp.h>
 
 #include <algorithm>
@@ -69,30 +63,6 @@ struct PeerRecvRef {
   int32_t plan_idx = 0;
 };
 
-struct DdLoadedBundle {
-  void* dl = nullptr;
-  const gqc_mlip_cuda_info_t* info = nullptr;
-  gqc_mlip_cuda_handle_t handle = nullptr;
-  gqc_mlip_cuda_destroy_fn destroy_fn = nullptr;
-  gqc_mlip_cuda_eval_device_fn eval_dev = nullptr;
-  gqc_mlip_cuda_last_error_fn last_err = nullptr;
-  std::vector<int32_t> sys_to_model;
-  int32_t* d_sys_to_model = nullptr;
-  int32_t* d_model_type = nullptr;
-
-  void close(int32_t dev_id) {
-    cudaSetDevice(dev_id);
-    if (d_sys_to_model) cudaFree(d_sys_to_model);
-    if (d_model_type) cudaFree(d_model_type);
-    d_sys_to_model = nullptr;
-    d_model_type = nullptr;
-    if (handle && destroy_fn) destroy_fn(handle);
-    handle = nullptr;
-    if (dl) dlclose(dl);
-    dl = nullptr;
-  }
-};
-
 struct GhostRoute {
   int32_t global_idx;       // 0-based global atom ID in [0..n_total)
   int32_t owner_dom;        // owning subdomain in [0..n_domains)
@@ -100,7 +70,7 @@ struct GhostRoute {
   double shift[3];          // periodic coordinate shift (sx*Lx, sy*Ly, sz*Lz)
 };
 
-struct SubdomainGpu {
+struct SubdomainGpu : gmd::DdGpuSubdomain {
   int32_t dom_id = 0;
   int32_t device_id = 0;
   cudaStream_t stream = nullptr;
@@ -112,10 +82,6 @@ struct SubdomainGpu {
   int32_t nlocal = 0;
   int32_t nghost = 0;
   int32_t nall = 0;
-  int32_t cap_local = 0;
-  int32_t cap_nall = 0;
-  int32_t cap_cells = 0;
-  int32_t cap_edges = 0;
 
   // GPU-resident self-periodic ghost table (contiguous slice in [nlocal..nall))
   int32_t self_slot_offset = 0;
@@ -137,122 +103,12 @@ struct SubdomainGpu {
   std::vector<int32_t> local_to_global;  // [nlocal] -> 0-based global atom index
   std::vector<GhostRoute> ghost_routes;  // [nghost], sorted by (owner_dom, owner_local_idx)
 
-  int32_t nc[3] = {1, 1, 1};
-  double cell_origin[3] = {};
-  double inv_cell_h[3] = {};
-  int32_t total_edges = 0;
-
-  std::vector<DdLoadedBundle> models;
-
-  // Device local buffers [cap_local]
-  double* d_v = nullptr;
-  double* d_x_hold = nullptr;
-  double* d_mass = nullptr;
-  double* d_inv_mass = nullptr;
-  double* d_halo_df = nullptr;
-  int32_t* d_nlist_cnt = nullptr;
-  int32_t* d_row_ptr = nullptr;
-
-  // Device global tag->local map [n_total + 1]
-  int32_t* d_map_array = nullptr;
-
-  // Device local + ghost buffers [cap_nall]
-  double* d_x = nullptr;
-  double* d_f = nullptr;
-  int32_t* d_sys_type = nullptr;
-  int32_t* d_tag = nullptr;
-  int32_t* d_atom_cell = nullptr;
-  float4* d_cell_x4 = nullptr;
-
-  // Device cell-list CSR buffers
-  int32_t* d_cell_counts = nullptr;
-  int32_t* d_cell_start = nullptr;
-  int32_t* d_cell_write = nullptr;
-  int32_t* d_col_idx = nullptr;
-
-  // Optional nonbonded tables [n_total] on this GPU
-  double* d_q = nullptr;
-  double* d_sigma = nullptr;
-  double* d_epsilon = nullptr;
-  int32_t* d_excl_row_ptr = nullptr;
-  int32_t* d_excl_col_idx = nullptr;
-  int32_t nb_csr_n_types = 0;
-  int32_t* d_nb_csr_type = nullptr;
-  double* d_nb_csr_tab4 = nullptr;
-
-  void* d_cub_tmp = nullptr;
-  size_t cub_tmp_bytes = 0;
-  int32_t* d_need_rebuild = nullptr;
-  double* d_ke = nullptr;
-  double* d_topo_ev7 = nullptr;
-  double* d_fire4 = nullptr;
-
-  int32_t* h_need_rebuild = nullptr;
-  int32_t* h_scalar_i32 = nullptr;
-  double* h_ke = nullptr;
-  double* h_topo_ev7 = nullptr;
-  double* h_fire4 = nullptr;
-
   // Host halo communication scratch
   std::vector<double> h_x_local;
   std::vector<double> h_v_local;
   std::vector<double> h_x_ghost;
   std::vector<double> h_f_ghost;
   std::vector<double> h_halo_df;
-
-  void ensure_cub_cap(int32_t max_items) {
-    size_t need = 0;
-    GMD_DD_CUDA_TRY(cub::DeviceScan::ExclusiveSum(
-        nullptr, need, static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), max_items));
-    if (need > cub_tmp_bytes) {
-      cub_tmp_bytes = std::max<size_t>(need, 4096);
-      gmd::free_dev_ptr(d_cub_tmp);
-      GMD_DD_CUDA_TRY(cudaMalloc(&d_cub_tmp, cub_tmp_bytes));
-    }
-  }
-
-  void ensure_local_cap(int32_t req_local) {
-    if (req_local <= cap_local) return;
-    cap_local = req_local + req_local / 4 + 128;
-    const size_t n = static_cast<size_t>(cap_local);
-    gmd::realloc_dev(d_v, n * 3, "dd.v");
-    gmd::realloc_dev(d_x_hold, n * 3, "dd.x_hold");
-    gmd::realloc_dev(d_mass, n, "dd.mass");
-    gmd::realloc_dev(d_inv_mass, n, "dd.inv_mass");
-    gmd::realloc_dev(d_halo_df, n * 3, "dd.halo_df");
-    gmd::realloc_dev(d_nlist_cnt, n + 1, "dd.nlist_cnt");
-    gmd::realloc_dev(d_row_ptr, n + 1, "dd.row_ptr");
-  }
-
-  void ensure_nall_cap(int32_t req_nall, bool single_model_direct_types) {
-    if (req_nall <= cap_nall) return;
-    cap_nall = req_nall + req_nall / 4 + 256;
-    const size_t n = static_cast<size_t>(cap_nall);
-    gmd::realloc_dev(d_x, n * 3, "dd.x");
-    gmd::realloc_dev(d_f, n * 3, "dd.f");
-    gmd::realloc_dev(d_sys_type, n, "dd.sys_type");
-    gmd::realloc_dev(d_tag, n, "dd.tag");
-    gmd::realloc_dev(d_atom_cell, n, "dd.atom_cell");
-    gmd::realloc_dev(d_cell_x4, n, "dd.cell_x4");
-    if (!single_model_direct_types) {
-      for (auto& m : models) gmd::realloc_dev(m.d_model_type, n, "dd.model_type");
-    }
-  }
-
-  void ensure_cell_cap(int32_t ncells) {
-    if (ncells <= cap_cells) return;
-    cap_cells = ncells + 64;
-    const size_t c = static_cast<size_t>(cap_cells) + 1;
-    gmd::realloc_dev(d_cell_counts, c, "dd.cell_counts");
-    gmd::realloc_dev(d_cell_start, c, "dd.cell_start");
-    gmd::realloc_dev(d_cell_write, c, "dd.cell_write");
-  }
-
-  void ensure_edge_cap(int32_t req_edges) {
-    if (req_edges <= cap_edges) return;
-    cap_edges = req_edges + req_edges / 4 + 1024;
-    gmd::realloc_dev(d_col_idx, static_cast<size_t>(cap_edges), "dd.col_idx");
-  }
 
   void ensure_self_cap(int32_t req_self) {
     if (req_self <= cap_self) return;
@@ -274,16 +130,9 @@ struct SubdomainGpu {
 
   void destroy() {
     cudaSetDevice(device_id);
-    for (auto& m : models) m.close(device_id);
-    models.clear();
     gmd::free_dev_all(
-        d_self_src_idx, d_self_shift, d_out_src_idx, d_out_shift, d_out_send_x, d_out_recv_f,
-        d_v, d_x_hold, d_mass, d_inv_mass, d_halo_df, d_nlist_cnt, d_row_ptr, d_map_array,
-        d_x, d_f, d_sys_type, d_tag, d_atom_cell, d_cell_x4, d_cell_counts, d_cell_start,
-        d_cell_write, d_col_idx, d_q, d_sigma, d_epsilon, d_excl_row_ptr, d_excl_col_idx,
-        d_nb_csr_type, d_nb_csr_tab4, d_cub_tmp, d_need_rebuild, d_ke, d_topo_ev7, d_fire4);
-    nb_csr_n_types = 0;
-    gmd::free_host_all(h_need_rebuild, h_scalar_i32, h_ke, h_topo_ev7, h_fire4);
+        d_self_src_idx, d_self_shift, d_out_src_idx, d_out_shift, d_out_send_x, d_out_recv_f);
+    destroy_common(device_id, /*use_cuda=*/true);
     gmd::destroy_events_all(ev_pack, ev_fwd_done, ev_eval, ev_rev_done);
     gmd::destroy_streams_all(stream);
   }
@@ -291,7 +140,7 @@ struct SubdomainGpu {
 
 }  // namespace
 
-struct gmd_dd_engine_t {
+struct gmd_dd_engine_t : gmd::DdNonbondedHostData {
   std::string last_error;
 
   int32_t n_total = 0;
@@ -323,26 +172,10 @@ struct gmd_dd_engine_t {
   std::vector<int32_t> atom_owner_dom;
   std::vector<int32_t> atom_owner_loc;
 
-  // Optional classical nonbonded + host bonded terms
-  bool enable_nonbonded = false;
-  int32_t comb_rule = GMD_COMB_RULE_LORENTZ_BERTHELOT;
-  int32_t coul_method = GMD_COUL_DSF;
-  int32_t disp_lrc = 0;
-  int32_t n_lj_types = 0;
-  double nb_rcut = 10.0;
-  double coul_alpha = 0.20;
+  // Optional host-side intramolecular harmonic bonds
   bool has_bonded_host = false;
   std::vector<int32_t> bond_atoms;
   std::vector<double> bond_params;
-  std::vector<int32_t> angle_atoms;
-  std::vector<double> angle_params;
-  std::vector<int32_t> dih_atoms;
-  std::vector<double> dih_params;
-  std::vector<int32_t> p14_atoms;
-  std::vector<double> p14_scales;
-  std::vector<double> h_q, h_sigma, h_epsilon;
-  std::vector<int32_t> h_atom_lj_type;
-  std::vector<double> h_lj_sig_tab, h_lj_eps_tab;
 
   ~gmd_dd_engine_t() {
     for (auto& d : doms) {
@@ -544,37 +377,9 @@ struct gmd_dd_engine_t {
                                       cudaMemcpyHostToDevice, dom.stream));
       GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_need_rebuild, 0, sizeof(int32_t), dom.stream));
 
-      if (!single_model_direct_types && !dom.models.empty() && dom.nall > 0) {
-        const int blk_all = (dom.nall + 255) / 256;
-        for (auto& m : dom.models) {
-          gmd::remap_model_types_kernel<<<blk_all, 256, 0, dom.stream>>>(
-              dom.nall, dom.d_sys_type, m.d_sys_to_model, m.d_model_type);
-        }
-      }
-
-      // Build GPU O(N/P) 3D cell-list CSR over [0..dom.nall) for this subdomain.
-      if (dom.nlocal > 0 && ghost_rcut > 0.0) {
-        const double cell_rc = std::max(r_list, 1.0);
-        for (int a = 0; a < 3; ++a) {
-          const double pad_c = r_list + 1.0;
-          dom.cell_origin[a] = bmin[a] - pad_c;
-          const double span = (bmax[a] - bmin[a]) + 2.0 * pad_c;
-          dom.nc[a] = std::max(1, static_cast<int32_t>(std::floor(span / cell_rc)));
-          dom.inv_cell_h[a] = static_cast<double>(dom.nc[a]) / span;
-        }
-        const int32_t ncells = dom.nc[0] * dom.nc[1] * dom.nc[2];
-        dom.ensure_cell_cap(ncells);
-        dom.ensure_cub_cap(std::max(dom.nlocal + 1, ncells + 1));
-
-        dom.total_edges = gmd::build_gpu_csr_nlist(
-            dom.nlocal, dom.nall, dom.cell_origin, dom.inv_cell_h, dom.nc, r_list,
-            dom.d_x, dom.d_atom_cell, dom.d_cell_counts, dom.d_cell_start,
-            dom.d_cell_write, dom.d_cell_x4, dom.d_nlist_cnt, dom.d_row_ptr, dom.d_col_idx,
-            dom.d_cub_tmp, dom.cub_tmp_bytes, dom.h_scalar_i32,
-            [&dom](int32_t req) { dom.ensure_edge_cap(req); }, dom.stream);
-      } else {
-        dom.total_edges = 0;
-      }
+      dom.remap_types_and_build_nlist_gpu(
+          dom.nlocal, dom.nall, r_list, /*build_nlist=*/(ghost_rcut > 0.0), bmin, bmax,
+          single_model_direct_types, dom.stream);
       GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
     }
 
@@ -738,70 +543,19 @@ struct gmd_dd_engine_t {
                                         static_cast<size_t>(dom.nall) * 3 * sizeof(double),
                                         dom.stream));
 
-        for (auto& m : dom.models) {
-          const auto nv = gmd::make_csr_nlist_view(
-              dom.nlocal, dom.nall, dom.d_row_ptr, dom.d_col_idx, dom.total_edges, dom.d_x,
-              single_model_direct_types ? dom.d_sys_type : m.d_model_type,
-              dom.d_tag, dom.d_map_array, n_total, ago, need_e, need_v);
-
-          double pe_m = 0.0;
-          double vir_m[6] = {};
-          const int32_t rc = m.eval_dev(m.handle, &nv, dom.d_f, nullptr,
-                                        need_e ? &pe_m : nullptr,
-                                        need_v ? vir_m : nullptr, dom.stream);
-          if (rc != 0) {
-            const char* msg = m.last_err ? m.last_err(m.handle) : "unknown";
-            throw std::runtime_error(gmd::format_mlip_cuda_eval_error(
-                "DD gqc_mlip_cuda_eval_device", msg,
-                m.info ? m.info->model_id : nullptr,
-                m.info ? m.info->architecture : nullptr,
-                m.info ? m.info->precision_mode : nullptr,
-                dom.nlocal, dom.nall, dom.total_edges));
-          }
-          if (need_e) pe_total += pe_m;
-          if (need_v) {
-            v0 += vir_m[0];
-            v1 += vir_m[1];
-            v2 += vir_m[2];
-            v3 += vir_m[3];
-            v4 += vir_m[4];
-            v5 += vir_m[5];
-          }
-        }
-
-        if (enable_nonbonded) {
-          double* d_pe_ptr = nullptr;
-          double* d_vir_ptr = nullptr;
-          if (need_e || need_v) {
-            GMD_DD_CUDA_TRY(cudaMemsetAsync(dom.d_topo_ev7, 0, 7 * sizeof(double), dom.stream));
-            if (need_e) d_pe_ptr = dom.d_topo_ev7;
-            if (need_v) d_vir_ptr = dom.d_topo_ev7 + 1;
-          }
-          const auto box_nb = gmd::GmdBox::ortho(lo, box, pbc);
-          const int32_t pbc_mask = (pbc[0] ? 1 : 0) | (pbc[1] ? 2 : 0) | (pbc[2] ? 4 : 0);
-          double A_rc = 0.0, B_rc = 0.0;
-          gmd::compute_dsf_shift_coeffs(coul_method, coul_alpha, nb_rcut, A_rc, B_rc);
-          const double sf_flag = disp_lrc ? 0.0 : 1.0;
-          GMD_DD_CUDA_TRY(gmd::compiled_pairs::launch_nb_csr_lj12_fp64(
-              dom.nlocal, dom.nb_csr_n_types, &box_nb.lx, &box_nb.inv_lx, pbc_mask, nullptr,
-              nb_rcut, gmd::kCoulombEvAng, nb_rcut, coul_alpha, A_rc, B_rc, sf_flag,
-              dom.d_row_ptr, dom.d_col_idx, dom.d_tag, dom.d_excl_row_ptr, dom.d_excl_col_idx,
-              dom.d_nb_csr_type, dom.d_nb_csr_tab4, dom.d_q, dom.d_x, dom.d_f,
-              d_pe_ptr, d_vir_ptr, dom.stream));
-          if (need_e || need_v) {
-            GMD_DD_CUDA_TRY(cudaMemcpyAsync(dom.h_topo_ev7, dom.d_topo_ev7, 7 * sizeof(double),
-                                            cudaMemcpyDeviceToHost, dom.stream));
-            GMD_DD_CUDA_TRY(cudaStreamSynchronize(dom.stream));
-            if (need_e) pe_total += dom.h_topo_ev7[0];
-            if (need_v) {
-              v0 += dom.h_topo_ev7[1];
-              v1 += dom.h_topo_ev7[2];
-              v2 += dom.h_topo_ev7[3];
-              v3 += dom.h_topo_ev7[4];
-              v4 += dom.h_topo_ev7[5];
-              v5 += dom.h_topo_ev7[6];
-            }
-          }
+        double pe_dom = 0.0;
+        double vir_dom[6] = {};
+        dom.eval_models_and_nb_gpu(
+            "DD gqc_mlip_cuda_eval_device", dom.nlocal, dom.nall, n_total, ago, need_e, need_v,
+            single_model_direct_types, *this, lo, box, pbc, pe_dom, vir_dom, dom.stream);
+        if (need_e) pe_total += pe_dom;
+        if (need_v) {
+          v0 += vir_dom[0];
+          v1 += vir_dom[1];
+          v2 += vir_dom[2];
+          v3 += vir_dom[3];
+          v4 += vir_dom[4];
+          v5 += vir_dom[5];
         }
 
         if (has_mlip_models && n_domains > 1 && !dom.in_links.empty()) {
@@ -1057,7 +811,6 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
     dd->atom_owner_dom.assign(dd->n_total, 0);
     dd->atom_owner_loc.assign(dd->n_total, 0);
 
-    std::vector<int32_t> ex_rp, ex_ci;
     if (pot->topology) {
       const auto& tp = *pot->topology;
       if (tp.n_bonds > 0) {
@@ -1066,27 +819,7 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
         dd->bond_params.assign(tp.bond_params, tp.bond_params + 2 * tp.n_bonds);
       }
       if (tp.enable_nonbonded) {
-        dd->enable_nonbonded = true;
-        dd->comb_rule = tp.comb_rule;
-        dd->coul_method = tp.coul_method;
-        dd->disp_lrc = tp.disp_lrc;
-        dd->nb_rcut = (tp.nb_rcut_ang > 0.0) ? tp.nb_rcut_ang : 10.0;
-        dd->coul_alpha = (tp.coul_alpha >= 0.0) ? tp.coul_alpha : 0.20;
-        dd->h_q.assign(dd->n_total, 0.0);
-        dd->h_sigma.assign(dd->n_total, 0.0);
-        dd->h_epsilon.assign(dd->n_total, 0.0);
-        if (tp.charges) dd->h_q.assign(tp.charges, tp.charges + dd->n_total);
-        if (tp.sigma) dd->h_sigma.assign(tp.sigma, tp.sigma + dd->n_total);
-        if (tp.epsilon) dd->h_epsilon.assign(tp.epsilon, tp.epsilon + dd->n_total);
-        if (tp.n_lj_types > 0 && tp.atom_lj_types && tp.lj_sigma_table && tp.lj_epsilon_table) {
-          dd->n_lj_types = tp.n_lj_types;
-          dd->h_atom_lj_type.assign(tp.atom_lj_types, tp.atom_lj_types + dd->n_total);
-          const size_t t2 = static_cast<size_t>(tp.n_lj_types) * tp.n_lj_types;
-          dd->h_lj_sig_tab.assign(tp.lj_sigma_table, tp.lj_sigma_table + t2);
-          dd->h_lj_eps_tab.assign(tp.lj_epsilon_table, tp.lj_epsilon_table + t2);
-        }
-
-        gmd::build_excl_csr_host(dd->n_total, tp.n_exclusions, tp.excl_pairs, ex_rp, ex_ci);
+        dd->parse_topology(dd->n_total, tp, /*default_rcut=*/10.0, /*allow_zero_alpha=*/true);
       }
     }
 
@@ -1121,58 +854,18 @@ int32_t gmd_dd_engine_create(const gmd_system_desc_t* sys,
       GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_fwd_done, cudaEventDisableTiming));
       GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_eval, cudaEventDisableTiming));
       GMD_DD_CUDA_TRY(cudaEventCreateWithFlags(&dom->ev_rev_done, cudaEventDisableTiming));
-      gmd::alloc_dev(dom->d_map_array, static_cast<size_t>(dd->n_total + 1));
-      gmd::alloc_dev(dom->d_need_rebuild, 1);
-      gmd::alloc_dev(dom->d_ke, 1);
-      gmd::alloc_dev(dom->d_topo_ev7, 7);
-      gmd::alloc_dev(dom->d_fire4, 4);
-      gmd::alloc_host(dom->h_need_rebuild, 1);
-      gmd::alloc_host(dom->h_scalar_i32, 1);
-      gmd::alloc_host(dom->h_ke, 1);
-      gmd::alloc_host(dom->h_topo_ev7, 7);
-      gmd::alloc_host(dom->h_fire4, 4);
+      dom->init_common_scalars(dd->n_total, /*ke_count=*/1);
 
       for (int32_t m = 0; m < pot->n_models; ++m) {
-        const char* so_path = pot->models[m].so_path;
-        DdLoadedBundle lb;
-        gmd::open_mlip_cuda_so(so_path, pot->models[m].weights_path, lb.dl, lb.handle, lb.info,
-                               lb.destroy_fn, lb.eval_dev, lb.last_err);
-        try {
-          lb.sys_to_model = gmd::map_species_to_model_types(
-              dd->species_names, lb.info, so_path, /*strict_t_ordinal=*/false);
-        } catch (...) {
-          lb.close(dom->device_id);
-          throw;
-        }
+        gmd::DdModelBundle lb;
+        lb.open_and_map(pot->models[m].so_path, pot->models[m].weights_path, dd->species_names,
+                        dom->device_id, /*auto_weights_bin=*/false);
         max_rcut = std::max(max_rcut, lb.info->rcut_angstrom);
-        gmd::upload_dev(lb.d_sys_to_model, lb.sys_to_model.data(),
-                        static_cast<size_t>(std::max(1, sys->n_species)));
-        dom->models.push_back(lb);
+        dom->models.push_back(std::move(lb));
       }
 
       if (dd->enable_nonbonded) {
-        const size_t nt = static_cast<size_t>(dd->n_total);
-        gmd::upload_dev(dom->d_q, dd->h_q.data(), nt);
-        gmd::upload_dev(dom->d_sigma, dd->h_sigma.data(), nt);
-        gmd::upload_dev(dom->d_epsilon, dd->h_epsilon.data(), nt);
-        gmd::upload_dev(dom->d_excl_row_ptr, ex_rp.data(), ex_rp.size());
-        if (!ex_ci.empty()) gmd::upload_dev(dom->d_excl_col_idx, ex_ci.data(), ex_ci.size());
-        int32_t csr_T = 0;
-        std::vector<int32_t> csr_types;
-        std::vector<double> csr_tab4;
-        if (gmd::build_nb_tab4_host(
-                dd->n_total, 0, dd->comb_rule, dd->nb_rcut, 1024,
-                dd->n_lj_types,
-                dd->h_atom_lj_type.empty() ? nullptr : dd->h_atom_lj_type.data(),
-                dd->h_lj_sig_tab.empty() ? nullptr : dd->h_lj_sig_tab.data(),
-                dd->h_lj_eps_tab.empty() ? nullptr : dd->h_lj_eps_tab.data(),
-                dd->h_sigma.empty() ? nullptr : dd->h_sigma.data(),
-                dd->h_epsilon.empty() ? nullptr : dd->h_epsilon.data(),
-                csr_T, csr_types, csr_tab4)) {
-          dom->nb_csr_n_types = csr_T;
-          gmd::upload_dev(dom->d_nb_csr_type, csr_types.data(), nt);
-          gmd::upload_dev(dom->d_nb_csr_tab4, csr_tab4.data(), csr_tab4.size());
-        }
+        dom->upload_nonbonded_tables(dd->n_total, *dd);
       }
 
       dd->doms[d] = std::move(dom);
